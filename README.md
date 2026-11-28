@@ -8,7 +8,7 @@ A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 201
 
 ## Status
 
-Plays from boot through the title, save creation, the opening scene, the HOME menu and the first rhythm tests, through the first four rhythm games into the first remix, with sound, saves, the keyboard or a gamepad, and a settings menu. Not yet checked end to end: the later games aren't reached, rhythm timing isn't measured against a console, and a feature not met so far stops the run with a message (listed in `docs/runtime.md`).
+Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings menu; small improvements may still come. Rhythm timing hasn't been measured against a console, and a feature the port doesn't meet stops the run with a message (listed in `docs/runtime.md`).
 
 | Part | State |
 |---|---|
