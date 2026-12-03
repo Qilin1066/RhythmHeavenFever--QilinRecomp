@@ -4,8 +4,18 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the run before it (not on main, where
+# every commit's result is kept).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   build:
+    timeout-minutes: 60   # (a hung test or download doesn't hold a runner for six hours)
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +31,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      # Nothing .gitignore names is tracked: game data, lifted code and build output never reach the repository.
+      - name: Check for tracked local data and build files
+        shell: bash
+        run: |
+          unexpected="$(git ls-files --cached --ignored --exclude-standard)"
+          if [ -n "$unexpected" ]; then
+            printf 'Ignored files are tracked:\n%s\n' "$unexpected"
+            exit 1
+          fi
       # Compiler errors and warnings become annotations on the commit (file,
       # line and message), readable on GitHub without opening the log.
       - name: Annotate compiler messages
