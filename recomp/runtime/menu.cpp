@@ -33,6 +33,7 @@ namespace {
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
 // records the window's frames (the renderer's thread, or the main thread's
@@ -151,7 +152,9 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     });
     ok_ = true;
     hint_ = true;
-    hint_until_ = SDL_GetTicks() + kHintMs;
+    // What reading the settings file had to say stays up longer (20 s, as
+    // Mario Kart's note): it is the only place a player sees it.
+    hint_until_ = SDL_GetTicks() + (settings_problems().empty() ? kHintMs : kProblemsMs);
     std::fprintf(stderr, "qilin_run: %s\n", kHint);
 }
 
@@ -347,6 +350,7 @@ void Menu::build_hint() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted(kHint);
+    for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
 }
 
