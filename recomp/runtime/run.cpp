@@ -8,7 +8,8 @@
 // replaced function, the hardware address or the instruction, and where it
 // was reached from. Exit status: 0 the game ended itself, 1 it stopped,
 // 2 the runtime couldn't start, 3 the time limit (QILIN_RUN_SECONDS) ended
-// it. Runtime code: no std::format.
+// it, 70 it crashed (report.hpp: the report is in the log). Runtime code:
+// no std::format.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include "native.hpp"
 #include "path.hpp"
 #include "profile.hpp"
+#include "report.hpp"
 #include "threads.hpp"
 
 using namespace qilin;
@@ -110,6 +112,11 @@ int main(int argc, char** argv) {
     rt::bot::at_end = rt::report_threads;  // a bot's run ends with where the threads are
     if (const std::string log = rt::log_to_file_without_console(); !log.empty())
         std::fprintf(stderr, "qilin_run: the log of this run (no console): %s\n", log.c_str());
+    // From here a fault or an exception nothing caught leaves a report in the
+    // log (the guest's registers and call stack with it) instead of nothing.
+    rt::g_crash_details = rt::report_crash_context;
+    rt::set_thread_role("the main thread");
+    rt::install_crash_handler();
     // The extracted disc's folder (Dolphin: Extract Entire Disc) gives the
     // game and its files; main.dol alone runs until the game reads the disc.
     const std::filesystem::path arg = native_path(argv[1]);

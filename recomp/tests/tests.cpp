@@ -1496,6 +1496,7 @@ void test_settings() {
     w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = false, w.variable_refresh = true;
+    w.audio_volume = 35;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
@@ -1504,6 +1505,7 @@ void test_settings() {
     CHECK(parse(text.c_str(), s, error, line));
     CHECK(rt::settings_text(s) == text);
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
+    CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
@@ -1517,6 +1519,79 @@ void test_settings() {
     // the default file is the defaults
     CHECK(parse(rt::settings_text(rt::Settings{}).c_str(), s, error, line) && rt::settings_text(s) == rt::settings_text(rt::Settings{}));
     CHECK(!parse("[display]\nscaling = zoom\n", s, error, line) && line == 2);
+
+    // a file an editor began with a byte-order mark reads (it stopped the game at line 1)
+    CHECK(parse("\xEF\xBB\xBF# Beat the Beat\n[display]\nscanlines = 7\n", s, error, line) && s.scanlines == 7);
+    CHECK(parse("\xEF\xBB\xBF[display]\nscanlines = 8\n", s, error, line) && s.scanlines == 8);
+    CHECK(!parse("[audio]\nvolume = 101\n", s, error, line) && line == 2 && s.audio_volume == 100);
+    // a refused value leaves nothing behind: not the range's low end, not the 3, not half a list
+    CHECK(!parse("[display]\ninternal_scale = 9\n", s, error, line) && s.internal_scale == rt::Settings{}.internal_scale);
+    CHECK(!parse("[display]\nanisotropy = 8\nanisotropy = 3\n", s, error, line) && s.anisotropy == 8);
+    CHECK(!parse("[controls]\na = key:Q, pad:Nowhere\n", s, error, line) && s.controls == rt::Settings{}.controls);
+    // names with a #, outer white space or quotes survive being written and read
+    for (const char* name : {"Screen #2", " leading", "trailing\t", "\"quoted\" name", "a \"b\" # c ", "plain", ""}) {
+        rt::Settings named;
+        named.monitor = name, named.gpu = name;
+        CHECK(parse(rt::settings_text(named).c_str(), s, error, line) && s.monitor == name && s.gpu == name);
+    }
+    CHECK(parse("[display]\nmonitor = \"A # B\"  # the second one\n", s, error, line) && s.monitor == "A # B");
+    CHECK(!parse("[display]\nmonitor = \"no end\n", s, error, line) && line == 2);
+    CHECK(!parse("[display]\nmonitor = \"one\" two\n", s, error, line) && line == 2);
+
+    // going on past mistakes: five kinds, each named with its line, and every good line kept
+    {
+        std::istringstream in("[display]\ninternal_scale = 4\nanisotropy = 3\nnot_a_key = 1\nvsync = maybe\n[nowhere]\nscanlines = 1\n"
+                              "[console]\nlanguage = 3\nfullscreen\n[controls]\na = key:Q, pad:Nowhere\nb = key:Z\n");
+        std::vector<std::string> problems;
+        s = rt::Settings{};
+        rt::parse_settings_keeping_going(in, s, problems);
+        CHECK(problems.size() == 6);
+        CHECK(problems.size() == 6 && problems[0].starts_with("line 3: ") && problems[1].starts_with("line 4: ") &&
+              problems[2].starts_with("line 5: ") && problems[3].starts_with("line 6: ") && problems[4].starts_with("line 10: ") &&
+              problems[5].starts_with("line 12: "));
+        const rt::Settings d;
+        CHECK(s.internal_scale == 4 && s.language == 3 && s.anisotropy == d.anisotropy && s.vsync == d.vsync && s.scanlines == d.scanlines);
+        CHECK(s.controls[rt::kCtlA] == d.controls[rt::kCtlA] && s.controls[rt::kCtlB].size() == 1 && s.controls[rt::kCtlB][0].key == "Z");
+    }
+
+    // the file itself: written whole, read back; a mistake keeps the rest, leaves <file>.bad and a clean file
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "qilin_settings_test";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        const fs::path file = dir / "sub" / "beatthebeat.ini", bad = dir / "sub" / "beatthebeat.ini.bad", tmp = dir / "sub" / "beatthebeat.ini.tmp";
+        std::vector<std::string> problems;
+        bool unreadable = true;
+        // no file: the default one is written (its folder too), nothing to say
+        CHECK(rt::settings_text(rt::load_settings_file(file, &problems, &unreadable)) == rt::settings_text(rt::Settings{}));
+        CHECK(problems.empty() && !unreadable && fs::exists(file) && !fs::exists(tmp) && !fs::exists(bad));
+        rt::Settings saved;
+        saved.internal_scale = 6, saved.monitor = "Screen #2 ", saved.language = 5;
+        CHECK(rt::save_settings_file(file, saved) && !fs::exists(tmp));
+        CHECK(rt::settings_text(rt::load_settings_file(file, &problems, &unreadable)) == rt::settings_text(saved) && problems.empty());
+        // a mistake, as an editor with a byte-order mark and CRLF would leave it
+        const std::string broken = "\xEF\xBB\xBF[display]\r\ninternal_scale = 2\r\nanisotropy = 3\r\nsetting_from_another_version = 1\r\n"
+                                   "[console]\r\nlanguage = 2\r\n";
+        {
+            std::ofstream out(file, std::ios::binary | std::ios::trunc);
+            out << broken;
+        }
+        const rt::Settings kept = rt::load_settings_file(file, &problems, &unreadable);
+        CHECK(kept.internal_scale == 2 && kept.language == 2 && kept.anisotropy == rt::Settings{}.anisotropy && !unreadable);
+        CHECK(problems.size() == 3 && problems[0].find("2 lines") != std::string::npos && problems[0].find("beatthebeat.ini.bad") != std::string::npos);
+        CHECK(problems.size() == 3 && problems[1].find("line 3") != std::string::npos && problems[2].find("line 4") != std::string::npos);
+        std::stringstream was;
+        was << std::ifstream(bad, std::ios::binary).rdbuf();
+        CHECK(was.str() == broken);  // the file as it was
+        problems.clear();
+        CHECK(rt::settings_text(rt::load_settings_file(file, &problems, &unreadable)) == rt::settings_text(kept) && problems.empty());  // the clean file
+        // a path that is there and can't be read as a file (a folder): the defaults, said, and nothing written
+        problems.clear();
+        CHECK(rt::settings_text(rt::load_settings_file(dir / "sub", &problems, &unreadable)) == rt::settings_text(rt::Settings{}));
+        CHECK(unreadable && problems.size() == 1 && fs::is_directory(dir / "sub"));
+        fs::remove_all(dir, ec);
+    }
 }
 
 }  // namespace

@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "path.hpp"
+#include "report.hpp"
 #include "settings.hpp"
 
 #if defined(_WIN32)
@@ -74,7 +75,8 @@ std::string log_to_file_without_console() {
 #if defined(_WIN32)
     // Started from a shortcut or Explorer there is no console: stderr goes
     // nowhere, and a stuck or stopped game leaves nothing to read. Then the
-    // log goes to qilin_run.log in the game's data folder (a new one each run).
+    // log goes to qilin_run.log in the game's data folder (a new one each
+    // run, the one before kept beside it).
     const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return {};
     const std::filesystem::path dir = game_data_dir();
@@ -82,6 +84,10 @@ std::string log_to_file_without_console() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const std::filesystem::path path = dir / "qilin_run.log";
+    // The run before's log is kept as qilin_run.old.log (Mario Kart's):
+    // starting the game again to see whether a crash repeats would otherwise
+    // destroy the only record of it.
+    std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
     if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
     std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
     return qilin::utf8_path(path);
@@ -107,6 +113,7 @@ unsigned __stdcall guest_thread_entry(void* arg) {
 void* guest_thread_entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+    prepare_crash_stack();  // lifted calls nest deep: a used-up stack is reported too
     (*fn)();
     return {};
 }
@@ -137,7 +144,11 @@ void start_guest_thread(std::function<void()> fn, bool wait) {
 }
 
 bool map_guest_memory() {
-    constexpr uint64_t kSpace = 1ull << 32;
+    // The guest's 4 GB and a guard after it that is never committed: an
+    // access of up to 8 bytes at the very top of the space (a lifted load or
+    // store near guest 0xFFFFFFFF, in an unchecked build) faults there
+    // instead of running into whatever the host mapped next (Mario Kart's).
+    constexpr uint64_t kSpace = (1ull << 32) + (64u << 10);
 #if defined(_WIN32)
     // Windows has no overcommit: reserve the space, commit only the RAM.
     auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_NOACCESS));

@@ -1,0 +1,36 @@
+// What a crash says (report.cpp; Punch-Out's and Mario Kart's report.cpp,
+// for this runtime). A fault the runtime didn't catch itself (an access
+// violation, an illegal instruction, a used-up stack) and an exception
+// nothing caught (std::terminate) used to end the game with nothing in the
+// log. install_crash_handler's handler writes what happened to stderr (the
+// log, where the game has no console), with the host thread's role and, on a
+// thread that runs the game's code, the guest's registers and call stack as
+// last synced; then the process ends with exit status 70.
+// Runtime code: no std::format.
+#pragma once
+
+namespace qilin::rt {
+
+// Report crashes the program didn't catch, then end it (exit status 70).
+// Also an exception nothing caught (std::terminate). Called once, at start,
+// on the main thread (which gets prepare_crash_stack too).
+void install_crash_handler();
+// Room for the handler once this thread's stack has run out, so a stack
+// overflow is reported too (the handler can't run on the stack that ran
+// out): an alternate signal stack on POSIX, SetThreadStackGuarantee on
+// Windows. Each thread that may overflow calls it once (every thread that
+// runs guest code does: lifted calls nest as deeply as the guest's). It
+// also gives the thread the std::terminate report, which Microsoft's
+// runtime keeps per thread.
+void prepare_crash_stack();
+// What this host thread is, for a crash on it ("the render thread"): a
+// string that lives as long as the program. Guest threads need none.
+void set_thread_role(const char* role);
+// Report a crash: `what`, this thread's role, then g_crash_details.
+void report_crash(const char* what);
+// More for the report, from the part that knows the guest (native.cpp's
+// report_crash_context: this thread's guest registers and call stack);
+// null in programs without one (the handler's own test).
+inline void (*g_crash_details)() = nullptr;
+
+}  // namespace qilin::rt

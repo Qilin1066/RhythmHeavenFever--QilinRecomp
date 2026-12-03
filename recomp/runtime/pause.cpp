@@ -15,6 +15,7 @@ std::mutex g_mutex;
 std::condition_variable g_changed;
 bool g_requested = false, g_parked = false;
 std::atomic<bool> g_requested_fast{false};  // read once a frame without the lock
+std::atomic<uint64_t> g_frames{0};          // the frames the game has ended (the watchdog's)
 
 }  // namespace
 
@@ -34,7 +35,10 @@ bool game_parked() {
     return g_parked;
 }
 
+uint64_t frames_ended() { return g_frames.load(std::memory_order_relaxed); }
+
 void park_if_requested() {
+    g_frames.fetch_add(1, std::memory_order_relaxed);
     if (!g_requested_fast.load(std::memory_order_acquire)) return;
     std::unique_lock l(g_mutex);
     if (!g_requested) return;

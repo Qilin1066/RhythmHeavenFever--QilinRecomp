@@ -7,13 +7,17 @@
 #include "dvd.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <set>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 #include "coherence.hpp"
@@ -148,9 +152,28 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     note_guest_write(addr, length);  // DMA: the GPU sees it without a flush
     if (offset >= e.size) return true;
     const uint32_t n = std::min(length, e.size - offset);
-    std::ifstream f(disc.root / "files" / std::filesystem::path(e.path), std::ios::binary);
-    if (!f.seekg(offset) || !f.read(reinterpret_cast<char*>(g_mem + addr), n)) {
-        std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u)\n", e.path.c_str(), n, offset);
+    const std::filesystem::path host = disc.root / "files" / std::filesystem::path(e.path);
+    // One try at the read (the file is opened for each, as before).
+    const auto once = [&] {
+        std::ifstream f(host, std::ios::binary);
+        return f.seekg(offset) && f.read(reinterpret_cast<char*>(g_mem + addr), n);
+    };
+    bool ok = once();
+    // A read that fails from a file that is there is tried again for a few
+    // seconds (Mario Kart's drive; it stopped the game at once): a folder on
+    // a network or USB drive can stop answering for a moment (a drive
+    // spinning up, a network hiccup). The game waits, as it would for the
+    // console's drive retrying a bad sector; only then does it stop. A file
+    // that isn't there stops at once, as before.
+    std::error_code ec;
+    for (unsigned attempt = 0; !ok && attempt < 6 && std::filesystem::exists(host, ec); ++attempt) {
+        std::fprintf(stderr, "qilin_run: the read of %u bytes at %u from %s failed: trying again\n", n, offset, e.path.c_str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
+        ok = once();
+    }
+    if (!ok) {
+        std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u): the folder was removed, or the drive it is on stopped answering\n",
+                     e.path.c_str(), n, offset);
         return false;
     }
     stats().bytes_read += n;

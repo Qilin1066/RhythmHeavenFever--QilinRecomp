@@ -77,6 +77,10 @@ void call_guest(Context& c, uint32_t fn);
 void report_stop(const Stop& s);
 // The context each host thread runs its guest thread in, for report_stop.
 void set_thread_context(const Context* c);
+// For a crash report (report.hpp's g_crash_details): this host thread's
+// guest registers and call stack as last synced, or that it runs no guest
+// code. Takes no lock and reads only guest memory that is always mapped.
+void report_crash_context();
 // A guest call stack from a context's stack pointer, on stderr.
 void report_stack(const Context& c);
 
