@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "path.hpp"
+#include "report.hpp"
 #include "settings.hpp"
 
 #if defined(_WIN32)
@@ -107,6 +108,7 @@ unsigned __stdcall guest_thread_entry(void* arg) {
 void* guest_thread_entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
+    prepare_crash_stack();  // lifted calls nest deep: a used-up stack is reported too
     (*fn)();
     return {};
 }

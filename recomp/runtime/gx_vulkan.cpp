@@ -57,6 +57,7 @@
 #include "bot.hpp"
 #include "pause.hpp"
 #include "profile.hpp"
+#include "report.hpp"
 #include "settings.hpp"
 
 #include "copy_frag.h"
@@ -977,6 +978,8 @@ void render_loop() {
     // lock times its presents (at normal priority their spread went from
     // 0.2 to 2 ms and frames missed their vblanks).
     game_thread_started();
+    set_thread_role("the render thread");  // for a crash report
+    prepare_crash_stack();
     std::vector<Command> work;
     for (;;) {
         {

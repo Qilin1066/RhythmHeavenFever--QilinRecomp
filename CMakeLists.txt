@@ -175,6 +175,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/coherence.cpp
     recomp/runtime/settings.cpp
     recomp/runtime/bot.cpp
+    recomp/runtime/report.cpp
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp)
@@ -563,6 +564,23 @@ if(WIN32)
 endif()
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The crash handler (recomp/runtime/report.cpp), run once for each kind of
+# end and judged by the report it writes: a bad access on a named host
+# thread, a stack overflow (which needs the handler's own stack) and an
+# exception nothing caught. Punch-Out's test.
+add_executable(qilin_crash_report_test recomp/tests/crash_report_test.cpp recomp/runtime/report.cpp)
+target_include_directories(qilin_crash_report_test PRIVATE recomp/runtime)
+find_package(Threads REQUIRED)
+target_link_libraries(qilin_crash_report_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
+set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
+set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
+set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 

@@ -28,7 +28,7 @@ build-rt/qilin_run path/to/extracted-disc       # the folder Dolphin's Extract E
 
 `qilin_run` takes the **extracted disc's folder** (`sys/main.dol`, `sys/fst.bin`, `files/`): Dolphin → right-click the game → Properties → Filesystem → right-click the disc → **Extract Entire Disc**. The `.wbfs` or `.iso` can't be read directly: a Wii disc is encrypted with a key this project can't include, and the extraction writes the files decrypted. Given `main.dol` alone, it runs until the game first touches the disc.
 
-`pal_symbols.txt`, `gen-rt/` and the extracted disc are derived from the game: never commit them (`gen-rt/` and `pal_symbols.txt` are gitignored; keep the disc outside the repository). Exit status: 0 the game ended itself, 1 it stopped, 2 the runtime couldn't start.
+`pal_symbols.txt`, `gen-rt/` and the extracted disc are derived from the game: never commit them (`gen-rt/` and `pal_symbols.txt` are gitignored; keep the disc outside the repository). Exit status: 0 the game ended itself, 1 it stopped, 2 the runtime couldn't start, 3 the time limit (`QILIN_RUN_SECONDS`), 70 it crashed: a fault the runtime didn't catch (an access violation, a used-up stack) or an exception nothing caught, reported in the log by `report.cpp`'s handler with the host thread's role and, on a thread that runs the game's code, the guest's registers and call stack as last synced.
 
 When it stops, `qilin_run` says what it has done so far (thread switches, threads started, interrupts delivered, files opened, bytes read), so a run shows which parts of the runtime it exercised, then why it stopped.
 
