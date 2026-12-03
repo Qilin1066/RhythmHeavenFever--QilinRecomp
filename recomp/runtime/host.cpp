@@ -213,9 +213,25 @@ void attach_connected() {
     }
 }
 
+// The rumble is asked for a short while at a time and renewed by the main
+// loop while the game holds it on (Punch-Out's and Ghoulies' lease): one
+// request for 60 s, as before, left the controller buzzing for up to a
+// minute if the game stalled or the main loop stopped, and went quiet after
+// a minute of rumble the game still held. Off while the menu is open (the
+// game is paused, and would hold it on for as long as the menu stays).
+constexpr uint32_t kRumbleMs = 300;       // each request
+constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
+bool g_rumbling = false, g_menu_open = false;  // the main thread's
+uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
+
 void apply_rumble() {
-    const bool on = g_rumble && settings().rumble;
-    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, on ? 0xA000 : 0, on ? 0xA000 : 0, on ? 60000 : 0);
+    const bool on = g_rumble && settings().rumble && !g_menu_open;
+    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, on ? 0xA000 : 0, on ? 0xA000 : 0, on ? kRumbleMs : 0);
+    g_rumbling = on;
+    g_rumble_asked = SDL_GetTicks();
+}
+void renew_rumble() {
+    if (g_rumbling && SDL_GetTicks() - g_rumble_asked >= kRumbleRenewMs) apply_rumble();
 }
 // Opens the default output. `retry`: a later attempt after the device
 // couldn't be opened (said only when it works). When Windows can't open the
@@ -712,8 +728,10 @@ bool run(const std::function<void()>& game) {
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
             update_keys();
             update_pad();
+            g_menu_open = menu.is_open();
             apply_rumble();
         }
+        renew_rumble();
     }
 }
 }  // namespace qilin::rt::host
