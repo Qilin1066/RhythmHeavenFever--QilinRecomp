@@ -3,6 +3,9 @@
 
 #include "interrupts.hpp"
 #include "profile.hpp"
+#if defined(QILIN_IOS)
+#include "ios.hpp"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -211,6 +214,11 @@ void report_stop(const Stop& s) {
                      s.value);
         break;
     }
+#if defined(QILIN_IOS)
+    // Nobody sees an app's log: the stop is shown before the app ends.
+    std::fflush(stderr);
+    ios::show_fatal("The game stopped: it reached something the recompilation can't do yet.");
+#endif
 }
 
 Stats& stats() {

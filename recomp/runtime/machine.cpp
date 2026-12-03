@@ -25,6 +25,10 @@
 #else
 #include <pthread.h>
 #include <sys/mman.h>
+#if defined(QILIN_IOS)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace qilin::rt {
@@ -91,6 +95,35 @@ std::string log_to_file_without_console() {
     if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
     std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
     return qilin::utf8_path(path);
+#elif defined(QILIN_IOS)
+    // Nobody sees an app's stderr: the log goes to qilin_run.log in the data
+    // folder (Documents/qilin/beatthebeat), which the Files app shows, unless
+    // the launch environment has QILIN_LOG=console. Once a start: iOS's main
+    // asks first (ios.cpp's messages are logged too), then qilin_run's. The
+    // run before's is kept as qilin_run.old.log, as on Windows.
+    static const std::string once = [] {
+        const char* log = std::getenv("QILIN_LOG");
+        if (log && std::strcmp(log, "console") == 0) return std::string();
+        const std::filesystem::path dir = game_data_dir();
+        if (dir.empty()) return std::string();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::filesystem::path path = dir / "qilin_run.log";
+        std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
+        // Not freopen: failing (Documents not writable, the device full) it
+        // closes stderr all the same, and every later message would be
+        // written to a closed stream (Billy Hatcher's fix). The file is
+        // opened first, then put under stderr's descriptor.
+        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return std::string();
+        std::fflush(stderr);
+        const bool moved = dup2(fd, STDERR_FILENO) >= 0;
+        close(fd);
+        if (!moved) return std::string();
+        std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+        return qilin::utf8_path(path);
+    }();
+    return once;
 #else
     return {};
 #endif

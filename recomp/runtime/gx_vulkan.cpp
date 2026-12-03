@@ -69,6 +69,10 @@
 
 namespace qilin::rt::gx {
 
+#if defined(QILIN_IOS)
+PFN_vkGetInstanceProcAddr moltenvk_loader();  // moltenvk.cpp: MoltenVK is linked in
+#endif
+
 namespace {
 
 // ---- Vulkan's functions, loaded through SDL (no Vulkan SDK needed) ----
@@ -789,7 +793,7 @@ void save_pipeline_keys() {
 void start_precompiling() {
     load_pipeline_keys();
     if (g_known_keys.empty()) return;
-    std::thread([keys = g_known_keys] {
+    auto precompile = [keys = g_known_keys] {
         const auto start = std::chrono::steady_clock::now();
         size_t made = 0;
         try {
@@ -811,7 +815,14 @@ void start_precompiling() {
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "qilin_run: %zu pipelines made ahead in %.0f ms\n", made, ms);
-    }).detach();
+    };
+#if defined(QILIN_IOS)
+    // MoltenVK translates each pipeline's shaders on the thread that makes
+    // it; a thread of our own here, not the system's 512 KB one.
+    start_guest_thread(std::move(precompile));
+#else
+    std::thread(std::move(precompile)).detach();
+#endif
 }
 
 VkPipeline pipeline(const PipelineKey& pk) {
@@ -2657,6 +2668,19 @@ bool create_resources() {
 
 void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
 
+#if defined(QILIN_IOS)
+void wait_gpu_idle() {
+    try {
+        drain();
+        vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+    } catch (...) {
+        // A failure here (a Stop, or what the render thread threw) shows
+        // again at the next frame, which stops the game; nothing may be
+        // thrown through UIKit's notification, which this is called from.
+    }
+}
+#endif
+
 void lock_frames_to_vblank(double speed) {
     uint64_t vblank = 0, period = 0;
     if (speed != 0 && !display_vblank(vblank, period)) {
@@ -2783,7 +2807,11 @@ float anisotropy_limit() { return g.anisotropy_limit; }
 bool init_vulkan(SDL_Window* window) {
     g.window = window;
     g.scale = resolve_scale(settings().internal_scale);
+#if defined(QILIN_IOS)
+    vkGetInstanceProcAddr = moltenvk_loader();  // linked in: nothing to look for (moltenvk.cpp)
+#else
     vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+#endif
     if (!vkGetInstanceProcAddr) return fail("no Vulkan loader");
 #define QILIN_VK_LOAD_GLOBAL(f) f = reinterpret_cast<PFN_##f>(vkGetInstanceProcAddr(nullptr, #f));
     QILIN_VK_GLOBAL(QILIN_VK_LOAD_GLOBAL)
@@ -2792,11 +2820,17 @@ bool init_vulkan(SDL_Window* window) {
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&version);
     if (version < VK_API_VERSION_1_3) return fail("the Vulkan loader is older than 1.3");
 
+#if defined(QILIN_IOS)
+    // The window is a Metal one: its surface is made from its layer below,
+    // so SDL never looks for a Vulkan library of its own.
+    std::vector<const char*> exts = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
+#else
     Uint32 count = 0;
     const char* const* sdl_exts = SDL_Vulkan_GetInstanceExtensions(&count);
     std::vector<const char*> exts(sdl_exts, sdl_exts + count);
+#endif
     VkInstanceCreateInfo ii = vk_struct<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
-#ifdef __APPLE__
+#ifdef __APPLE__  // macOS, and iPadOS, where MoltenVK is linked in
     // MoltenVK is a portability implementation: through the Vulkan loader
     // it's only listed if asked for. MoltenVK on its own (the macOS
     // download's app, which carries its dylib and no loader) may not offer
@@ -2827,17 +2861,36 @@ bool init_vulkan(SDL_Window* window) {
     if (!f) return fail("instance function " #f " is missing");
     QILIN_VK_INSTANCE(QILIN_VK_LOAD_INSTANCE)
 #undef QILIN_VK_LOAD_INSTANCE
+#if defined(QILIN_IOS)
+    {
+        SDL_MetalView view = SDL_Metal_CreateView(window);  // kept for the app's life
+        const void* layer = view ? SDL_Metal_GetLayer(view) : nullptr;
+        const auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateMetalSurfaceEXT"));
+        if (!layer || !create) {
+            std::fprintf(stderr, "qilin_run: Vulkan: no Metal layer for the window: %s\n", SDL_GetError());
+            return false;
+        }
+        VkMetalSurfaceCreateInfoEXT mi = vk_struct<VkMetalSurfaceCreateInfoEXT>(VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT);
+        mi.pLayer = static_cast<const CAMetalLayer*>(layer);
+        if (create(g.instance, &mi, nullptr, &g.surface) != VK_SUCCESS) return fail("vkCreateMetalSurfaceEXT failed");
+    }
+#else
     if (!SDL_Vulkan_CreateSurface(window, g.instance, nullptr, &g.surface)) {
         std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
         return false;
     }
+#endif
     try {
         if (!create_device() || !create_resources()) return false;
         make_swapchain();
     } catch (const Stop&) {
         return false;
     }
+#if defined(QILIN_IOS)
+    start_guest_thread(render_loop);  // not the system's 512 KB: MoltenVK translates the CRT pass's shaders here
+#else
     std::thread(render_loop).detach();  // runs what create_resources queued, then the game's frames
+#endif
     set_sink(&g_renderer);
     return true;
 }

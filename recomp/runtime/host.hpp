@@ -26,6 +26,14 @@ bool windowed();
 // window closes, which ends the process. Returns false (with the reason on
 // stderr) if the window or the renderer can't start.
 bool run(const std::function<void()>& game);
+#if defined(QILIN_IOS)
+// QILIN_IOS_SELFTEST=1 with no game data (CI's Simulator): the window, the
+// renderer (MoltenVK's device), the sound and the settings menu made as
+// run() makes them, and frames presented as the menu presents them with the
+// game parked; logs QILIN_IOS_SELFTEST lines and ends the program (exit 0)
+// if it gets through, else returns false.
+bool self_test_display();
+#endif
 // qilin_run --controllers: lists the game devices SDL sees and shows the
 // Wii Remote buttons the controllers make as they're pressed, for `seconds`.
 bool test_controllers(unsigned seconds);
@@ -42,6 +50,12 @@ void controls_changed();
 // display's refresh (Hz, 0 if unknown).
 double audio_queued_ms();
 double display_hz();
+#if defined(QILIN_IOS)
+// iPadOS: what the system's sound path adds after the queue, in ms (SDL's
+// AudioQueue buffers, the audio session's I/O buffer and the output's own
+// latency, as the session reports them now); 0 with no sound device.
+int sound_path_ms();
+#endif
 // What the display does now, in a sentence (the refresh, the lock), and the
 // menu's refresh settings changed: the mode and the lock are worked out again.
 const std::string& mode_note();

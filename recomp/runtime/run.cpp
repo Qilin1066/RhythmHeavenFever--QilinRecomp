@@ -30,6 +30,14 @@
 #include "profile.hpp"
 #include "report.hpp"
 #include "threads.hpp"
+#if defined(QILIN_IOS)
+#include <SDL3/SDL_main.h>  // SDL's own main starts UIKit, then calls ours on the main thread
+
+#include <exception>
+#include <string>
+
+#include "ios.hpp"
+#endif
 
 using namespace qilin;
 
@@ -94,7 +102,11 @@ void call_from(rt::Context& c, uint32_t fn, uint32_t return_to) {
 
 }  // namespace
 
+#if defined(QILIN_IOS)
+static int qilin_run_main(int argc, char** argv) {  // iOS's main (below) gives it the folder in Documents
+#else
 int main(int argc, char** argv) {
+#endif
     // UTF-8 on Windows too (not the ANSI code page): a disc folder may have any name.
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
@@ -209,3 +221,67 @@ void run_game(rt::Context& c) {
 }
 
 }  // namespace
+
+#if defined(QILIN_IOS)
+// iPadOS and iOS (docs/platforms.md, the iPad): no command line. The game's
+// data is the extracted disc's folder in the app's Documents, where the Mac
+// app's "Play on iPad" copies it; then qilin_run's start-up runs as on the
+// desktops, with the folder as its argument. iOS gives the main thread 1 MB
+// of stack (macOS 8 MB), and the main thread keeps the window, the renderer's
+// start-up and the menu (host.hpp): it runs on a stack of the guest threads'
+// size instead (machine.hpp; they and the render thread have their own).
+namespace {
+
+struct OnBigStack {
+    int argc = 0;
+    char** argv = nullptr;  // none: the self test's display
+};
+
+int on_big_stack(void* p) {
+    const OnBigStack& a = *static_cast<const OnBigStack*>(p);
+    try {  // nothing may be thrown across the stack switch
+        if (!a.argv) {
+            // The self test, with no game: the guest's memory as a real start
+            // maps it (4 GB of address space reserved, MEM1 and MEM2 usable),
+            // then the window, the renderer, the sound and the menu.
+            if (!rt::map_guest_memory()) {
+                std::fprintf(stderr, "QILIN_IOS_SELFTEST: the guest's memory can't be mapped (4 GB of address space)\n");
+                return 1;
+            }
+            rt::g_mem[rt::kMem1] = 0x5A;
+            rt::g_mem[rt::kMem2 + rt::kMem2Bytes - 1] = 0xA5;
+            if (rt::g_mem[rt::kMem1] != 0x5A || rt::g_mem[rt::kMem2 + rt::kMem2Bytes - 1] != 0xA5) return 1;
+            std::fprintf(stderr, "QILIN_IOS_SELFTEST: the guest's memory is mapped\n");
+            return rt::host::self_test_display() ? 0 : 1;
+        }
+        return qilin_run_main(a.argc, a.argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "qilin_run: %s\n", e.what());
+        return 2;
+    } catch (...) {
+        std::fprintf(stderr, "qilin_run: the start-up threw something that isn't an exception\n");
+        return 2;
+    }
+}
+
+}  // namespace
+
+int main(int, char**) {
+    rt::ios::start();
+    rt::log_to_file_without_console();  // from here on (the data folder's qilin_run.log)
+    if (rt::ios::self_test()) rt::ios::diagnose_ends();
+    const std::filesystem::path data = rt::ios::find_game_data();
+    if (data.empty()) {
+        if (!rt::ios::self_test()) return 0;  // the player chose Quit
+        OnBigStack none;
+        return rt::ios::run_on_big_stack(on_big_stack, &none, rt::kGuestStackBytes);
+    }
+    std::string program = "BeatTheBeat", folder = utf8_path(data);
+    char* args[] = {program.data(), folder.data(), nullptr};
+    OnBigStack a{2, args};
+    const int code = rt::ios::run_on_big_stack(on_big_stack, &a, rt::kGuestStackBytes);
+    // qilin_run's start-up came back: it couldn't start (the reason is logged).
+    rt::ios::show_fatal("The game couldn't start.");
+    return code;
+}
+#endif
