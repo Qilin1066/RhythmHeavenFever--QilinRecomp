@@ -13,7 +13,7 @@ namespace qilin::rt::ios {
 // home indicator hidden and the screen's edges kept for the game) and SDL's
 // video (for messages before the window opens). The log (stderr) is moved
 // into the data folder as qilin_run.log next, by machine.hpp's
-// log_to_file_without_console, unless QILIN_LOG=console.
+// log_to_file, unless QILIN_LOG=console.
 void start();
 
 // QILIN_IOS_SELFTEST=1 (CI, in the Simulator): the start-up runs as far as

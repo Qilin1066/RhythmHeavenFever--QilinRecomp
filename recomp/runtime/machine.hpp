@@ -36,10 +36,16 @@ inline constexpr size_t kGuestStackBytes = size_t(8) << 20;
 // can't set one): detached, or waited for when `wait`. Throws
 // std::system_error if the system refuses, as std::thread does.
 void start_guest_thread(std::function<void()> fn, bool wait = false);
-// Windows, started without a console (a shortcut): the log (stderr) goes to
-// qilin_run.log in the game's data folder, and the run before's is kept as
-// qilin_run.old.log; its path, or empty if not.
-std::string log_to_file_without_console();
+// The log (stderr) goes to qilin_run.log in the game's data folder, every
+// run, and the run before's is kept as qilin_run.old.log; its path, or empty
+// if not (QILIN_LOG=console, or it can't be written). Where the program has
+// a console (a terminal, the launcher's pipe) the lines are copied there
+// from the file as they come; started without one (a Windows shortcut, the
+// iPad) the file is all there is.
+std::string log_to_file();
+// Everything in the log so far is on the console too: before the program
+// ends with std::_Exit (a return from main does this itself).
+void flush_log();
 // The display's last vblank (on the steady clock, in nanoseconds) and its
 // refresh period, where the platform tells them (Windows: the compositor's
 // timing); false elsewhere.

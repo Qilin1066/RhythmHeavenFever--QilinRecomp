@@ -39,7 +39,9 @@ the game again first, recompiling only what changed. Leave the disc folder
 where it is: the game reads its files from it while you play.
 
 The game's output is in work\run.log and work\run-errors.log, and the
-build's in work\build.log. Send them when reporting a problem. If the
+build's in work\build.log. The game keeps its own log too, qilin_run.log in
+the folder below (qilin_run.old.log: the run before). Send them when
+reporting a problem. If the
 picture stays black after the first screen, close the game and start it
 again (a rare fault at start-up, not yet found).
 

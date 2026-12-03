@@ -105,7 +105,7 @@ Every connected controller plays the remote, and rumble reaches them.
 
 ### Saves and settings
 
-The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
+The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, copied to the console where there is one; the run before's is `qilin_run.old.log`), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
 
 | `[display]` | |
 |---|---|
@@ -204,6 +204,7 @@ Port the decomp's US function names to PAL addresses. `qilin symbols` is the C++
 | `QILIN_PROFILE=1` | where the CPU time goes, and the renderer's memory use |
 | `QILIN_SAMPLE=1` | sampling profiler (Windows) |
 | `QILIN_DVD_TRACE=1` | log the disc's operations |
+| `QILIN_LOG=console` | the log on stderr only: no `qilin_run.log` in the data folder (the bot sets it) |
 
 Timed presses don't get past the timing calibration reliably, since the beat starts at a different moment each run. The lockstep bot does: it hears the beat in the game's audio, and the game's clock stops while it decides.
 

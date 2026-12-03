@@ -205,7 +205,9 @@ class Bot:
         self.exe, self.disc, self.plan = exe, disc, plan
         self.stall_s = stall_s  # no change in picture or sound for this long: the run has stalled
         self.env = dict(os.environ)
-        self.env.update({'QILIN_BOT': '1', 'QILIN_HIDDEN': '1'})
+        # QILIN_LOG=console: the run's log is the one asked for here, and the
+        # player's qilin_run.log (and the one before it) are left alone.
+        self.env.update({'QILIN_BOT': '1', 'QILIN_HIDDEN': '1', 'QILIN_LOG': 'console'})
         self.env.update(env or {})
         self.log_path, self.seconds = log, seconds
         self.shots, self.shot_every = shots, shot_every_s

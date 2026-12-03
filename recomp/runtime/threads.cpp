@@ -83,6 +83,7 @@ void wait_turn() {
 [[noreturn]] void end_process(int code) {
     std::fflush(stdout);
     std::fflush(stderr);
+    flush_log();
     std::_Exit(code);
 }
 

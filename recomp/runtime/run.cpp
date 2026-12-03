@@ -59,6 +59,7 @@ constexpr uint32_t kAfterOSInit = 0x80004170u, kAfterInitUser = 0x800041A8u, kAf
 [[noreturn]] void end(int code) {
     std::fflush(stdout);
     std::fflush(stderr);
+    rt::flush_log();
     std::_Exit(code);
 }
 
@@ -122,11 +123,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     rt::bot::at_end = rt::report_threads;  // a bot's run ends with where the threads are
-    if (const std::string log = rt::log_to_file_without_console(); !log.empty())
-        std::fprintf(stderr, "qilin_run: the log of this run (no console): %s\n", log.c_str());
+    if (const std::string log = rt::log_to_file(); !log.empty())
+        std::fprintf(stderr, "qilin_run: the log of this run: %s\n", log.c_str());
     // From here a fault or an exception nothing caught leaves a report in the
-    // log (the guest's registers and call stack with it) instead of nothing.
-    rt::g_crash_details = rt::report_crash_context;
+    // log (the guest's registers and call stack with it) instead of nothing,
+    // and on the console too.
+    rt::g_crash_details = [] {
+        rt::report_crash_context();
+        rt::flush_log();
+    };
     rt::set_thread_role("the main thread");
     rt::install_crash_handler();
     // The extracted disc's folder (Dolphin: Extract Entire Disc) gives the
@@ -268,7 +273,7 @@ int on_big_stack(void* p) {
 
 int main(int, char**) {
     rt::ios::start();
-    rt::log_to_file_without_console();  // from here on (the data folder's qilin_run.log)
+    rt::log_to_file();  // from here on (the data folder's qilin_run.log)
     if (rt::ios::self_test()) rt::ios::diagnose_ends();
     const std::filesystem::path data = rt::ios::find_game_data();
     if (data.empty()) {

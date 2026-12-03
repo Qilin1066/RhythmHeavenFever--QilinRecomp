@@ -55,7 +55,9 @@ files from it while you play.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in
-Finder: Go, Go to Folder). Send them when reporting a problem. If the
+Finder: Go, Go to Folder). The game keeps its own log too, qilin_run.log in
+~/Library/Application Support/qilin/@GAME@ (qilin_run.old.log: the run
+before). Send them when reporting a problem. If the
 picture stays black after the first screen, close the game and start it
 again (a rare fault at start-up, not yet found).
 

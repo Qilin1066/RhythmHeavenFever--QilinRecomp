@@ -790,6 +790,7 @@ bool run(const std::function<void()>& game) {
         }
     auto quit = [] {
         std::fflush(stderr);
+        flush_log();
         std::_Exit(0);
     };
     // A thread that only watches, as Mario Kart, Billy Hatcher and Punch-Out
@@ -832,6 +833,7 @@ bool run(const std::function<void()>& game) {
             } catch (const Stop& s) {
                 report_stop(s);
                 std::fflush(stderr);
+                flush_log();
                 std::_Exit(1);
             }
             if (taken) {
@@ -905,6 +907,7 @@ bool run(const std::function<void()>& game) {
         } catch (const Stop& s) {
             report_stop(s);
             std::fflush(stderr);
+            flush_log();
             std::_Exit(1);
         }
         if (menu.quit_requested()) quit();

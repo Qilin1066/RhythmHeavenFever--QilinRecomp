@@ -1,5 +1,6 @@
 #include "machine.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "path.hpp"
@@ -17,18 +19,21 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <avrt.h>
+#include <fcntl.h>
+#include <io.h>
 #include <process.h>
+#include <share.h>
+#include <sys/stat.h>
 #include <dwmapi.h>
 #include <timeapi.h>
 
 #include <chrono>
 #else
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
-#if defined(QILIN_IOS)
-#include <fcntl.h>
+#include <time.h>
 #include <unistd.h>
-#endif
 #endif
 
 namespace qilin::rt {
@@ -75,58 +80,149 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #endif
 }
 
-std::string log_to_file_without_console() {
+namespace {
+// The console's copy of the log (log_to_file): stderr writes the file, and
+// what is new in the file is copied to the console the program was started
+// with, by a thread of its own and by flush_log. One copy at a time: the
+// flag, not a mutex (flush_log runs in the crash handler too).
+int g_console = -1, g_log_read = -1;
+std::atomic_flag g_copying = ATOMIC_FLAG_INIT;
+
 #if defined(_WIN32)
-    // Started from a shortcut or Explorer there is no console: stderr goes
-    // nowhere, and a stuck or stopped game leaves nothing to read. Then the
-    // log goes to qilin_run.log in the game's data folder (a new one each
-    // run, the one before kept beside it).
-    const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
-    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return {};
-    const std::filesystem::path dir = game_data_dir();
-    if (dir.empty()) return {};
-    std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
-    const std::filesystem::path path = dir / "qilin_run.log";
-    // The run before's log is kept as qilin_run.old.log (Mario Kart's):
-    // starting the game again to see whether a crash repeats would otherwise
-    // destroy the only record of it.
-    std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
-    if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
-    std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
-    return qilin::utf8_path(path);
-#elif defined(QILIN_IOS)
-    // Nobody sees an app's stderr: the log goes to qilin_run.log in the data
-    // folder (Documents/qilin/beatthebeat), which the Files app shows, unless
-    // the launch environment has QILIN_LOG=console. Once a start: iOS's main
-    // asks first (ios.cpp's messages are logged too), then qilin_run's. The
-    // run before's is kept as qilin_run.old.log, as on Windows.
-    static const std::string once = [] {
+long os_read(int fd, char* p, size_t n) { return _read(fd, p, unsigned(n)); }
+long os_write(int fd, const char* p, size_t n) { return _write(fd, p, unsigned(n)); }
+void os_close(int fd) { _close(fd); }
+void pause_ms(unsigned ms) { Sleep(ms); }
+#else
+long os_read(int fd, char* p, size_t n) { return long(read(fd, p, n)); }
+long os_write(int fd, const char* p, size_t n) { return long(write(fd, p, n)); }
+void os_close(int fd) { close(fd); }
+void pause_ms(unsigned ms) {
+    timespec ts{0, long(ms) * 1000000L};
+    nanosleep(&ts, nullptr);  // (allowed in a signal handler)
+}
+#endif
+
+// What the log has gained since the last copy, onto the console; false if
+// another copy is under way.
+bool copy_to_console() {
+    if (g_copying.test_and_set(std::memory_order_acquire)) return false;
+    char buf[4096];
+    for (;;) {
+        const long n = os_read(g_log_read, buf, sizeof buf);
+        if (n <= 0) break;
+        for (long at = 0; at < n;) {
+            const long w = os_write(g_console, buf + at, size_t(n - at));
+            if (w <= 0) break;  // the console has gone: the file still has it
+            at += w;
+        }
+    }
+    g_copying.clear(std::memory_order_release);
+    return true;
+}
+
+// The log file, written from the start (truncated). -1 if it can't be.
+int open_log(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    int fd = -1;
+    // Text mode, as the file has always been (CR LF lines, for Notepad).
+    if (_wsopen_s(&fd, path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_TEXT | _O_NOINHERIT, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0)
+        return -1;
+    return fd;
+#else
+    return open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
+}
+}  // namespace
+
+std::string log_to_file() {
+    // Once a start: iOS's main asks first (ios.cpp's messages are logged
+    // too), then qilin_run's.
+    static const std::string once = []() -> std::string {
+        // QILIN_LOG=console: the log stays on stderr only (scripted runs:
+        // they leave the player's log alone).
         const char* log = std::getenv("QILIN_LOG");
-        if (log && std::strcmp(log, "console") == 0) return std::string();
+        if (log && std::strcmp(log, "console") == 0) return {};
         const std::filesystem::path dir = game_data_dir();
-        if (dir.empty()) return std::string();
+        if (dir.empty()) return {};
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         const std::filesystem::path path = dir / "qilin_run.log";
+        // The run before's log is kept as qilin_run.old.log (Mario Kart's):
+        // starting the game again to see whether a crash repeats would
+        // otherwise destroy the only record of it.
         std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
-        // Not freopen: failing (Documents not writable, the device full) it
+#if defined(_WIN32)
+        const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+        if (!h || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {
+            // Started from a shortcut or Explorer there is no console: stderr
+            // goes nowhere, and becomes the file.
+            if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
+            std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+            return qilin::utf8_path(path);
+        }
+#endif
+        // Not freopen: failing (the folder not writable, the disk full) it
         // closes stderr all the same, and every later message would be
         // written to a closed stream (Billy Hatcher's fix). The file is
         // opened first, then put under stderr's descriptor.
-        const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (fd < 0) return std::string();
+        const int fd = open_log(path);
+        if (fd < 0) {
+            std::fprintf(stderr, "qilin_run: the log %s can't be written: only here\n", qilin::utf8_path(path).c_str());
+            return {};
+        }
         std::fflush(stderr);
-        const bool moved = dup2(fd, STDERR_FILENO) >= 0;
+#if defined(_WIN32)
+        // A console (or the launcher's pipe): it keeps the log's lines too,
+        // copied from the file (the file first: a crash or a hang loses none
+        // of them there).
+        const int console = _dup(2);
+        const int read_fd = [&] {
+            int r = -1;
+            return console >= 0 && _wsopen_s(&r, path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT, _SH_DENYNO, 0) == 0 ? r : -1;
+        }();
+        if (console >= 0) _setmode(console, _O_BINARY);  // the file's CR LF as they are
+        // (With no way to copy it to the console, stderr stays the console.)
+        const bool moved = (console < 0 || read_fd >= 0) && _dup2(fd, 2) == 0;
+        _close(fd);
+#else
+#if defined(QILIN_IOS)
+        const int console = -1;  // nobody sees an app's stderr
+#else
+        // A terminal (or the launcher's pipe) keeps the log's lines too,
+        // copied from the file (the file first: a crash or a hang loses none
+        // of them there).
+        const int console = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+#endif
+        const int read_fd = console >= 0 ? open(path.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+        // (With no way to copy it to the terminal, stderr stays the terminal.)
+        const bool moved = (console < 0 || read_fd >= 0) && dup2(fd, STDERR_FILENO) >= 0;
         close(fd);
-        if (!moved) return std::string();
+#endif
+        if (!moved) {
+            if (console >= 0) os_close(console);
+            if (read_fd >= 0) os_close(read_fd);
+            return {};
+        }
         std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+        if (console >= 0 && read_fd >= 0) {
+            g_console = console, g_log_read = read_fd;
+            std::atexit(flush_log);  // a return from main; the program's own ends call flush_log
+            std::thread([] {
+                for (;;) {
+                    copy_to_console();
+                    pause_ms(10);
+                }
+            }).detach();
+        }
         return qilin::utf8_path(path);
     }();
     return once;
-#else
-    return {};
-#endif
+}
+
+void flush_log() {
+    if (g_console < 0) return;
+    for (int i = 0; i < 200 && !copy_to_console(); ++i) pause_ms(1);  // the copying thread's turn first
 }
 
 void game_thread_started() {
