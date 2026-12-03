@@ -8,9 +8,10 @@ permissions:
   contents: read
 
 # A newer push to the same branch or pull request replaces the run before it (not on main, where
-# every commit's result is kept).
+# every commit's result is kept: each run there has a group of its own, since a shared group drops
+# a waiting run for a newer one even without cancel-in-progress).
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.run_id || 'latest' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -70,3 +71,28 @@ jobs:
       - name: Decoder sweep
         if: matrix.sweep
         run: python3 tools/check/verify_decoder.py --qilin build/qilin --sweep
+
+  # The recompiler's and the runtime's unit tests under AddressSanitizer and
+  # UndefinedBehaviorSanitizer (Mario Kart's job): the first report fails the test.
+  # The launcher's own tests are left to the jobs above (its files are Toy Commander's).
+  sanitizers:
+    name: linux-x64-clang19-asan-ubsan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Annotate compiler messages
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      - name: Install compilers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq g++-14 clang-19
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DQILIN_SANITIZE=address,undefined
+      - name: Build
+        run: cmake --build build --parallel --target qilin qilin_tests qilin_nand_io_test
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0   # (the tests end without freeing what the process's end frees)
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: ctest --test-dir build --output-on-failure -R "^(qilin_tests|qilin_nand_io_test|qilin_identify_unicode)$"
