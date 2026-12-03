@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "pause.hpp"
 #include "settings.hpp"
 
 namespace qilin::rt::host {
@@ -644,7 +646,35 @@ bool run(const std::function<void()>& game) {
         std::fflush(stderr);
         std::_Exit(0);
     };
+    // A thread that only watches, as Mario Kart, Billy Hatcher and Punch-Out
+    // have: it says in the log when the game ends no frame for 10 s while
+    // not paused (stuck, or a long load), when this loop (input, the menu)
+    // stops for 5 s, and when each goes again. It changes nothing: the log
+    // is for working out what happened. Not under the bot, which holds the
+    // game between frames for as long as it likes.
+    static std::atomic<uint64_t> main_passes{0};
+    if (!bot::active()) std::thread([] {
+        uint64_t seen_frames = frames_ended(), seen_passes = main_passes.load();
+        unsigned game_still = 0, main_still = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (const uint64_t f = frames_ended(); f != seen_frames || pause_requested()) {
+                if (game_still >= 10) std::fprintf(stderr, "qilin_run: watchdog: the game ends frames again, after %u s without one\n", game_still);
+                seen_frames = f, game_still = 0;
+            } else if (++game_still == 10) {
+                std::fprintf(stderr, "qilin_run: watchdog: the game has ended no frame for 10 s (stuck, or a long load), at frame %llu\n",
+                             static_cast<unsigned long long>(f));
+            }
+            if (const uint64_t p = main_passes.load(); p != seen_passes) {
+                if (main_still >= 5) std::fprintf(stderr, "qilin_run: watchdog: the main loop runs again, after %u s stopped\n", main_still);
+                seen_passes = p, main_still = 0;
+            } else if (++main_still == 5) {
+                std::fprintf(stderr, "qilin_run: watchdog: the main loop (input, the menu) has been stopped for 5 s (held by the system while the window is moved or sized, or stuck)\n");
+            }
+        }
+    }).detach();
     for (;;) {
+        main_passes.fetch_add(1, std::memory_order_relaxed);
         SDL_Event e;
         // The menu draws a frame each pass while it's up (vsync paces it).
         bool got = SDL_WaitEventTimeout(&e, menu.busy() ? 10 : 100);
