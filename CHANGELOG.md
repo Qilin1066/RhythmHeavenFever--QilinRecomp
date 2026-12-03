@@ -20,6 +20,7 @@ Fixes carried over from the sister QilinRecomp projects after a comparison of al
 
 ### Changed
 - **CI** (Billy Hatcher's and Punch-Out's workflow lines): every job has a time limit (a hung test or download held a runner for up to six hours); a newer push to a branch or pull request cancels the run before it, in CI and in the three download workflows (never on `main` or a version tag); CI's token is read-only (`permissions: contents: read`); and a first step fails the run if a file that `.gitignore` names is tracked, so game data, lifted code or build output can't slip into the repository.
+- **The unit tests run under AddressSanitizer and UndefinedBehaviorSanitizer in CI** (Mario Kart's option and job): `-DQILIN_SANITIZE=address,undefined` builds everything with them (GCC, Clang), and a new CI job runs `qilin_tests`, `qilin_nand_io_test` and the `identify` test that way. On `main` and on version tags each run has a concurrency group of its own, so a run that is waiting is never dropped for a newer one.
 - **`.gitattributes`** (Billy Hatcher's): line endings no longer depend on each machine's Git settings. Shell scripts are checked out with LF everywhere (`tools/player-kit/*.sh` came out with CR LF in a Windows checkout and failed when run from it under WSL or copied to a Linux computer), and `install.cmd` with CR LF, in a source archive from GitHub too (it was stored and served with LF, which `cmd.exe` can misread at labels).
 
 ### Fixed
