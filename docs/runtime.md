@@ -128,6 +128,8 @@ GX is replaced at its API, as the roadmap says: its own code drives the GPU's re
 - **Keyboard as the Wii Remote** (held upright): A = A, Right Shift, Right arrow or Space; B = B, Left Shift or Left arrow (the pairs for two hands, right A and left B as on a controller's shoulders); 1, 2; + = Enter; − = Backspace or Tab; Home = H; the D-pad = I, J, K, L or the Up and Down arrows. A remote is connected whenever there is a window (or a `QILIN_INPUT` script); the two add up.
 - **First run** (GTX 1080 Ti, Windows): 60 s windowed with A pressed from 24 s: 3,581 frames presented, the title's music and voices through the speakers, no stop.
 
+**iPadOS and iOS** (`QILIN_IOS`, through the Mac download's "Play on iPad"): the same host side with SDL3 for UIKit, MoltenVK linked in, the data in the app's Documents, the game parked in the background and during a sound interruption, a controller for input, and a longer sound path that `docs/platforms.md` sets out stage by stage. Everything about it is in that file.
+
 ## The player's side: settings, window, controllers, enhancements (after v0.16.0)
 
 As in the other Qilin recomps (`docs/naming.md`): the window is named after the game and opens at the largest whole multiple of the picture (854×480 at 16:9, 640×480 at 4:3) that fits nine tenths of the main display; F11 or Alt+Enter switch borderless fullscreen. The data folder is `<per-user data>/qilin/beatthebeat` (`settings.cpp`'s `game_data_dir`; an old `BeatTheBeat-QilinComp` folder, the project's former name, moves there once).
