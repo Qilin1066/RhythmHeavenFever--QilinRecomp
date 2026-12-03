@@ -1,6 +1,6 @@
 # RhythmHeavenFever--QilinRecomp
 
-A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 2012; *Rhythm Heaven Fever* in North America) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 2012; *Rhythm Heaven Fever* in North America) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download (untried on a real one so far). Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the Europe/Australia release, disc `SOMP01`, revision 0. The tools read `main.dol` and the disc files from a path you give them.
 >
@@ -26,6 +26,7 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 | Settings menu | ✅ |
 | Windows installer | ✅ |
 | Downloads (Windows, Linux x86-64 and ARM64, macOS) | 🔨 built and checked by CI; a player's first build not yet seen on Linux or macOS |
+| iPad and iPhone (Play on iPad, from the Mac download) | 🔨 built by CI and started in an iPad Simulator without a game; not yet tried on a real iPad (`docs/platforms.md`) |
 | Lockstep test bot | ✅ plays through the first rhythm tests |
 | Rhythm timing, Linux and macOS runs, the rest of the game | ⏳ |
 
@@ -42,12 +43,15 @@ A built game can't be shared: it is compiled from the game's own code. So the do
    | Linux on x86-64 | `RhythmHeavenFever--QilinRecomp-X.Y.Z-linux-x86_64.tar.gz` |
    | Linux on ARM64 (Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS) | `RhythmHeavenFever--QilinRecomp-X.Y.Z-linux-arm64.tar.gz` |
    | macOS 14.5 or newer, Apple silicon or Intel | `RhythmHeavenFever--QilinRecomp-X.Y.Z-macos.dmg` |
+   | iPad or iPhone, iOS 16 or newer | through the Mac download: build the game on the Mac, then **Play on iPad** |
 
 3. Unpack it and double-click **Play Beat the Beat** (on a Mac, drag **Beat the Beat.app** to Applications and open it; the first time, allow it in System Settings, Privacy & Security, Open Anyway).
 4. Choose the folder holding `sys` and `files` (or drag it onto the window). It says at once if it is another game, region or revision, a disc image, or an incomplete extraction.
 5. The first start builds the game: a few minutes on a desktop PC, much longer on a Raspberry Pi. Then Play.
 
 The download holds the recompiler (`qilin`), the prebuilt runtime, a C++ compiler (LLVM-MinGW on Windows, zig on Linux; a Mac uses Apple's command line tools, which the app offers to install) and the Rhythm Heaven Fever decompilation's function names. Building runs `qilin symbols` (the names matched to your `main.dol`) and `qilin lift`, then compiles and links the result; nothing made from the game leaves your computer. Saves and settings are in the data folder below, shared with any earlier build. Each download's `README.txt` has the details, and "Check for updates" fetches new releases. Graphics need a Vulkan 1.3 driver.
+
+**On an iPad** (or iPhone, iOS 16 or newer): a Mac is needed, with Xcode (free, from the App Store). Once the Mac app has built the game, its **Play on iPad** builds it for the iPad too, signs it with your own Apple ID (a free one works; the game must then be reinstalled every 7 days, "Reinstall on iPad") and installs it over a cable with a copy of your extracted disc. This hasn't been tried on a real iPad yet, and two things are worth knowing first. **It needs a controller** (MFi, Xbox or PlayStation; or a keyboard): there are no buttons on the screen, and a tap only presses A. **Its sound is later than on a computer**: about 40 to 50 ms from the game to the iPad's speaker or wired headphones, worked out rather than measured, where Windows gets under 20; most of it is buffering in the sound library on Apple's systems that the game can't shorten yet, and the game has no setting to make up for it. Wireless headphones add a tenth of a second or more. `docs/platforms.md` has the details and what is still to be tested.
 
 **If you used the installer before:** `install.cmd` (below) installed the game into `%LOCALAPPDATA%\Programs\Beat the Beat - Rhythm Paradise`, which the download leaves alone. To remove it, use Settings, Apps, Installed apps, "Beat the Beat: Rhythm Paradise (Qilin recompilation)", Uninstall (or `Uninstall.cmd` in that folder); saves and settings stay.
 
