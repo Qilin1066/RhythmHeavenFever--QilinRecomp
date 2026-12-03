@@ -648,7 +648,7 @@ void Menu::game_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(for a black screen or a freeze: then quit, and send the log)");
     if (!report_note_.empty()) ImGui::TextDisabled("%s", report_note_.c_str());
-    ImGui::TextWrapped("The log: %s", qilin::utf8_path(game_data_dir() / "qilin_run.log").c_str());
+    ImGui::TextWrapped("The log: %s (the run before's: qilin_run.old.log, beside it)", qilin::utf8_path(game_data_dir() / "qilin_run.log").c_str());
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Beat the Beat: Rhythm Paradise QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",

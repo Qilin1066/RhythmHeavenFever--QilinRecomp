@@ -75,7 +75,8 @@ std::string log_to_file_without_console() {
 #if defined(_WIN32)
     // Started from a shortcut or Explorer there is no console: stderr goes
     // nowhere, and a stuck or stopped game leaves nothing to read. Then the
-    // log goes to qilin_run.log in the game's data folder (a new one each run).
+    // log goes to qilin_run.log in the game's data folder (a new one each
+    // run, the one before kept beside it).
     const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
     if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN) return {};
     const std::filesystem::path dir = game_data_dir();
@@ -83,6 +84,10 @@ std::string log_to_file_without_console() {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     const std::filesystem::path path = dir / "qilin_run.log";
+    // The run before's log is kept as qilin_run.old.log (Mario Kart's):
+    // starting the game again to see whether a crash repeats would otherwise
+    // destroy the only record of it.
+    std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
     if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
     std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
     return qilin::utf8_path(path);
