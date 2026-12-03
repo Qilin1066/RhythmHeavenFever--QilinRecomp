@@ -15,6 +15,13 @@ on:
 permissions:
   contents: write   # to create the release and attach the download
 
+# A newer push to the same branch replaces the run before it (not on main or a version tag, where
+# every result is kept: a tag's run makes the release; each run there has a group of its own, since
+# a shared group drops a waiting run for a newer one even without cancel-in-progress).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
 env:
   LLVM_MINGW: "20261104"
   LLVM_MINGW_CROSS_SHA256: 919380403de87dca3c581c2053230cd298af5e891286628ba0613b7fed370926
@@ -25,6 +32,7 @@ env:
 
 jobs:
   package:
+    timeout-minutes: 45   # (a hung download or build doesn't hold a runner for six hours)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5

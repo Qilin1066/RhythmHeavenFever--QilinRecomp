@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "pause.hpp"
 #include "settings.hpp"
 
 namespace qilin::rt::host {
@@ -213,9 +215,25 @@ void attach_connected() {
     }
 }
 
+// The rumble is asked for a short while at a time and renewed by the main
+// loop while the game holds it on (Punch-Out's and Ghoulies' lease): one
+// request for 60 s, as before, left the controller buzzing for up to a
+// minute if the game stalled or the main loop stopped, and went quiet after
+// a minute of rumble the game still held. Off while the menu is open (the
+// game is paused, and would hold it on for as long as the menu stays).
+constexpr uint32_t kRumbleMs = 300;       // each request
+constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
+bool g_rumbling = false, g_menu_open = false;  // the main thread's
+uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
+
 void apply_rumble() {
-    const bool on = g_rumble && settings().rumble;
-    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, on ? 0xA000 : 0, on ? 0xA000 : 0, on ? 60000 : 0);
+    const bool on = g_rumble && settings().rumble && !g_menu_open;
+    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, on ? 0xA000 : 0, on ? 0xA000 : 0, on ? kRumbleMs : 0);
+    g_rumbling = on;
+    g_rumble_asked = SDL_GetTicks();
+}
+void renew_rumble() {
+    if (g_rumbling && SDL_GetTicks() - g_rumble_asked >= kRumbleRenewMs) apply_rumble();
 }
 // Opens the default output. `retry`: a later attempt after the device
 // couldn't be opened (said only when it works). When Windows can't open the
@@ -467,7 +485,21 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         SDL_PutAudioStreamData(audio, silence.data(), fill & ~3);
         queued = fill & ~3;
     }
-    SDL_PutAudioStreamData(audio, lr, bytes);
+    // The game's volume (settings: [audio] volume), on the samples as they
+    // are queued, so it is the same for a shared device and an exclusive one
+    // (whose stream's gain is Windows' own volume, wasapi.cpp). At 100 they
+    // go as they are.
+    if (const uint32_t volume = std::min<uint32_t>(settings().audio_volume, 100); volume == 100) {
+        SDL_PutAudioStreamData(audio, lr, bytes);
+    } else {
+        int16_t part[2 * 256];
+        for (uint32_t done = 0; done < frames;) {
+            const uint32_t n = std::min<uint32_t>(frames - done, 256);
+            for (uint32_t i = 0; i < 2 * n; ++i) part[i] = static_cast<int16_t>(int32_t(lr[2 * done + i]) * int32_t(volume) / 100);
+            SDL_PutAudioStreamData(audio, part, int(n * 4));
+            done += n;
+        }
+    }
     queued += bytes;
     if (!g_clock.primed) {
         if (queued < target) return;
@@ -614,7 +646,35 @@ bool run(const std::function<void()>& game) {
         std::fflush(stderr);
         std::_Exit(0);
     };
+    // A thread that only watches, as Mario Kart, Billy Hatcher and Punch-Out
+    // have: it says in the log when the game ends no frame for 10 s while
+    // not paused (stuck, or a long load), when this loop (input, the menu)
+    // stops for 5 s, and when each goes again. It changes nothing: the log
+    // is for working out what happened. Not under the bot, which holds the
+    // game between frames for as long as it likes.
+    static std::atomic<uint64_t> main_passes{0};
+    if (!bot::active()) std::thread([] {
+        uint64_t seen_frames = frames_ended(), seen_passes = main_passes.load();
+        unsigned game_still = 0, main_still = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (const uint64_t f = frames_ended(); f != seen_frames || pause_requested()) {
+                if (game_still >= 10) std::fprintf(stderr, "qilin_run: watchdog: the game ends frames again, after %u s without one\n", game_still);
+                seen_frames = f, game_still = 0;
+            } else if (++game_still == 10) {
+                std::fprintf(stderr, "qilin_run: watchdog: the game has ended no frame for 10 s (stuck, or a long load), at frame %llu\n",
+                             static_cast<unsigned long long>(f));
+            }
+            if (const uint64_t p = main_passes.load(); p != seen_passes) {
+                if (main_still >= 5) std::fprintf(stderr, "qilin_run: watchdog: the main loop runs again, after %u s stopped\n", main_still);
+                seen_passes = p, main_still = 0;
+            } else if (++main_still == 5) {
+                std::fprintf(stderr, "qilin_run: watchdog: the main loop (input, the menu) has been stopped for 5 s (held by the system while the window is moved or sized, or stuck)\n");
+            }
+        }
+    }).detach();
     for (;;) {
+        main_passes.fetch_add(1, std::memory_order_relaxed);
         SDL_Event e;
         // The menu draws a frame each pass while it's up (vsync paces it).
         bool got = SDL_WaitEventTimeout(&e, menu.busy() ? 10 : 100);
@@ -666,13 +726,19 @@ bool run(const std::function<void()>& game) {
                     update_pad();
                 }
                 break;
-            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: gx::window_resized(); break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            case SDL_EVENT_WINDOW_RESTORED: gx::window_resized(); break;  // (restored: back from minimised)
             // Full screen switched (F11, the menu) or the display changed:
             // the game's clock and the vblank lock follow the refresh now.
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: apply_display_mode(); break;
+            // Another display, or another mode or scale under the window: a
+            // new swapchain too (Mario Kart's), not only on a new size.
             case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
-            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: apply_display_mode(); break;
+            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                gx::window_resized();
+                apply_display_mode();
+                break;
             default:
                 if (e.type == g_wake_event) apply_rumble();
                 break;
@@ -712,8 +778,10 @@ bool run(const std::function<void()>& game) {
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
             update_keys();
             update_pad();
+            g_menu_open = menu.is_open();
             apply_rumble();
         }
+        renew_rumble();
     }
 }
 }  // namespace qilin::rt::host

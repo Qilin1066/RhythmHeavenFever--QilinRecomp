@@ -101,7 +101,7 @@ Every connected controller plays the remote, and rumble reaches them.
 
 ### Saves and settings
 
-The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A malformed line stops the game at start, naming the line.
+The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
 
 | `[display]` | |
 |---|---|
@@ -113,7 +113,7 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
 
-`[audio]` holds `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ## Building
 

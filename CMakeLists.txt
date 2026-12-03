@@ -40,6 +40,18 @@ endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 
+# Sanitizers (GCC and Clang; Mario Kart's option): -DQILIN_SANITIZE=address,undefined
+# builds everything with them, and the first report stops the program. CI runs the
+# unit tests that way. (QILIN_UBSAN, below, is the differential test's own.)
+set(QILIN_SANITIZE "" CACHE STRING "Sanitizers to build with, e.g. address,undefined (GCC, Clang)")
+if(QILIN_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "QILIN_SANITIZE is for GCC and Clang")
+    endif()
+    add_compile_options(-fsanitize=${QILIN_SANITIZE} -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+    add_link_options(-fsanitize=${QILIN_SANITIZE})
+endif()
+
 # ---- Warnings for our own targets ----
 add_library(qilin_warnings INTERFACE)
 if(MSVC)
@@ -175,6 +187,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/coherence.cpp
     recomp/runtime/settings.cpp
     recomp/runtime/bot.cpp
+    recomp/runtime/report.cpp
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp)
@@ -563,6 +576,26 @@ if(WIN32)
 endif()
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The crash handler (recomp/runtime/report.cpp), run once for each kind of
+# end and judged by the report it writes: a bad access on a named host
+# thread, a stack overflow (which needs the handler's own stack) and an
+# exception nothing caught. Punch-Out's test. Not under the sanitizers,
+# which take these faults themselves.
+if(NOT QILIN_SANITIZE)
+add_executable(qilin_crash_report_test recomp/tests/crash_report_test.cpp recomp/runtime/report.cpp)
+target_include_directories(qilin_crash_report_test PRIVATE recomp/runtime)
+find_package(Threads REQUIRED)
+target_link_libraries(qilin_crash_report_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
+set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
+set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
+set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
+endif()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 

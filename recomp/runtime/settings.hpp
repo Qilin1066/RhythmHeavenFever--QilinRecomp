@@ -6,8 +6,10 @@
 //
 // Written with every key, commented, on the first run. A preset sets the
 // enhancements' defaults; any key after it overrides one. A key that isn't
-// known or a value that doesn't fit stops the runtime at start, naming the
-// file and line (nothing is guessed). Runtime code: no std::format.
+// known or a value that doesn't fit is said (in the log and in the window,
+// with its line) and left at its default: the rest of the file is kept, and
+// the file as it was is kept beside it as beatthebeat.ini.bad (nothing is
+// guessed, and nothing stops the game). Runtime code: no std::format.
 #pragma once
 
 #include <array>
@@ -88,6 +90,7 @@ struct Settings {
     bool variable_refresh = false;    // G-Sync/FreeSync/VRR on: the display follows the game's frames (no lock, no mode switch; read at start)
     std::string gpu;                  // the graphics device's name (empty: the best one)
     // [audio]
+    uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
     uint32_t audio_latency_ms = 10;   // the sound queued ahead of the speakers, held there (5-200; at least what the device can keep up)
     bool exclusive_audio = true;      // Windows: the device for the game alone (WASAPI exclusive: the shortest periods)
     // [controls]
@@ -104,12 +107,24 @@ struct Settings {
 };
 
 // The settings, read once (the first call reads the file, or writes the
-// default one); a bad file ends the process with the reason. The menu
-// changes them (on the main thread, while the game is paused) and saves.
+// default one; load_settings_file below). The menu changes them (on the
+// main thread, while the game is paused) and saves.
 Settings& settings();
+// What reading the file had to say, for the window (a line each; empty when
+// it read cleanly): lines that didn't read, a file that couldn't be read.
+const std::vector<std::string>& settings_problems();
 // Writes the settings out (the file's comments, the current values); false
-// if it can't.
+// if it can't. The file is replaced whole, through a temporary one flushed
+// to the disc first. A file that was there and couldn't be read at start is
+// never written over.
 bool save_settings();
+// The two above on a named file (settings() and save_settings() use
+// settings_path()). Reading: no file writes the default one; a file that is
+// there and can't be read gives the defaults and `unreadable`; lines that
+// don't read are left at their defaults, with the file as it was copied to
+// <file>.bad and a clean one written. `problems` gets what to tell the player.
+Settings load_settings_file(const std::filesystem::path& path, std::vector<std::string>* problems = nullptr, bool* unreadable = nullptr);
+bool save_settings_file(const std::filesystem::path& path, const Settings& s);
 // The file's text, with its comments, for these values (what save writes).
 std::string settings_text(const Settings& s);
 const char* scaling_name(Scaling s);
@@ -126,5 +141,8 @@ std::filesystem::path user_data_base();
 // Reads settings from `in` over `s` (a preset first sets the
 // enhancements). False with the reason and the line for a malformed one.
 bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned& line);
+// The same, going on past a malformed line: each is noted in `problems`
+// ("line 4: ...") and leaves its setting as it was.
+void parse_settings_keeping_going(std::istream& in, Settings& s, std::vector<std::string>& problems);
 
 }  // namespace qilin::rt

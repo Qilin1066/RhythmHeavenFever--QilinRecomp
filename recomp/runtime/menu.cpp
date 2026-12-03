@@ -33,6 +33,7 @@ namespace {
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
 // records the window's frames (the renderer's thread, or the main thread's
@@ -151,7 +152,9 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     });
     ok_ = true;
     hint_ = true;
-    hint_until_ = SDL_GetTicks() + kHintMs;
+    // What reading the settings file had to say stays up longer (20 s, as
+    // Mario Kart's note): it is the only place a player sees it.
+    hint_until_ = SDL_GetTicks() + (settings_problems().empty() ? kHintMs : kProblemsMs);
     std::fprintf(stderr, "qilin_run: %s\n", kHint);
 }
 
@@ -347,6 +350,7 @@ void Menu::build_hint() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted(kHint);
+    for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
 }
 
@@ -559,6 +563,8 @@ void Menu::display_page() {
     if (!host::mode_note().empty()) ImGui::TextWrapped("%s", host::mode_note().c_str());
 
     ImGui::SeparatorText("Sound");
+    int volume = int(s.audio_volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume);
     int latency = int(s.audio_latency_ms);
     if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s.audio_latency_ms = uint32_t(latency);
@@ -642,7 +648,7 @@ void Menu::game_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(for a black screen or a freeze: then quit, and send the log)");
     if (!report_note_.empty()) ImGui::TextDisabled("%s", report_note_.c_str());
-    ImGui::TextWrapped("The log: %s", qilin::utf8_path(game_data_dir() / "qilin_run.log").c_str());
+    ImGui::TextWrapped("The log: %s (the run before's: qilin_run.old.log, beside it)", qilin::utf8_path(game_data_dir() / "qilin_run.log").c_str());
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Beat the Beat: Rhythm Paradise QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",

@@ -7,6 +7,8 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <cstdint>
+
 namespace qilin::rt {
 
 // The main thread: ask for the pause, or end it.
@@ -18,5 +20,8 @@ bool game_parked();
 void park_if_requested();
 // Whether a pause is asked for (the renderer drains its queue before parking).
 bool pause_requested();
+// How many frames the game has ended (park_if_requested's calls), from any
+// thread: the watchdog's sign that the game is going on (host.cpp).
+uint64_t frames_ended();
 
 }  // namespace qilin::rt

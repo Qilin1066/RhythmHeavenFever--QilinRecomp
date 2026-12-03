@@ -6,6 +6,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
+#include <type_traits>
+#include <utility>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "input.hpp"
 #include "path.hpp"
@@ -175,6 +183,18 @@ bool apply_preset(Settings& s, const std::string& name) {
 // default file, and what the menu saves).
 std::string settings_text(const Settings& s) {
     auto b = [](bool v) { return v ? "true" : "false"; };
+    // A name as the file holds it (Mario Kart's): in quotes where it has a #
+    // (else a comment), opens with a quote, or begins or ends with white
+    // space, which reading would trim. A line break can't be kept in a line:
+    // a name with one (from a driver) is written with spaces.
+    auto q = [](std::string v) {
+        std::replace_if(v.begin(), v.end(), [](char ch) { return ch == '\n' || ch == '\r'; }, ' ');
+        const auto space = [](char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; };
+        if (v.find('#') == std::string::npos && (v.empty() || (v.front() != '"' && !space(v.front()) && !space(v.back())))) return v;
+        std::string out = "\"";
+        for (char ch : v) out += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+        return out + "\"";
+    };
     std::string t;
     auto line = [&](const std::string& l) { t += l + "\n"; };
     line("# Beat the Beat: Rhythm Paradise - settings");
@@ -190,7 +210,7 @@ std::string settings_text(const Settings& s) {
     line("# Borderless fullscreen at the desktop's resolution (F11 or Alt+Enter switch it).");
     line(std::string("fullscreen = ") + b(s.fullscreen));
     line("# The display, by name (empty: the main one).");
-    line("monitor = " + s.monitor);
+    line("monitor = " + q(s.monitor));
     line("# The picture's size: integer (whole multiples, the sharpest), fit (keeping its shape), stretch (the whole window).");
     line(std::string("scaling = ") + scaling_name(s.scaling));
     line("# Smooth (filtered) at sizes that aren't whole multiples; false: sharp.");
@@ -222,9 +242,11 @@ std::string settings_text(const Settings& s) {
     line("# if the display and driver have it on: on a fixed-refresh display it shows frames unevenly.");
     line(std::string("variable_refresh = ") + b(s.variable_refresh));
     line("# The graphics device, by name (empty: the best one).");
-    line("gpu = " + s.gpu);
+    line("gpu = " + q(s.gpu));
     line("");
     line("[audio]");
+    line("# The game's volume, 0 to 100.");
+    line("volume = " + std::to_string(s.audio_volume));
     line("# Milliseconds of sound queued ahead of the speakers, held there by resampling a little.");
     line("# Lower is less lag between a press and its sound (5-200); a value below what the sound device can keep up is raised to it (said at start). Raise it if the sound crackles.");
     line("latency_ms = " + std::to_string(s.audio_latency_ms));
@@ -277,82 +299,95 @@ unsigned control_of(const std::string& name) {
     return kControlCount;
 }
 
-Settings load() {
-    Settings s;
-    const std::filesystem::path path = settings_path();
-    if (path.empty()) return s;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-        std::ofstream(path, std::ios::binary) << settings_text(Settings{});
-    }
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return s;
-    std::string error;
-    unsigned line = 0;
-    if (!parse_settings(f, s, error, line)) {
-        std::fprintf(stderr, "qilin_run: %s, line %u: %s\n", qilin::utf8_path(path).c_str(), line, error.c_str());
-        std::fflush(stderr);
-        std::_Exit(2);
-    }
-    return s;
-}
-}  // namespace
-
-bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned& line_number) {
+// Every line of `in` over `s`. A bad line ends it (false, with the reason and
+// its line); or, with `problems`, is noted there and left out, and the rest
+// still reads (Mario Kart's keep_going).
+bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& line_number, std::vector<std::string>* problems) {
     std::string line, section;
     for (unsigned n = 1; std::getline(in, line); ++n) {
         line_number = n;
+        const auto one = [&]() -> bool {
         auto bad = [&](const std::string& what) {
             error = what;
             return false;
         };
-        line = trim(line.substr(0, line.find('#')));
-        if (line.empty()) continue;
+        // A file saved by an editor that begins it with a byte-order mark.
+        if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
+        // A # starts a comment, except inside a value written in double
+        // quotes (a display or a graphics device can be called "Screen #2");
+        // there, "" is a quote.
+        std::string value;
+        if (const size_t hash = line.find('#'), eq = line.find('='); eq != std::string::npos && (hash == std::string::npos || eq < hash)) {
+            const std::string rest = trim(line.substr(eq + 1));
+            if (!rest.empty() && rest.front() == '"') {
+                size_t at = 1;
+                for (;; ++at) {
+                    if (at >= rest.size()) return bad("a value that opens with a quote needs its closing quote");
+                    if (rest[at] != '"') value += rest[at];
+                    else if (at + 1 < rest.size() && rest[at + 1] == '"') value += '"', ++at;
+                    else break;
+                }
+                const std::string after = trim(rest.substr(at + 1));
+                if (!after.empty() && after.front() != '#') return bad("unexpected text after the closing quote");
+            } else {
+                value = trim(rest.substr(0, rest.find('#')));
+            }
+            line.erase(eq + 1);
+        } else if (hash != std::string::npos) {
+            line.erase(hash);
+        }
+        line = trim(line);
+        if (line.empty()) return true;
         if (line.front() == '[') {
             if (line.back() != ']') return bad("a section is written [name]");
             section = trim(line.substr(1, line.size() - 2));
-            if (section != "display" && section != "audio" && section != "controls" && section != "console")
-                return bad("no section [" + section + "]");
-            continue;
+            if (section != "display" && section != "audio" && section != "controls" && section != "console") {
+                const std::string name = std::exchange(section, "?");  // its keys are nobody's: said once, here
+                return bad("no section [" + name + "]");
+            }
+            return true;
         }
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return bad("a setting is written key = value");
-        const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+        if (section == "?") return true;  // under a section that isn't one
+        const std::string key = trim(line.substr(0, eq));
         bool ok = true;
         auto boolean = [&](bool& out) {
             if (value == "true") out = true;
             else if (value == "false") out = false;
             else ok = bad(key + " is true or false");
         };
-        auto number = [&](uint32_t lo, uint32_t hi) {
+        // Stored only when it reads: a refused value leaves the setting as it was.
+        auto number = [&](auto& out, uint32_t lo, uint32_t hi) {
             char* end = nullptr;
             const unsigned long v = std::strtoul(value.c_str(), &end, 10);
             if (value.empty() || *end || value.front() == '-' || v < lo || v > hi) {
                 ok = bad(key + " is a whole number from " + std::to_string(lo) + " to " + std::to_string(hi));
-                return lo;
+                return;
             }
-            return static_cast<uint32_t>(v);
+            out = static_cast<std::remove_reference_t<decltype(out)>>(v);
         };
         if (section == "display" && key == "preset") {
             if (!apply_preset(s, value)) return bad("the presets are original, low-end and desktop");
         } else if (section == "display" && key == "fullscreen") {
             boolean(s.fullscreen);
         } else if (section == "display" && key == "internal_scale") {
-            s.internal_scale = number(0, 8);
+            number(s.internal_scale, 0, 8);
         } else if (section == "display" && key == "look") {
             if (value == "plain") s.look = Look::plain;
             else if (value == "crt") s.look = Look::crt;
             else return bad("look is plain or crt");
         } else if (section == "display" && key == "scanlines") {
-            s.scanlines = number(0, 100);
+            number(s.scanlines, 0, 100);
         } else if (section == "display" && key == "mask") {
-            s.mask = number(0, 100);
+            number(s.mask, 0, 100);
         } else if (section == "display" && key == "performance_overlay") {
             boolean(s.performance_overlay);
         } else if (section == "display" && key == "anisotropy") {
-            s.anisotropy = number(1, 16);
-            if (ok && (s.anisotropy & (s.anisotropy - 1))) return bad("anisotropy is 1, 2, 4, 8 or 16");
+            uint32_t a = 0;
+            number(a, 1, 16);
+            if (ok && (a & (a - 1))) return bad("anisotropy is 1, 2, 4, 8 or 16");
+            if (ok) s.anisotropy = a;
         } else if (section == "display" && key == "monitor") {
             s.monitor = value;
         } else if (section == "display" && key == "gpu") {
@@ -367,9 +402,9 @@ bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned&
         } else if (section == "controls" && key == "rumble") {
             boolean(s.rumble);
         } else if (section == "controls" && control_of(key) < kControlCount) {
-            // A comma-separated list; empty: nothing presses it.
-            auto& list = s.controls[control_of(key)];
-            list.clear();
+            // A comma-separated list; empty: nothing presses it. Built
+            // aside: a list with a mistake in it leaves the control as it was.
+            std::vector<Binding> list;
             for (size_t at = 0; at <= value.size();) {
                 const size_t comma = std::min(value.find(',', at), value.size());
                 const std::string item = trim(value.substr(at, comma - at));
@@ -383,6 +418,7 @@ bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned&
                 if (!parse_binding(item, bd, why)) return bad(why);
                 if (std::find(list.begin(), list.end(), bd) == list.end()) list.push_back(bd);
             }
+            s.controls[control_of(key)] = std::move(list);
         } else if (section == "display" && key == "vsync") {
             boolean(s.vsync);
         } else if (section == "display" && key == "lock_to_display") {
@@ -393,10 +429,12 @@ bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned&
             boolean(s.variable_refresh);
         } else if (section == "audio" && key == "exclusive") {
             boolean(s.exclusive_audio);
+        } else if (section == "audio" && key == "volume") {
+            number(s.audio_volume, 0, 100);
         } else if (section == "audio" && key == "latency_ms") {
-            s.audio_latency_ms = number(5, 200);  // raised to what the device can keep up (host.cpp)
+            number(s.audio_latency_ms, 5, 200);  // raised to what the device can keep up (host.cpp)
         } else if (section == "console" && key == "language") {
-            s.language = static_cast<uint8_t>(number(0, 6));
+            number(s.language, 0, 6);
         } else if (section == "console" && key == "sixty_hz") {
             boolean(s.sixty_hz);
         } else if (section == "console" && key == "widescreen") {
@@ -404,18 +442,143 @@ bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned&
         } else if (section == "console" && key == "progressive") {
             boolean(s.progressive);
         } else if (section == "console" && key == "sound_mode") {
-            s.sound_mode = static_cast<uint8_t>(number(0, 2));
+            number(s.sound_mode, 0, 2);
         } else if (section == "console" && key == "sensor_bar_above") {
             boolean(s.sensor_bar_above);
         } else if (section == "console" && key == "dpd_sensitivity") {
-            s.dpd_sensitivity = static_cast<uint8_t>(number(1, 5));
+            number(s.dpd_sensitivity, 1, 5);
         } else {
             return bad("no setting " + (section.empty() ? key : "[" + section + "] " + key));
         }
-        if (!ok) return false;
+        return ok;
+        };
+        if (one()) continue;
+        if (!problems) return false;
+        problems->push_back("line " + std::to_string(n) + ": " + error);
     }
     return true;
 }
+
+// Flushed to the disc before it replaces the file before it: a rename of a
+// file whose bytes are still in the system's cache can leave an empty file
+// after a power cut.
+bool sync_file(std::FILE* file) {
+    if (std::fflush(file) != 0) return false;
+#if defined(_WIN32)
+    return _commit(_fileno(file)) == 0;
+#else
+    return fsync(fileno(file)) == 0;
+#endif
+}
+std::FILE* open_for_writing(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    return _wfopen(path.c_str(), L"wb");  // the UTF-16 name: a narrow one is read in the ANSI code page
+#else
+    return std::fopen(path.c_str(), "wb");
+#endif
+}
+
+std::vector<std::string> g_problems;  // what load said about the file, for the window
+bool g_unreadable = false;            // the file is there and couldn't be read: it is never written over
+
+Settings load() {
+    const std::filesystem::path path = settings_path();
+    if (path.empty()) return Settings{};
+    return load_settings_file(path, &g_problems, &g_unreadable);
+}
+}  // namespace
+
+bool parse_settings(std::istream& in, Settings& s, std::string& error, unsigned& line_number) {
+    return parse_lines(in, s, error, line_number, nullptr);
+}
+
+void parse_settings_keeping_going(std::istream& in, Settings& s, std::vector<std::string>& problems) {
+    std::string error;
+    unsigned line = 0;
+    parse_lines(in, s, error, line, &problems);
+}
+
+bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    const std::filesystem::path tmp = std::filesystem::path(path) += ".tmp";
+    // Written, flushed and closed before it replaces the file: any failure
+    // (a full disc, say) leaves the old file as it was.
+    std::FILE* out = open_for_writing(tmp);
+    if (!out) return false;
+    const std::string text = settings_text(s);
+    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
+    ok = sync_file(out) && ok;
+    ok = std::fclose(out) == 0 && ok;
+    if (ok) {
+        std::filesystem::rename(tmp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) std::filesystem::remove(tmp, ec);
+    return ok;
+}
+
+Settings load_settings_file(const std::filesystem::path& path, std::vector<std::string>* problems, bool* unreadable) {
+    const std::string name = qilin::utf8_path(path), leaf = qilin::utf8_path(path.filename());
+    if (unreadable) *unreadable = false;
+    std::string text;
+    bool read = false;
+    if (std::error_code ec; std::filesystem::is_regular_file(path, ec)) {  // (a folder opens as a stream on some systems)
+        std::ifstream in(path, std::ios::binary);
+        if (in) {
+            std::stringstream buf;
+            buf << in.rdbuf();
+            text = buf.str();
+            read = !in.bad() && !buf.bad();
+        }
+    }
+    if (!read) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec) || ec) {
+            // There, and it can't be read (locked by another program, no
+            // permission): the defaults for this run, and the file is left
+            // alone. Before, the defaults were written over it without a word.
+            std::fprintf(stderr, "qilin_run: settings: %s can't be read: playing with the defaults, and the file is left as it is\n",
+                         name.c_str());
+            if (unreadable) *unreadable = true;
+            if (problems) problems->push_back(leaf + " can't be read: the defaults are used, and changes aren't saved.");
+            return Settings{};
+        }
+        // The first start: the default file. A folder that can't be written
+        // (read-only, full) doesn't stop the game: the defaults, said so.
+        if (!save_settings_file(path, Settings{}))
+            std::fprintf(stderr, "qilin_run: settings: %s can't be written: playing with the defaults\n", name.c_str());
+        return Settings{};
+    }
+    Settings s;
+    std::vector<std::string> errors;
+    std::istringstream in(text);
+    parse_settings_keeping_going(in, s, errors);
+    if (errors.empty()) return s;
+    // A mistake in the file (an edit, a setting from another version) doesn't
+    // stop the game (Mario Kart's): the lines that read are kept, the others
+    // stay at their defaults, the file as it was is kept beside it as
+    // <name>.bad, and a clean file is written in its place.
+    std::error_code ec;
+    std::filesystem::copy_file(path, std::filesystem::path(path) += ".bad", std::filesystem::copy_options::overwrite_existing, ec);
+    for (const std::string& e : errors) std::fprintf(stderr, "qilin_run: settings: %s, %s: left at its default\n", name.c_str(), e.c_str());
+    const bool kept = !ec && save_settings_file(path, s);
+    std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
+                 kept ? " (the file as it was is kept beside it, with .bad after its name; the rest is kept)" : "");
+    if (problems) {
+        problems->push_back(leaf + ": " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
+                            " didn't read and went back to the default" + (kept ? " (the old file is " + leaf + ".bad):" : ":"));
+        for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
+        if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
+    }
+    return s;
+}
+
+const std::vector<std::string>& settings_problems() {
+    settings();  // read first
+    return g_problems;
+}
+
 std::filesystem::path game_data_dir() {
     static const std::filesystem::path dir = [] {
         const std::filesystem::path base = user_data_base();
@@ -451,17 +614,9 @@ Settings& settings() {
 
 bool save_settings() {
     const std::filesystem::path path = settings_path();
-    if (path.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmp = std::filesystem::path(path) += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f << settings_text(settings());
-        if (!f) return false;
-    }
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    const Settings& s = settings();
+    if (path.empty() || g_unreadable) return false;  // (unreadable: the file there is someone's settings, kept)
+    return save_settings_file(path, s);
 }
 
 const char* scaling_name(Scaling s) {
