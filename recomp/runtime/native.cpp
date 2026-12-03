@@ -169,6 +169,14 @@ void report_stack(const Context& c) {
 
 void set_thread_context(const Context* c) { t_context = c; }
 
+void report_crash_context() {
+    if (!t_context) {
+        std::fprintf(stderr, "qilin_run: (not on a thread that runs the game's code)\n");
+        return;
+    }
+    report_context();
+}
+
 void report_stop(const Stop& s) {
     report_stats();
     report_context();
