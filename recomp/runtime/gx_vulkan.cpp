@@ -72,7 +72,7 @@ namespace qilin::rt::gx {
 namespace {
 
 // ---- Vulkan's functions, loaded through SDL (no Vulkan SDK needed) ----
-#define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion) X(vkEnumerateInstanceExtensionProperties)
+#define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion)
 #define QILIN_VK_INSTANCE(X)                                                                                         \
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)       \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkDestroySurfaceKHR)      \
@@ -2792,11 +2792,12 @@ bool init_vulkan(SDL_Window* window) {
     // the loader's extension, and asking for one that isn't offered fails
     // vkCreateInstance: asked for only if offered (Toy Commander's,
     // Punch-Out's and Mario Kart's).
-    if (vkEnumerateInstanceExtensionProperties) {
+    if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"))) {
         uint32_t offered_count = 0;
-        vkEnumerateInstanceExtensionProperties(nullptr, &offered_count, nullptr);
+        enumerate(nullptr, &offered_count, nullptr);
         std::vector<VkExtensionProperties> offered(offered_count);
-        vkEnumerateInstanceExtensionProperties(nullptr, &offered_count, offered.data());
+        enumerate(nullptr, &offered_count, offered.data());
         offered.resize(offered_count);
         for (const VkExtensionProperties& e : offered)
             if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
