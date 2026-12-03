@@ -494,6 +494,17 @@ bool make_swapchain() {
     si.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (g.swap_drawable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
     si.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, si.preTransform = caps.currentTransform;
     si.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, si.presentMode = mode, si.clipped = VK_TRUE;
+    // Opaque where the surface offers it (nearly everywhere); else the first
+    // mode it does offer, as Ghoulies' renderer picks: asking for one that
+    // isn't offered fails vkCreateSwapchainKHR (some Wayland and Android
+    // compositors offer only inherit or pre-multiplied).
+    if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+        for (const VkCompositeAlphaFlagBitsKHR a : {VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+                                                    VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR})
+            if (caps.supportedCompositeAlpha & a) {
+                si.compositeAlpha = a;
+                break;
+            }
     si.oldSwapchain = g.swapchain;
     VkSwapchainKHR sc;
     vk_check(vkCreateSwapchainKHR(g.device, &si, nullptr, &sc), "vkCreateSwapchainKHR");
