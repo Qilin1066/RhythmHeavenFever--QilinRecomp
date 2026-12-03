@@ -641,6 +641,12 @@ void Menu::display_page() {
     }
     ImGui::EndDisabled();
     if (limit <= 1.0f) ImGui::TextDisabled("This GPU has no anisotropic filtering.");
+    ImGui::Checkbox("Texture packs", &s.texture_packs);
+    ImGui::SameLine();
+    if (ImGui::Button("Reload")) gx::reload_texture_packs();
+    ImGui::SameLine();
+    ImGui::Checkbox("Save the textures drawn", &s.dump_textures);
+    ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <hash>_<format>_<width>x<height>.png)");
 
     ImGui::SeparatorText("Graphics device");
     const std::string in_use = gx::gpu_in_use();

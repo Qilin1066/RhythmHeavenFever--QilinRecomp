@@ -84,6 +84,8 @@ struct Settings {
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     uint32_t internal_scale = 1;      // the frame buffer at 1-8x the console's 640x528; 0: from the screen's height
     uint32_t anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
+    bool texture_packs = true;        // PNG files in textures/load in the data folder drawn in their textures' place (texture_packs.hpp)
+    bool dump_textures = false;       // every texture drawn saved to textures/dump, once
     bool vsync = true;                // present at the display's refresh (no tearing); off: lowest latency
     bool lock_to_display = true;      // with vsync: the game's clock at the display's refresh when within 0.5% (read at start)
     bool match_refresh = true;        // with vsync: fullscreen switches to a refresh that suits the game (60/120 Hz) if the desktop's doesn't

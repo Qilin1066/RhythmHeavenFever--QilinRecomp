@@ -206,7 +206,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/report.cpp
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
-                           recomp/runtime/menu.cpp recomp/runtime/pause.cpp)
+                           recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp)
 if(WIN32)
     list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/wasapi.cpp)  # exclusive-mode audio
 endif()
@@ -609,7 +609,8 @@ target_include_directories(qilin_nand_io_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_nand_io_test PRIVATE qilin_warnings)
 add_test(NAME qilin_nand_io_test COMMAND qilin_nand_io_test)
 add_executable(qilin_tests recomp/tests/tests.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp
-    recomp/runtime/gx_texture.cpp recomp/runtime/input.cpp recomp/runtime/profile.cpp recomp/runtime/settings.cpp recomp/runtime/bot.cpp)
+    recomp/runtime/gx_texture.cpp recomp/runtime/input.cpp recomp/runtime/profile.cpp recomp/runtime/settings.cpp recomp/runtime/bot.cpp
+    recomp/runtime/texture_packs.cpp)
 target_link_libraries(qilin_tests PRIVATE qilin_core qilin_runtime qilin_warnings)
 target_compile_definitions(qilin_tests PRIVATE QILIN_HEADLESS_ONLY)  # input.cpp without the host side
 if(WIN32)

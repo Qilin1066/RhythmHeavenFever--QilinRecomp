@@ -36,6 +36,28 @@
 #include "settings.hpp"
 #include "sha256.hpp"
 #include "symbols.hpp"
+#include "texture_packs.hpp"
+
+// The texture packs' PNG coder is SDL's (texture_png.cpp, the game's side);
+// here a stand-in of its own: the size, then the pixels, as they are.
+namespace qilin::rt::gx {
+bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+    std::ofstream out(file, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&width), 4).write(reinterpret_cast<const char*>(&height), 4);
+    out.write(reinterpret_cast<const char*>(rgba), std::streamsize(size_t(width) * height * 4));
+    if (!out) error = "can't write";
+    return bool(out);
+}
+bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in.read(reinterpret_cast<char*>(&width), 4).read(reinterpret_cast<char*>(&height), 4) || width == 0 || height == 0 || width > 4096 ||
+        height > 4096)
+        return error = "not a picture", false;
+    rgba.resize(size_t(width) * height);
+    if (!in.read(reinterpret_cast<char*>(rgba.data()), std::streamsize(rgba.size() * 4))) return error = "cut short", false;
+    return true;
+}
+}  // namespace qilin::rt::gx
 
 using namespace qilin;
 
@@ -1498,6 +1520,7 @@ void test_settings() {
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = false, w.variable_refresh = true;
     w.audio_volume = 35;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
+    w.texture_packs = false, w.dump_textures = true;
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
     w.controls[rt::kCtlB].push_back({rt::Binding::kKey, 0, "Keypad 5"});
@@ -1507,6 +1530,7 @@ void test_settings() {
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
+    CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
           s.anisotropy == 8 && s.gpu == "Some GPU" && !s.rumble && s.language == 4 && s.dpd_sensitivity == 5);
@@ -1594,6 +1618,68 @@ void test_settings() {
     }
 }
 
+// Texture packs (texture_packs.hpp): Billy Hatcher's names, fixed values (a
+// file format), read back in any case; the mip chain; and the class, a dump
+// read back as a replacement through its worker (with the stand-in coder).
+void test_texture_packs() {
+    using namespace rt::gx;
+    uint8_t data[32], tlut[32];
+    for (unsigned i = 0; i < 32; ++i) data[i] = uint8_t(i + 1), tlut[i] = uint8_t(i + 100);
+    // (Names already in packs depend on these values: they must never change.)
+    CHECK(pack_name(kTexI8, 8, 4, 1, data, sizeof data, nullptr, 0, 0) == "f281725135c725fc_I8_8x4.png");
+    CHECK(pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 2) == "e5b49d1f08c969e1_C4_8x8_a11816d7c1a769ae.png");
+    CHECK(pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 1) != pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 2));
+    CHECK(pack_name(kTexI8, 8, 4, 2, data, sizeof data, nullptr, 0, 0) != pack_name(kTexI8, 8, 4, 1, data, sizeof data, nullptr, 0, 0));
+    std::string name;
+    CHECK(parse_pack_name("E5B49D1F08C969E1_c4_8X8_A11816D7C1A769AE.PNG", name) && name == "e5b49d1f08c969e1_C4_8x8_a11816d7c1a769ae.png");
+    CHECK(parse_pack_name("f281725135c725fc_CMPR_1024x512.png", name) && name == "f281725135c725fc_CMPR_1024x512.png");
+    for (const char* not_one : {"f281725135c725fc_I8_8x4", "f281725135c725fc_I8_8x4_a11816d7c1a769ae.png", "e5b49d1f08c969e1_C4_8x8.png",
+                                "f281725135c725f_I8_8x4.png", "f281725135c725fc_XY_8x4.png", "f281725135c725fc_I8_8x4x.png", "f281725135c725fc_I8_0x4.png",
+                                "frame_00001.png"})
+        CHECK(!parse_pack_name(not_one, name));
+    CHECK(texture_format_name(kTexRgb5A3) == "RGB5A3" && texture_format_name(7) == "F7");
+    std::vector<uint32_t> px = {0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u, 0, 0, 0, 0};  // 4x2
+    mip_chain(px, 4, 2, 3);
+    CHECK(px.size() == 8 + 2 + 1 && px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
+
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "qilin_texture_packs_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    name = "f281725135c725fc_I8_4x2.png";
+    {
+        TexturePacks packs;
+        CHECK(!packs.update() && !packs.active());
+        packs.configure({}, dir / "dump");
+        CHECK(packs.update() && packs.active() && packs.dumping() && packs.generation() == 1 && packs.want_dump(name));
+        packs.dump(name, 4, 2, std::vector<uint32_t>(px.begin(), px.begin() + 8));
+        CHECK(!packs.want_dump(name));
+        packs.wait_idle();
+        CHECK(fs::is_regular_file(dir / "dump" / name));
+        // The dump as a pack, in a folder in the load folder, under a name in capitals: read on the worker, levels made.
+        fs::create_directories(dir / "load" / "sub", ec);
+        fs::copy_file(dir / "dump" / name, dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
+        packs.configure(dir / "load", {});
+        CHECK(packs.update() && packs.has(name) && !packs.dumping());
+        CHECK(packs.replacement(name, true) == nullptr);  // asked for
+        packs.wait_idle();
+        CHECK(!packs.update() && packs.ready(name));
+        const PackImage* p = packs.replacement(name, true);
+        CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px && packs.replaced() == 1);
+        // Reload: what was read is dropped, the folder read again.
+        packs.reload();
+        CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
+        // A file that can't be read: the game's own texture stays, nothing stops.
+        fs::remove(dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
+        std::ofstream(dir / "load" / name, std::ios::binary) << "no";
+        packs.reload();
+        CHECK(packs.update() && packs.has(name) && packs.replacement(name, false) == nullptr);
+        packs.wait_idle();
+        CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
+    }
+    fs::remove_all(dir, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1607,6 +1693,7 @@ int main(int argc, char** argv) {
     test_dpl2();
     test_settings();
     test_textures();
+    test_texture_packs();
     test_input_script();
     test_estimates();
     test_libraries();

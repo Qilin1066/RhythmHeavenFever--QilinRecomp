@@ -50,6 +50,7 @@
 #include <vector>
 
 #include "coherence.hpp"
+#include "texture_packs.hpp"
 #include "console.hpp"
 #include "gx.hpp"
 #include "machine.hpp"
@@ -269,6 +270,15 @@ struct Frame {
 struct Texture {
     Image image;
     uint64_t hash = 0, validated = 0, last_used = 0;
+    // Texture packs (texture_packs.hpp): the packs' generation it was last
+    // decoded at, its name while its replacement is being read, whether a
+    // replacement is what the image holds, and its bytes' changes within
+    // half a second of the one before, in a row (from three, a movie's or an
+    // animation's frames: not dumped until it rests; Billy Hatcher's rule).
+    uint64_t pack_generation = 0, pack_changed = 0;
+    std::string pack_waiting;
+    bool pack_replaced = false;
+    uint32_t pack_churn = 0;
 };
 constexpr uint64_t kTextureIdleFrames = 600;  // 10 s at 60 Hz: a texture unused this long is freed
 
@@ -1426,6 +1436,20 @@ void require_texture_memory(uint32_t addr, uint32_t bytes, const char* what) {
     if (!guest_range_ok(addr, bytes)) unsupported(what, addr);
 }
 
+// Replacements and dumps (texture_packs.hpp), the settings' texture_packs and
+// dump_textures: textures/load and textures/dump in the game's data folder.
+TexturePacks& packs() {
+    static TexturePacks p;
+    return p;
+}
+void configure_texture_packs() {
+    const Settings& s = settings();
+    const std::filesystem::path dir = game_data_dir();
+    if (dir.empty()) return;  // (no data folder: nothing to read or write)
+    packs().configure(s.texture_packs ? dir / "textures" / "load" : std::filesystem::path{},
+                      s.dump_textures ? dir / "textures" / "dump" : std::filesystem::path{});
+}
+
 // The texture a map holds, decoded and uploaded when it's new or its bytes
 // (or its TLUT's) changed since it was last checked; or an EFB copy there.
 const Image& texture(const State& s, const TexMap& t) {
@@ -1455,16 +1479,51 @@ const Image& texture(const State& s, const TexMap& t) {
     Texture& tex = g.textures[key];
     tex.last_used = g.frame_number;
     const uint64_t written = std::max(newest_write(t.image, bytes), tlut ? newest_write(tlut->data, 2u * tlut->entries) : 0);
-    if (tex.image.img && written <= tex.validated) return tex.image;
+    // Texture packs: decoded again when the packs have changed since it was
+    // last (or it is a replacement and they're off now), or its replacement
+    // has been read since.
+    TexturePacks& p = packs();
+    const bool packs_again = tex.image.img && ((tex.pack_generation != p.generation() && (p.active() || tex.pack_replaced)) ||
+                                               (!tex.pack_waiting.empty() && p.ready(tex.pack_waiting)));
+    if (!packs_again && tex.image.img && written <= tex.validated) return tex.image;
     tex.validated = write_generation();
     uint64_t h = hash_bytes(g_mem + t.image, bytes, 0);
     if (tlut) h = hash_bytes(g_mem + tlut->data, 2u * tlut->entries, h);
-    if (tex.image.img && tex.hash == h) return tex.image;  // written, but to the same bytes
+    if (!packs_again && tex.image.img && tex.hash == h) return tex.image;  // written, but to the same bytes
+    if (tex.image.img && !packs_again)
+        tex.pack_churn = g.frame_number - tex.pack_changed <= 30 ? tex.pack_churn + 1 : 0, tex.pack_changed = g.frame_number;
     tex.hash = h;
 
+    // Texture packs: the texture by its name (its bytes, format, size and
+    // levels, and its TLUT's colours: texture_packs.hpp), drawn as its
+    // replacement once that is ready, else dumped (once) if dumping is on.
+    // Hashed only while there's something to replace or dump.
+    const PackImage* replacement = nullptr;
+    tex.pack_generation = p.generation(), tex.pack_waiting.clear(), tex.pack_replaced = false;
+    if (p.active()) {
+        // (The TLUT's entries the format reaches, as Billy Hatcher hashes them.)
+        const uint32_t reach = t.format == kTexC4 ? 16u : t.format == kTexC8 ? 256u : 16384u;
+        const std::string name = pack_name(t.format, t.width, t.height, levels, g_mem + t.image, bytes, tlut ? g_mem + tlut->data : nullptr,
+                                           tlut ? 2u * std::min(reach, tlut->entries) : 0u, tlut ? tlut->format : 0u);
+        if (p.has(name)) {
+            replacement = p.replacement(name, levels > 1);
+            if (replacement) tex.pack_replaced = true;
+            else tex.pack_waiting = name;
+        } else if (tex.pack_churn < 3 && p.want_dump(name)) {
+            std::vector<uint32_t> first(size_t(t.width) * t.height);
+            decode_texture(t.format, t.image, t.width, t.height, tlut, reinterpret_cast<uint8_t*>(first.data()));
+            p.dump(name, t.width, t.height, std::move(first));
+        }
+    }
+    const uint32_t image_w = replacement ? replacement->width : uint32_t(t.width), image_h = replacement ? replacement->height : uint32_t(t.height);
+    const uint32_t image_levels = replacement ? replacement->levels : levels;
+    if (tex.image.img && (tex.image.w != image_w || tex.image.h != image_h || tex.image.levels != image_levels)) {
+        g.garbage.emplace_back(g.frame_number, tex.image);  // (a replacement of another size, or back from one)
+        tex.image = Image{};
+    }
     if (!tex.image.img)
-        tex.image = make_image(t.width, t.height, VK_FORMAT_R8G8B8A8_UNORM,
-                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, levels);
+        tex.image = make_image(image_w, image_h, VK_FORMAT_R8G8B8A8_UNORM,
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, image_levels);
     // Decoded here, from guest memory as it is now, into the upload ring;
     // the render thread records the copies. Every level is written, so the
     // image's old contents (UNDEFINED) don't matter, and the barrier still
@@ -1476,28 +1535,34 @@ const Image& texture(const State& s, const TexMap& t) {
         VkBufferImageCopy copy;
     };
     std::vector<Level> regions;
-    regions.reserve(levels);
+    regions.reserve(image_levels);
     uint32_t src = t.image;
-    for (uint32_t l = 0; l < levels; ++l) {
-        const uint32_t w = std::max(1u, uint32_t(t.width) >> l), hgt = std::max(1u, uint32_t(t.height) >> l);
+    size_t replaced_at = 0;  // (in the replacement's pixels: its levels one after the other)
+    for (uint32_t l = 0; l < image_levels; ++l) {
+        const uint32_t w = std::max(1u, image_w >> l), hgt = std::max(1u, image_h >> l);
         const VkDeviceSize n = VkDeviceSize(w) * hgt * 4;
         const Slice up = take(f.upload, n, 16);
-        decode_texture(t.format, src, w, hgt, tlut, up.ptr);
-        src += texture_bytes(t.format, w, hgt);
+        if (replacement) {
+            std::memcpy(up.ptr, replacement->pixels.data() + replaced_at, n);
+            replaced_at += size_t(w) * hgt;
+        } else {
+            decode_texture(t.format, src, w, hgt, tlut, up.ptr);
+            src += texture_bytes(t.format, w, hgt);
+        }
         VkBufferImageCopy copy{};
         copy.bufferOffset = up.offset;
         copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
         copy.imageExtent = {w, hgt, 1};
         regions.push_back({up.buf, copy});
     }
-    record([img = tex.image.img, levels, regions = std::move(regions)] {
+    record([img = tex.image.img, image_levels, regions = std::move(regions)] {
         r_end_rendering();
         VkCommandBuffer cb = rcur().cb;
-        transition(cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, levels);
+        transition(cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, image_levels);
         for (const Level& r : regions)
             vkCmdCopyBufferToImage(cb, r.buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r.copy);
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                   VK_IMAGE_ASPECT_COLOR_BIT, levels);
+                   VK_IMAGE_ASPECT_COLOR_BIT, image_levels);
     });
     ++stats().textures_uploaded;
     return tex.image;
@@ -1997,6 +2062,12 @@ void Renderer::draw(const State& s, const Draw& d) {
         const Image& im = texture(s, tm);
         views[t.map & 7] = im.view;
         samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels);
+        // A texture pack's replacement of another size, under a scale the game
+        // set by hand (GXSetTexCoordScaleManually): the shader divides by the
+        // image's size, so the scale grows with it (exact for whole multiples).
+        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height) && !g_copies.contains(norm_addr(tm.image)))
+            block.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width),
+            block.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
     }
 
     begin_rendering();
@@ -2479,6 +2550,7 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         }
         g.frame = (g.frame + 1) % kFrames;
         ++g.frame_number;
+        packs().update();  // (texture packs: the settings' changes, and the replacements read since)
         if (g.frame_number % 300 == 0 && g.pipeline_cache_dirty) {  // every 5 s, when there are new pipelines
             save_pipeline_keys();
             save_pipeline_cache();
@@ -2794,7 +2866,10 @@ void apply_display_settings() {
         g.samplers.clear();
     }
     g.resized = true;  // vsync (the present mode) is the swapchain's: made again at the next frame
+    configure_texture_packs();  // (taken up by the game's thread at its next frame)
 }
+
+void reload_texture_packs() { packs().reload(); }
 
 const std::vector<std::string>& gpu_names() { return g.gpu_names; }
 std::string gpu_in_use() {
@@ -2892,6 +2967,7 @@ bool init_vulkan(SDL_Window* window) {
     std::thread(render_loop).detach();  // runs what create_resources queued, then the game's frames
 #endif
     set_sink(&g_renderer);
+    configure_texture_packs();
     return true;
 }
 

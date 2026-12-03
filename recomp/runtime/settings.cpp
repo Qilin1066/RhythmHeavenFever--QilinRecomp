@@ -242,6 +242,11 @@ std::string settings_text(const Settings& s) {
     line("internal_scale = " + std::to_string(s.internal_scale));
     line("# Texture filtering: 1 (the console's), 2, 4, 8 or 16.");
     line("anisotropy = " + std::to_string(s.anisotropy));
+    line("# Texture packs: PNG files named <hash>_<format>_<width>x<height>.png (indexed formats: _<TLUT hash> before");
+    line("# .png) in textures/load in the data folder, or in folders in it, are drawn in their textures' place, at any");
+    line("# size. dump_textures: every texture drawn is saved there, so named, to textures/dump, once.");
+    line(std::string("texture_packs = ") + b(s.texture_packs));
+    line(std::string("dump_textures = ") + b(s.dump_textures));
     line("# Present at the display's refresh (no tearing). false: the lowest latency.");
     line(std::string("vsync = ") + b(s.vsync));
     line("# With vsync: when the display's refresh is within 0.5% of the game's 59.94 Hz (or 50 Hz),");
@@ -398,6 +403,10 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             number(s.mask, 0, 100);
         } else if (section == "display" && key == "performance_overlay") {
             boolean(s.performance_overlay);
+        } else if (section == "display" && key == "texture_packs") {
+            boolean(s.texture_packs);
+        } else if (section == "display" && key == "dump_textures") {
+            boolean(s.dump_textures);
         } else if (section == "display" && key == "anisotropy") {
             uint32_t a = 0;
             number(a, 1, 16);

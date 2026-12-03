@@ -71,5 +71,8 @@ const std::vector<std::string>& gpu_names();
 std::string gpu_in_use();
 // The GPU's anisotropic filtering limit (1: it has none).
 float anisotropy_limit();
+// The texture packs' load folder read again (any thread; the game's next
+// frame takes it up): a pack changed while the game runs.
+void reload_texture_packs();
 
 }  // namespace qilin::rt::gx
