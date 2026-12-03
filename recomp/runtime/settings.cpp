@@ -85,7 +85,7 @@ const char* pad_button_name(uint32_t bit) {
 
 bool key_reserved(const std::string& name) {
     const std::string l = lower(name);
-    return l == "escape" || l == "f1" || l == "f3" || l == "f11";
+    return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11";
 }
 
 std::string binding_text(const Binding& b) {
@@ -168,7 +168,7 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
             return false;
         }
         if (key_reserved(name)) {
-            why = "key:" + name + " is kept for the program (Escape and F1: the menu, F3: frame times, F11: full screen)";
+            why = "key:" + name + " is kept for the program (Escape and F1: the menu, F3: frame times, F9: a capture for a report, F11: full screen)";
             return false;
         }
         b = {Binding::kKey, 0, name};
@@ -281,7 +281,7 @@ std::string settings_text(const Settings& s) {
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
     line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
-    line("# Escape, F1, F3 and F11 are kept for the program. The settings menu sets these by pressing them.");
+    line("# Escape, F1, F3, F9 and F11 are kept for the program. The settings menu sets these by pressing them.");
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string l = std::string(control_name(Control(c))) + " =";
         for (size_t i = 0; i < s.controls[c].size(); ++i) l += (i ? ", " : " ") + binding_text(s.controls[c][i]);

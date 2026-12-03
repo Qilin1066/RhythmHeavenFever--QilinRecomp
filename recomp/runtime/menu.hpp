@@ -7,6 +7,10 @@
 // screen whether it's open or not. F3 shows the frame times in a corner. A
 // hint shows how to open it for the first seconds of a run.
 //
+// F9 captures the next frames shown for a report: the pictures as PNG, the
+// log and the settings, in one tar in the data folder's captures/ (from
+// Mario Kart: Double Dash!!'s and Ridge Racer 7's).
+//
 // Controls are set by pressing them: Add on a Wii Remote button's row, then
 // the key, the controller's button or a click (an input taken from another
 // button moves, and says so); clicking one removes it. "Look at the picture"
@@ -20,6 +24,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 union SDL_Event;
 struct SDL_Window;
@@ -63,6 +68,9 @@ private:
     void build_frame_times();
     void bind(int control, unsigned kind, uint32_t pad, const std::string& key);
     void save();
+    void request_capture();
+    void capture_tick();
+    void finish_capture();
 
     SDL_Window* window_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
@@ -76,6 +84,17 @@ private:
     bool wait_release_ = false;   // after one was taken: the mouse and the pad's navigation back once it's let go
     std::string note_;            // said under the table (what moved where)
     std::string report_note_;     // said under "Write a report"
+    // F9: the frames still wanted, those taken (PNG), and where the capture
+    // went (shown in the hint's place until banner_until_).
+    unsigned frames_wanted_ = 0;
+    std::vector<std::vector<uint8_t>> frames_;
+    std::string banner_;
+    uint64_t banner_until_ = 0;
+    // The game's frames shown at the last look, and when that count last
+    // moved: with no new frame for a second (the game stuck), the picture as
+    // it is, once.
+    uint64_t capture_seen_frames_ = 0, capture_seen_ms_ = 0;
+    bool capture_stuck_ = false;
 };
 
 }  // namespace qilin::rt

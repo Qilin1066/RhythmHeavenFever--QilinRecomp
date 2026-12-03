@@ -66,6 +66,27 @@ void present_paused();
 // While the game is parked: the settings' internal resolution, anisotropic
 // filtering and vsync take effect.
 void apply_display_settings();
+// ---- F9's capture for a report (menu.cpp) ----
+// A picture as RGBA8 rows, top first: the EFB's display copy, at the
+// internal resolution (as QILIN_FRAME_DUMP writes them).
+struct Picture {
+    std::vector<uint8_t> rgba;
+    uint32_t width = 0, height = 0;
+};
+// The next `frames` pictures the game shows are read back with their frames
+// (as QILIN_FRAME_DUMP's are: looked at when the renderer next waits on that
+// frame, never a stall) and kept for take_captured. 0: none more, and those
+// still on their way are dropped.
+void capture_frames(unsigned frames);
+std::vector<Picture> take_captured();
+// The pictures the game has finished (its display copies), from any thread:
+// a count that stops moving is a game that shows nothing new.
+uint64_t frames_shown();
+// The picture last shown, read back now. Main thread, with the render
+// thread between commands (the game parked under the menu, or stuck) and
+// the picture's image not changed by work not yet submitted: false
+// otherwise, or with no picture yet.
+bool read_shown_picture(Picture& out);
 // The GPUs that can draw to the window, and the one in use.
 const std::vector<std::string>& gpu_names();
 std::string gpu_in_use();

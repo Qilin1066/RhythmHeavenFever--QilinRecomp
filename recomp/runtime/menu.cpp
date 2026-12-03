@@ -10,12 +10,17 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "capture.hpp"
 #include "gx_vulkan.hpp"
 #include "host.hpp"
+#include "machine.hpp"
 #include "native.hpp"
 #include "path.hpp"
 #include "pause.hpp"
@@ -38,6 +43,8 @@ constexpr const char* kHint = "Controller: Back + Start (a keyboard: Esc): setti
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
 constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
+constexpr uint64_t kBannerMs = 6000;      // how long a capture's file name shows
+constexpr unsigned kCaptureFrames = 4;    // F9: this many pictures in a row
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
 // records the window's frames (the renderer's thread, or the main thread's
@@ -221,6 +228,10 @@ bool Menu::handle(const SDL_Event& e) {
             if (!open_) save();
             return true;
         }
+        if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
+            request_capture();
+            return true;
+        }
         break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
         if (capture_ >= 0) break;
@@ -323,6 +334,7 @@ void Menu::tick() {
         menu_navigation(true);
         wait_release_ = false;
     }
+    if (frames_wanted_) capture_tick();
     if (open_) {
         {
             std::lock_guard l(g_draw_lock);
@@ -345,8 +357,9 @@ void Menu::tick() {
         return;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
+    const bool banner = SDL_GetTicks() < banner_until_;
     std::lock_guard l(g_draw_lock);
-    if (!hint_ && !settings().performance_overlay) {
+    if (!hint_ && !banner && !settings().performance_overlay) {
         g_has_draw = false;
         return;
     }
@@ -354,13 +367,92 @@ void Menu::tick() {
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     keep_to_safe_area(window_);
-    if (hint_) build_hint();
+    if (hint_ || banner) build_hint();
     if (settings().performance_overlay) build_frame_times();
     ImGui::Render();
     g_has_draw = true;
 }
 
-bool Menu::busy() const { return open_ || opening_ || hint_ || settings().performance_overlay; }
+bool Menu::busy() const {
+    return open_ || opening_ || hint_ || settings().performance_overlay || frames_wanted_ || SDL_GetTicks() < banner_until_;
+}
+
+// F9: the next frames the game shows (read back with them by the renderer);
+// with the menu open, the paused picture.
+void Menu::request_capture() {
+    if (frames_wanted_) return;
+    frames_wanted_ = kCaptureFrames, frames_.clear();
+    capture_seen_frames_ = gx::frames_shown(), capture_seen_ms_ = SDL_GetTicks();
+    if (!open_) gx::capture_frames(kCaptureFrames);
+}
+
+void Menu::capture_tick() {
+    for (const gx::Picture& p : gx::take_captured())
+        if (frames_.size() < frames_wanted_) frames_.push_back(qilin::host::png_rgb(p.rgba.data(), p.width, p.height));
+    if (frames_.size() >= frames_wanted_) {
+        finish_capture();
+        return;
+    }
+    const uint64_t now = SDL_GetTicks(), shown = gx::frames_shown();
+    if (shown != capture_seen_frames_) capture_seen_frames_ = shown, capture_seen_ms_ = now;
+    // With the game parked under the menu: its picture, once. With the game
+    // showing no new frame for a second (stuck: what a report most needs),
+    // the picture as it is, with the log so far.
+    if (!open_ && now - capture_seen_ms_ <= 1000) return;
+    gx::Picture p;
+    const bool got = gx::read_shown_picture(p);
+    if (!got && !open_ && now - capture_seen_ms_ < 3000) return;  // (the renderer busy: a few more tries)
+    capture_stuck_ = !open_;
+    if (capture_stuck_)
+        std::fprintf(stderr, "qilin_run: F9: the game has shown no new frame for a second: capturing the picture as it is\n");
+    gx::capture_frames(0);  // those still on their way are dropped
+    if (got) frames_.push_back(qilin::host::png_rgb(p.rgba.data(), p.width, p.height));
+    finish_capture();
+    capture_stuck_ = false;
+}
+
+// captures/capture-<date>-<time>.tar in the data folder: the pictures, the
+// log so far, the settings, and what the program knows of the machine (from
+// Mario Kart: Double Dash!!'s and Ridge Racer 7's).
+void Menu::finish_capture() {
+    frames_wanted_ = 0;
+    std::fflush(nullptr);  // the log, as far as it has got
+    char stamp[32] = "unknown";
+    const std::time_t now = std::time(nullptr);
+    if (const std::tm* local = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", local);
+    const std::filesystem::path dir = game_data_dir() / "captures";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string name = std::string("capture-") + stamp;
+    const std::filesystem::path file = dir / (name + ".tar");
+    qilin::host::TarWriter tar(file);
+    for (size_t i = 0; i < frames_.size(); ++i)
+        tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
+    const std::string text = settings_text(settings());
+    tar.add(name + "/beatthebeat.ini", text.data(), text.size());
+    // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
+    if (const std::string log_path = log_to_file(); !log_path.empty())
+        tar.add_file(name + "/qilin_run.log", qilin::native_path(log_path));
+    std::string info = std::string("Beat the Beat: Rhythm Paradise QilinRecomp ") + QILIN_VERSION + "\n";
+    info += "graphics device: " + gx::gpu_in_use() + "\n";
+    info += "internal resolution: " + std::to_string(gx::internal_scale()) + "x\n";
+    const gx::FrameTimeSummary ft = gx::frame_time_summary();
+    char line[192];
+    std::snprintf(line, sizeof line, "frame times: %.1f fps (%.2f ms), 1%% low %.1f, 0.1%% low %.1f, worst %.1f ms over %u frames\n", ft.fps,
+                  ft.average_ms, ft.low1_fps, ft.low01_fps, ft.worst_ms, unsigned(ft.frames));
+    info += line;
+    info += "frames captured: " + std::to_string(frames_.size()) +
+            (open_            ? " (the settings menu was open: the paused picture)\n"
+             : capture_stuck_ ? " (the game showed no new frame for a second after F9: stuck? the picture as it was)\n"
+                              : "\n");
+    info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";
+    tar.add(name + "/info.txt", info.data(), info.size());
+    const bool ok = tar.close();
+    frames_.clear();
+    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+    banner_until_ = SDL_GetTicks() + kBannerMs;
+    std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+}
 
 void Menu::build_hint() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -370,7 +462,7 @@ void Menu::build_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
-    ImGui::TextUnformatted(kHint);
+    ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
     for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
 }
@@ -439,6 +531,7 @@ void Menu::draw_menu() {
         }
         ImGui::EndTabBar();
     }
+    if (!banner_.empty() && SDL_GetTicks() < banner_until_) ImGui::TextWrapped("%s", banner_.c_str());
     ImGui::End();
 }
 
@@ -517,8 +610,8 @@ void Menu::controls_page() {
     ImGui::TextDisabled("An input added to one button moves there from another. A tap on the screen counts as the mouse's click.");
     ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu. A keyboard's F3: frame times.");
 #else
-    ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3 and F11 are kept for the program.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3, F9 and F11 are kept for the program.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
 #endif
 }
 

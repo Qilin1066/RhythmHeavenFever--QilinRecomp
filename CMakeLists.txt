@@ -206,7 +206,8 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/report.cpp
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
-                           recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp)
+                           recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
+                           recomp/runtime/capture.cpp)
 if(WIN32)
     list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/wasapi.cpp)  # exclusive-mode audio
 endif()
@@ -638,6 +639,13 @@ add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test 
 set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
 endif()
+# A capture's files (F9: capture.cpp's PNG and tar writers), read back by an
+# independent reading of each format (Ridge Racer 7's, Mario Kart: Double
+# Dash!!'s and Billy Hatcher's test, copied).
+add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/capture.cpp)
+target_include_directories(qilin_capture_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 

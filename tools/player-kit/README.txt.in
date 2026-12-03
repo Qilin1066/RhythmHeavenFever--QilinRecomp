@@ -86,7 +86,9 @@ F1 or Esc (a controller: Back and Start together): the settings menu (the
 game pauses), with the controls (set by pressing them), the picture (size,
 a CRT look, internal resolution, filtering, vsync) and the console's own
 settings. Alt+Enter or F11: full screen. F3: frame times, the display's
-refresh and the sound's lag.
+refresh and the sound's lag. F9: captures the next pictures for a bug
+report, with the log and the settings, in one file in captures (in the
+folder below). Send it.
 
 Sound uses Windows' exclusive mode where the device allows it, for the
 least lag; [audio] exclusive = false in the settings file shares the device

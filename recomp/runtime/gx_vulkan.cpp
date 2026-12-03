@@ -263,6 +263,10 @@ struct Frame {
     bool sampled = false;
     uint32_t sample_w = 0, sample_h = 0;
     uint64_t sample_number = 0;
+    // A picture for F9's capture, read back the same way (capture_frames).
+    bool captured = false;
+    uint32_t capture_w = 0, capture_h = 0;
+    uint64_t capture_generation = 0;
 };
 // A decoded texture: valid while nothing was written over its bytes (or its
 // TLUT's) since `validated` (coherence.hpp); then hashed once, and decoded
@@ -1023,6 +1027,41 @@ void sample_frame(Frame& f) {  // its fence has signalled
     if (dump_dir() && f.sample_number >= dump_from) write_bmp(dump_dir(), f.sample_number, f.readback.map, rw, rh);
 }
 
+// F9's capture (gx_vulkan.hpp): the display copies still to read back, and
+// the pictures read. A new capture (or none) starts a new generation, and
+// a picture of an older one is dropped when it comes. The game's thread
+// marks and takes them, the main thread asks and collects.
+struct Capture {
+    std::mutex m;
+    unsigned wanted = 0;
+    uint64_t generation = 0;
+    std::vector<Picture> taken;
+    // read_shown_picture's command buffer and fence, made the first time
+    // (with the render thread between commands: the command pool is its).
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool gpu_hung = false;  // a read that never finished: its command buffer may still be pending
+} g_capture;
+std::atomic<uint64_t> g_frames_shown{0};
+
+// At a display copy: whether F9 wants this picture (then it's read back with the frame).
+bool capture_this_frame(Frame& f, uint32_t rw, uint32_t rh) {
+    std::lock_guard l(g_capture.m);
+    if (!g_capture.wanted) return false;
+    --g_capture.wanted;
+    f.captured = true, f.capture_w = rw, f.capture_h = rh, f.capture_generation = g_capture.generation;
+    return true;
+}
+void deliver_capture(Frame& f) {  // its fence has signalled
+    f.captured = false;
+    std::lock_guard l(g_capture.m);
+    if (f.capture_generation != g_capture.generation) return;
+    Picture p;
+    p.width = f.capture_w, p.height = f.capture_h;
+    p.rgba.assign(f.readback.map, f.readback.map + size_t(p.width) * p.height * 4);
+    g_capture.taken.push_back(std::move(p));
+}
+
 // ---- the render thread ----
 // The game's thread (GX's calls) decides everything and fills the frame's
 // buffers: vertices transformed, uniform blocks, textures checked against
@@ -1126,6 +1165,9 @@ void render_loop() {
 
 // ---- the render thread's side ----
 unsigned g_rslot = 0;      // the frame slot being recorded
+// The picture last shown (last_frame) has been changed by commands not yet
+// submitted: its layout as recorded isn't yet the GPU's (read_shown_picture).
+bool g_last_frame_unsubmitted = false;
 bool g_rendering = false;  // inside a rendering pass on the EFB
 struct Recorded {          // what this rendering pass has bound and set
     bool valid = false;
@@ -1159,6 +1201,7 @@ void r_begin_frame(unsigned slot, bool fresh) {
         vkCmdClearColorImage(f.cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
         transition(f.cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
         vkCmdClearColorImage(f.cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        g_last_frame_unsubmitted = true;
         transition(f.cb, g.efb_depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
         const VkClearDepthStencilValue far{1.0f, 0};
         const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
@@ -1201,6 +1244,7 @@ void begin_frame() {
     vk_check(vkWaitForFences(g.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
     vk_check(vkResetFences(g.device, 1, &f.fence), "vkResetFences");
     if (f.sampled) sample_frame(f);
+    if (f.captured) deliver_capture(f);
     if (f.timed) {  // that frame's GPU work is done (its fence): read how long it took
         uint64_t ts[2] = {};
         if (vkGetQueryPoolResults(g.device, g.timestamps, slot * 2, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) ==
@@ -2387,6 +2431,7 @@ void finish_frame(Frame& f) {
         si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
     }
     vk_check(vkQueueSubmit2(g.queue, 1, &si, f.fence), "vkQueueSubmit2");
+    g_last_frame_unsubmitted = false;
     if (image != UINT32_MAX) {
         VkPresentInfoKHR pi = vk_struct<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
         pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &g.rendered[image];
@@ -2509,8 +2554,10 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         // QILIN_FRAME_STATS / QILIN_FRAME_DUMP: the picture read back with
         // the frame, looked at when its fence is next waited on (sample_frame).
         const bool sampled = sample_every() && g.frame_number % sample_every() == 0;
-        const bool readback = sampled || bot::active();  // the lockstep bot sees every frame
+        const bool captured = capture_this_frame(f, rw, rh);  // F9
+        const bool readback = sampled || captured || bot::active();  // the lockstep bot sees every frame
         if (sampled) f.sampled = true, f.sample_w = rw, f.sample_h = rh, f.sample_number = g.frame_number;
+        g_frames_shown.fetch_add(1, std::memory_order_relaxed);
         record([slot, region, rw, rh, readback] {
             r_end_rendering();
             Frame& rf = g.frames[slot];
@@ -2520,6 +2567,7 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
             vkCmdCopyImage(cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.last_frame.img,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             g.last_w = rw, g.last_h = rh;
+            g_last_frame_unsubmitted = true;
             if (readback) {
                 VkBufferImageCopy back{};
                 back.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -2651,7 +2699,7 @@ bool create_device() {
 // idle); begin_frame clears them before they're first used.
 void create_efb_images() {
     for (Frame& f : g.frames) {
-        f.sampled = false;  // its readback goes
+        f.sampled = f.captured = false;  // its readback goes
         free_buffer(f.readback);
         f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kEfbHeight * 4 * g.scale * g.scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
@@ -2849,6 +2897,69 @@ void present_paused() {
     stats().frames_presented = g_presented.load(std::memory_order_relaxed);
     g.frame = (g.frame + 1) % kFrames;
     ++g.frame_number;
+}
+
+void capture_frames(unsigned frames) {
+    std::lock_guard l(g_capture.m);
+    g_capture.wanted = frames;
+    ++g_capture.generation;
+    g_capture.taken.clear();
+}
+
+std::vector<Picture> take_captured() {
+    std::lock_guard l(g_capture.m);
+    return std::exchange(g_capture.taken, {});
+}
+
+uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
+
+// A copy of last_frame into a buffer, on a command buffer of its own,
+// submitted and waited for here. Safe while the render thread waits for work
+// (the lock held keeps it waiting: the queue, the command pool and the
+// images' recorded layouts are its) and no command it has recorded but not
+// submitted has touched last_frame; the game's thread may be anywhere, as
+// it records nothing itself (a publish waits for the lock).
+bool read_shown_picture(Picture& out) {
+    std::lock_guard l(g_rq.m);
+    if (g_rq.error || g_rq.busy || !g_rq.queued.empty() || g_last_frame_unsubmitted || !g.last_w || !g.last_h ||
+        g_capture.gpu_hung)
+        return false;
+    if (!g_capture.cb) {
+        VkCommandBufferAllocateInfo ai = vk_struct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        ai.commandPool = g.cmd_pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+        VkFenceCreateInfo fi = vk_struct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+        if (vkAllocateCommandBuffers(g.device, &ai, &g_capture.cb) != VK_SUCCESS) return false;
+        if (vkCreateFence(g.device, &fi, nullptr, &g_capture.fence) != VK_SUCCESS) return false;
+    }
+    const uint32_t w = g.last_w, h = g.last_h;
+    Buffer buf = make_buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    VkCommandBuffer cb = g_capture.cb;
+    VkCommandBufferBeginInfo bi = vk_struct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkResetCommandBuffer(cb, 0), "vkResetCommandBuffer");
+    vk_check(vkBeginCommandBuffer(cb, &bi), "vkBeginCommandBuffer");
+    transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    VkBufferImageCopy back{};
+    back.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    back.imageExtent = {w, h, 1};
+    vkCmdCopyImageToBuffer(cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf.buf, 1, &back);
+    vk_check(vkEndCommandBuffer(cb), "vkEndCommandBuffer");
+    VkCommandBufferSubmitInfo cbi = vk_struct<VkCommandBufferSubmitInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO);
+    cbi.commandBuffer = cb;
+    VkSubmitInfo2 si = vk_struct<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
+    si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cbi;
+    vk_check(vkResetFences(g.device, 1, &g_capture.fence), "vkResetFences");
+    vk_check(vkQueueSubmit2(g.queue, 1, &si, g_capture.fence), "vkQueueSubmit2");
+    // Two seconds at most: a GPU that hung is what a stuck game may be. The
+    // buffer is then left as it is (the GPU may still write it).
+    if (vkWaitForFences(g.device, 1, &g_capture.fence, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
+        g_capture.gpu_hung = true;
+        return false;
+    }
+    out.width = w, out.height = h;
+    out.rgba.assign(buf.map, buf.map + size_t(w) * h * 4);
+    free_buffer(buf);
+    return true;
 }
 
 void apply_display_settings() {

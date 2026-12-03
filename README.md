@@ -88,7 +88,7 @@ build-rt/qilin_run --controllers        # lists the controllers SDL sees and sho
 
 ### Controls
 
-**F11** or **Alt+Enter** switches fullscreen. **F1** or **Esc** (a controller: Back and Start together) opens the settings menu. **F3** shows frame times, the display's refresh and the sound's lag.
+**F11** or **Alt+Enter** switches fullscreen. **F1** or **Esc** (a controller: Back and Start together) opens the settings menu. **F3** shows frame times, the display's refresh and the sound's lag. **F9** captures the next pictures for a bug report, with the log and the settings, in one `.tar` in `captures` in the data folder (below): send it with the report.
 
 The Wii Remote is held upright. The menu's Controls page rebinds a button by pressing the new input; bindings are kept in `[controls]` of the settings file.
 

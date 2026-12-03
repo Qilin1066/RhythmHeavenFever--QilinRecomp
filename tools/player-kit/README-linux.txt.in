@@ -105,7 +105,9 @@ F1 or Esc (a controller: Back and Start together): the settings menu (the
 game pauses), with the controls (set by pressing them), the picture (size,
 a CRT look, internal resolution, filtering, vsync) and the console's own
 settings. Alt+Enter or F11: full screen. F3: frame times, the display's
-refresh and the sound's lag.
+refresh and the sound's lag. F9: captures the next pictures for a bug
+report, with the log and the settings, in one file in captures (in the
+folder below). Send it.
 
 Settings (beatthebeat.ini), saves (nand) and the shader cache are kept in
 ~/.local/share/qilin/@GAME@ (or $XDG_DATA_HOME/qilin/@GAME@), with the

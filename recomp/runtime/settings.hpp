@@ -63,8 +63,8 @@ struct Binding {
 std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b);
 const char* pad_button_name(uint32_t bit);  // null if it isn't one
-// Keys kept for the program: Escape and F1 (the menu), F3 (frame times),
-// F11 (full screen).
+// Keys kept for the program: Escape and F1 (the menu), F3 (frame times), F9
+// (a capture for a report), F11 (full screen).
 bool key_reserved(const std::string& name);
 
 using Controls = std::array<std::vector<Binding>, kControlCount>;
