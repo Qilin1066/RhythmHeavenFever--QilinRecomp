@@ -113,7 +113,7 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
 
-`[audio]` holds `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ## Building
 

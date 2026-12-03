@@ -483,7 +483,21 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         SDL_PutAudioStreamData(audio, silence.data(), fill & ~3);
         queued = fill & ~3;
     }
-    SDL_PutAudioStreamData(audio, lr, bytes);
+    // The game's volume (settings: [audio] volume), on the samples as they
+    // are queued, so it is the same for a shared device and an exclusive one
+    // (whose stream's gain is Windows' own volume, wasapi.cpp). At 100 they
+    // go as they are.
+    if (const uint32_t volume = std::min<uint32_t>(settings().audio_volume, 100); volume == 100) {
+        SDL_PutAudioStreamData(audio, lr, bytes);
+    } else {
+        int16_t part[2 * 256];
+        for (uint32_t done = 0; done < frames;) {
+            const uint32_t n = std::min<uint32_t>(frames - done, 256);
+            for (uint32_t i = 0; i < 2 * n; ++i) part[i] = static_cast<int16_t>(int32_t(lr[2 * done + i]) * int32_t(volume) / 100);
+            SDL_PutAudioStreamData(audio, part, int(n * 4));
+            done += n;
+        }
+    }
     queued += bytes;
     if (!g_clock.primed) {
         if (queued < target) return;

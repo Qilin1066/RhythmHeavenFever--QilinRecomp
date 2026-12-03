@@ -245,6 +245,8 @@ std::string settings_text(const Settings& s) {
     line("gpu = " + q(s.gpu));
     line("");
     line("[audio]");
+    line("# The game's volume, 0 to 100.");
+    line("volume = " + std::to_string(s.audio_volume));
     line("# Milliseconds of sound queued ahead of the speakers, held there by resampling a little.");
     line("# Lower is less lag between a press and its sound (5-200); a value below what the sound device can keep up is raised to it (said at start). Raise it if the sound crackles.");
     line("latency_ms = " + std::to_string(s.audio_latency_ms));
@@ -427,6 +429,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.variable_refresh);
         } else if (section == "audio" && key == "exclusive") {
             boolean(s.exclusive_audio);
+        } else if (section == "audio" && key == "volume") {
+            number(s.audio_volume, 0, 100);
         } else if (section == "audio" && key == "latency_ms") {
             number(s.audio_latency_ms, 5, 200);  // raised to what the device can keep up (host.cpp)
         } else if (section == "console" && key == "language") {
