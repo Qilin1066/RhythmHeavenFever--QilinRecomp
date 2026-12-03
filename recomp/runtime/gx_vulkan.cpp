@@ -2106,10 +2106,13 @@ void Renderer::draw(const State& s, const Draw& d) {
         const Image& im = texture(s, tm);
         views[t.map & 7] = im.view;
         samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels);
-        // A texture pack's replacement of another size, under a scale the game
-        // set by hand (GXSetTexCoordScaleManually): the shader divides by the
-        // image's size, so the scale grows with it (exact for whole multiples).
-        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height) && !g_copies.contains(norm_addr(tm.image)))
+        // An image of another size than the game's texture, under a scale the
+        // game set by hand (GXSetTexCoordScaleManually): the shader divides by
+        // the image's size, so the scale grows with it and is taken against the
+        // texture's size in the game's pixels (exact for whole multiples). Such
+        // an image is a texture pack's replacement, or an EFB copy made at an
+        // internal resolution above 1x (copy_texture: the scale times larger).
+        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height))
             block.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width),
             block.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
     }
