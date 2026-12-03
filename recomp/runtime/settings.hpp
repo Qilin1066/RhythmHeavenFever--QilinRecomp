@@ -90,6 +90,7 @@ struct Settings {
     bool variable_refresh = false;    // G-Sync/FreeSync/VRR on: the display follows the game's frames (no lock, no mode switch; read at start)
     std::string gpu;                  // the graphics device's name (empty: the best one)
     // [audio]
+    uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
     uint32_t audio_latency_ms = 10;   // the sound queued ahead of the speakers, held there (5-200; at least what the device can keep up)
     bool exclusive_audio = true;      // Windows: the device for the game alone (WASAPI exclusive: the shortest periods)
     // [controls]

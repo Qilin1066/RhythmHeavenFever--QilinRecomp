@@ -1496,6 +1496,7 @@ void test_settings() {
     w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = false, w.variable_refresh = true;
+    w.audio_volume = 35;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
@@ -1504,6 +1505,7 @@ void test_settings() {
     CHECK(parse(text.c_str(), s, error, line));
     CHECK(rt::settings_text(s) == text);
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
+    CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
@@ -1521,6 +1523,7 @@ void test_settings() {
     // a file an editor began with a byte-order mark reads (it stopped the game at line 1)
     CHECK(parse("\xEF\xBB\xBF# Beat the Beat\n[display]\nscanlines = 7\n", s, error, line) && s.scanlines == 7);
     CHECK(parse("\xEF\xBB\xBF[display]\nscanlines = 8\n", s, error, line) && s.scanlines == 8);
+    CHECK(!parse("[audio]\nvolume = 101\n", s, error, line) && line == 2 && s.audio_volume == 100);
     // a refused value leaves nothing behind: not the range's low end, not the 3, not half a list
     CHECK(!parse("[display]\ninternal_scale = 9\n", s, error, line) && s.internal_scale == rt::Settings{}.internal_scale);
     CHECK(!parse("[display]\nanisotropy = 8\nanisotropy = 3\n", s, error, line) && s.anisotropy == 8);

@@ -14,6 +14,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).
 
 ### Added
+- **A volume setting**: `[audio] volume` (0 to 100, 100 by default) and a Volume slider on the menu's Display page, under Sound, as Mario Kart, Billy Hatcher and Ridge Racer 7 have one; the game had none, and with exclusive sound Windows' per-program volume doesn't apply. It scales the samples as they are queued, so it is the same for a shared and an exclusive device; at 100 nothing changes.
 - **Crash reports** (`recomp/runtime/report.*`, Punch-Out's and Mario Kart's `report.cpp` for this runtime; there was no handler at all): an access violation, an illegal instruction, a used-up stack or an exception nothing caught (`std::terminate`) now leaves `qilin_run: crashed: ...` in the log, with the host thread it happened on (the main thread, the render thread) and, on a thread that runs the game's code, the guest's registers and call stack as last synced; the exit status is 70. Every thread that runs guest code keeps room for the handler after a stack overflow (`SetThreadStackGuarantee` on Windows, an alternate signal stack elsewhere), since lifted calls nest as deeply as the guest's. Three new tests (`qilin_crash_report_test_fault`, `_overflow`, `_exception`) run the handler and read its report.
 
 ### Changed

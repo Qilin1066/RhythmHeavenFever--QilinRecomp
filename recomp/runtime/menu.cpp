@@ -563,6 +563,8 @@ void Menu::display_page() {
     if (!host::mode_note().empty()) ImGui::TextWrapped("%s", host::mode_note().c_str());
 
     ImGui::SeparatorText("Sound");
+    int volume = int(s.audio_volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume);
     int latency = int(s.audio_latency_ms);
     if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s.audio_latency_ms = uint32_t(latency);
