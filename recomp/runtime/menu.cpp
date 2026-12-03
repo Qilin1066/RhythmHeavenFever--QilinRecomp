@@ -32,7 +32,11 @@ namespace {
 
 constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
+#if defined(QILIN_IOS)
+constexpr const char* kHint = "Controller: Back + Start (a keyboard: Esc): settings";
+#else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+#endif
 constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
@@ -57,6 +61,7 @@ std::string display_name(SDL_DisplayID id) {
     return n ? n : "";
 }
 
+#if !defined(QILIN_IOS)  // iPadOS: one display, the whole screen
 // Centres the window on a display; full screen moves with it.
 void move_to_display(SDL_Window* w, SDL_DisplayID id) {
     const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
@@ -65,8 +70,22 @@ void move_to_display(SDL_Window* w, SDL_DisplayID id) {
     SDL_SetWindowPosition(w, at, at);
     if (full) SDL_SetWindowFullscreen(w, true);
 }
+#endif
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
+
+// iPadOS: the menu, the hint and the frame times keep to the screen's safe
+// area (the rounded corners, the home indicator's strip); the picture uses
+// the whole screen. After each NewFrame, which sets the viewport's work area.
+void keep_to_safe_area([[maybe_unused]] SDL_Window* w) {
+#if defined(QILIN_IOS)
+    SDL_Rect r{};
+    if (!SDL_GetWindowSafeArea(w, &r) || r.w <= 0 || r.h <= 0) return;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    vp->WorkPos = ImVec2(vp->Pos.x + float(r.x), vp->Pos.y + float(r.y));
+    vp->WorkSize = ImVec2(float(r.w), float(r.h));
+#endif
+}
 
 // The mouse and the pad's navigation are the control's while one is being set.
 void menu_navigation(bool on) {
@@ -310,6 +329,7 @@ void Menu::tick() {
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
+            keep_to_safe_area(window_);
             if (!peek_) draw_menu();
             if (peek_ && settings().performance_overlay) build_frame_times();
             ImGui::Render();
@@ -333,6 +353,7 @@ void Menu::tick() {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
+    keep_to_safe_area(window_);
     if (hint_) build_hint();
     if (settings().performance_overlay) build_frame_times();
     ImGui::Render();
@@ -426,7 +447,11 @@ void Menu::controls_page() {
     ImGui::SeparatorText("Controllers");
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
+#if defined(QILIN_IOS)
+    if (n == 0) ImGui::TextDisabled("None connected. The game needs a controller (or a keyboard): a tap on the screen only presses A.");
+#else
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard and mouse play the Wii Remote.");
+#endif
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
         ImGui::BulletText("%s", name ? name : "A controller");  // each one plays the Wii Remote
@@ -488,12 +513,18 @@ void Menu::controls_page() {
         host::controls_changed();
         note_.clear();
     }
+#if defined(QILIN_IOS)
+    ImGui::TextDisabled("An input added to one button moves there from another. A tap on the screen counts as the mouse's click.");
+    ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu. A keyboard's F3: frame times.");
+#else
     ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3 and F11 are kept for the program.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F11 or Alt+Enter: full screen.");
+#endif
 }
 
 void Menu::display_page() {
     Settings& s = settings();
+#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -522,6 +553,7 @@ void Menu::display_page() {
         }
         SDL_free(ids);
     }
+#endif
 
     ImGui::SeparatorText("Picture");
     int mode = int(s.scaling);
@@ -551,6 +583,7 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
 
+#if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_lock = s.lock_to_display, was_match = s.match_refresh, was_vrr = s.variable_refresh, was_vsync = s.vsync;
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync, VRR: on in the driver too)", &s.variable_refresh);
@@ -561,6 +594,7 @@ void Menu::display_page() {
     if (was_lock != s.lock_to_display || was_match != s.match_refresh || was_vrr != s.variable_refresh || was_vsync != s.vsync)
         host::display_settings_changed();  // the mode and the lock follow at once
     if (!host::mode_note().empty()) ImGui::TextWrapped("%s", host::mode_note().c_str());
+#endif
 
     ImGui::SeparatorText("Sound");
     int volume = int(s.audio_volume);
@@ -571,6 +605,13 @@ void Menu::display_page() {
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s.exclusive_audio);
+#endif
+#if defined(QILIN_IOS)
+    // Said plainly, since this is a rhythm game (host.cpp, the sound's path after the queue).
+    if (const int path = host::sound_path_ms(); path > 0)
+        ImGui::TextWrapped("On this device the system adds about %d ms after that (its sound buffers and the output in use). "
+                           "Wired headphones or the speaker keep it lowest; wireless headphones add a tenth of a second or more.",
+                           path);
 #endif
 
     ImGui::SeparatorText("Enhancements");

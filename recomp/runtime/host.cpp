@@ -25,6 +25,10 @@
 #if defined(_WIN32)
 #include "wasapi.hpp"
 #endif
+#if defined(QILIN_IOS)
+#include "ios.hpp"
+#include "pause.hpp"
+#endif
 #include "gx_vulkan.hpp"
 #include "input.hpp"
 #include "machine.hpp"
@@ -254,6 +258,76 @@ void set_audio_floor(double period_ms) {
                      settings().audio_latency_ms, floor_ms, floor_ms);
 }
 
+#if defined(QILIN_IOS)
+// iPadOS: the sound's path after the queue. SDL plays through an AudioQueue
+// on the audio session, and three things lie between the queue held here and
+// the speaker:
+// - SDL's AudioQueue buffers. SDL keeps at least 15 ms of them, twice over,
+//   whatever their size (SDL 3.4's SDL_coreaudio.m: with buffers shorter
+//   than 15 ms, ceil(15 / a buffer's ms) * 2 of them; else 3), and each is
+//   played after the ones queued before it: 32 ms with the 128-sample
+//   buffers asked for, at 32 kHz or at 48. Nothing here can shorten it; an
+//   output of the runtime's own (an audio unit, as wasapi.cpp is for
+//   Windows) would, and is not written.
+// - the session's hardware I/O buffer, the system's default (often about
+//   20 ms) unless asked: 5 ms is asked for, as short as most iPads go.
+// - the output's own latency, which the session reports (the speaker: a few
+//   ms; wireless headphones: a tenth of a second and more).
+// The log says all three, and the menu's Sound section their sum, since this
+// is a rhythm game. The queue's floor follows the I/O buffer: the AudioQueue
+// is read in its bursts, so that is the device's period here.
+constexpr double kIosIoBufferSeconds = 0.005;
+double g_ios_device_ms = 0;        // SDL's device buffer (one AudioQueue buffer); 0: no device open (main thread)
+std::atomic<int> g_ios_path_ms{0};  // the three above, added up, for the menu
+int g_ios_routes_seen = 0, g_ios_resets_seen = 0;  // main thread
+bool g_ios_interrupted = false;                    // main thread
+
+double ios_audio_queue_ms(double buffer_ms) {
+    if (!(buffer_ms > 0)) return 0;
+    return buffer_ms * (buffer_ms < 15.0 ? std::ceil(15.0 / buffer_ms) * 2 : 3);
+}
+
+// The output as it is now (at opening, and when it changes): the short I/O
+// buffer asked for again (SDL has set the session's category and made it
+// active since the first time, and a new output starts from its own
+// default), what the session gives said, and the queue's floor set from it.
+void ios_audio_output(const char* when) {
+    qilin_ios_prefer_io_buffer(kIosIoBufferSeconds);
+    char output[160] = "";
+    qilin_ios_audio_describe(output, sizeof output);
+    const double io_ms = qilin_ios_io_buffer() * 1000.0, out_ms = qilin_ios_output_latency() * 1000.0;
+    const double queue_ms = ios_audio_queue_ms(g_ios_device_ms);
+    g_ios_path_ms.store(int(std::lround(queue_ms + io_ms + out_ms)), std::memory_order_relaxed);
+    std::fprintf(stderr,
+                 "qilin_run: audio%s: %s; after the queue: about %.0f ms in SDL's AudioQueue buffers, a %.1f ms I/O buffer "
+                 "(%.0f asked for) and %.1f ms the output's own, %.0f ms in all\n",
+                 when, output, queue_ms, io_ms, kIosIoBufferSeconds * 1000.0, out_ms, queue_ms + io_ms + out_ms);
+    if (g_ios_device_ms > 0) set_audio_floor(std::max(g_ios_device_ms, io_ms));
+}
+
+// Once a pass of the main loop: an interruption of the sound (a call, an
+// alarm, Siri) parks the game until it ends, as SDL pauses its queue (the
+// game would run on in silence, which a rhythm game can't have); a changed
+// output is measured again.
+void ios_audio_tick() {
+    if (const bool interrupted = qilin_ios_audio_interrupted() != 0; interrupted != g_ios_interrupted) {
+        g_ios_interrupted = interrupted;
+        request_interruption_pause(interrupted);
+        std::fputs(interrupted ? "qilin_run: audio: the system interrupted the sound: the game is paused\n"
+                               : "qilin_run: audio: the interruption is over: the game goes on\n",
+                   stderr);
+    }
+    if (const int n = qilin_ios_audio_route_changes(); n != g_ios_routes_seen) {
+        g_ios_routes_seen = n;
+        if (g_audio.load(std::memory_order_relaxed)) ios_audio_output(" (the output changed)");
+    }
+    if (const int n = qilin_ios_audio_resets(); n != g_ios_resets_seen) {
+        g_ios_resets_seen = n;
+        std::fprintf(stderr, "qilin_run: audio: the system's sound service started again; if the game stays silent, close it and open it again\n");
+    }
+}
+#endif
+
 bool open_audio(bool retry = false) {
 #if defined(_WIN32)
     // Exclusive mode first (settings: [audio] exclusive): the device's
@@ -277,6 +351,12 @@ bool open_audio(bool retry = false) {
     // plus this. SDL asks WASAPI for its low-latency shared mode with it
     // (IAudioClient3), which a driver grants down to its own minimum (a
     // Scarlett Solo: 7 ms; Windows' own HD Audio driver: about 3 ms).
+#if defined(QILIN_IOS)
+    // iPadOS: the session's short I/O buffer is asked for before SDL makes
+    // the session active, and again after (ios_audio_output, above).
+    qilin_ios_audio_watch();
+    qilin_ios_prefer_io_buffer(kIosIoBufferSeconds);
+#endif
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kSampleRate};
     SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
@@ -298,7 +378,13 @@ bool open_audio(bool retry = false) {
     if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &out, &frames) && out.freq > 0)
         std::fprintf(stderr, "qilin_run: audio%s: %d Hz, a %d-sample device buffer (%.1f ms), %u ms queued ahead\n",
                      retry ? " (the device is back)" : "", out.freq, frames, 1000.0 * frames / out.freq, settings().audio_latency_ms);
+#if defined(QILIN_IOS)
+    g_ios_device_ms = out.freq > 0 && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    g_ios_routes_seen = qilin_ios_audio_route_changes();
+    ios_audio_output("");
+#else
     if (out.freq > 0 && frames > 0) set_audio_floor(1000.0 * frames / out.freq);
+#endif
     g_audio.store(stream, std::memory_order_release);
     return true;
 }
@@ -350,6 +436,9 @@ void set_fullscreen_mode(const SDL_DisplayMode* want) {
 
 void choose_fullscreen_mode() {
     g_have_fullscreen_mode = false;
+#if defined(QILIN_IOS)
+    return;  // iPadOS: the whole screen at the display's own refresh, no modes to choose
+#endif
     const bool wanted = !hidden() && settings().vsync && settings().match_refresh && !settings().variable_refresh;
     if (!wanted) {
         set_fullscreen_mode(nullptr);  // the desktop's mode
@@ -436,6 +525,11 @@ SDL_Window* open_window() {
     const SDL_DisplayID display = chosen_display();
     if (SDL_GetDisplayUsableBounds(display, &usable))
         while (width * (scale + 1) <= uint32_t(usable.w) * 9 / 10 && height * (scale + 1) <= uint32_t(usable.h) * 9 / 10) ++scale;
+#if defined(QILIN_IOS)
+    // The whole screen, always (the status bar hidden with it), its surface
+    // from a Metal layer (gx_vulkan.cpp's init_vulkan).
+    return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
+#endif
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (hidden()) flags |= SDL_WINDOW_HIDDEN;
     else if (settings().fullscreen) flags |= SDL_WINDOW_FULLSCREEN;  // borderless, at the desktop's mode
@@ -447,6 +541,52 @@ SDL_Window* open_window() {
     }
     return w;
 }
+
+#if defined(QILIN_IOS)
+// iPadOS: the app's lifecycle. From "will enter background" (the app no
+// longer in front: the home screen, Control Centre, a call) the game parks
+// as for the menu, at the end of its frame (its time stopped: pause.hpp),
+// the GPU finishes what it was given (iOS allows no GPU work in the
+// background), and the sound device is paused. On "did enter foreground" it
+// goes on, and the swapchain is made again at the next frame. While the
+// settings menu is open the menu keeps its own pause. SDL calls this on the
+// main thread, inside UIKit's notification (an event watch, not the queue:
+// the app may be suspended before the main loop would see the event).
+std::atomic<bool> g_background{false};
+bool g_audio_paused_here = false;  // main thread
+
+void enter_background() {
+    if (g_background.exchange(true)) return;
+    request_background_pause(true);
+    for (int i = 0; i < 50 && !game_parked(); ++i) SDL_Delay(10);
+    if (game_parked()) gx::wait_gpu_idle();
+    else std::fprintf(stderr, "qilin_run: the game didn't reach the end of a frame within 0.5 s; it parks at the next\n");
+    if (SDL_AudioStream* a = g_audio.load(std::memory_order_acquire); a && !SDL_AudioStreamDevicePaused(a)) {
+        SDL_PauseAudioStreamDevice(a);
+        g_audio_paused_here = true;
+    }
+    std::fprintf(stderr, "qilin_run: the app is in the background: the game is paused\n");
+}
+
+void leave_background() {
+    // The app is active again: an interruption of the sound is over whether
+    // or not the system said so (SDL starts its queue again here too).
+    qilin_ios_audio_interruption_over();
+    if (!g_background.exchange(false)) return;
+    gx::window_resized();  // the window's images again: they may be out of date
+    if (g_audio_paused_here)
+        if (SDL_AudioStream* a = g_audio.load(std::memory_order_acquire)) SDL_ResumeAudioStreamDevice(a);
+    g_audio_paused_here = false;
+    request_background_pause(false);
+    std::fprintf(stderr, "qilin_run: the app is in front again: the game goes on\n");
+}
+
+bool SDLCALL on_app_event(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_BACKGROUND) enter_background();
+    else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) leave_background();
+    return true;
+}
+#endif
 
 }  // namespace
 
@@ -539,6 +679,9 @@ void controls_changed() {
 }
 double audio_queued_ms() { return g_audio_ms.load(std::memory_order_relaxed); }
 double display_hz() { return g_display_hz.load(std::memory_order_relaxed); }
+#if defined(QILIN_IOS)
+int sound_path_ms() { return g_ios_path_ms.load(std::memory_order_relaxed); }
+#endif
 const std::string& mode_note() { return g_mode_note; }
 void display_settings_changed() { apply_display_mode(); }
 
@@ -609,6 +752,9 @@ bool run(const std::function<void()>& game) {
         return false;
     }
     g_wake_event = SDL_RegisterEvents(1);
+#if defined(QILIN_IOS)
+    SDL_AddEventWatch(on_app_event, nullptr);
+#endif
     g_window = open_window();
     if (!g_window) {
         std::fprintf(stderr, "qilin_run: no window: %s\n", SDL_GetError());
@@ -699,6 +845,7 @@ bool run(const std::function<void()>& game) {
                 quit();
                 break;
             case SDL_EVENT_KEY_DOWN:
+#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
                 if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                     const bool full = !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
                     SDL_SetWindowFullscreen(g_window, full);
@@ -709,6 +856,7 @@ bool run(const std::function<void()>& game) {
                     if (!menu.is_open()) save_settings();
                     break;  // Alt+Enter isn't the remote's +
                 }
+#endif
                 update_keys();
                 break;
             case SDL_EVENT_KEY_UP:
@@ -750,6 +898,9 @@ bool run(const std::function<void()>& game) {
                 toggles.erase(toggles.begin());
                 menu.toggle();
             }
+#if defined(QILIN_IOS)
+            if (!g_background.load(std::memory_order_relaxed))  // no GPU work in the background
+#endif
             menu.tick();
         } catch (const Stop& s) {
             report_stop(s);
@@ -766,6 +917,9 @@ bool run(const std::function<void()>& game) {
             g_exclusive.store(false, std::memory_order_relaxed);
             g_audio.store(nullptr, std::memory_order_release);
         }
+#endif
+#if defined(QILIN_IOS)
+        ios_audio_tick();  // an interruption parks the game; a changed output is measured again
 #endif
         // No sound device yet (it couldn't be opened): try again every 2 s.
         if (!hidden() && !g_audio.load(std::memory_order_relaxed)) {
@@ -784,4 +938,53 @@ bool run(const std::function<void()>& game) {
         renew_rumble();
     }
 }
+#if defined(QILIN_IOS)
+bool self_test_display() {
+    SDL_SetHint(SDL_HINT_APP_NAME, kGameName);
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: SDL can't start: %s\n", SDL_GetError());
+        return false;
+    }
+    g_window = open_window();
+    if (!g_window) {
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: no window: %s\n", SDL_GetError());
+        return false;
+    }
+    if (!gx::init_vulkan(g_window)) {
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: no renderer\n");
+        return false;
+    }
+    std::fprintf(stderr, "QILIN_IOS_SELFTEST: drawing with %s\n", gx::gpu_in_use().c_str());
+    // The sound as run() opens it; with no output (a CI machine's
+    // Simulator) the session is still asked and described.
+    const bool sound = open_audio();
+    std::fprintf(stderr, "QILIN_IOS_SELFTEST: the sound %s\n", sound ? "is open" : "has no output here");
+    if (!sound) ios_audio_output(" (no output)");
+    Menu menu(g_window);
+    std::fprintf(stderr, "QILIN_IOS_SELFTEST: the settings menu %s\n", menu.ok() ? "can draw" : "can't draw");
+    try {
+        // The frames the menu presents while the game is parked: the
+        // renderer's own path to the screen, with no game.
+        for (int frame = 0; frame < 60; ++frame) {
+            SDL_Event e;
+            while (SDL_PollEvent(&e))
+                if (e.type == SDL_EVENT_QUIT) {
+                    std::fprintf(stderr, "QILIN_IOS_SELFTEST: quit at frame %d\n", frame);
+                    return false;
+                }
+            if (frame < 3 || frame % 20 == 0) std::fprintf(stderr, "QILIN_IOS_SELFTEST: frame %d\n", frame);
+            ios_audio_tick();
+            gx::present_paused();
+        }
+    } catch (const Stop& s) {
+        std::fprintf(stderr, "QILIN_IOS_SELFTEST: the renderer stopped\n");
+        report_stop(s);
+        return false;
+    }
+    std::fprintf(stderr, "QILIN_IOS_SELFTEST: passed\n");
+    std::fflush(nullptr);
+    std::_Exit(0);  // what a quit does: no teardown
+}
+#endif
+
 }  // namespace qilin::rt::host

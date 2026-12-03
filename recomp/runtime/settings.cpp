@@ -25,6 +25,11 @@ std::filesystem::path user_data_base() {
     // The wide variable: the narrow one is in the ANSI code page, which may
     // not hold the user's folder name.
     if (const wchar_t* p = _wgetenv(L"LOCALAPPDATA"); p && *p) return p;
+#elif defined(QILIN_IOS)
+    // The app's Documents (its HOME is its own container): with
+    // UIFileSharingEnabled the Files app shows it, so saves and the log can
+    // be seen and copied, and backups include it.
+    if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Documents";
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
@@ -96,7 +101,11 @@ std::string binding_text(const Binding& b) {
 
 std::string binding_label(const Binding& b) {
     switch (b.kind) {
+#if defined(QILIN_IOS)
+    case Binding::kMouse: return "Tap";  // a touch is SDL's mouse there
+#else
     case Binding::kMouse: return "Mouse";
+#endif
     case Binding::kKey: return b.key;
     case Binding::kPad:
         for (const PadName& p : kPadNames)
@@ -121,6 +130,12 @@ Controls default_controls() {
     c[kCtlDown] = {pad(kPadDown), key("Down"), key("K")};
     c[kCtlLeft] = {pad(kPadLeft), key("J")};
     c[kCtlRight] = {pad(kPadRight), key("L")};
+#if defined(QILIN_IOS)
+    // A tap on the screen (SDL's mouse) presses A too. A controller (or a
+    // keyboard) plays the game: there is no B and no d-pad on the screen.
+    // The Controls page takes the tap off A like any other input.
+    c[kCtlA].push_back({Binding::kMouse, 0, {}});
+#endif
     return c;
 }
 

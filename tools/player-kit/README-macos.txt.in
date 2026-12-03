@@ -70,6 +70,39 @@ Apple's command line tools from Xcode 16 or newer, which need that macOS
 Software Update). Graphics go through MoltenVK, Vulkan over Apple's Metal.
 
 
+Playing on an iPad
+------------------
+Once the game is built for your Mac, "Play on iPad" builds it for an iPad
+(or iPhone, iOS 16 or newer) too, from the same compiled game, and installs
+it there with a copy of your extracted disc. It needs Xcode (the full one,
+free from the App Store), your Apple ID added in Xcode (Settings, Accounts:
+a free one works) and the iPad connected and trusted, with Developer Mode on
+(Settings, Privacy & Security); the app says what's missing. With a free
+Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
+again without rebuilding.
+
+Not yet tried on a real iPad: reports are welcome. What to know first:
+
+- It needs a controller (MFi, Xbox or PlayStation; a keyboard works too,
+  with the keys below). There are no buttons on the screen. A tap presses
+  A, which alone doesn't play the game: there is no B and no d-pad. Back and
+  Start together open the settings, where the Controls page sets the
+  buttons and takes the tap off A if it gets in the way.
+- This is a rhythm game, so know how late its sound is. On an iPad it
+  should reach the speaker or wired headphones about 40 to 50 ms after the
+  game makes it (worked out, not yet measured on an iPad): 10 ms the game
+  queues ahead, about 32 ms of buffers the sound library (SDL) keeps on
+  Apple's systems, a Mac included, and the iPad's own few. A Windows PC
+  gets under 20 ms. The settings menu's Sound section and the log say what
+  your iPad gives. The game has no setting to make up for it. Wireless
+  headphones add a tenth of a second or more, as they do everywhere: play
+  through the speaker or a cable.
+- A call, an alarm or Siri pauses the game with its sound, and it goes on
+  when they end; so does leaving the app.
+- Saves, settings and the log (qilin_run.log) are in the Files app: On My
+  iPad, @TITLE@, qilin, @GAME@.
+
+
 Controls
 --------
 A Wii Remote held upright, buttons only (no motion controls).
@@ -116,6 +149,10 @@ Contents/Resources/kit/lib, include
                                   runtime, the renderer, sound, the window
                                   and controls (SDL3), the menu (Dear ImGui)
 Contents/Resources/kit/files.txt  every file this release holds (see below)
+Contents/Resources/ios-kit        the same prebuilt rest of the game for
+                                  iPadOS and iOS, with an Xcode project:
+                                  what "Play on iPad" builds from
+                                  (README-ios.txt there)
 Contents/Frameworks/libMoltenVK.dylib
                                   MoltenVK: Vulkan over Metal (Khronos)
 Contents/Resources/LICENSES       the licences of everything included

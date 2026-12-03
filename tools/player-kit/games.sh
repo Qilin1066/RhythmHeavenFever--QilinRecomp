@@ -49,6 +49,12 @@ fill() {
 # about 90% for the other compilers (llvm-mingw's, Apple's), ARM64 and a
 # larger file after a lifter change. The whole lift's output (gen/) is 32 MB.
 #
+# The Mac app's "Play on iPad" (launcher/ios_install.cpp) needs no keys of
+# its own: it takes game (the iOS kit's libbeatthebeat_ios_kit.a, the bundle
+# identifier), title, input and input_noun (the folder is copied as it is
+# into the app's Documents, where recomp/runtime/ios.cpp finds it), the steps
+# and compile_memory_mb from here, and the rest from ios-kit/build-flags.txt.
+#
 # old_files: none. These downloads are the project's first; before them
 # install.cmd built the game into %LOCALAPPDATA%\Programs (with its own
 # uninstaller), never into a download folder, so nothing of it is here.

@@ -16,17 +16,32 @@ std::condition_variable g_changed;
 bool g_requested = false, g_parked = false;
 std::atomic<bool> g_requested_fast{false};  // read once a frame without the lock
 std::atomic<uint64_t> g_frames{0};          // the frames the game has ended (the watchdog's)
+// Who asks (under g_mutex): the menu, and on iPadOS the app being in the
+// background and the system having interrupted the sound. The game parks
+// while any of them does.
+constexpr unsigned kForMenu = 1;
+#if defined(QILIN_IOS)
+constexpr unsigned kForBackground = 2, kForInterruption = 4;
+#endif
+unsigned g_askers = 0;
 
-}  // namespace
-
-void request_pause(bool on) {
+void ask(unsigned who, bool on) {
     {
         std::lock_guard l(g_mutex);
-        g_requested = on;
-        g_requested_fast.store(on, std::memory_order_release);
+        g_askers = on ? g_askers | who : g_askers & ~who;
+        g_requested = g_askers != 0;
+        g_requested_fast.store(g_requested, std::memory_order_release);
     }
     g_changed.notify_all();
 }
+
+}  // namespace
+
+void request_pause(bool on) { ask(kForMenu, on); }
+#if defined(QILIN_IOS)
+void request_background_pause(bool on) { ask(kForBackground, on); }
+void request_interruption_pause(bool on) { ask(kForInterruption, on); }
+#endif
 
 bool pause_requested() { return g_requested_fast.load(std::memory_order_acquire); }
 

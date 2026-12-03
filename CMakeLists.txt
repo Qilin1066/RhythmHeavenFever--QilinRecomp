@@ -6,6 +6,11 @@ cmake_minimum_required(VERSION 3.25)
 if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 10.15 CACHE STRING "oldest macOS the runtime runs on")
 endif()
+# iPadOS and iOS (-DCMAKE_SYSTEM_NAME=iOS, tools/player-kit/ios.cmake): iOS
+# 16, the oldest the iOS kit is built for (docs/platforms.md, the iPad).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS" AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 16.0 CACHE STRING "oldest iOS the runtime runs on")
+endif()
 # The single source of the version number (see CHANGELOG.md for the scheme).
 project(BeatTheBeatQilinRecomp VERSION 0.18.1 LANGUAGES C CXX)
 
@@ -39,6 +44,17 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
+# iPadOS and iOS: the game's runtime only (the iOS kit, which the Mac
+# download carries for "Play on iPad"), for a device or the Simulator.
+# QILIN_IOS is defined for every compile: the runtime's iOS side
+# (recomp/runtime/ios.cpp, and the #if defined(QILIN_IOS) parts elsewhere).
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(QILIN_IOS ON)
+    add_compile_definitions(QILIN_IOS=1)
+    enable_language(OBJC)  # recomp/runtime/ios_audio.m: the audio session's I/O buffer
+else()
+    set(QILIN_IOS OFF)
+endif()
 
 # Sanitizers (GCC and Clang; Mario Kart's option): -DQILIN_SANITIZE=address,undefined
 # builds everything with them, and the first report stops the program. CI runs the
@@ -70,7 +86,7 @@ endif()
 
 # Developer tools on macOS: macOS 13.3 or later (std::format).
 function(qilin_tool target)
-    if(APPLE)
+    if(APPLE AND NOT QILIN_IOS)
         target_compile_options(${target} PRIVATE -mmacosx-version-min=13.3)
         target_link_options(${target} PRIVATE -mmacosx-version-min=13.3)
     endif()
@@ -194,6 +210,11 @@ set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp 
 if(WIN32)
     list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/wasapi.cpp)  # exclusive-mode audio
 endif()
+if(QILIN_IOS)
+    # The app's start-up, Documents and messages; MoltenVK's loader (linked
+    # in); the audio session's I/O buffer (docs/platforms.md, the iPad).
+    list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/ios.cpp recomp/runtime/moltenvk.cpp recomp/runtime/ios_audio.m)
+endif()
 # Compiled with the lifted code in a developer's build (qilin_gen_runtime),
 # into the player kit's runtime otherwise.
 set(QILIN_RUN_GEN_SIDE_SOURCES recomp/runtime/dispatch.cpp recomp/runtime/timebase.cpp)
@@ -248,6 +269,14 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
         set(SDL_TESTS OFF CACHE BOOL "" FORCE)
         set(SDL_INSTALL OFF CACHE BOOL "" FORCE)    # the kit installs only its own files
         set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+        if(QILIN_IOS)
+            # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), the camera,
+            # and HIDAPI, whose Bluetooth controllers would need a Bluetooth
+            # permission; controllers come through Apple's GameController.
+            set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+            set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+            set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+        endif()
         FetchContent_Declare(SDL3
             URL https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.20.tar.gz
             URL_HASH SHA256=5cb56d4223a41283f3c2baf6f1263fba171692409ae405a50417a7c8e7e28deb)
@@ -351,7 +380,9 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # The downloads' launcher, `Play Beat the Beat` (Windows: .exe; macOS:
     # the app's program), which reads kit/game.txt (tools/player-kit/launcher).
     find_package(Threads REQUIRED)
-    qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3 Threads::Threads)
+    if(NOT QILIN_IOS)  # the launcher is the Mac's: the iOS kit is the game alone
+        qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3 Threads::Threads)
+    endif()
     if(WIN32)
         # The launcher's icon for the game too, which the player's PC links
         # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
@@ -449,7 +480,11 @@ endif()
 # qilin_gen_runtime's (CMake's Release flags, qilin_runtime's floating-point
 # rules, QILIN_APPROX_ESTIMATES).
 set(QILIN_LIFTED_OPTIONS -ffp-contract=off -fno-fast-math -DQILIN_APPROX_ESTIMATES)
-if(APPLE)
+# The iOS kit (iPadOS and iOS, a device or the Simulator) is the Mac
+# download's too, but built for iOS: tools/player-kit/ios.cmake.
+if(QILIN_IOS)
+    include(tools/player-kit/ios.cmake)
+elseif(APPLE)
     include(tools/player-kit/macos.cmake)
 endif()
 # The runtime without lifted code, wherever the host side's libraries are
@@ -472,7 +507,11 @@ if(TARGET qilin_imgui AND NOT QILIN_RUNTIME_GEN_DIR)
     if(QILIN_BUILD_SHADERS)
         add_dependencies(beatthebeat_runtime qilin_shaders)
     endif()
-    if(NOT QILIN_PLAYER_KIT)
+    if(QILIN_IOS)
+        # A Metal window and MoltenVK's Vulkan types (VK_EXT_metal_surface).
+        target_compile_definitions(beatthebeat_runtime PRIVATE VK_USE_PLATFORM_METAL_EXT)
+    endif()
+    if(NOT QILIN_PLAYER_KIT AND NOT QILIN_IOS)
         add_executable(beatthebeat_runtime_check tools/player-kit/link_check.cpp)
         target_include_directories(beatthebeat_runtime_check PRIVATE recomp/runtime)
         target_link_libraries(beatthebeat_runtime_check PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,beatthebeat_runtime>" qilin_warnings)
@@ -487,7 +526,9 @@ if(QILIN_PLAYER_KIT)
     set(kit_runtime "${CMAKE_BINARY_DIR}/kit/libbeatthebeat_kit.a")
     set(kit_archive "${CMAKE_BINARY_DIR}/kit/libbeatthebeat_libs.a")
     string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
-    if(APPLE)
+    if(QILIN_IOS)
+        qilin_player_kit_ios()  # tools/player-kit/ios.cmake
+    elseif(APPLE)
         qilin_player_kit_macos()  # tools/player-kit/macos.cmake
     else()
         set(mri "CREATE ${kit_archive}\n")
