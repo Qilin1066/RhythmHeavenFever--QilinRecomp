@@ -72,7 +72,7 @@ namespace qilin::rt::gx {
 namespace {
 
 // ---- Vulkan's functions, loaded through SDL (no Vulkan SDK needed) ----
-#define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion)
+#define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion) X(vkEnumerateInstanceExtensionProperties)
 #define QILIN_VK_INSTANCE(X)                                                                                         \
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)       \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)                             \
@@ -2676,8 +2676,24 @@ bool init_vulkan(SDL_Window* window) {
     std::vector<const char*> exts(sdl_exts, sdl_exts + count);
     VkInstanceCreateInfo ii = vk_struct<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
 #ifdef __APPLE__
-    exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);  // MoltenVK
-    ii.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    // MoltenVK is a portability implementation: through the Vulkan loader
+    // it's only listed if asked for. MoltenVK on its own (the macOS
+    // download's app, which carries its dylib and no loader) may not offer
+    // the loader's extension, and asking for one that isn't offered fails
+    // vkCreateInstance: asked for only if offered (Toy Commander's,
+    // Punch-Out's and Mario Kart's).
+    if (vkEnumerateInstanceExtensionProperties) {
+        uint32_t offered_count = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &offered_count, nullptr);
+        std::vector<VkExtensionProperties> offered(offered_count);
+        vkEnumerateInstanceExtensionProperties(nullptr, &offered_count, offered.data());
+        offered.resize(offered_count);
+        for (const VkExtensionProperties& e : offered)
+            if (std::strcmp(e.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+                exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+                ii.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+            }
+    }
 #endif
     VkApplicationInfo app = vk_struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.pApplicationName = "qilin_run", app.apiVersion = VK_API_VERSION_1_3;
