@@ -37,7 +37,8 @@ inline constexpr size_t kGuestStackBytes = size_t(8) << 20;
 // std::system_error if the system refuses, as std::thread does.
 void start_guest_thread(std::function<void()> fn, bool wait = false);
 // Windows, started without a console (a shortcut): the log (stderr) goes to
-// qilin_run.log in the game's data folder; its path, or empty if not.
+// qilin_run.log in the game's data folder, and the run before's is kept as
+// qilin_run.old.log; its path, or empty if not.
 std::string log_to_file_without_console();
 // The display's last vblank (on the steady clock, in nanoseconds) and its
 // refresh period, where the platform tells them (Windows: the compositor's
