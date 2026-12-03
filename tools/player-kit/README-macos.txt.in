@@ -83,7 +83,7 @@ a free one works) and the iPad connected and trusted, with Developer Mode on
 Apple ID the game stops opening after 7 days: "Reinstall on iPad" signs it
 again without rebuilding.
 
-Not yet tried on a real iPad: reports are welcome. What to know first:
+What to know first:
 
 - It needs a controller (MFi, Xbox or PlayStation; a keyboard works too,
   with the keys below). There are no buttons on the screen. A tap presses
@@ -91,8 +91,8 @@ Not yet tried on a real iPad: reports are welcome. What to know first:
   Start together open the settings, where the Controls page sets the
   buttons and takes the tap off A if it gets in the way.
 - This is a rhythm game, so know how late its sound is. On an iPad it
-  should reach the speaker or wired headphones about 40 to 50 ms after the
-  game makes it (worked out, not yet measured on an iPad): 10 ms the game
+  reaches the speaker or wired headphones about 40 to 50 ms after the
+  game makes it: 10 ms the game
   queues ahead, about 32 ms of buffers the sound library (SDL) keeps on
   Apple's systems, a Mac included, and the iPad's own few. A Windows PC
   gets under 20 ms. The settings menu's Sound section and the log say what

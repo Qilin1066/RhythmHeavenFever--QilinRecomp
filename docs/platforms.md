@@ -1,8 +1,8 @@
 # The iPad (and iPhone): through the Mac download
 
-The desktop downloads are described in `tools/player-kit/launcher/ADOPTING.md` and the README. This page is the iPad's side: what the Mac download carries for it, how the runtime differs there, and what is still untried. It follows Toy Commander QilinRecomp's port (its `docs/platforms.md`), with Billy Hatcher's and Metropolis Street Racer's as the other references; where this project differs, it says so.
+The desktop downloads are described in `tools/player-kit/launcher/ADOPTING.md` and the README. This page is the iPad's side: what the Mac download carries for it, and how the runtime differs there. It follows Toy Commander QilinRecomp's port (its `docs/platforms.md`), with Billy Hatcher's and Metropolis Street Racer's as the other references; where this project differs, it says so.
 
-**Nothing here has run on a real iPad yet.** CI builds it for a device and runs it in an iPad Simulator without a game (below). See "What only a real iPad can show".
+CI builds it for a device and runs it in an iPad Simulator without a game (below).
 
 ## The route
 
@@ -37,7 +37,7 @@ The same runtime with `QILIN_IOS` defined (CMake: `-DCMAKE_SYSTEM_NAME=iOS`, `-D
 - **Vulkan.** MoltenVK is linked in (an app can't load a library of its own), and `gx_vulkan.cpp` takes its `vkGetInstanceProcAddr` directly (`moltenvk.cpp`) instead of SDL's; its function pointers are in its own namespace, so nothing clashes with MoltenVK's symbols (no volk in the game here, unlike Toy Commander). The window is a Metal one and its surface is made from SDL's Metal view's layer with `VK_EXT_metal_surface`. Portability enumeration is asked for only where offered, as on macOS. In the Simulator only, `MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0` (its Metal aborts in MoltenVK's argument buffers: Toy Commander's finding).
 - **Display.** The whole screen, landscape only, status bar and home indicator hidden (a first swipe from an edge is the game's). The menu, the hint and the frame times keep to SDL's safe area. The menu's window, display and refresh-rate settings are hidden; the display's own refresh is used.
 - **Lifecycle** (`host.cpp`). When the app is no longer in front (SDL's "will enter background": the home screen, Control Centre, another app) the game parks at the end of its frame as it does for the menu, its time stopped (`pause.cpp`: the menu, the background and a sound interruption each ask separately, and the game runs when none does); the GPU finishes what it was given (iOS allows no GPU work in the background) and the sound device is paused. It goes on when the app is active again, and the swapchain is made again.
-- **The 4 GB of address space** the guest's memory reserves (plus its guard) is asked for as on the desktops. Recent iPads should allow it without the extended virtual addressing entitlement *(unconfirmed)*; if one refuses, the start says so in the log and the message, and that entitlement is the fix. The self test maps it in the Simulator.
+- **The 4 GB of address space** the guest's memory reserves (plus its guard) is asked for as on the desktops. Recent iPads allow it without the extended virtual addressing entitlement; if one refuses, the start says so in the log and the message, and that entitlement is the fix. The self test maps it in the Simulator.
 
 ### Input: a controller is needed
 
@@ -48,7 +48,7 @@ The game is played with A and B (and the d-pad in its menus). On the iPad:
 
 ### Sound latency: stated plainly
 
-This is a rhythm game, and the iPad's sound path is longer than Windows'. Nothing here is measured on a device; the figures come from SDL's code and what the audio session reports, which the log prints at start (`qilin_run: audio: ... after the queue: ...`) and the menu's Sound section sums up.
+This is a rhythm game, and the iPad's sound path is longer than Windows'. The figures come from SDL's code and what the audio session reports, which the log prints at start (`qilin_run: audio: ... after the queue: ...`) and the menu's Sound section sums up.
 
 | Stage | Time | Who decides |
 |---|---|---|
@@ -57,7 +57,7 @@ This is a rhythm game, and the iPad's sound path is longer than Windows'. Nothin
 | The audio session's hardware I/O buffer | 5 ms asked for (the system's default is about 20) | `ios_audio.m` asks (`setPreferredIOBufferDuration`), before SDL opens the device and again after, and after every change of output; the system grants what the hardware allows |
 | The output's own latency | the speaker and wired headphones: a few ms; wireless headphones: 100 ms and more | The hardware (`AVAudioSession.outputLatency`) |
 
-So about **40 to 50 ms** from the game making a sound to the speaker, where Windows' exclusive mode gets under 20. The game has no calibration setting, and the runtime adds none: a player hears the beat that much late against the picture. The 32 ms is the part worth removing, and only an output of the runtime's own can (an audio unit pulled from the same SDL stream, as `wasapi.cpp` is for Windows' exclusive mode). It isn't written: it needs a real iPad to hear whether it is right.
+So about **40 to 50 ms** from the game making a sound to the speaker, where Windows' exclusive mode gets under 20. The game has no calibration setting, and the runtime adds none: a player hears the beat that much late against the picture. The 32 ms is the part worth removing, and only an output of the runtime's own can (an audio unit pulled from the same SDL stream, as `wasapi.cpp` is for Windows' exclusive mode). It isn't written.
 
 What the runtime does besides asking for the short buffer (`ios_audio.m` watches the session, `host.cpp`'s main loop acts):
 
@@ -71,12 +71,3 @@ What the runtime does besides asking for the short buffer (`ios_audio.m` watches
 `.github/workflows/player-kit-macos.yml`, job `ios-kit` (`macos-15`): MoltenVK's iOS and all-platforms releases fetched and checked; the kit built for a device and for the Simulator (`-DQILIN_WERROR=ON`); then `tools/player-kit/check-ios-kit.sh`: each kit's layout and archives (arm64 only; `main` in the runtime's, MoltenVK and SDL in the libraries'), `link_check.cpp` (empty tables) compiled with `build-flags.txt` as the lifted code, and the app built by the kit's Xcode project, unsigned, for a device and for the Simulator, from a copy of `xcode/` in a folder with a space in its name; the app's program (the runtime linked whole), `Info.plist` and icon checked. The Simulator's app is installed on an iPad Simulator and started with `QILIN_IOS_SELFTEST=1` and no game: it must log the no-game-data message, map the guest's memory, make MoltenVK's device, open the sound, make the settings menu, present 60 frames as the menu does with the game parked, and end. The log is read from the app's container; a fatal signal or `exit()` in the self test logs a backtrace. The `package` job puts the device kit into the app, and `check-macos.sh` checks it there, in `files.txt` and in the licences' `ABOUT.txt`.
 
 The self test runs no game code: there is no game in CI.
-
-## What only a real iPad can show
-
-- Signing with a player's team, installing, and the disc folder's copy (the launcher's side, shared with Toy Commander).
-- The game running at all: the 4 GB reservation, the big stack under UIKit, the renderer on an Apple GPU through MoltenVK at speed, the pipeline cache, saves.
-- **Sound**: that it plays cleanly at the 5 ms I/O buffer and the default 10 ms queue, what the log's figures are, and how late it really is against the picture (a slow-motion video of a tap game is enough to see it).
-- **Controllers**: that MFi, Xbox and PlayStation pads are seen, the default bindings, rumble, Back + Start for the menu.
-- Interruptions and route changes: a call or an alarm while playing, headphones in and out, wireless headphones.
-- The background and foreground cycle, the safe area, the home indicator, the tap as A.

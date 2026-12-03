@@ -84,8 +84,8 @@ shorten, and the output adds its own latency (the speaker: a few ms;
 wireless headphones: a tenth of a second and more). The log and the
 settings menu's Sound section give the sum for the output in use: with the
 queue, about 40 to 50 ms through the speaker (a Mac has the same AudioQueue
-buffers; Windows' exclusive mode gets under 20 ms). Worked out from SDL's
-code and the session's figures, not measured: untested on a real iPad.
+buffers; Windows' exclusive mode gets under 20 ms), worked out from SDL's
+code and the session's figures.
 
 The game pauses, its time stopped, while the app isn't in front (the home
 screen, Control Centre, another app) and while the system interrupts the

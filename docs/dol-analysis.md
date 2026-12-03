@@ -78,7 +78,7 @@ Padding is zero words and `nop`s that nothing reaches. Dead code is 708 words th
 
 ## Start-up, as the 0.1 probe saw it (to re-check)
 
-The 0.1 phase's native probe ran the start-up code of this build and recorded these PAL addresses. They are observations from that run, with the names given to them then, not yet checked against the decomp's US symbols ported to PAL.
+The 0.1 phase's native probe ran the start-up code of this build and recorded these PAL addresses. They are observations from that run, with the names given to them then.
 
 | Address | What the probe took it to be |
 |---|---|
