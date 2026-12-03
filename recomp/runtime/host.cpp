@@ -682,13 +682,19 @@ bool run(const std::function<void()>& game) {
                     update_pad();
                 }
                 break;
-            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED: gx::window_resized(); break;
+            case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+            case SDL_EVENT_WINDOW_RESTORED: gx::window_resized(); break;  // (restored: back from minimised)
             // Full screen switched (F11, the menu) or the display changed:
             // the game's clock and the vblank lock follow the refresh now.
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: apply_display_mode(); break;
+            // Another display, or another mode or scale under the window: a
+            // new swapchain too (Mario Kart's), not only on a new size.
             case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
-            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: apply_display_mode(); break;
+            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                gx::window_resized();
+                apply_display_mode();
+                break;
             default:
                 if (e.type == g_wake_event) apply_rumble();
                 break;

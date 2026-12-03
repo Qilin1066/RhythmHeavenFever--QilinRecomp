@@ -75,7 +75,7 @@ namespace {
 #define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion) X(vkEnumerateInstanceExtensionProperties)
 #define QILIN_VK_INSTANCE(X)                                                                                         \
     X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)       \
-    X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR)                             \
+    X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkDestroySurfaceKHR)      \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)                             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceFeatures2)     \
     X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
@@ -112,10 +112,49 @@ T vk_struct(VkStructureType type) {
     return v;
 }
 
-// A Vulkan failure while the game runs: nothing to fall back to.
+// A Vulkan result by its name (Mario Kart's and Punch-Out's result_name):
+// "failed (-4)" told a player nothing.
+const char* result_name(VkResult r) {
+    switch (r) {
+    case VK_NOT_READY: return "VK_NOT_READY";
+    case VK_TIMEOUT: return "VK_TIMEOUT";
+    case VK_INCOMPLETE: return "VK_INCOMPLETE";
+    case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+    case VK_ERROR_OUT_OF_HOST_MEMORY: return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY: return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED: return "VK_ERROR_INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_MEMORY_MAP_FAILED: return "VK_ERROR_MEMORY_MAP_FAILED";
+    case VK_ERROR_LAYER_NOT_PRESENT: return "VK_ERROR_LAYER_NOT_PRESENT";
+    case VK_ERROR_EXTENSION_NOT_PRESENT: return "VK_ERROR_EXTENSION_NOT_PRESENT";
+    case VK_ERROR_FEATURE_NOT_PRESENT: return "VK_ERROR_FEATURE_NOT_PRESENT";
+    case VK_ERROR_INCOMPATIBLE_DRIVER: return "VK_ERROR_INCOMPATIBLE_DRIVER";
+    case VK_ERROR_TOO_MANY_OBJECTS: return "VK_ERROR_TOO_MANY_OBJECTS";
+    case VK_ERROR_FORMAT_NOT_SUPPORTED: return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+    case VK_ERROR_FRAGMENTED_POOL: return "VK_ERROR_FRAGMENTED_POOL";
+    case VK_ERROR_OUT_OF_POOL_MEMORY: return "VK_ERROR_OUT_OF_POOL_MEMORY";
+    case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
+    case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: return "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR";
+    case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
+    case VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT: return "VK_ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT";
+    default: return "an unknown result";
+    }
+}
+
+// A Vulkan failure while the game runs: nothing to fall back to. Said by
+// name, with what a player can do about the commonest: a driver that stopped
+// is the driver's (or the GPU's) failure, not something this program can
+// prevent next time.
 void vk_check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
-    std::fprintf(stderr, "qilin_run: Vulkan: %s failed (%d)\n", what, static_cast<int>(r));
+    const char* hint = r == VK_ERROR_DEVICE_LOST
+                           ? ": the graphics driver stopped or reset the GPU (a driver crash or timeout, the GPU removed, or "
+                             "the PC woken from sleep with a driver that loses its devices). Start the game again; if it "
+                             "happens again, update the graphics driver"
+                       : r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
+                           ? ": out of memory (a lower internal resolution in the settings, F1, needs less)"
+                           : "";
+    std::fprintf(stderr, "qilin_run: Vulkan: %s failed with %s (%d)%s\n", what, result_name(r), static_cast<int>(r), hint);
     throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(r)};
 }
 [[noreturn]] void unsupported(const char* what, uint32_t value) {
@@ -260,6 +299,16 @@ struct Vk {
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
     std::atomic<bool> resized{false};
+    // Rebuilds for a swapchain the driver calls suboptimal, since the window
+    // last changed: a few, then it is used as it is (a surface that stays
+    // suboptimal would otherwise cost a rebuild, with a wait for the GPU,
+    // every frame). Mario Kart's.
+    std::atomic<unsigned> suboptimal_rebuilds{0};
+    // The window's surface is gone (VK_ERROR_SURFACE_LOST_KHR): a new one is
+    // made before the next frame's picture (recreate_surface).
+    std::atomic<bool> surface_lost{false};
+    unsigned surfaces_lost = 0;  // in a row, without a present between
+    bool acquire_stuck = false;  // the last acquire got no image in time (finish_frame)
     // rendering
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     Frame frames[kFrames];
@@ -379,7 +428,12 @@ void transition(VkCommandBuffer cb, Image& im, VkImageLayout to, VkImageAspectFl
 // ---- the swapchain ----
 bool make_swapchain() {
     VkSurfaceCapabilitiesKHR caps;
-    vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps), "surface capabilities");
+    const VkResult got = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps);
+    if (got == VK_ERROR_SURFACE_LOST_KHR) {  // made again before the next picture (finish_frame)
+        g.surface_lost = true;
+        return false;
+    }
+    vk_check(got, "surface capabilities");
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
         int w = 0, h = 0;
@@ -476,6 +530,39 @@ bool make_swapchain() {
         vk_check(vkCreateSemaphore(g.device, &ci, nullptr, &s), "vkCreateSemaphore");
     }
     return true;
+}
+
+// The window's surface is gone (the display driver restarted, the window
+// moved to a display another adapter drives): a new one, and a swapchain on
+// it at this frame. It ended the game before. Mario Kart's recreate_surface.
+void recreate_surface() {
+    auto stop = [](const char* why) {
+        std::fprintf(stderr, "qilin_run: Vulkan: %s\n", why);
+        throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(VK_ERROR_SURFACE_LOST_KHR)};
+    };
+#if defined(__APPLE__)
+    // The surface is a view's layer there, made on the main thread only;
+    // frames are recorded on the render thread.
+    stop("the window's surface was lost");
+#else
+    if (++g.surfaces_lost > 5) stop("the window's surface is lost again and again: the display driver may have stopped");
+    vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+    for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
+    for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
+    if (g.swapchain) vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
+    g.swap_views.clear(), g.rendered.clear(), g.swap_images.clear();
+    g.swapchain = VK_NULL_HANDLE;
+    vkDestroySurfaceKHR(g.instance, g.surface, nullptr);
+    g.surface = VK_NULL_HANDLE;
+    if (!SDL_Vulkan_CreateSurface(g.window, g.instance, nullptr, &g.surface)) {
+        std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
+        stop("the window's surface was lost and can't be made again");
+    }
+    VkBool32 can = VK_FALSE;
+    vkGetPhysicalDeviceSurfaceSupportKHR(g.gpu, g.family, g.surface, &can);
+    if (!can) stop("the graphics device can't show the window any more (it is on a display another graphics adapter drives?)");
+    std::fprintf(stderr, "qilin_run: Vulkan: the window's surface was lost: made again\n");
+#endif
 }
 
 // ---- pipelines and samplers ----
@@ -2124,14 +2211,30 @@ void note_frame_time() {
 // over it, if one is open), then the frame is submitted and presented.
 void finish_frame(Frame& f) {
     VkCommandBuffer cb = f.cb;
+    if (g.surface_lost.exchange(false)) recreate_surface();
     if (g.resized.exchange(false) || !g.swapchain) {
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
         make_swapchain();
     }
     uint32_t image = UINT32_MAX;
-    if (g.swapchain) {
-        const VkResult r = vkAcquireNextImageKHR(g.device, g.swapchain, UINT64_MAX, f.acquired, VK_NULL_HANDLE, &image);
+    if (g.swapchain && !g.surface_lost.load()) {
+        // Bounded (it waited for ever): a compositor that stops releasing
+        // images (a covered window on some Wayland ones, a display asleep)
+        // drops this picture instead of stopping the renderer, and the game
+        // behind it. A quarter of a second: far beyond any wait in play.
+        // Without an image the frame is still submitted, with nothing to
+        // show (as for a minimised window); a timed-out acquire leaves the
+        // semaphore unsignalled, so there is nothing to undo. Once one has
+        // timed out, the next ones only ask (no wait) until an image comes
+        // again: the wait is paid once, not by every frame, so the game and
+        // its sound go on at their own speed behind a window nobody shows.
+        constexpr uint64_t kAcquireNs = 250'000'000;
+        const VkResult r =
+            vkAcquireNextImageKHR(g.device, g.swapchain, g.acquire_stuck ? 0 : kAcquireNs, f.acquired, VK_NULL_HANDLE, &image);
+        g.acquire_stuck = r == VK_TIMEOUT || r == VK_NOT_READY;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true, image = UINT32_MAX;
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX;
+        else if (g.acquire_stuck) image = UINT32_MAX;
         else if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
     }
     if (image != UINT32_MAX) {
@@ -2196,8 +2299,15 @@ void finish_frame(Frame& f) {
         pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &g.rendered[image];
         pi.swapchainCount = 1, pi.pSwapchains = &g.swapchain, pi.pImageIndices = &image;
         const VkResult r = vkQueuePresentKHR(g.queue, &pi);
-        if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) g.resized = true;
-        else vk_check(r, "vkQueuePresentKHR");
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true;
+        else if (r == VK_SUBOPTIMAL_KHR) {
+            if (g.suboptimal_rebuilds.fetch_add(1) < 3) g.resized = true;  // (else used as it is: see suboptimal_rebuilds)
+        } else if (r == VK_ERROR_SURFACE_LOST_KHR) {
+            g.surface_lost = true;
+        } else {
+            vk_check(r, "vkQueuePresentKHR");
+        }
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g.surfaces_lost = 0;
         g_presented.fetch_add(1, std::memory_order_relaxed);
         note_frame_time();
     }
@@ -2534,7 +2644,7 @@ bool create_resources() {
 
 }  // namespace
 
-void window_resized() { g.resized = true; }
+void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
 
 void lock_frames_to_vblank(double speed) {
     uint64_t vblank = 0, period = 0;
