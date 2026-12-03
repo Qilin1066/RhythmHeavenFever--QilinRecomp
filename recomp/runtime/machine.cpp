@@ -137,7 +137,11 @@ void start_guest_thread(std::function<void()> fn, bool wait) {
 }
 
 bool map_guest_memory() {
-    constexpr uint64_t kSpace = 1ull << 32;
+    // The guest's 4 GB and a guard after it that is never committed: an
+    // access of up to 8 bytes at the very top of the space (a lifted load or
+    // store near guest 0xFFFFFFFF, in an unchecked build) faults there
+    // instead of running into whatever the host mapped next (Mario Kart's).
+    constexpr uint64_t kSpace = (1ull << 32) + (64u << 10);
 #if defined(_WIN32)
     // Windows has no overcommit: reserve the space, commit only the RAM.
     auto* base = static_cast<uint8_t*>(VirtualAlloc(nullptr, kSpace, MEM_RESERVE, PAGE_NOACCESS));

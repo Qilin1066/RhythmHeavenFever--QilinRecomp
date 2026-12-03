@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).
+
+### Fixed
+- **A guard after the guest's 4 GB** (`map_guest_memory`, Mario Kart's): the reservation is 64 KB longer and the extra is never committed, so a lifted load or store of several bytes at the very top of the guest's address space faults there instead of reading or writing whatever the host mapped next. It matters in the unchecked build, which is what players run.
+
 ## [0.18.1] - 2026-11-29
 
 ### Added
