@@ -6,6 +6,27 @@ A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 201
 >
 > This is an independent project, not affiliated with or endorsed by Nintendo. *Rhythm Paradise*, *Rhythm Heaven* and Wii are Nintendo's trademarks.
 
+## Features
+
+**Picture**
+
+- **Higher resolution:** the game drawn at 1× to 8× the Wii's 640×528, or chosen from the screen's height (3× on a 1440-line screen).
+- **Sharper textures:** anisotropic filtering up to 16×.
+- **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from.
+- **Picture size and look:** whole multiples for the sharpest picture, fit or fill, and an optional CRT look with raster lines and phosphor stripes.
+
+**Timing**
+
+- **Low-latency sound:** 10 ms of sound queued by default, and Windows' exclusive mode for about 10 ms less again: under 20 ms from the game to the speakers.
+- **No repeated frames:** on a display within 0.5% of 59.94 Hz (or a whole multiple of it) the game runs at the display's own rate, so no frame is ever shown twice.
+- **Even frame pacing:** switches a 75 or 144 Hz display to 60 or 120 Hz in full screen, or follows a G-Sync, FreeSync or VRR display; vsync off for the lowest latency.
+
+**Play**
+
+- **Controllers:** the keyboard or any SDL gamepad in place of the Wii Remote, every button rebound by pressing, with rumble.
+- **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
+- **Platforms:** Windows (with an installer too), Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
+
 ## Status
 
 Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings menu; small improvements may still come. A feature the port doesn't meet stops the run with a message (listed in `docs/runtime.md`).
