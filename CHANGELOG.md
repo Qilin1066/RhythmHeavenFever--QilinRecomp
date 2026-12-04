@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-04
+
 Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).
 
 ### Added
