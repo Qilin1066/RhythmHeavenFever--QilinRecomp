@@ -32,7 +32,7 @@ fill() {
 # (BeatTheBeat <folder>, qilin_run's command line), and where releases are
 # published (tags vX.Y.Z).
 #
-# The steps, as the project notes' "The runtime" builds qilin_run:
+# The steps (the same as building qilin_run by hand):
 #   1. qilin symbols: the decomp's names (kit/rhf, CC0) ported to the
 #      player's own main.dol, into work/pal_symbols.txt (derived from the
 #      game, so made there and never shipped; port_symbols.py in C++);

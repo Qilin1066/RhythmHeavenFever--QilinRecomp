@@ -290,7 +290,7 @@ Register dataflow around calls: lifted code stores only the registers it changed
 
 ### Added
 - **Tests** for the minimal stores and reloads on the synthetic program. A planted dataflow bug (no reloads after calls) shows up in the difftest as 24 mismatching functions.
-- **A Clang check on Windows** without installing LLVM (`ziglang`), described in the project notes: the generated code is warning-free under Clang 22 with `-Werror`.
+- **A Clang check on Windows** without installing LLVM (`ziglang`): the generated code is warning-free under Clang 22 with `-Werror`.
 
 ## [0.8.0] - 2026-11-18
 Lifter slice 4, paired singles: 8,103 of the game's 8,171 functions lift (554 more). The rest are privileged code and FPSCR access in libraries that get replaced, plus five functions that use Broadway's estimate instructions. A reference model stands in for Unicorn, which has no paired singles: 64,824 trials, 0 unexplained mismatches.
