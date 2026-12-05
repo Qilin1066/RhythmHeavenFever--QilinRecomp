@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Changed
+- Native paths for the PAL SDK's `memcpy`, `__fill_mem`, `strlen`, `memcmp` and `strncmp`, from Wii Sports and Wii Play's shared runtime. The paths preserve the SDK's register results and the runtime's timer poll count.
+
 ## [0.19.0] - 2026-12-04
 
 Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).

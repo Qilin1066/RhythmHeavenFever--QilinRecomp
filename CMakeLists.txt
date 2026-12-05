@@ -600,7 +600,8 @@ if(QILIN_PLAYER_KIT)
     # What the lifted code includes, and what `qilin symbols` reads (the
     # decomp's files, CC0: the player's computer ports the names to their own
     # main.dol, game.txt's step.1).
-    install(FILES recomp/runtime/guest.hpp recomp/runtime/native.hpp DESTINATION kit/include COMPONENT beatthebeat)
+    install(FILES recomp/runtime/guest.hpp recomp/runtime/native.hpp recomp/runtime/native_memory.hpp
+            DESTINATION kit/include COMPONENT beatthebeat)
     install(FILES third_party/rhf/SOME01/symbols.txt third_party/rhf/SOME01/splits.txt DESTINATION kit/rhf COMPONENT beatthebeat)
 endif()
 

@@ -33,6 +33,7 @@
 #include "libraries.hpp"
 #include "lifter.hpp"
 #include "native.hpp"
+#include "native_memory.hpp"
 #include "settings.hpp"
 #include "sha256.hpp"
 #include "symbols.hpp"
@@ -1130,6 +1131,58 @@ void test_paired() {
     CHECK(!r.ok && r.why == "floating-point estimate (Broadway's table not known): ps_rsqrte");
 }
 
+void test_native_memory_polling() {
+    constexpr uint32_t address = 0x80001000u;
+    uint8_t mem[160] = {};
+    auto* const saved_mem = rt::g_mem;
+    const uint32_t saved_tick = rt::g_poll_tick;
+    const bool saved_irq = rt::g_irq_pending.load();
+    rt::g_mem = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(mem) - address);
+    rt::g_irq_pending = false;
+
+    rt::Context c;
+    c.r[3] = address + 1;
+    c.r[4] = 0x53;
+    c.r[5] = 37;
+    // Three alignment bytes, one 32-byte block, then two tail bytes.
+    rt::g_poll_tick = 1018;
+    CHECK(!rt::try_native_fill_mem(c));
+    CHECK(rt::g_poll_tick == 1018 && mem[1] == 0 && c.r[5] == 37);
+    rt::g_poll_tick = 1017;
+    CHECK(rt::try_native_fill_mem(c));
+    CHECK(rt::g_poll_tick == 1023 && mem[1] == 0x53 && mem[37] == 0x53 && mem[38] == 0);
+
+    c.r[3] = address + 37;
+    rt::g_poll_tick = 1022;
+    CHECK(!rt::try_native_strlen(c));
+    CHECK(rt::g_poll_tick == 1022 && c.r[3] == address + 37);
+    rt::g_poll_tick = 1021;
+    CHECK(rt::try_native_strlen(c));
+    CHECK(rt::g_poll_tick == 1023 && c.r[3] == 1);
+
+    c.r[3] = address + 1;
+    c.r[4] = address + 2;
+    c.r[5] = 2;
+    rt::g_poll_tick = 1021;
+    CHECK(!rt::try_native_memcmp(c));
+    CHECK(rt::g_poll_tick == 1021 && c.r[3] == address + 1);
+    rt::g_poll_tick = 1020;
+    CHECK(rt::try_native_memcmp(c));
+    CHECK(rt::g_poll_tick == 1023 && c.r[3] == 0);
+
+    c.r[3] = address + 1;
+    c.r[4] = address + 2;
+    c.r[5] = 2;
+    rt::g_poll_tick = 1000;
+    rt::g_irq_pending = true;
+    CHECK(!rt::try_native_strncmp(c));
+    CHECK(rt::g_poll_tick == 1000 && rt::g_irq_pending.load() && c.r[3] == address + 1);
+
+    rt::g_irq_pending = saved_irq;
+    rt::g_poll_tick = saved_tick;
+    rt::g_mem = saved_mem;
+}
+
 void test_runtime() {
     // add3: carry out and signed overflow.
     auto s = rt::add3(0xFFFFFFFFu, 1, 0);
@@ -1706,6 +1759,7 @@ int main(int argc, char** argv) {
     test_cfg();
     test_lifter();
     test_runtime();
+    test_native_memory_polling();
     test_float();
     test_paired();
     test_hwaccess();
