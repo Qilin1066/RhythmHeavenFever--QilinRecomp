@@ -339,7 +339,7 @@ struct Vk {
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // kept on disk (save_pipeline_cache)
-    bool pipeline_cache_dirty = false;
+    bool pipeline_cache_dirty = false, pipeline_keys_dirty = false;
     std::unordered_map<uint64_t, VkSampler> samplers;
     std::unordered_map<uint64_t, Texture> textures;
     // copies from the EFB to textures (shaders/copy.*)
@@ -653,11 +653,15 @@ void create_pipeline_cache() {
         std::memcpy(&v, data.data() + o, 4);
         return v;
     };
-    const bool ours = data.size() >= 32 && u32(0) >= 32 && u32(4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+    const bool ours = data.size() >= 32 && u32(0) >= 32 && u32(0) <= data.size() &&
+                      u32(4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
                       u32(8) == props.vendorID && u32(12) == props.deviceID &&
                       std::memcmp(data.data() + 16, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
     VkPipelineCacheCreateInfo ci = vk_struct<VkPipelineCacheCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO);
     if (ours) ci.initialDataSize = data.size(), ci.pInitialData = data.data();
+    if (ours && vkCreatePipelineCache(g.device, &ci, nullptr, &g.pipeline_cache) == VK_SUCCESS) return;
+    ci.initialDataSize = 0;
+    ci.pInitialData = nullptr;
     vk_check(vkCreatePipelineCache(g.device, &ci, nullptr, &g.pipeline_cache), "vkCreatePipelineCache");
 }
 
@@ -665,22 +669,13 @@ void create_pipeline_cache() {
 // so a crash mid-write leaves the old one).
 void save_pipeline_cache() {
     if (!g.pipeline_cache_dirty) return;
-    g.pipeline_cache_dirty = false;
     const std::filesystem::path path = pipeline_cache_path();
     if (path.empty()) return;
     size_t size = 0;
     if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
     std::vector<uint8_t> data(size);
     if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) return;
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmp = std::filesystem::path(path) += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(size));
-        if (!f) return;
-    }
-    std::filesystem::rename(tmp, path, ec);
+    if (write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size})) g.pipeline_cache_dirty = false;
 }
 
 // Makes a pipeline. Thread-safe: it reads only what start-up made (the
@@ -785,23 +780,18 @@ void load_pipeline_keys() {
 }
 
 void save_pipeline_keys() {
+    if (!g.pipeline_keys_dirty) return;
     const std::filesystem::path path = pipeline_keys_path();
     if (path.empty()) return;
-    const std::filesystem::path tmp = std::filesystem::path(path) += ".tmp";
-    {
-        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-        const uint32_t head[2] = {kKeysMagic, uint32_t(kKeyWords)};
-        f.write(reinterpret_cast<const char*>(head), sizeof head);
-        for (const PipelineKey& k : g_known_keys) {
-            std::array<uint32_t, kKeyWords> w;
-            w[0] = k.blend;
-            std::copy(k.spec.v.begin(), k.spec.v.end(), w.begin() + 1);
-            f.write(reinterpret_cast<const char*>(w.data()), sizeof w);
-        }
-        if (!f) return;
+    const uint32_t head[2] = {kKeysMagic, uint32_t(kKeyWords)};
+    std::string bytes(reinterpret_cast<const char*>(head), sizeof head);
+    for (const PipelineKey& k : g_known_keys) {
+        std::array<uint32_t, kKeyWords> w;
+        w[0] = k.blend;
+        std::copy(k.spec.v.begin(), k.spec.v.end(), w.begin() + 1);
+        bytes.append(reinterpret_cast<const char*>(w.data()), sizeof w);
     }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
+    if (write_data_file_atomically(path, bytes)) g.pipeline_keys_dirty = false;
 }
 
 void start_precompiling() {
@@ -857,7 +847,10 @@ VkPipeline pipeline(const PipelineKey& pk) {
         std::lock_guard l(g_prebuilt_lock);
         g_prebuilt.emplace(pk, p);
     }
-    if (std::find(g_known_keys.begin(), g_known_keys.end(), pk) == g_known_keys.end()) g_known_keys.push_back(pk);
+    if (std::find(g_known_keys.begin(), g_known_keys.end(), pk) == g_known_keys.end()) {
+        g_known_keys.push_back(pk);
+        g.pipeline_keys_dirty = true;
+    }
     g.pipeline_cache_dirty = true;
     return p;
 }
@@ -2602,7 +2595,7 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         g.frame = (g.frame + 1) % kFrames;
         ++g.frame_number;
         packs().update();  // (texture packs: the settings' changes, and the replacements read since)
-        if (g.frame_number % 300 == 0 && g.pipeline_cache_dirty) {  // every 5 s, when there are new pipelines
+        if (g.frame_number % 300 == 0) {  // every 5 s, retry any failed save
             save_pipeline_keys();
             save_pipeline_cache();
         }

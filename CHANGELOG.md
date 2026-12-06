@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Cache and shader-key writes use the settings writer's checked, synced, unique temporary replacement. Each remains dirty until its own save succeeds, so a failed write retries without another shader. Invalid driver cache sizes are rejected, and rejected cached blobs fall back to an empty cache.
+
 ## [0.19.0] - 2026-12-04
 
 Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).

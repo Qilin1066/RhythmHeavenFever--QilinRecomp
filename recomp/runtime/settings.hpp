@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <istream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace qilin::rt {
@@ -137,6 +138,8 @@ std::filesystem::path settings_path();
 // The game's data folder: saves, the settings file, the pipeline cache.
 // <per-user data>/qilin/beatthebeat, as the other Qilin recomps keep theirs.
 std::filesystem::path game_data_dir();
+// Replaces settings or a cache only after its bytes are written and flushed.
+bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes);
 // The platform's per-user application data (%LOCALAPPDATA%, ~/Library/
 // Application Support, $XDG_DATA_HOME or ~/.local/share); empty if none.
 std::filesystem::path user_data_base();

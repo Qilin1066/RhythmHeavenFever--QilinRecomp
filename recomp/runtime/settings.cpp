@@ -2,6 +2,8 @@
 #include "settings.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <utility>
 #if defined(_WIN32)
 #include <io.h>
+#include <process.h>
 #else
 #include <unistd.h>
 #endif
@@ -494,11 +497,11 @@ bool sync_file(std::FILE* file) {
     return fsync(fileno(file)) == 0;
 #endif
 }
-std::FILE* open_for_writing(const std::filesystem::path& path) {
+std::FILE* open_unique(const std::filesystem::path& path) {
 #if defined(_WIN32)
-    return _wfopen(path.c_str(), L"wb");  // the UTF-16 name: a narrow one is read in the ANSI code page
+    return _wfopen(path.c_str(), L"wbx");  // the name may be outside the ANSI code page
 #else
-    return std::fopen(path.c_str(), "wb");
+    return std::fopen(path.c_str(), "wbx");
 #endif
 }
 
@@ -522,17 +525,29 @@ void parse_settings_keeping_going(std::istream& in, Settings& s, std::vector<std
     parse_lines(in, s, error, line, &problems);
 }
 
-bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
+bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes) {
+    if (path.empty()) return false;
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    const std::filesystem::path tmp = std::filesystem::path(path) += ".tmp";
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+    static std::atomic<unsigned> serial{0};
+#if defined(_WIN32)
+    const auto pid = _getpid();
+#else
+    const auto pid = getpid();
+#endif
+    std::filesystem::path tmp;
+    std::FILE* out = nullptr;
+    for (int attempt = 0; attempt < 32 && !out; ++attempt) {
+        tmp = path;
+        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        out = open_unique(tmp);
+        if (!out && errno != EEXIST) break;
+    }
     // Written, flushed and closed before it replaces the file: any failure
     // (a full disc, say) leaves the old file as it was.
-    std::FILE* out = open_for_writing(tmp);
     if (!out) return false;
-    const std::string text = settings_text(s);
-    bool ok = std::fwrite(text.data(), 1, text.size(), out) == text.size();
-    ok = sync_file(out) && ok;
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && sync_file(out);
     ok = std::fclose(out) == 0 && ok;
     if (ok) {
         std::filesystem::rename(tmp, path, ec);
@@ -540,6 +555,10 @@ bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
     }
     if (!ok) std::filesystem::remove(tmp, ec);
     return ok;
+}
+
+bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
+    return write_data_file_atomically(path, settings_text(s));
 }
 
 Settings load_settings_file(const std::filesystem::path& path, std::vector<std::string>* problems, bool* unreadable) {
