@@ -178,12 +178,19 @@ class Play(qilinbot.Plan):
             kind = '0' if sides >= 3 else ('3' if sides == 2 else 'other')
             self.bot.say('countdown flash: %s (two-sided rows %d)' % (kind, sides))
             if kind == '0':
-                expected = self.zero_at is not None and self.cycle and \
-                    abs(now - (self.zero_at + self.cycle * self.flash_period())) < 0.15 * hz
+                period = self.flash_period()
+                expected = self.zero_at is not None and self.cycle and period and \
+                    abs(now - (self.zero_at + self.cycle * period)) < 0.15 * hz
                 if not expected:
                     out.append(self.press('A', now))
-                # the countdown's length (4 beats, 8 ...): flashes from one zero to the next
-                self.cycle = self.since_zero if self.zero_at is not None else None
+                self.cycle = None
+                if self.zero_at is not None:
+                    self.cycle = self.since_zero
+                    # A hidden digit still takes a beat, even with no visible flash.
+                    if period:
+                        elapsed_beats = (now - self.zero_at) / period
+                        if 2.5 <= elapsed_beats <= 8.5:
+                            self.cycle = round(elapsed_beats)
                 self.since_zero = 0
                 self.zero_at = now
         self.digit_on = lit
