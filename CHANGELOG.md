@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Changed
 - Native paths for the PAL SDK's `memcpy`, `__fill_mem`, `strlen`, `memcmp` and `strncmp`, from Wii Sports and Wii Play's shared runtime. The paths preserve the SDK's register results and the runtime's timer poll count.
+- The GX decoder interleaves full RGBA8 tiles in vector rows on x86-64 and AArch64. Partial tiles still decode only their visible texels.
 
 ## [0.19.0] - 2026-12-04
 
