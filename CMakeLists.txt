@@ -649,3 +649,26 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 
+
+# Texture worker lifecycle: deterministic I/O stand-ins, no game or graphics.
+add_executable(qilin_texture_queue_test recomp/tests/texture_queue_test.cpp recomp/runtime/texture_packs.cpp)
+target_include_directories(qilin_texture_queue_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_texture_queue_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_texture_queue_test COMMAND qilin_texture_queue_test "${CMAKE_CURRENT_BINARY_DIR}/packs-queue-rhythm-$<CONFIG>")
+set_tests_properties(qilin_texture_queue_test PROPERTIES TIMEOUT 15)
+
+# Bounded DOL loading, including an allocation-limited oversized-file regression.
+add_executable(qilin_dol_load_test recomp/tests/dol_load_test.cpp)
+target_link_libraries(qilin_dol_load_test PRIVATE qilin_dol qilin_warnings)
+if(COMMAND qilin_tool)
+    qilin_tool(qilin_dol_load_test)
+endif()
+add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
+
+# Requested texture dumps survive normal shutdown of the asynchronous worker.
+add_executable(qilin_texture_shutdown_test recomp/tests/texture_shutdown_test.cpp recomp/runtime/texture_packs.cpp)
+target_include_directories(qilin_texture_shutdown_test PRIVATE recomp/src recomp/runtime runtime/include host/include)
+target_link_libraries(qilin_texture_shutdown_test PRIVATE qilin_warnings Threads::Threads)
+qilin_tool(qilin_texture_shutdown_test)
+add_test(NAME qilin_texture_shutdown_test COMMAND qilin_texture_shutdown_test "${CMAKE_CURRENT_BINARY_DIR}/packs-shutdown-check-$<CONFIG>")
+set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 15)
