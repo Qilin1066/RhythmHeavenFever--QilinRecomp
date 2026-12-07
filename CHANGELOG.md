@@ -11,7 +11,13 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-07
+
 - Cache and shader-key writes use the settings writer's checked, synced, unique temporary replacement. Each remains dirty until its own save succeeds, so a failed write retries without another shader. Invalid driver cache sizes are rejected, and rejected cached blobs fall back to an empty cache.
+
+### Changed
+
+- Updated the project code and documentation notices to all rights reserved.
 
 ## [0.19.0] - 2026-12-04
 
