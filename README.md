@@ -229,7 +229,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-This project's own code and documentation are under the [GNU General Public License, version 3](LICENSE) (GPL-3.0): you may use, share, change and sell it, but anything you distribute that is built from it must come with its full source under the same licence. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. `third_party/rhf/` keeps its CC0 1.0 licence, and the dependencies CMake fetches keep theirs: SDL3 (zlib), Khronos' Vulkan headers (Apache-2.0), Dear ImGui (MIT), volk (MIT, the launcher's) and glslang when shaders are rebuilt. The downloads also bundle LLVM-MinGW (Windows), zig (Linux) or MoltenVK (macOS), each with its licences in the download's `LICENSES` folder.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. `third_party/rhf/` keeps its CC0 1.0 licence, and the dependencies CMake fetches keep theirs: SDL3 (zlib), Khronos' Vulkan headers (Apache-2.0), Dear ImGui (MIT), volk (MIT, the launcher's) and glslang when shaders are rebuilt. The downloads also bundle LLVM-MinGW (Windows), zig (Linux) or MoltenVK (macOS), each with its licences in the download's `LICENSES` folder.
 
 The game itself is Nintendo's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 
