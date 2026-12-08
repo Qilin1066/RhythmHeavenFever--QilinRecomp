@@ -1532,7 +1532,8 @@ void test_settings() {
                          BadFile{"[controls]\na = pad:Z\n", 2}, BadFile{"[controls]\na = key:Escape\n", 2}, BadFile{"[controls]\na = key:F9\n", 2},
                          BadFile{"[controls]\nb = joystick:1\n", 2}, BadFile{"[controls]\nb = Space\n", 2},
                          BadFile{"[controls]\none = key:1,, key:2\n", 2}, BadFile{"[display]\nlook = vhs\n", 2},
-                         BadFile{"[display]\nscanlines = 101\n", 2}, BadFile{"[display]\ninternal_scale = 9\n", 2}}) {
+                         BadFile{"[display]\nscanlines = 101\n", 2}, BadFile{"[display]\ninternal_scale = 9\n", 2},
+                         BadFile{"[display]\nsharpness = 101\n", 2}, BadFile{"[display]\nfsr = on\n", 2}}) {
         CHECK(!parse(b.text, s, error, line) && line == b.line && !error.empty());
     }
     // what the menu saves reads back as the same settings (every key, set
@@ -1546,6 +1547,7 @@ void test_settings() {
     w.audio_volume = 35;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
+    w.smaa = true, w.fsr = true, w.sharpness = 35;
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
     w.controls[rt::kCtlB].push_back({rt::Binding::kKey, 0, "Keypad 5"});
@@ -1556,9 +1558,13 @@ void test_settings() {
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
+    CHECK(s.smaa && s.fsr && s.sharpness == 35);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
           s.anisotropy == 8 && s.gpu == "Some GPU" && !s.rumble && s.language == 4 && s.dpd_sensitivity == 5);
+    // the original and low-end presets turn the passes off again; desktop leaves them as they are
+    CHECK(parse("[display]\nsmaa = true\nfsr = true\npreset = low-end\n", s, error, line) && !s.smaa && !s.fsr);
+    CHECK(parse("[display]\npreset = desktop\nsmaa = true\n", s, error, line) && s.smaa && !s.fsr && s.sharpness == 80);
     CHECK(parse("[display]\ninternal_scale = 0\n", s, error, line) && s.internal_scale == 0);  // 0: from the screen's height
     // an input listed twice is kept once; the default layout presses A with the right shoulder
     CHECK(parse("[controls]\none = key:1, key:1, pad:X\n", s, error, line) && s.controls[rt::kCtlOne].size() == 2);

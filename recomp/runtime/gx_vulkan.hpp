@@ -92,6 +92,8 @@ const std::vector<std::string>& gpu_names();
 std::string gpu_in_use();
 // The GPU's anisotropic filtering limit (1: it has none).
 float anisotropy_limit();
+// FSR 1's passes can run (they're compute shaders: not on a queue without them).
+bool fsr_available();
 // The texture packs' load folder read again (any thread; the game's next
 // frame takes it up): a pack changed while the game runs.
 void reload_texture_packs();

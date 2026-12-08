@@ -9,10 +9,12 @@
 #   SDL3/, Dear ImGui/, Vulkan-Headers/, volk/
 #                              what the launcher and the game's runtime are
 #                              built with (volk: the launcher only)
+#   SMAA/, FidelityFX-FSR/     the picture's SMAA and AMD FSR 1 passes (MIT),
+#                              compiled into the runtime
 project_licenses() {
     lic=$1
     to_text() { if [ "${crlf:-0}" = 1 ]; then sed 's/$/\r/' "$1"; else cat "$1"; fi; }
-    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk"
+    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR"
     to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
     to_text "$root/third_party/rhf/LICENSE" > "$lic/rhf-decomp/LICENSE.txt"  # CC0 1.0
     {
@@ -30,7 +32,10 @@ project_licenses() {
     cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
     cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
     cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
-    for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md"; do
+    cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"  # (recomp/runtime/shaders/post/third_party.txt)
+    cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
+    for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
+             "$lic/SMAA/LICENSE.txt" "$lic/FidelityFX-FSR/license.txt"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }
     done
     [ -n "$(ls "$lic/Vulkan-Headers")" ] || { echo "no licence text: Vulkan-Headers" >&2; exit 1; }

@@ -656,6 +656,20 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::RadioButton("Fill the window", &mode, int(Scaling::stretch));
     s.scaling = Scaling(mode);
+    ImGui::Checkbox("SMAA anti-aliasing", &s.smaa);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(smooths jagged edges; with a higher internal resolution, smoother still)");
+    ImGui::BeginDisabled(!gx::fsr_available());
+    ImGui::Checkbox("AMD FSR 1 upscaling", &s.fsr);
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled(!gx::fsr_available()              ? "(this graphics device has no compute shaders)"
+                        : s.scaling == Scaling::integer ? "(not at whole multiples)"
+                                                        : "(where the picture is shown larger than it's drawn)");
+    if (s.fsr) {
+        int sharp = int(s.sharpness);
+        if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.sharpness = uint32_t(sharp);
+    }
     int look = int(s.look);
     ImGui::RadioButton("Plain", &look, int(Look::plain));
     ImGui::SameLine();

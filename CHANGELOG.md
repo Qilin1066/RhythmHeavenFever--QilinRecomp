@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Added
+
+- SMAA anti-aliasing and AMD FSR 1 upscaling with its sharpening (`[display] smaa`, `fsr`, `sharpness`; the menu's Picture section), as Billy Hatcher QilinRecomp has them. FSR runs where the picture is shown larger than it's drawn, not at whole multiples.
+
 ### Fixed
 
 - Function discovery finds a callback whose address is built in a loop from a register set before it (CodeWarrior hoists the `lis` out of the loop), from Wii Sports + Wii Play QilinRecomp. Takes effect when the game is lifted again.

@@ -185,9 +185,10 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
 // The presets: what each sets before the file's own keys.
 bool apply_preset(Settings& s, const std::string& name) {
     if (name == "original") {  // the console's picture: 1x, its filtering, vsync
-        s.internal_scale = 1, s.anisotropy = 1, s.vsync = true;
+        s.internal_scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
     } else if (name == "low-end") {  // a Raspberry Pi 4-class board: the console's work, nothing more
-        s.internal_scale = 1, s.anisotropy = 1, s.vsync = true;
+        // (no SMAA: three full-screen passes; no FSR: two more, compute)
+        s.internal_scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
     } else if (name == "desktop") {  // a desktop GPU: 3x (1920x1584 frame buffer), 16x anisotropic
         s.internal_scale = 3, s.anisotropy = 16, s.vsync = true;
     } else {
@@ -233,6 +234,11 @@ std::string settings_text(const Settings& s) {
     line(std::string("scaling = ") + scaling_name(s.scaling));
     line("# Smooth (filtered) at sizes that aren't whole multiples; false: sharp.");
     line(std::string("smooth = ") + b(s.smooth));
+    line("# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown");
+    line("# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.");
+    line(std::string("smaa = ") + b(s.smaa));
+    line(std::string("fsr = ") + b(s.fsr));
+    line("sharpness = " + std::to_string(s.sharpness));
     line("# plain, or crt: a CRT television's raster lines and phosphor stripes (best at whole multiples or a large window).");
     line(std::string("look = ") + (s.look == Look::crt ? "crt" : "plain"));
     line("# CRT: how dark the gaps between the raster lines are, and the phosphor stripes' strength (0-100).");
@@ -426,6 +432,12 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             else return bad("scaling is integer, fit or stretch");
         } else if (section == "display" && key == "smooth") {
             boolean(s.smooth);
+        } else if (section == "display" && key == "smaa") {
+            boolean(s.smaa);
+        } else if (section == "display" && key == "fsr") {
+            boolean(s.fsr);
+        } else if (section == "display" && key == "sharpness") {
+            number(s.sharpness, 0, 100);
         } else if (section == "controls" && key == "rumble") {
             boolean(s.rumble);
         } else if (section == "controls" && control_of(key) < kControlCount) {

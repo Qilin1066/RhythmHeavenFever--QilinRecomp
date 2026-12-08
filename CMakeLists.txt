@@ -207,7 +207,9 @@ set(QILIN_RUN_SOURCES
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
-                           recomp/runtime/capture.cpp)
+                           recomp/runtime/capture.cpp recomp/runtime/fsr_constants.cpp)
+# AMD's FSR 1 header, built for the CPU as its sample does: its warnings aren't ours.
+set_source_files_properties(recomp/runtime/fsr_constants.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 if(WIN32)
     list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/wasapi.cpp)  # exclusive-mode audio
 endif()
@@ -302,8 +304,32 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     set(QILIN_SHADERS gx.vert gx.frag copy.vert copy.frag present.vert crt.frag)
     set(QILIN_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime/shaders")
     set(QILIN_SHADER_DIR "${QILIN_SHADER_SRC}/spirv")
+    # The passes before the picture is shown (settings: smaa, fsr): SMAA 1x's
+    # three, each a vertex and a fragment shader from one source, and AMD FSR
+    # 1's two (EASU, RCAS), from one compute source (Billy Hatcher
+    # QilinRecomp's). Each: its header's name, its source, glslang's options.
+    set(QILIN_POST_VARIANTS
+        "smaa1_vert|post/smaa.glsl|-DPASS=1,-DVERTEX,-S,vert" "smaa1_frag|post/smaa.glsl|-DPASS=1,-DFRAGMENT,-S,frag"
+        "smaa2_vert|post/smaa.glsl|-DPASS=2,-DVERTEX,-S,vert" "smaa2_frag|post/smaa.glsl|-DPASS=2,-DFRAGMENT,-S,frag"
+        "smaa3_vert|post/smaa.glsl|-DPASS=3,-DVERTEX,-S,vert" "smaa3_frag|post/smaa.glsl|-DPASS=3,-DFRAGMENT,-S,frag"
+        "fsr_easu|post/fsr.comp|-DEASU" "fsr_rcas|post/fsr.comp|-DRCAS")
+    # Their authors' own sources (SMAA's and FSR 1's, both MIT), pinned by URL
+    # and SHA-256 in shaders/post/third_party.txt and never committed: the
+    # shaders include them, and the runtime compiles in SMAA's tables and
+    # FSR's constants (gx_vulkan.cpp, fsr_constants.cpp).
+    set(QILIN_POST_SOURCES "${CMAKE_BINARY_DIR}/_deps/qilin_post")
+    file(STRINGS "${QILIN_SHADER_SRC}/post/third_party.txt" post_pins REGEX "^[0-9a-f]")
+    foreach(pin IN LISTS post_pins)
+        separate_arguments(pin)
+        list(GET pin 0 pin_hash)
+        list(GET pin 1 pin_path)
+        list(GET pin 2 pin_url)
+        if(NOT EXISTS "${QILIN_POST_SOURCES}/${pin_path}")
+            file(DOWNLOAD ${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
+        endif()
+    endforeach()
     set(stamp "")
-    foreach(shader ${QILIN_SHADERS})
+    foreach(shader ${QILIN_SHADERS} post/smaa.glsl post/fsr.comp)
         file(READ "${QILIN_SHADER_SRC}/${shader}" text)
         string(REPLACE "\r" "" text "${text}")
         string(SHA256 hash "${text}")
@@ -330,6 +356,20 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
             add_custom_command(OUTPUT "${out}"
                 COMMAND glslang-standalone -V --target-env vulkan1.3 --vn "k_${name}" -o "${out}" "${QILIN_SHADER_SRC}/${shader}"
                 DEPENDS "${QILIN_SHADER_SRC}/${shader}" glslang-standalone
+                VERBATIM)
+            list(APPEND QILIN_SHADER_HEADERS "${out}")
+        endforeach()
+        foreach(variant ${QILIN_POST_VARIANTS})
+            string(REPLACE "|" ";" parts "${variant}")
+            list(GET parts 0 name)
+            list(GET parts 1 source)
+            list(SUBLIST parts 2 -1 options)
+            string(REPLACE "," ";" options "${options}")
+            set(out "${QILIN_SHADER_DIR}/${name}.h")
+            add_custom_command(OUTPUT "${out}"
+                COMMAND glslang-standalone -V --target-env vulkan1.3 --vn "k_${name}" ${options}
+                        "-I${QILIN_POST_SOURCES}/smaa" "-I${QILIN_POST_SOURCES}/fsr1" -o "${out}" "${QILIN_SHADER_SRC}/${source}"
+                DEPENDS "${QILIN_SHADER_SRC}/${source}" glslang-standalone
                 VERBATIM)
             list(APPEND QILIN_SHADER_HEADERS "${out}")
         endforeach()
@@ -455,7 +495,7 @@ if(QILIN_RUNTIME_GEN_DIR)
             add_dependencies(qilin_run qilin_shaders)
         endif()
         target_sources(qilin_run PRIVATE ${QILIN_RUN_HOST_SOURCES})
-        target_include_directories(qilin_run PRIVATE "${QILIN_SHADER_DIR}")
+        target_include_directories(qilin_run PRIVATE "${QILIN_SHADER_DIR}" "${QILIN_POST_SOURCES}")
         target_link_libraries(qilin_run PRIVATE SDL3::SDL3 Vulkan::Headers qilin_imgui)
     endif()
 endif()
@@ -495,7 +535,7 @@ endif()
 if(TARGET qilin_imgui AND NOT QILIN_RUNTIME_GEN_DIR)
     add_library(beatthebeat_runtime STATIC ${QILIN_RUN_SOURCES} ${QILIN_RUN_HOST_SOURCES} ${QILIN_RUN_GEN_SIDE_SOURCES})
     target_compile_definitions(beatthebeat_runtime PRIVATE QILIN_APPROX_ESTIMATES)
-    target_include_directories(beatthebeat_runtime PRIVATE "${QILIN_SHADER_DIR}")
+    target_include_directories(beatthebeat_runtime PRIVATE "${QILIN_SHADER_DIR}" "${QILIN_POST_SOURCES}")
     target_link_libraries(beatthebeat_runtime PRIVATE qilin_runtime qilin_dol SDL3::SDL3 Vulkan::Headers qilin_imgui qilin_warnings)
     if(WIN32)
         target_link_libraries(beatthebeat_runtime PRIVATE ${QILIN_RUN_WIN32_LIBRARIES})

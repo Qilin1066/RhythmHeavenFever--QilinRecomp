@@ -14,6 +14,7 @@ A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 201
 
 - **Higher resolution:** the game drawn at 1× to 8× the Wii's 640×528, or chosen from the screen's height (3× on a 1440-line screen).
 - **Sharper textures:** anisotropic filtering up to 16×.
+- **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening where the picture is shown larger than it's drawn.
 - **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from.
 - **Picture size and look:** whole multiples for the sharpest picture, fit or fill, and an optional CRT look with raster lines and phosphor stripes.
 
@@ -140,6 +141,8 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 | `vsync` | `true` (no tearing) / `false` (lowest latency) |
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
+| `smaa` | `true`: SMAA anti-aliasing |
+| `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 
 `[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
@@ -154,7 +157,7 @@ Everything is **C++23**. You need CMake 3.25 or later and one of:
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-The recompiler and its tests have no other dependencies. `qilin_run` needs SDL3 (a system copy is used if there is one), Khronos' Vulkan headers and Dear ImGui, which CMake fetches and checks against pinned SHA-256 hashes; no Vulkan SDK is needed. `-DQILIN_HEADLESS_ONLY=ON` builds it without them.
+The recompiler and its tests have no other dependencies. `qilin_run` needs SDL3 (a system copy is used if there is one), Khronos' Vulkan headers, Dear ImGui and a few source files of SMAA and AMD FSR 1, which CMake fetches and checks against pinned SHA-256 hashes; no Vulkan SDK is needed. `-DQILIN_HEADLESS_ONLY=ON` builds it without them.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -258,7 +261,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. `third_party/rhf/` keeps its CC0 1.0 licence, and the dependencies CMake fetches keep theirs: SDL3 (zlib), Khronos' Vulkan headers (Apache-2.0), Dear ImGui (MIT), volk (MIT, the launcher's) and glslang when shaders are rebuilt. The downloads also bundle LLVM-MinGW (Windows), zig (Linux) or MoltenVK (macOS), each with its licences in the download's `LICENSES` folder.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. `third_party/rhf/` keeps its CC0 1.0 licence, and the dependencies CMake fetches keep theirs: SDL3 (zlib), Khronos' Vulkan headers (Apache-2.0), Dear ImGui (MIT), volk (MIT, the launcher's), the few source files of SMAA (MIT) and AMD FSR 1 (MIT) that the picture's passes are built from (pinned in `recomp/runtime/shaders/post/third_party.txt`; their compiled shaders are in `recomp/runtime/shaders/spirv`) and glslang when shaders are rebuilt. The downloads also bundle LLVM-MinGW (Windows), zig (Linux) or MoltenVK (macOS), each with its licences in the download's `LICENSES` folder.
 
 The game itself is Nintendo's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 

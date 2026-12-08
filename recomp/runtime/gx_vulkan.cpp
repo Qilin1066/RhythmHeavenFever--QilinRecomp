@@ -6,7 +6,8 @@
 // their two colours and eight texture coordinates; one fragment shader
 // interprets the TEV stages (shaders/gx.frag). The embedded frame buffer
 // (EFB) is an offscreen 640x528 image; a display copy blits its source
-// rectangle to the window, keeping the console's aspect, and presents.
+// rectangle to the window, keeping the console's aspect, and presents;
+// SMAA and AMD FSR 1 (settings: smaa, fsr) on the way, if asked.
 //
 // Not supported yet, each stopping with a message when a draw needs it:
 // indirect texturing, bump-map texture coordinates, specular lighting, NBT
@@ -64,7 +65,16 @@
 #include "copy_frag.h"
 #include "copy_vert.h"
 #include "crt_frag.h"
+#include "fsr_constants.hpp"
+#include "fsr_easu.h"
+#include "fsr_rcas.h"
 #include "present_vert.h"
+#include "smaa1_frag.h"
+#include "smaa1_vert.h"
+#include "smaa2_frag.h"
+#include "smaa2_vert.h"
+#include "smaa3_frag.h"
+#include "smaa3_vert.h"
 #include "gx_frag.h"
 #include "gx_vert.h"
 
@@ -100,7 +110,7 @@ namespace {
     X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdPushConstants)    \
     X(vkCmdClearDepthStencilImage) X(vkDestroyBuffer) X(vkCmdCopyImage) X(vkDestroySampler) X(vkCreateQueryPool) X(vkCmdResetQueryPool)                    \
     X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)              \
-    X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline)
+    X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCmdDispatch)
 
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #define QILIN_VK_DECLARE(f) PFN_##f f = nullptr;
@@ -314,6 +324,7 @@ struct Vk {
     std::mutex overlay_lock;
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
+    bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
     std::atomic<bool> resized{false};
@@ -1407,10 +1418,11 @@ Ring make_ring(VkDeviceSize size, VkBufferUsageFlags usage) {
 }
 
 VkDescriptorPool make_pool() {
-    const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSetsPerPool},
-                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetsPerPool * 8}};
+    const VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSetsPerPool},
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetsPerPool * 8},
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16}};  // FSR's two passes a frame
     VkDescriptorPoolCreateInfo dp = vk_struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dp.maxSets = kSetsPerPool, dp.poolSizeCount = 2, dp.pPoolSizes = sizes;
+    dp.maxSets = kSetsPerPool, dp.poolSizeCount = 3, dp.pPoolSizes = sizes;
     VkDescriptorPool p;
     vk_check(vkCreateDescriptorPool(g.device, &dp, nullptr, &p), "vkCreateDescriptorPool");
     return p;
@@ -2289,15 +2301,22 @@ void make_crt_pass() {
     g_crt.format = g.swap_format;
 }
 
-// The last picture through the CRT shader into the window's image `image`
-// (its layout TRANSFER_DST before and after), within `r`.
-void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r) {
+// The picture to show: its image, and the corner of it that holds the
+// picture (the last frame's, or the SMAA and FSR passes' result).
+struct Shown {
+    Image* image;
+    uint32_t w, h;
+};
+
+// The picture through the CRT shader into the window's image `image` (its
+// layout TRANSFER_DST before and after), within `r`.
+void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, const Shown& shown) {
     make_crt_pass();
     const VkImage dst = g.swap_images[image];
-    transition(cb, g.last_frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    transition(cb, *shown.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     const VkDescriptorSet set = allocate_set(f, g_crt.set_layout);
-    const VkDescriptorImageInfo ii{g_crt.sampler, g.last_frame.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ii{g_crt.sampler, shown.image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     w.dstSet = set, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
@@ -2313,12 +2332,277 @@ void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r) {
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &r);
     const Settings& s = settings();
-    const CrtPush push{{float(g.last_w) / float(g.last_frame.w), float(g.last_h) / float(g.last_frame.h)},
+    const CrtPush push{{float(shown.w) / float(shown.image->w), float(shown.h) / float(shown.image->h)},
                        float(g.last_h) / float(g.scale), float(s.scanlines) / 100.0f, float(s.mask) / 100.0f};
     vkCmdPushConstants(cb, g_crt.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
     transition(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+// ---- SMAA and FSR 1 (settings: smaa, fsr, sharpness; shaders/post) ----
+// Before the picture is shown, as Billy Hatcher QilinRecomp's host does it
+// (its post.cpp): SMAA 1x at the picture's own size, then AMD FSR 1 up to the
+// size it's shown at (EASU scales, RCAS sharpens; compute shaders, so only on
+// a queue that runs them, and never at whole multiples, where it would only
+// blur). The picture (a corner of last_frame) is first copied to an image of
+// its own size, which the passes read whole. Everything is made on first use,
+// and the images again when a size changes (the GPU idle first: a window
+// resized, a new internal resolution). The descriptor sets are the frame's
+// own. The render thread's.
+namespace smaa_tables {  // SMAA's area and search textures (iryoku/smaa, MIT), fetched at configure
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-variable"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
+#include "smaa/AreaTex.h"
+#include "smaa/SearchTex.h"
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+}  // namespace smaa_tables
+constexpr uint32_t kAreaW = 160, kAreaH = 560, kSearchW = 64, kSearchH = 16;
+static_assert(sizeof smaa_tables::areaTexBytes == size_t{kAreaW} * kAreaH * 2 &&
+              sizeof smaa_tables::searchTexBytes == size_t{kSearchW} * kSearchH);
+
+struct PostPass {
+    VkSampler linear = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+    VkDescriptorSetLayout smaa_set_layout = VK_NULL_HANDLE, fsr_set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout smaa_layout = VK_NULL_HANDLE, fsr_layout = VK_NULL_HANDLE;
+    VkPipeline smaa[3] = {}, fsr[2] = {};
+    Image input;          // the picture, at its own size
+    Image smaa_images[3];  // edges, blending weights, the result
+    Image fsr_images[2];   // EASU's output, RCAS's
+    Image area, search;    // SMAA's tables
+    Buffer tables;         // their bytes, uploaded by the first frame with SMAA
+    bool tables_uploaded = false;
+} g_post;
+
+void make_post_samplers() {
+    if (g_post.linear) return;
+    VkSamplerCreateInfo si = vk_struct<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    vk_check(vkCreateSampler(g.device, &si, nullptr, &g_post.linear), "vkCreateSampler");
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    vk_check(vkCreateSampler(g.device, &si, nullptr, &g_post.nearest), "vkCreateSampler");
+}
+
+VkPipelineLayout post_layout(VkDescriptorSetLayout& set_layout, const VkDescriptorType* types, uint32_t bindings,
+                             VkShaderStageFlags stages, VkShaderStageFlags push_stages, uint32_t push_bytes) {
+    VkDescriptorSetLayoutBinding b[3]{};
+    for (uint32_t i = 0; i < bindings; ++i)
+        b[i].binding = i, b[i].descriptorType = types[i], b[i].descriptorCount = 1, b[i].stageFlags = stages;
+    VkDescriptorSetLayoutCreateInfo li = vk_struct<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+    li.bindingCount = bindings, li.pBindings = b;
+    vk_check(vkCreateDescriptorSetLayout(g.device, &li, nullptr, &set_layout), "vkCreateDescriptorSetLayout");
+    const VkPushConstantRange pr{push_stages, 0, push_bytes};
+    VkPipelineLayoutCreateInfo pl = vk_struct<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+    pl.setLayoutCount = 1, pl.pSetLayouts = &set_layout, pl.pushConstantRangeCount = 1, pl.pPushConstantRanges = &pr;
+    VkPipelineLayout layout;
+    vk_check(vkCreatePipelineLayout(g.device, &pl, nullptr, &layout), "vkCreatePipelineLayout");
+    return layout;
+}
+
+void make_smaa() {
+    if (g_post.smaa_layout) return;
+    const VkDescriptorType sampled[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+    g_post.smaa_layout = post_layout(g_post.smaa_set_layout, sampled, 3, VK_SHADER_STAGE_FRAGMENT_BIT,
+                                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 16);
+    const struct {
+        const uint32_t* code;
+        size_t bytes;
+    } code[3][2] = {{{k_smaa1_vert, sizeof k_smaa1_vert}, {k_smaa1_frag, sizeof k_smaa1_frag}},
+                    {{k_smaa2_vert, sizeof k_smaa2_vert}, {k_smaa2_frag, sizeof k_smaa2_frag}},
+                    {{k_smaa3_vert, sizeof k_smaa3_vert}, {k_smaa3_frag, sizeof k_smaa3_frag}}};
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        for (int i = 0; i < 2; ++i) {
+            stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            stages[i].module = shader(code[pass][i].code, code[pass][i].bytes);
+            stages[i].pName = "main";
+        }
+        VkPipelineVertexInputStateCreateInfo vin = vk_struct<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+        VkPipelineInputAssemblyStateCreateInfo ia = vk_struct<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp = vk_struct<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
+        vp.viewportCount = 1, vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs = vk_struct<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
+        rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = VK_CULL_MODE_NONE, rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms = vk_struct<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState att{};
+        att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb = vk_struct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
+        cb.attachmentCount = 1, cb.pAttachments = &att;
+        const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dy = vk_struct<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
+        dy.dynamicStateCount = 2, dy.pDynamicStates = dyn;
+        VkPipelineRenderingCreateInfo ri = vk_struct<VkPipelineRenderingCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
+        ri.colorAttachmentCount = 1, ri.pColorAttachmentFormats = &kEfbColor;
+        VkGraphicsPipelineCreateInfo pi = vk_struct<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
+        pi.pNext = &ri, pi.stageCount = 2, pi.pStages = stages, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia;
+        pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
+        pi.pDynamicState = &dy, pi.layout = g_post.smaa_layout;
+        vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_post.smaa[pass]), "vkCreateGraphicsPipelines");
+    }
+    // The tables: the area texture (two channels) and the search texture (one).
+    g_post.area = make_image(kAreaW, kAreaH, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT);
+    g_post.search = make_image(kSearchW, kSearchH, VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT);
+    g_post.tables = make_buffer(sizeof smaa_tables::areaTexBytes + sizeof smaa_tables::searchTexBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    std::memcpy(g_post.tables.map, smaa_tables::areaTexBytes, sizeof smaa_tables::areaTexBytes);
+    std::memcpy(g_post.tables.map + sizeof smaa_tables::areaTexBytes, smaa_tables::searchTexBytes, sizeof smaa_tables::searchTexBytes);
+}
+
+void make_fsr() {
+    if (g_post.fsr_layout) return;
+    const VkDescriptorType types[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+    g_post.fsr_layout = post_layout(g_post.fsr_set_layout, types, 2, VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_COMPUTE_BIT, 80);
+    const struct {
+        const uint32_t* code;
+        size_t bytes;
+    } code[2] = {{k_fsr_easu, sizeof k_fsr_easu}, {k_fsr_rcas, sizeof k_fsr_rcas}};
+    for (int i = 0; i < 2; ++i) {
+        VkComputePipelineCreateInfo ci = vk_struct<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+        ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        ci.stage.module = shader(code[i].code, code[i].bytes);
+        ci.stage.pName = "main";
+        ci.layout = g_post.fsr_layout;
+        vk_check(vkCreateComputePipelines(g.device, g.pipeline_cache, 1, &ci, nullptr, &g_post.fsr[i]), "vkCreateComputePipelines");
+    }
+}
+
+// An image of the passes', `w` x `h`: made again (the GPU idle first) when its size changes.
+void post_image(Image& im, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    if (im.img && im.w == w && im.h == h) return;
+    if (im.img) {
+        vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        free_image(im);
+    }
+    im = make_image(w, h, kEfbColor, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
+void write_set(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view, VkImageLayout layout) {
+    const VkDescriptorImageInfo ii{sampler, view, layout};
+    VkWriteDescriptorSet w = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    w.dstSet = set, w.dstBinding = binding, w.descriptorCount = 1, w.descriptorType = type, w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
+}
+
+// Whether FSR runs for a picture `w` x `h` shown in `r`: asked for, on a
+// queue with compute, not at whole multiples, and shown larger than drawn.
+bool fsr_runs(const Settings& s, uint32_t w, uint32_t h, const VkRect2D& r) {
+    return s.fsr && g.compute && s.scaling != Scaling::integer && r.extent.width && r.extent.height &&
+           (r.extent.width > w || r.extent.height > h);
+}
+
+// The passes the settings ask for, recorded into `cb` before the picture is
+// shown in `r`: the picture to show then (the last frame itself with none).
+Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
+    const Settings& s = settings();
+    const uint32_t w = g.last_w, h = g.last_h;
+    const bool smaa = s.smaa, fsr = fsr_runs(s, w, h, r);
+    if (!smaa && !fsr) return {&g.last_frame, w, h};
+    constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr VkImageAspectFlags colour = VK_IMAGE_ASPECT_COLOR_BIT;
+    constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    make_post_samplers();
+    // The picture, copied out of its corner of the last frame.
+    post_image(g_post.input, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+    transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colour);
+    transition(cb, g_post.input, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colour);
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {colour, 0, 0, 1};
+    region.extent = {w, h, 1};
+    vkCmdCopyImage(cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_post.input.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                   &region);
+    transition(cb, g_post.input, read, colour);
+    Shown out{&g_post.input, w, h};
+    if (smaa) {
+        make_smaa();
+        if (!g_post.tables_uploaded) {
+            const struct {
+                Image* image;
+                VkDeviceSize offset;
+            } uploads[] = {{&g_post.area, 0}, {&g_post.search, sizeof smaa_tables::areaTexBytes}};
+            for (const auto& u : uploads) {
+                transition(cb, *u.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colour);
+                VkBufferImageCopy bic{};
+                bic.bufferOffset = u.offset;
+                bic.imageSubresource = {colour, 0, 0, 1};
+                bic.imageExtent = {u.image->w, u.image->h, 1};
+                vkCmdCopyBufferToImage(cb, g_post.tables.buf, u.image->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                transition(cb, *u.image, read, colour);
+            }
+            g_post.tables_uploaded = true;
+        }
+        for (Image& im : g_post.smaa_images)
+            post_image(im, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
+        const VkImageView inputs[3][3] = {{g_post.input.view, g_post.area.view, g_post.search.view},
+                                          {g_post.smaa_images[0].view, g_post.area.view, g_post.search.view},
+                                          {g_post.input.view, g_post.smaa_images[1].view, g_post.search.view}};
+        const float metrics[4] = {1.0f / float(w), 1.0f / float(h), float(w), float(h)};
+        for (uint32_t pass = 0; pass < 3; ++pass) {
+            const VkDescriptorSet set = allocate_set(f, g_post.smaa_set_layout);
+            for (uint32_t i = 0; i < 3; ++i) write_set(set, i, sampled, i == 2 ? g_post.nearest : g_post.linear, inputs[pass][i], read);
+            Image& target = g_post.smaa_images[pass];
+            transition(cb, target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colour);
+            VkRenderingAttachmentInfo ca = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+            ca.imageView = target.view, ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = pass == 2 ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR;  // edge detection discards the rest
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+            ri.renderArea = {{0, 0}, {w, h}}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &ca;
+            vkCmdBeginRendering(cb, &ri);
+            const VkViewport viewport{0, 0, float(w), float(h), 0, 1};
+            const VkRect2D scissor{{0, 0}, {w, h}};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_post.smaa[pass]);
+            vkCmdSetViewport(cb, 0, 1, &viewport);
+            vkCmdSetScissor(cb, 0, 1, &scissor);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_post.smaa_layout, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, g_post.smaa_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof metrics, metrics);
+            vkCmdDraw(cb, 3, 1, 0, 0);
+            vkCmdEndRendering(cb);
+            transition(cb, target, read, colour);
+        }
+        out.image = &g_post.smaa_images[2];
+    }
+    if (fsr) {
+        make_fsr();
+        const uint32_t ow = r.extent.width, oh = r.extent.height;
+        for (Image& im : g_post.fsr_images)
+            post_image(im, ow, oh, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        const float sharpness = float(std::min<uint32_t>(s.sharpness, 100)) / 100.0f;
+        for (uint32_t pass = 0; pass < 2; ++pass) {
+            Image& target = g_post.fsr_images[pass];
+            const VkDescriptorSet set = allocate_set(f, g_post.fsr_set_layout);
+            write_set(set, 0, sampled, g_post.linear, pass == 0 ? out.image->view : g_post.fsr_images[0].view, read);
+            write_set(set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_NULL_HANDLE, target.view, VK_IMAGE_LAYOUT_GENERAL);
+            transition(cb, target, VK_IMAGE_LAYOUT_GENERAL, colour);
+            uint32_t push[20] = {};
+            if (pass == 0) fsr::easu_constants(w, h, ow, oh, push);
+            else fsr::rcas_constants(sharpness, push);
+            push[16] = ow, push[17] = oh;
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_post.fsr[pass]);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_post.fsr_layout, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(cb, g_post.fsr_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+            vkCmdDispatch(cb, (ow + 15) / 16, (oh + 15) / 16, 1);  // a 16x16 tile a group
+            transition(cb, target, read, colour);
+        }
+        out = {&g_post.fsr_images[1], ow, oh};
+    }
+    return out;
 }
 
 // ---- frame times (the F3 readout) ----
@@ -2376,18 +2660,21 @@ void finish_frame(Frame& f) {
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        if (g.last_w && g.last_h && settings().look == Look::crt && g.swap_drawable) {
-            crt_pass(f, cb, image, picture_rect());
-        } else if (g.last_w && g.last_h) {
-            transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (g.last_w && g.last_h) {
             const VkRect2D r = picture_rect();
-            VkImageBlit blit{};
-            blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            blit.srcOffsets[1] = {int32_t(g.last_w), int32_t(g.last_h), 1};
-            blit.dstOffsets[0] = {r.offset.x, r.offset.y, 0};
-            blit.dstOffsets[1] = {r.offset.x + int32_t(r.extent.width), r.offset.y + int32_t(r.extent.height), 1};
-            vkCmdBlitImage(cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
-                           &blit, settings().smooth ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+            const Shown shown = post_pass(f, cb, r);  // SMAA and FSR, if asked
+            if (settings().look == Look::crt && g.swap_drawable) {
+                crt_pass(f, cb, image, r, shown);
+            } else {
+                transition(cb, *shown.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+                VkImageBlit blit{};
+                blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                blit.srcOffsets[1] = {int32_t(shown.w), int32_t(shown.h), 1};
+                blit.dstOffsets[0] = {r.offset.x, r.offset.y, 0};
+                blit.dstOffsets[1] = {r.offset.x + int32_t(r.extent.width), r.offset.y + int32_t(r.extent.height), 1};
+                vkCmdBlitImage(cb, shown.image->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &blit, settings().smooth ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
+            }
         }
         std::function<void(VkCommandBuffer)> overlay;
         {
@@ -2683,6 +2970,13 @@ bool create_device() {
 #undef QILIN_VK_LOAD_DEVICE
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     vkGetPhysicalDeviceMemoryProperties(g.gpu, &g.memory);
+    {
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g.gpu, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> qs(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(g.gpu, &qn, qs.data());
+        g.compute = g.family < qn && (qs[g.family].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+    }
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g.gpu, kEfbDepth, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return fail("D32_SFLOAT depth isn't supported");
@@ -2985,6 +3279,7 @@ std::string gpu_in_use() {
     return p.deviceName;
 }
 float anisotropy_limit() { return g.anisotropy_limit; }
+bool fsr_available() { return g.compute; }
 
 bool init_vulkan(SDL_Window* window) {
     g.window = window;

@@ -79,6 +79,9 @@ struct Settings {
     std::string monitor;              // the display's name (empty: the main one)
     Scaling scaling = Scaling::fit;   // the picture's size in the window
     bool smooth = true;               // filtered at sizes that aren't whole multiples
+    bool smaa = false;                // SMAA 1x anti-aliasing, at the picture's own size
+    bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn (not at whole multiples)
+    uint32_t sharpness = 80;          // FSR's sharpening, 0-100
     Look look = Look::plain;          // plain, or a CRT television
     uint32_t scanlines = 60;          // CRT: how dark the gaps between raster lines are, 0-100
     uint32_t mask = 30;               // CRT: the phosphor stripes' strength, 0-100
