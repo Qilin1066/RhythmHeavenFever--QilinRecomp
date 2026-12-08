@@ -888,8 +888,13 @@ bool run(const std::function<void()>& game) {
                 break;
             case SDL_EVENT_KEY_UP: update_keys(); break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                // Let go of everything held: the key or button's release
+                // goes to the other window (SDL clears its keyboard state;
+                // a click held through Alt+Tab would stay down).
                 g_unfocused.store(true, std::memory_order_relaxed);
+                g_mouse_held = false;
                 update_keys();
+                update_pad();
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED: g_unfocused.store(false, std::memory_order_relaxed); break;
             // The output's device unplugged: a device chosen by name isn't
