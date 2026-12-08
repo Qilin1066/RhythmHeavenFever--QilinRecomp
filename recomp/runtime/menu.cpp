@@ -551,6 +551,10 @@ void Menu::controls_page() {
     }
     SDL_free(ids);
     ImGui::Checkbox("Rumble", &s.rumble);
+    if (s.rumble) {
+        int strength = int(s.rumble_strength);
+        if (ImGui::SliderInt("Rumble strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.rumble_strength = uint32_t(strength);
+    }
 
     ImGui::SeparatorText("The Wii Remote's buttons (held upright)");
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -712,6 +716,28 @@ void Menu::display_page() {
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s.exclusive_audio);
+#endif
+    ImGui::Checkbox("Mute when the game isn't in front", &s.mute_unfocused);
+#if !defined(QILIN_IOS)  // iPadOS: the system's own output, chosen in Control Centre
+    {
+        const std::string chosen = s.sound_device.empty() ? "The system's default" : s.sound_device;
+        if (ImGui::BeginCombo("Sound device", chosen.c_str())) {
+            if (ImGui::Selectable("The system's default", s.sound_device.empty())) s.sound_device.clear();
+            int n = 0;
+            if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+                for (int i = 0; i < n; ++i) {
+                    const char* name = SDL_GetAudioDeviceName(ids[i]);
+                    if (!name) continue;
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(name, s.sound_device == name)) s.sound_device = name;
+                    ImGui::PopID();
+                }
+                SDL_free(ids);
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::TextDisabled("From the next start. The default follows the system's when it changes; exclusive sound is the default device's.");
+    }
 #endif
 #if defined(QILIN_IOS)
     // Said plainly, since this is a rhythm game (host.cpp, the sound's path after the queue).

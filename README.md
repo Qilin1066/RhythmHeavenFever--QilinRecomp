@@ -26,7 +26,8 @@ A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 201
 
 **Play**
 
-- **Controllers:** the keyboard or any SDL gamepad in place of the Wii Remote, every button rebound by pressing, with rumble.
+- **Controllers:** the keyboard or any SDL gamepad in place of the Wii Remote, every button rebound by pressing, with rumble at a strength of your choice.
+- **Sound:** volume, a choice of playback device, and muting while the game isn't in front.
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows (with an installer too), Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
@@ -144,7 +145,7 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 | `smaa` | `true`: SMAA anti-aliasing |
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 
-`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ## Building
 

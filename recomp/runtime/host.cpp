@@ -57,6 +57,7 @@ std::atomic<bool> g_exclusive{false};  // g_audio feeds wasapi.cpp's exclusive o
 std::vector<SDL_Gamepad*> g_pads;  // every connected gamepad: any of them plays the Wii Remote
 std::atomic<uint16_t> g_keys{0}, g_pad_buttons{0};
 std::atomic<bool> g_rumble{false};
+std::atomic<bool> g_unfocused{false};  // another window has the focus (settings: mute_unfocused)
 uint32_t g_wake_event = 0;  // an SDL user event: something for the main thread to do
 
 constexpr uint32_t kSampleRate = 32000;
@@ -232,7 +233,9 @@ uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
 
 void apply_rumble() {
     const bool on = g_rumble && settings().rumble && !g_menu_open;
-    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, on ? 0xA000 : 0, on ? 0xA000 : 0, on ? kRumbleMs : 0);
+    // The motor's speed: 0xA000 at full strength (settings: rumble_strength).
+    const uint16_t level = on ? uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100) : 0;
+    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, level, level, on ? kRumbleMs : 0);
     g_rumbling = on;
     g_rumble_asked = SDL_GetTicks();
 }
@@ -332,7 +335,8 @@ bool open_audio(bool retry = false) {
 #if defined(_WIN32)
     // Exclusive mode first (settings: [audio] exclusive): the device's
     // shortest period (3 ms on a USB interface, against 10 shared).
-    if (settings().exclusive_audio) {
+    // It is the default device's: a device chosen by name is shared.
+    if (settings().exclusive_audio && settings().sound_device.empty()) {
         wasapi::Opened o;
         const char* why = "";
         if (wasapi::open(o, why)) {
@@ -359,10 +363,29 @@ bool open_audio(bool retry = false) {
 #endif
     SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kSampleRate};
-    SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    // The settings' device by its name (Billy Hatcher's sound_device), else
+    // the system's default, which SDL follows when it changes. One that isn't
+    // there, or won't open, gives the default.
+    SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    if (const std::string& want = settings().sound_device; !want.empty()) {
+        int n = 0;
+        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+            for (int i = 0; i < n; ++i)
+                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && want == name) device = ids[i];
+            SDL_free(ids);
+        }
+        if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !retry)
+            std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" isn't connected: the system's default\n", want.c_str());
+    }
+    SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
     if (!stream) {
         // A driver may refuse a buffer that small: its own, then.
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
+        stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
+    }
+    if (!stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
+        std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" won't open (%s): the system's default\n",
+                     settings().sound_device.c_str(), SDL_GetError());
         stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     }
     if (!stream) {
@@ -629,7 +652,9 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     // are queued, so it is the same for a shared device and an exclusive one
     // (whose stream's gain is Windows' own volume, wasapi.cpp). At 100 they
     // go as they are.
-    if (const uint32_t volume = std::min<uint32_t>(settings().audio_volume, 100); volume == 100) {
+    // Silent (the clock kept) while another window has the focus, if asked.
+    const bool muted = settings().mute_unfocused && g_unfocused.load(std::memory_order_relaxed);
+    if (const uint32_t volume = muted ? 0 : std::min<uint32_t>(settings().audio_volume, 100); volume == 100) {
         SDL_PutAudioStreamData(audio, lr, bytes);
     } else {
         int16_t part[2 * 256];
@@ -861,8 +886,26 @@ bool run(const std::function<void()>& game) {
 #endif
                 update_keys();
                 break;
-            case SDL_EVENT_KEY_UP:
-            case SDL_EVENT_WINDOW_FOCUS_LOST: update_keys(); break;
+            case SDL_EVENT_KEY_UP: update_keys(); break;
+            case SDL_EVENT_WINDOW_FOCUS_LOST:
+                g_unfocused.store(true, std::memory_order_relaxed);
+                update_keys();
+                break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED: g_unfocused.store(false, std::memory_order_relaxed); break;
+            // The output's device unplugged: a device chosen by name isn't
+            // followed by SDL as the default is. Let go of its stream (left
+            // as it is: the game's thread may be in it) and open the output
+            // again below, which falls back to the default.
+            case SDL_EVENT_AUDIO_DEVICE_REMOVED:
+                if (SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed); stream && !e.adevice.recording &&
+#if defined(_WIN32)
+                                                                                        !g_exclusive.load(std::memory_order_relaxed) &&
+#endif
+                                                                                        SDL_GetAudioStreamDevice(stream) == e.adevice.which) {
+                    std::fprintf(stderr, "qilin_run: audio: the sound device went away; opening the output again\n");
+                    g_audio.store(nullptr, std::memory_order_release);
+                }
+                break;
             case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
             case SDL_EVENT_JOYSTICK_ADDED: note_joystick(e.jdevice.which); break;
             case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;

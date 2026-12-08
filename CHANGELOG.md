@@ -14,6 +14,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 ### Added
 
 - SMAA anti-aliasing and AMD FSR 1 upscaling with its sharpening (`[display] smaa`, `fsr`, `sharpness`; the menu's Picture section), as Billy Hatcher QilinRecomp has them. FSR runs where the picture is shown larger than it's drawn, not at whole multiples.
+- A playback device by name (`[audio] device`, the menu's Sound section; from the next start), falling back to the system's default when it isn't there or won't open, and opened again on the default when it's unplugged.
+- Mute while the game isn't in front (`[audio] mute_unfocused`) and the rumble's strength (`[controls] rumble_strength`).
 
 ### Fixed
 

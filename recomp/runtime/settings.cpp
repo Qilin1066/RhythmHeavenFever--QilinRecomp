@@ -283,10 +283,17 @@ std::string settings_text(const Settings& s) {
     line("# (3 ms on a USB interface, where sharing gives 10): about 10 ms less lag. Other programs' sound");
     line("# waits while the game runs. Windows' volume and mute still apply. false: share the device.");
     line(std::string("exclusive = ") + b(s.exclusive_audio));
+    line("# Silent while another window has the focus.");
+    line(std::string("mute_unfocused = ") + b(s.mute_unfocused));
+    line("# The playback device, by name (empty: the system's default, followed when it changes). Read at start;");
+    line("# a device that isn't there or won't open gives the default. Exclusive mode is the default device's.");
+    line("device = " + q(s.sound_device));
     line("");
     line("[controls]");
     line("# The Wii Remote's rumble on the controller.");
     line(std::string("rumble = ") + b(s.rumble));
+    line("# How strongly, 0 to 100.");
+    line("rumble_strength = " + std::to_string(s.rumble_strength));
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
     line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
@@ -440,6 +447,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             number(s.sharpness, 0, 100);
         } else if (section == "controls" && key == "rumble") {
             boolean(s.rumble);
+        } else if (section == "controls" && key == "rumble_strength") {
+            number(s.rumble_strength, 0, 100);
         } else if (section == "controls" && control_of(key) < kControlCount) {
             // A comma-separated list; empty: nothing presses it. Built
             // aside: a list with a mistake in it leaves the control as it was.
@@ -468,6 +477,10 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.variable_refresh);
         } else if (section == "audio" && key == "exclusive") {
             boolean(s.exclusive_audio);
+        } else if (section == "audio" && key == "mute_unfocused") {
+            boolean(s.mute_unfocused);
+        } else if (section == "audio" && key == "device") {
+            s.sound_device = value;
         } else if (section == "audio" && key == "volume") {
             number(s.audio_volume, 0, 100);
         } else if (section == "audio" && key == "latency_ms") {

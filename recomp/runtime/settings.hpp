@@ -99,8 +99,11 @@ struct Settings {
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
     uint32_t audio_latency_ms = 10;   // the sound queued ahead of the speakers, held there (5-200; at least what the device can keep up)
     bool exclusive_audio = true;      // Windows: the device for the game alone (WASAPI exclusive: the shortest periods)
+    bool mute_unfocused = false;      // silent while another window has the focus
+    std::string sound_device;         // the playback device by its name; empty: the system's default (read at start)
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
+    uint32_t rumble_strength = 100;  // 0-100
     Controls controls = default_controls();  // each control's inputs
     // [console]: what the game reads as the Wii's own settings
     uint8_t language = 1;          // 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch
