@@ -11,6 +11,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-08
+
+### Fixed
+
+- Keep compiler cache entries separate when source paths, compiler arguments, or environment overrides differ.
+- Preserve complete launcher records during concurrent writes. Keep both streams when child output and errors share a log.
+- Validate update names and sizes, honor cancellation before unpacking, and preserve files when a new launcher name is already in use.
+
 ## [0.19.1] - 2026-12-07
 
 - Cache and shader-key writes use the settings writer's checked, synced, unique temporary replacement. Each remains dirty until its own save succeeds, so a failed write retries without another shader. Invalid driver cache sizes are rejected, and rejected cached blobs fall back to an empty cache.
