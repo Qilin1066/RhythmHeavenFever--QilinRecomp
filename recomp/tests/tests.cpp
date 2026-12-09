@@ -1892,6 +1892,20 @@ void test_viewports() {
     for (const auto& v : wild) CHECK(!gx::viewport_fits(v, 1, most, bounds));
 }
 
+// Saving the pipelines into a folder that can't take them (gx.hpp): told once, at the third
+// failure in a row, then never tried again; a save that works in between starts the count again.
+void test_pipeline_save_failures() {
+    qilin::rt::gx::SaveFailures s;
+    CHECK(!s.record(false));
+    CHECK(!s.record(true));
+    CHECK(!s.record(false));
+    CHECK(!s.record(false));
+    CHECK(s.record(false));
+    CHECK(!s.record(false));
+    CHECK(!s.record(true));
+    CHECK(s.given_up());
+}
+
 // The texture cache's bound (gx.hpp): textures at new places each frame keep no more than
 // kTextureCacheEntries, large ones no more than kTextureCacheBytes, and what the frame just ended
 // drew always stays.
@@ -2412,6 +2426,7 @@ int main(int argc, char** argv) {
     test_textures();
     test_viewports();
     test_texture_cache_bound();
+    test_pipeline_save_failures();
     test_copy_reads();
     test_texture_packs();
     test_input_script();

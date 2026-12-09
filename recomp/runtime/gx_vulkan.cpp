@@ -56,6 +56,7 @@
 #include "gx.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "path.hpp"
 #include "bot.hpp"
 #include "pause.hpp"
 #include "profile.hpp"
@@ -363,6 +364,7 @@ struct Vk {
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // kept on disk (save_pipeline_cache)
     bool pipeline_cache_dirty = false, pipeline_keys_dirty = false;
+    gx::SaveFailures pipeline_saves;  // (given up: neither is written again)
     std::unordered_map<uint64_t, VkSampler> samplers;
     std::unordered_map<uint64_t, Texture> textures;
     // copies from the EFB to textures (shaders/copy.*)
@@ -746,16 +748,18 @@ void create_pipeline_cache() {
 }
 
 // Writes the cache out when it has new pipelines (through a temporary file,
-// so a crash mid-write leaves the old one).
-void save_pipeline_cache() {
-    if (!g.pipeline_cache_dirty) return;
+// so a crash mid-write leaves the old one). False: the file couldn't be written.
+bool save_pipeline_cache() {
+    if (!g.pipeline_cache_dirty) return true;
     const std::filesystem::path path = pipeline_cache_path();
-    if (path.empty()) return;
+    if (path.empty()) return true;
     size_t size = 0;
-    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return;
+    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return true;
     std::vector<uint8_t> data(size);
-    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) return;
-    if (write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size})) g.pipeline_cache_dirty = false;
+    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) return true;
+    if (!write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size})) return false;
+    g.pipeline_cache_dirty = false;
+    return true;
 }
 
 // Makes a pipeline. Thread-safe: it reads only what start-up made (the
@@ -859,10 +863,10 @@ void load_pipeline_keys() {
     }
 }
 
-void save_pipeline_keys() {
-    if (!g.pipeline_keys_dirty) return;
+bool save_pipeline_keys() {
+    if (!g.pipeline_keys_dirty) return true;
     const std::filesystem::path path = pipeline_keys_path();
-    if (path.empty()) return;
+    if (path.empty()) return true;
     const uint32_t head[2] = {kKeysMagic, uint32_t(kKeyWords)};
     std::string bytes(reinterpret_cast<const char*>(head), sizeof head);
     for (const PipelineKey& k : g_known_keys) {
@@ -871,7 +875,19 @@ void save_pipeline_keys() {
         std::copy(k.spec.v.begin(), k.spec.v.end(), w.begin() + 1);
         bytes.append(reinterpret_cast<const char*>(w.data()), sizeof w);
     }
-    if (write_data_file_atomically(path, bytes)) g.pipeline_keys_dirty = false;
+    if (!write_data_file_atomically(path, bytes)) return false;
+    g.pipeline_keys_dirty = false;
+    return true;
+}
+
+// Both, when there's something new; after three failures in a row (a read-only or full folder)
+// it's said once and not tried again.
+void save_pipelines() {
+    if (g.pipeline_saves.given_up() || (!g.pipeline_keys_dirty && !g.pipeline_cache_dirty)) return;
+    const bool keys = save_pipeline_keys(), cache = save_pipeline_cache();
+    if (g.pipeline_saves.record(keys && cache))
+        std::fprintf(stderr, "qilin_run: Vulkan: the pipelines can't be saved in %s (a read-only or full folder?): not tried again this session\n",
+                     utf8_path(pipeline_cache_path().parent_path()).c_str());
 }
 
 void start_precompiling() {
@@ -2988,8 +3004,7 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         ++g.frame_number;
         packs().update();  // (texture packs: the settings' changes, and the replacements read since)
         if (g.frame_number % 300 == 0) {  // every 5 s, retry any failed save
-            save_pipeline_keys();
-            save_pipeline_cache();
+            save_pipelines();
         }
     }
     // The settings menu: the render thread finishes what it was given, then
