@@ -856,6 +856,42 @@ void test_cfg_loop_callback() {
     CHECK(callback != functions.end() && callback->second.origin == Origin::ImmPtr);
 }
 
+// A switch whose bound check CodeWarrior scheduled far above the bctr (35
+// instructions, as in Wii Sports' 802FD318, among floating-point stores):
+// the table is still proven.
+void test_cfg_far_bound_check() {
+    Program p;
+    put_be32(p.bytes, 0xE0, 0x80003260);  // entry
+    p.word(0x80003260, 0x28030001);       // cmplwi r3,1
+    for (uint32_t a = 0x80003264; a < 0x800032D4; a += 4) p.word(a, 0x90810008);  // stw r4,8(r1)
+    p.word(0x800032D4, Program::bc(0x800032D4, 12, 1, 0x800032F4));  // bgt default
+    p.word(0x800032D8, 0x3C808000);  // lis r4,0x8000
+    p.word(0x800032DC, 0x5460103A);  // slwi r0,r3,2
+    p.word(0x800032E0, 0x38845040);  // addi r4,r4,0x5040
+    p.word(0x800032E4, 0x7C04002E);  // lwzx r0,r4,r0
+    p.word(0x800032E8, 0x7C0903A6);  // mtctr r0
+    p.word(0x800032EC, 0x4E800420);  // bctr
+    p.word(0x800032F0, Program::li(3, 0));
+    p.word(0x800032F4, 0x4E800020);  // blr
+    p.word(0x800032F8, Program::li(3, 1));
+    p.word(0x800032FC, 0x4E800020);  // blr
+    p.word(0x80005040, 0x800032F0);
+    p.word(0x80005044, 0x800032F8);
+
+    auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto f = cfg.functions().find(0x80003260);
+    CHECK(f != cfg.functions().end());
+    if (f == cfg.functions().end()) return;
+    CHECK(f->second.jtabs.size() == 1);
+    if (f->second.jtabs.size() != 1) return;
+    CHECK(f->second.jtabs[0].proven);
+    CHECK(f->second.jtabs[0].entries == (std::vector<uint32_t>{0x800032F0, 0x800032F8}));
+}
+
 // ---------------------------------------------------------------- lifter
 
 void test_lifter() {
@@ -2236,6 +2272,7 @@ int main(int argc, char** argv) {
     test_decoder();
     test_cfg();
     test_cfg_loop_callback();
+    test_cfg_far_bound_check();
     test_lifter();
     test_runtime();
     test_native_memory_polling();
