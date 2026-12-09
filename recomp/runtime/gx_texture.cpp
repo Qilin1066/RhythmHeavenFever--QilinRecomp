@@ -5,6 +5,12 @@
 // Runtime code: no std::format.
 #include <cstdio>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
+
 #include "gx.hpp"
 #include "native.hpp"
 
@@ -32,6 +38,35 @@ uint8_t x6(uint32_t v) { return static_cast<uint8_t>(v << 2 | v >> 4); }
 uint8_t x3(uint32_t v) { return static_cast<uint8_t>(v << 5 | v << 2 | v >> 1); }
 
 void put(uint8_t* p, uint8_t r, uint8_t g, uint8_t b, uint8_t a) { p[0] = r, p[1] = g, p[2] = b, p[3] = a; }
+
+// A full RGBA8 tile stores the AR and GB byte pairs in separate planes.
+// Interleave them in four-pixel rows, matching the host RGBA byte order.
+void decode_rgba8_tile(const uint8_t* src, uint8_t* dst, size_t pitch) {
+#if defined(__x86_64__) || defined(_M_X64)
+    for (unsigned y = 0; y < 4; y += 2) {
+        const __m128i ar = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+        const __m128i gb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 32 + y * 8));
+        const __m128i rg = _mm_or_si128(_mm_srli_epi16(ar, 8), _mm_slli_epi16(gb, 8));
+        const __m128i ba = _mm_or_si128(_mm_srli_epi16(gb, 8), _mm_slli_epi16(ar, 8));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + y * pitch), _mm_unpacklo_epi16(rg, ba));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (y + 1) * pitch), _mm_unpackhi_epi16(rg, ba));
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    static constexpr uint8_t kOrder[] = {1, 8, 9, 0, 3, 10, 11, 2, 5, 12, 13, 4, 7, 14, 15, 6};
+    const uint8x16_t order = vld1q_u8(kOrder);
+    for (unsigned y = 0; y < 4; ++y) {
+        const uint8x16_t planes = vcombine_u8(vld1_u8(src + y * 8), vld1_u8(src + 32 + y * 8));
+        vst1q_u8(dst + y * pitch, vqtbl1q_u8(planes, order));
+    }
+#else
+    for (unsigned y = 0; y < 4; ++y) {
+        for (unsigned x = 0; x < 4; ++x) {
+            const unsigned i = y * 8 + x * 2;
+            put(dst + y * pitch + x * 4, src[i + 1], src[32 + i], src[33 + i], src[i]);
+        }
+    }
+#endif
+}
 
 void rgb565(uint8_t* p, uint16_t v) { put(p, x5(v >> 11), x6((v >> 5) & 63), x5(v & 31), 255); }
 void rgb5a3(uint8_t* p, uint16_t v) {
@@ -107,6 +142,10 @@ void decode_texture(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, cons
     for (uint32_t ty = 0; ty < tiles_y; ++ty)
         for (uint32_t tx = 0; tx < tiles_x; ++tx, src += t.bytes) {
             const uint32_t x0 = tx * t.w, y0 = ty * t.h;
+            if (format == kTexRgba8 && w - x0 >= 4 && h - y0 >= 4 && src <= UINT32_MAX - 63) {
+                decode_rgba8_tile(g_mem + src, out + (size_t(y0) * w + x0) * 4, size_t(w) * 4);
+                continue;
+            }
             if (format == kTexCmpr) {
                 for (uint32_t b = 0; b < 4; ++b) cmpr_block(src + 8 * b, out, w, x0 + 4 * (b & 1), y0 + 4 * (b >> 1), w, h);
                 continue;

@@ -33,7 +33,7 @@ struct LiftResult {
 class Lifter {
 public:
     explicit Lifter(const Cfg& cfg) : cfg_(cfg) {}
-    LiftResult lift(const Function& f) const;
+    LiftResult lift(const Function& f, const char* native_memory = nullptr) const;
 
 private:
     const Cfg& cfg_;

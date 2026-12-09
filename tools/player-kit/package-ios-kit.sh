@@ -7,7 +7,7 @@
 # On a Mac with Xcode 16 or newer (the iOS SDK), arm64, iOS 16 and later:
 #   <out>/lib/libbeatthebeat_ios_kit.a   the runtime (linked whole)
 #        lib/libbeatthebeat_ios_libs.a  what it links, MoltenVK too
-#        include/                       guest.hpp, native.hpp (what lifted code includes)
+#        include/                       headers used by lifted code
 #        build-flags.txt                sdk, cxxflags ($kit: the ios-kit folder)
 #        xcode/                         QilinGame.xcodeproj, Info.plist, Game.xcconfig,
 #                                       QilinGame.xcconfig, app.c, Assets.xcassets
@@ -55,7 +55,7 @@ rm -rf "$out"
 mkdir -p "$out/lib" "$out/include" "$out/xcode"
 cp "$build/ios-kit/lib/lib${game}_ios_kit.a" "$build/ios-kit/lib/lib${game}_ios_libs.a" "$out/lib/"
 cp "$build/ios-kit/build-flags.txt" "$out/"
-cp "$root/recomp/runtime/guest.hpp" "$root/recomp/runtime/native.hpp" "$out/include/"  # what the lifted code includes, as the desktop kits
+cp "$root/recomp/runtime/guest.hpp" "$root/recomp/runtime/native.hpp" "$root/recomp/runtime/native_memory.hpp" "$out/include/"
 cp -R "$here/ios/QilinGame.xcodeproj" "$here/ios/Assets.xcassets" "$here/ios/Info.plist" "$here/ios/QilinGame.xcconfig" \
       "$here/ios/app.c" "$out/xcode/"
 python3 "$here/ios/make_ios_icon.py" "$out/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"

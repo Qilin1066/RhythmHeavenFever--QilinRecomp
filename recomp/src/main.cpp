@@ -54,6 +54,7 @@
 #include "libraries.hpp"
 #include "lifter.hpp"
 #include "path.hpp"
+#include "sha256.hpp"
 #include "symbols.hpp"
 
 #ifndef QILIN_VERSION
@@ -296,6 +297,27 @@ bool update_file(const std::filesystem::path& p, const std::string& text) {
 // recompile.
 constexpr size_t kChunkFunctions = 256;
 
+const char* native_memory_helper(const Dol& dol, const Function& f) {
+    // PAL RVL SDK functions whose instructions match the shared Wii runtime paths.
+    static constexpr struct {
+        uint32_t address, size;
+        std::string_view digest;
+        const char* helper;
+    } routines[] = {
+        {0x800043C4u, 0x29C, "4b0937a77677e415129d2bd25a0e7f39d5b343260cdb65575a3044fac5bf9281", "try_native_memcpy"},
+        {0x80004660u, 0xB4, "5c05dd3ef66ec373c547f7d833fbd49a94758ee85bb65eea3509074be3e9c792", "try_native_fill_mem"},
+        {0x80104EF0u, 0x1C, "f58f7c8d679971405aab2dad8962c759a9df2175d01e58db592f9ae361e706db", "try_native_strlen"},
+        {0x80109290u, 0x4C, "ab681fe16038d8d49dd2cb6d793333d30bdf07835454dd43af45f03296fe3bcd", "try_native_memcmp"},
+        {0x8010BE10u, 0x40, "24e8c9534c8f394b64dc4a77d2b554b37dffe12239c2edb866851283eac57039", "try_native_strncmp"},
+    };
+    for (const auto& routine : routines) {
+        if (f.start == routine.address && f.end - f.start == routine.size &&
+            sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
+            return routine.helper;
+    }
+    return nullptr;
+}
+
 int cmd_lift(const Args& a) {
     if (!a.out_dir) throw Failure{"lift needs --out <dir>"};
     const Dol dol = load_dol(a.input);
@@ -336,6 +358,7 @@ int cmd_lift(const Args& a) {
     };
     std::set<std::string> seen_names, seen_units;  // to check the plan's names exist
     std::vector<std::string> chunks;
+    std::set<size_t> native_memory_chunks;
     size_t index = 0, lifted = 0, failed = 0, skipped = 0, native = 0;
     std::map<std::string, std::vector<uint32_t>> failures;  // reason -> functions
     for (const auto& [start, f] : cfg.functions()) {
@@ -360,9 +383,11 @@ int cmd_lift(const Args& a) {
         }
         const bool wanted = !a.range || (start >= a.range->first && start < a.range->second);
         LiftResult r;
-        if (wanted) r = lifter.lift(f);
+        const char* memory = a.runtime && wanted ? native_memory_helper(dol, f) : nullptr;
+        if (wanted) r = lifter.lift(f, memory);
         if (r.ok) {
             chunks.back() += r.code + "\n";
+            if (memory) native_memory_chunks.insert(chunks.size() - 1);
             ++lifted;
             continue;
         }
@@ -411,8 +436,9 @@ int cmd_lift(const Args& a) {
     for (size_t i = 0; i < chunks.size(); ++i) {
         const std::string name = std::format("lifted_{:03}.cpp", i);
         chunk_names.insert(name);
-        written += update_file(dir / name, banner + "#include <bit>\n#include \"functions.hpp\"\n\nnamespace qilin::gen {\n\n" +
-                                               chunks[i] + "}  // namespace qilin::gen\n");
+        const char* includes = native_memory_chunks.contains(i) ? "#include \"native_memory.hpp\"\n" : "";
+        written += update_file(dir / name, banner + "#include <bit>\n#include \"functions.hpp\"\n" + includes +
+                                               "\nnamespace qilin::gen {\n\n" + chunks[i] + "}  // namespace qilin::gen\n");
     }
     size_t removed = 0;  // chunks left by an earlier run over more functions
     for (const auto& e : std::filesystem::directory_iterator(dir)) {
