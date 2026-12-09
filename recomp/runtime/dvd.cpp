@@ -207,8 +207,51 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
 // request's number: a completion finds its own request still there, or
 // does nothing (it was cancelled and finished, or the block reused).
 std::map<uint32_t, uint64_t> g_pending;
-std::set<uint32_t> g_cancelled;  // cancelled asynchronously: the completion reports it
 uint64_t g_next_request = 1;
+// DVDCancelAsync of the request the drive is running (the earliest pending: one at a time, in
+// order): the SDK's Canceling flag and CancelCallback (800ED9A0). The request stays busy until
+// the drive's next interrupt, which ends it as cancelled.
+bool g_canceling = false;
+uint32_t g_canceling_block = 0, g_cancel_callback = 0;
+
+uint32_t executing() {  // the block the drive is running, or 0
+    uint32_t block = 0;
+    uint64_t first = UINT64_MAX;
+    for (const auto& [b, request] : g_pending)
+        if (request < first) first = request, block = b;
+    return block;
+}
+
+// Calls a guest callback(r3, r4) from a native, interrupts off, as the SDK's DVDCancelAsync
+// calls them; the caller's registers as they were.
+void call_off(Context& c, uint32_t callback, uint32_t r3, uint32_t r4) {
+    const bool enabled = interrupts_enabled();
+    set_interrupts_enabled(false);
+    const uint32_t old3 = c.r[3], old4 = c.r[4];
+    c.r[3] = r3, c.r[4] = r4;
+    call_guest(c, callback);
+    c.r[3] = old3, c.r[4] = old4;
+    set_interrupts_enabled(enabled);
+}
+
+// The drive's interrupt after a DVDCancelAsync of the running request, as the SDK's: the block
+// reads as cancelled, its callback hears -3, then the cancel's callback 0 (from an interrupt:
+// interrupts off already).
+void end_cancelled(Context& c, uint32_t block) {
+    g_pending.erase(block);
+    stats().dvd_pending = g_pending.size();
+    const uint32_t cancel_callback = g_cancel_callback;
+    g_canceling = false, g_canceling_block = 0, g_cancel_callback = 0;
+    poke32(block + kCbState, kStateCanceled);
+    if (const uint32_t callback = peek32(block + kCallback)) {
+        c.r[3] = static_cast<uint32_t>(kResultCanceled), c.r[4] = block;
+        call_guest(c, callback);
+    }
+    if (cancel_callback) {
+        c.r[3] = 0, c.r[4] = block;
+        call_guest(c, cancel_callback);
+    }
+}
 
 // The drive's time. An asynchronous read finishes after the time the
 // console's drive would take: one request at a time, each an access time
@@ -236,9 +279,10 @@ uint64_t drive_time(uint32_t bytes) {
 
 void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
     const uint64_t request = g_next_request++;
+    if (g_canceling && g_canceling_block == fi)  // read again before its cancel ended: that cancel is dropped
+        g_canceling = false, g_canceling_block = 0, g_cancel_callback = 0;
     g_pending[fi] = request;
     stats().dvd_pending = g_pending.size();
-    g_cancelled.erase(fi);
     post_interrupt([fi, result, callback, request](Context& c) {
         const auto it = g_pending.find(fi);
         if (tracing())
@@ -246,13 +290,13 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
                          it == g_pending.end() || it->second != request ? "nothing pending (cancelled or reused)" : "delivered",
                          callback);
         if (it == g_pending.end() || it->second != request) return;
+        if (g_canceling && g_canceling_block == fi) return end_cancelled(c, fi);  // done as the drive stopped
         g_pending.erase(it);
         stats().dvd_pending = g_pending.size();
-        const bool cancelled = g_cancelled.erase(fi) != 0;
-        poke32(fi + kCbState, cancelled ? kStateCanceled : kStateEnd);
-        if (!cancelled && result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
+        poke32(fi + kCbState, kStateEnd);
+        if (result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
         if (!callback) return;
-        c.r[3] = static_cast<uint32_t>(cancelled ? kResultCanceled : result);
+        c.r[3] = static_cast<uint32_t>(result);
         c.r[4] = fi;
         call_guest(c, callback);
     }, drive_time(bytes));
@@ -263,9 +307,9 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
 // so the game may free the block right after. Its queued completion then
 // finds nothing to do.
 void cancel_now(Context& c, uint32_t block) {
+    if (g_canceling && g_canceling_block == block) return;  // DVDCancelAsync's stop ends it
     if (!g_pending.erase(block)) return;
     stats().dvd_pending = g_pending.size();
-    g_cancelled.erase(block);
     poke32(block + kCbState, kStateCanceled);
     const uint32_t callback = peek32(block + kCallback);
     if (!callback) return;
@@ -275,8 +319,32 @@ void cancel_now(Context& c, uint32_t block) {
     c.r[3] = r3, c.r[4] = r4;
 }
 
-void cancel_later(uint32_t block) {
-    if (g_pending.contains(block)) g_cancelled.insert(block);
+// DVDCancelAsync's work: TRUE, or FALSE for the running request while a cancel of it is under
+// way (800ED9A0). A waiting request is taken out at once, its callback hearing -3, then the
+// cancel's 0 (800EDA04); one with nothing pending calls the cancel's at once (800ED980); both
+// interrupts off. The running one is stopped at the drive's next interrupt (a millisecond here),
+// which tells the read's callback -3, then the cancel's 0, in that order.
+bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
+    if (!g_pending.contains(block)) {
+        if (callback) call_off(c, callback, 0, block);
+        return true;
+    }
+    if (block != executing()) {
+        g_pending.erase(block);
+        stats().dvd_pending = g_pending.size();
+        poke32(block + kCbState, kStateCanceled);
+        if (const uint32_t read_callback = peek32(block + kCallback)) call_off(c, read_callback, static_cast<uint32_t>(kResultCanceled), block);
+        if (callback) call_off(c, callback, 0, block);
+        return true;
+    }
+    if (g_canceling) return false;
+    g_canceling = true, g_canceling_block = block, g_cancel_callback = callback;
+    const uint64_t request = g_pending[block];
+    post_interrupt([block, request](Context& ctx) {
+        const auto it = g_pending.find(block);
+        if (g_canceling && g_canceling_block == block && it != g_pending.end() && it->second == request) end_cancelled(ctx, block);
+    }, kIoLatency);
+    return true;
 }
 
 // __DVDTestAlarm(alarm): whether an OS alarm is one of DVD's own (OSAlarm's
@@ -326,59 +394,38 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
 QILIN_NATIVE(DVDGetDriveStatus) { c.r[3] = g_pending.empty() ? kStateEnd : kStateBusy; }
 
 // DVDCancel(block): 0 once cancelled, the request finished (cancel_now).
+// -1 while an asynchronous cancel of the block is under way, as the SDK's DVDCancel answers
+// when its DVDCancelAsync is refused.
 QILIN_NATIVE(DVDCancel) {
+    if (g_canceling && g_canceling_block == c.r[3]) {
+        c.r[3] = static_cast<uint32_t>(-1);
+        return;
+    }
     cancel_now(c, c.r[3]);
     c.r[3] = 0;
 }
-// A cancel's callback(0, block) when nothing is in flight: the SDK calls it
-// before it returns, interrupts off.
-void call_cancel_callback(Context& c, uint32_t callback, uint32_t block) {
-    const bool enabled = interrupts_enabled();
-    set_interrupts_enabled(false);
-    const uint32_t r3 = c.r[3], r4 = c.r[4];
-    c.r[3] = 0, c.r[4] = block;
-    call_guest(c, callback);
-    c.r[3] = r3, c.r[4] = r4;
-    set_interrupts_enabled(enabled);
-}
 
-// DVDCancelAsync(block, callback): the pending completion reports the
-// cancel, then the cancel's own callback runs. For a block with nothing
-// pending (ended, failed or cancelled) the SDK calls the callback at once
-// (800ED980 in the PAL game's DVDCancelAsync).
-QILIN_NATIVE(DVDCancelAsync) {
-    const uint32_t block = c.r[3], callback = c.r[4];
-    if (!g_pending.contains(block)) {
-        if (callback) call_cancel_callback(c, callback, block);
-        c.r[3] = 1;
-        return;
-    }
-    cancel_later(block);
-    if (callback)
-        post_interrupt([block, callback](Context& ctx) {
-            ctx.r[3] = 0;
-            ctx.r[4] = block;
-            call_guest(ctx, callback);
-        }, kIoLatency);
-    c.r[3] = 1;
-}
-// DVDCancelAllAsync(callback): with nothing in flight the SDK calls the
-// callback (0, NULL) at once (800EDDE8).
+// DVDCancelAsync(block, callback) -> TRUE, or FALSE (cancel_async).
+QILIN_NATIVE(DVDCancelAsync) { c.r[3] = cancel_async(c, c.r[3], c.r[4]) ? 1 : 0; }
+
+// DVDCancelAllAsync(callback), as the SDK's (800EDD70): every waiting request cancelled at once
+// (its callback -3), in the drive's order, then the running one through DVDCancelAsync with
+// the callback, which hears (0, that block) once the drive has stopped; with nothing running,
+// (0, NULL) at once (800EDDE8). Its answer is DVDCancelAsync's.
 QILIN_NATIVE(DVDCancelAllAsync) {
     const uint32_t callback = c.r[3];
-    if (g_pending.empty()) {
-        if (callback) call_cancel_callback(c, callback, 0);
+    const uint32_t running = executing();
+    std::vector<std::pair<uint64_t, uint32_t>> waiting;
+    for (const auto& [block, request] : g_pending)
+        if (block != running) waiting.emplace_back(request, block);
+    std::sort(waiting.begin(), waiting.end());
+    for (const auto& w : waiting) cancel_async(c, w.second, 0);
+    if (!running) {
+        if (callback) call_off(c, callback, 0, 0);
         c.r[3] = 1;
         return;
     }
-    for (const auto& pending : g_pending) g_cancelled.insert(pending.first);
-    if (callback)
-        post_interrupt([callback](Context& ctx) {
-            ctx.r[3] = 0;
-            ctx.r[4] = 0;
-            call_guest(ctx, callback);
-        }, kIoLatency);
-    c.r[3] = 1;
+    c.r[3] = cancel_async(c, running, callback) ? 1 : 0;
 }
 
 }  // namespace

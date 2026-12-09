@@ -12,15 +12,28 @@
 namespace qilin::rt {
 extern const NativeEntry g_natives[] = {{0, "", ""}};
 extern const size_t g_native_count = 0;
-extern const Symbol g_symbols[] = {{0, ""}};
-extern const size_t g_symbol_count = 0;
-// (The one guest function the test has: a callback that notes its arguments and the interrupt enable.)
+// The scheduler calls an interrupt's delivery makes, which do nothing here.
+extern const Symbol g_symbols[] = {{0x80200000u, "OSDisableScheduler"}, {0x80200010u, "OSEnableScheduler"}, {0x80200020u, "__OSReschedule"}};
+extern const size_t g_symbol_count = 3;
+// (The guest functions the test has: callbacks at kTestCallback and the next few words, which note
+// their arguments and the interrupt enable.)
 constexpr uint32_t kTestCallback = 0x80300000u;
 uint32_t g_called = 0, g_called_r3 = ~0u, g_called_r4 = 0;
 bool g_called_enabled = true;
+struct Called {
+    uint32_t fn, r3, r4;
+    bool enabled;
+    bool operator==(const Called&) const = default;
+};
+std::vector<Called> g_calls;
 void call(Context& c, uint32_t target, uint32_t from) {
-    if (target != kTestCallback) bad_jump(from, target);
+    if (target >= 0x80200000u && target <= 0x80200020u) {  // the scheduler
+        c.ret = from;
+        return;
+    }
+    if (target < kTestCallback || target >= kTestCallback + 0x20) bad_jump(from, target);
     ++g_called, g_called_r3 = c.r[3], g_called_r4 = c.r[4], g_called_enabled = interrupts_enabled();
+    g_calls.push_back({target, c.r[3], c.r[4], g_called_enabled});
     c.ret = from;
 }
 void report_profile() {}
@@ -90,6 +103,55 @@ int main() {
     check(c.r[3] == 1 && rt::g_called == 2 && rt::g_called_r3 == 0 && rt::g_called_r4 == 0 && !rt::g_called_enabled &&
               qilin::rt::interrupts_enabled(),
           "DVDCancelAllAsync with nothing in flight calls its callback (0, NULL) at once, interrupts off");
+
+    // Two asynchronous reads: the drive runs the first, the second waits.
+    using Called = rt::Called;
+    constexpr uint32_t fi2 = 0x80000200u, read1 = rt::kTestCallback + 4, read2 = rt::kTestCallback + 8;
+    const auto read_async = [&](uint32_t block, uint32_t entry, uint32_t callback) {
+        c.r[3] = entry, c.r[4] = block;
+        qilin::rt::qilin_native_DVDFastOpen(c);
+        c.r[3] = block, c.r[4] = buffer, c.r[5] = 4, c.r[6] = 0, c.r[7] = callback, c.r[8] = 2;
+        qilin::rt::qilin_native_DVDReadAsyncPrio(c);
+    };
+    const auto cancel_async = [&](uint32_t block, uint32_t callback) {
+        c.r[3] = block, c.r[4] = callback;
+        qilin::rt::qilin_native_DVDCancelAsync(c);
+        return c.r[3];
+    };
+    const auto deliver_all = [&] {
+        while (qilin::rt::wait_and_deliver(c)) {
+        }
+    };
+    rt::g_calls.clear();
+    read_async(fi, 1, read1);
+    read_async(fi2, 2, read2);
+    check(cancel_async(fi2, rt::kTestCallback + 12) == 1 && rt::peek32(fi2 + rt::kCbState) == rt::kStateCanceled &&
+              rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}, {rt::kTestCallback + 12, 0, fi2, false}} &&
+              qilin::rt::interrupts_enabled(),
+          "DVDCancelAsync of a waiting read: cancelled at once, its callback hears -3, then the cancel's 0, interrupts off");
+    rt::g_calls.clear();
+    check(cancel_async(fi, rt::kTestCallback + 16) == 1 && rt::peek32(fi + rt::kCbState) == rt::kStateBusy && rt::g_calls.empty(),
+          "DVDCancelAsync of the read in flight: TRUE, still busy, nobody told yet");
+    c.r[3] = fi;
+    qilin::rt::qilin_native_DVDCancel(c);
+    const uint32_t sync_cancel = c.r[3];
+    check(cancel_async(fi, rt::kTestCallback + 20) == 0 && sync_cancel == 0xFFFFFFFFu && rt::peek32(fi + rt::kCbState) == rt::kStateBusy && rt::g_calls.empty(),
+          "while it stops, another DVDCancelAsync is FALSE and DVDCancel -1");
+    deliver_all();
+    check(rt::g_calls == std::vector<Called>{{read1, 0xFFFFFFFDu, fi, false}, {rt::kTestCallback + 16, 0, fi, false}} &&
+              rt::peek32(fi + rt::kCbState) == rt::kStateCanceled,
+          "the drive stops: the block reads as cancelled, its read's callback hears -3, then the cancel's 0, and nothing more");
+    // DVDCancelAllAsync: the waiting read at once, the running one when the drive stops, then the callback (0, that block).
+    rt::g_calls.clear();
+    read_async(fi, 1, read1);
+    read_async(fi2, 2, read2);
+    c.r[3] = rt::kTestCallback + 12;
+    qilin::rt::qilin_native_DVDCancelAllAsync(c);
+    check(c.r[3] == 1 && rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}} && rt::peek32(fi + rt::kCbState) == rt::kStateBusy,
+          "DVDCancelAllAsync: the waiting read is cancelled at once, the running one stays busy");
+    deliver_all();
+    check(rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}, {read1, 0xFFFFFFFDu, fi, false}, {rt::kTestCallback + 12, 0, fi, false}},
+          "then the running read hears -3 and the callback (0, its block)");
 
     fs::remove_all(root, ec);
     return failures ? 1 : 0;
