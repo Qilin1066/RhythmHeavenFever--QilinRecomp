@@ -3,9 +3,11 @@
 // stack overflow, which needs the handler's own stack (prepare_crash_stack),
 // and an exception nothing caught. Punch-Out's test, for this runtime.
 // "log": the log's 64 MiB cap (machine.cpp), with a crash's report still
-// written to the file past it. "log-cleanup", after it (CTest's fixture, run
-// however "log" ended): its folder and the 80 MiB file removed, which "log"
-// can't do itself (the log stays open until the process ends).
+// written to the file past it. "old-log": the run before's log kept as
+// qilin_run.old.log while another program holds it for a moment.
+// "log-cleanup", after both (CTest's fixture, run however they ended): their
+// folders and the 80 MiB file removed, which they can't do themselves (the
+// log stays open until the process ends).
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +21,16 @@
 
 #include "machine.hpp"
 #include "report.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 volatile bool g_stop = false;
@@ -41,6 +53,45 @@ int deeper(int n) {
 }  // namespace
 
 std::filesystem::path log_cap_folder() { return std::filesystem::temp_directory_path() / "qilin_log_cap_test"; }
+std::filesystem::path old_log_folder() { return std::filesystem::temp_directory_path() / "qilin_old_log_test"; }
+
+// The last run's log held open by another program (a virus scanner reading it, sharing all but
+// its removal) for 200 ms as this run starts: it is kept as qilin_run.old.log all the same.
+// (Before, the rename failed at once and the new log's open emptied it.)
+int old_log() {
+    namespace fs = std::filesystem;
+    const fs::path folder = old_log_folder();
+    std::error_code ec;
+    fs::remove_all(folder, ec);
+    fs::create_directories(folder, ec);
+    const std::string before = "the run before's log\n";
+    std::ofstream(folder / "qilin_run.log", std::ios::binary) << before;
+#if defined(_WIN32)
+    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
+    _putenv_s("QILIN_LOG", "");
+    const HANDLE held = CreateFileW((folder / "qilin_run.log").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (held == INVALID_HANDLE_VALUE) {
+        std::printf("FAIL the old log can't be held\n");
+        return 1;
+    }
+    std::thread release([held] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        CloseHandle(held);
+    });
+#else
+    setenv("BEATTHEBEAT_SAVE_DIR", folder.c_str(), 1);
+    unsetenv("QILIN_LOG");
+#endif
+    const bool logged = !qilin::rt::log_to_file().empty();
+#if defined(_WIN32)
+    release.join();
+#endif
+    std::ifstream in(folder / "qilin_run.old.log", std::ios::binary);
+    const std::string kept((std::istreambuf_iterator<char>(in)), {});
+    std::printf("%s the log is the file\n%s the run before's is qilin_run.old.log\n", logged ? "ok" : "FAIL", kept == before ? "ok" : "FAIL");
+    return logged && kept == before ? 0 : 1;
+}
 
 // 80 MiB of lines, then a crash's report: the file stops near 64 MiB with
 // the notice, and has the report after it.
@@ -90,16 +141,19 @@ int log_cap() {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log|old-log|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
+    if (std::strcmp(argv[1], "old-log") == 0) return old_log();
     if (std::strcmp(argv[1], "log-cleanup") == 0) {
-        std::error_code ec;
-        std::filesystem::remove_all(log_cap_folder(), ec);
-        if (ec || std::filesystem::exists(log_cap_folder(), ec)) {
-            std::printf("FAIL %s can't be removed: %s\n", log_cap_folder().string().c_str(), ec.message().c_str());
-            return 1;
+        for (const std::filesystem::path& folder : {log_cap_folder(), old_log_folder()}) {
+            std::error_code ec;
+            std::filesystem::remove_all(folder, ec);
+            if (ec || std::filesystem::exists(folder, ec)) {
+                std::printf("FAIL %s can't be removed: %s\n", folder.string().c_str(), ec.message().c_str());
+                return 1;
+            }
         }
         return 0;
     }

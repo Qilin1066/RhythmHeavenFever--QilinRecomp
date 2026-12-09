@@ -223,8 +223,11 @@ std::string log_to_file() {
         const std::filesystem::path path = dir / "qilin_run.log";
         // The run before's log is kept as qilin_run.old.log (Mario Kart's):
         // starting the game again to see whether a crash repeats would
-        // otherwise destroy the only record of it.
-        std::filesystem::rename(path, dir / "qilin_run.old.log", ec);
+        // otherwise destroy the only record of it. Waiting a moment for a log
+        // that is held (a virus scanner or the indexer reading it as the last
+        // run ended; move_data_file): a plain rename failed then, and the open
+        // below emptied the only copy.
+        move_data_file(path, dir / "qilin_run.old.log", true);
 #if defined(_WIN32)
         const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
         if (!h || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {

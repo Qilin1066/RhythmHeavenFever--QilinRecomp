@@ -714,7 +714,10 @@ set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
 # The log's 64 MiB cap (machine.cpp): 80 MiB written, a crash's report after.
 add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
 set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED qilin_log_cap)
-# Its 80 MiB folder removed after it, however it ended (it can't itself: the log is open until it exits).
+# The run before's log kept as qilin_run.old.log while another program holds it for a moment.
+add_test(NAME qilin_crash_report_test_old_log COMMAND qilin_crash_report_test old-log)
+set_tests_properties(qilin_crash_report_test_old_log PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED qilin_log_cap)
+# Their folders (the 80 MiB log's) removed after them, however they ended (it can't itself: the log is open until it exits).
 add_test(NAME qilin_crash_report_test_log_cleanup COMMAND qilin_crash_report_test log-cleanup)
 set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLEANUP qilin_log_cap)
 endif()
@@ -730,7 +733,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher settings lock)
+foreach(mode game launcher settings lock move move-held)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
