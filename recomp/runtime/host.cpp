@@ -50,7 +50,9 @@ SDL_Window* g_window = nullptr;
 // be opened at start), used by the game's (play_audio).
 std::atomic<SDL_AudioStream*> g_audio{nullptr};
 std::atomic<int> g_floor_ms{0};  // the least latency the open device can be held at (open_audio)
+#if !defined(QILIN_IOS)  // (iOS follows its audio session's routes instead: g_ios_device_ms)
 double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
+#endif
 std::atomic<double> g_audio_ms{0};    // the sound queued, smoothed (the F3 readout)
 std::atomic<double> g_display_hz{0};  // the window's display's refresh now (the F3 readout)
 #if defined(_WIN32)
