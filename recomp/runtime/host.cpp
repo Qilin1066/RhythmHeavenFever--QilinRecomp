@@ -643,8 +643,10 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         // target at once, so the lag is the target again, not whatever the
         // queue grows back to.
         ++st.audio_underruns;
-        static const std::vector<uint8_t> silence(size_t(200) * kBytesPerMs, 0);  // the most a target can be
-        const int fill = std::max(target - bytes, 0);
+        static const std::vector<uint8_t> silence(size_t(200) * kBytesPerMs, 0);  // the most the setting can ask for
+        // (The device's floor can be more, with a device buffer of 200 ms or
+        // so: never more than there is silence to read.)
+        const int fill = std::clamp(target - bytes, 0, int(silence.size()));
         SDL_PutAudioStreamData(audio, silence.data(), fill & ~3);
         queued = fill & ~3;
     }
