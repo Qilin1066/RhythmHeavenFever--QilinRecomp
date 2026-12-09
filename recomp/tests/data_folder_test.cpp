@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 
 #include "settings.hpp"
@@ -34,7 +35,8 @@ bool set_env(const char* name, const std::filesystem::path& value) {
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
-    const std::filesystem::path base = std::filesystem::temp_directory_path() / ("qilin_data_folder_test_" + mode);
+    std::filesystem::path base = std::filesystem::temp_directory_path() / ("qilin_data_folder_test_" + mode);
+    base += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::error_code ec;
     std::filesystem::remove_all(base, ec);
     // A Japanese and accented name: the narrow environment would lose it on Windows.

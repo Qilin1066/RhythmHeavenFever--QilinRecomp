@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -40,7 +41,8 @@ void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
 
 int main() {
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "qilin_dvd_test";
+    fs::path root = fs::temp_directory_path() / "qilin_dvd_test";
+    root += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root / "sys");
