@@ -164,6 +164,29 @@ int main() {
     deliver_all();
     check(rt::g_calls.size() == 1, "and its completion brings nothing more");
 
+    // A cancelled read gives the drive's time it had left back: the reads behind it move up, and
+    // complete once, at their new time.
+    rt::g_calls.clear();
+    constexpr uint32_t fi3 = 0x80000300u, read3 = rt::kTestCallback + 24;
+    read_async(fi, 1, read1);
+    read_async(fi2, 2, read2);
+    read_async(fi3, 1, read3);
+    const uint64_t first_end = rt::g_slots.at(fi).end, third_ticks = rt::g_slots.at(fi3).end - rt::g_slots.at(fi3).start;
+    check(rt::g_slots.at(fi3).start == rt::g_slots.at(fi2).end, "three reads queue back to back on the drive");
+    check(cancel_async(fi2, 0) == 1 && rt::g_slots.at(fi3).start == first_end && rt::g_slots.at(fi3).end == first_end + third_ticks &&
+              rt::g_drive_free == first_end + third_ticks,
+          "a waiting read cancelled: the one behind it starts where it would have");
+    const uint64_t before = rt::time_base();
+    c.r[3] = fi;
+    qilin::rt::qilin_native_DVDCancel(c);
+    const uint64_t after = rt::time_base();
+    check(rt::g_slots.at(fi3).start >= before && rt::g_slots.at(fi3).start <= after && rt::g_slots.at(fi3).end == rt::g_slots.at(fi3).start + third_ticks,
+          "the running read cancelled: the next one starts at once");
+    deliver_all();
+    check(rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}, {read1, 0xFFFFFFFDu, fi, false}, {read3, 4, fi3, false}} &&
+              rt::g_slots.empty() && rt::peek32(fi3 + rt::kCbState) == rt::kStateEnd,
+          "and it completes once, its earlier completions finding nothing");
+
     fs::remove_all(root, ec);
     return failures ? 1 : 0;
 }
