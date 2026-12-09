@@ -1,6 +1,7 @@
 // The save history (recomp/runtime/save_history.cpp): Wii Sports/Play's test,
 // with what the NAND keeps before a write or a delete (keep_before_change).
 #include "save_history.hpp"
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -20,6 +21,26 @@ int main() {
         write("version " + std::to_string(i));
         check(qilin::rt::backup_save(nand, save, error), "backup succeeds");
     }
+#if defined(_WIN32)
+    {
+        // An old copy that can't be removed (held open by another program: an editor, a virus
+        // scanner) doesn't refuse the save: the new copy is kept, and the old one goes at a later save.
+        const fs::path history = folder / "save-backups/title/game/save.dat.history";
+        std::vector<fs::path> kept;
+        for (const auto& e : fs::directory_iterator(history)) kept.push_back(e.path());
+        std::sort(kept.begin(), kept.end());
+        {
+            std::ifstream held(kept.front(), std::ios::binary);  // (shared for reading and writing, not for deleting)
+            write("while the oldest is held");
+            check(held && qilin::rt::backup_save(nand, save, error), "a backup is made while the oldest copy can't be removed");
+            check(fs::exists(kept.front()), "the held copy stays meanwhile");
+        }
+        write("after it is let go");
+        check(qilin::rt::backup_save(nand, save, error) && !fs::exists(kept.front()) &&
+                  std::distance(fs::directory_iterator(history), fs::directory_iterator()) == 5,
+              "and goes at the next save");
+    }
+#endif
     auto backups = qilin::rt::save_backups(nand);
     check(backups.size() == 5, "history bounded to five per save");
     check(backups.front().label.starts_with("Wii data: save.dat / "), "a file outside a title's data folder is Wii data");
