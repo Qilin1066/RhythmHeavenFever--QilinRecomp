@@ -17,4 +17,13 @@ inline int32_t nand_read(std::istream& stream, char* bytes, uint32_t length) {
     return count;
 }
 
+// A read straight after a write on a file open both ways: C requires a seek
+// between them on a FILE, and Microsoft's file streams keep that rule (a
+// read there returned other bytes, and the file was cut short at the
+// write's end when closed). Position the stream where the write left it.
+inline void position_for_read(std::iostream& stream) {
+    stream.clear();
+    stream.seekg(stream.tellp());
+}
+
 }  // namespace qilin::rt

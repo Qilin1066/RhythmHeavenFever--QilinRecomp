@@ -190,6 +190,7 @@ QILIN_NATIVE(NANDRead) {
         return;
     }
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDRead's buffer");
+    if (f->mode & kModeWrite) position_for_read(f->stream);
     const int32_t result = nand_read(f->stream, reinterpret_cast<char*>(g_mem + c.r[4]), c.r[5]);
     // A hard failure may have changed part of the buffer without reporting
     // its size. Invalidate conservatively then; EOF reports an exact count.
