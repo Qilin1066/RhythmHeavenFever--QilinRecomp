@@ -324,6 +324,7 @@ struct Vk {
     std::mutex overlay_lock;
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
+    float max_lod_bias = 2;        // the GPU's maxSamplerLodBias (Vulkan's least, until create_device)
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
@@ -904,7 +905,9 @@ VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1) {
     if ((min_code & 3) && levels > 1) {
         si.maxLod = std::min(float((mode1 >> 8) & 0xFF) / 16.0f, float(levels - 1));
         si.minLod = std::min(float(mode1 & 0xFF) / 16.0f, si.maxLod);  // Vulkan needs minLod <= maxLod
-        si.mipLodBias = float(static_cast<int8_t>((mode0 >> 9) & 0xFF)) / 32.0f;
+        // GX's -4 to +3.97, within what the GPU takes (VUID-VkSamplerCreateInfo-mipLodBias-01069:
+        // Vulkan promises only 2; most GPUs take 15 or more).
+        si.mipLodBias = std::clamp(float(static_cast<int8_t>((mode0 >> 9) & 0xFF)) / 32.0f, -g.max_lod_bias, g.max_lod_bias);
     }
     VkSampler s;
     vk_check(vkCreateSampler(g.device, &si, nullptr, &s), "vkCreateSampler");
@@ -2940,6 +2943,7 @@ bool create_device() {
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
+    g.max_lod_bias = props.limits.maxSamplerLodBias;
 
     VkPhysicalDeviceVulkan13Features f13 = vk_struct<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     VkPhysicalDeviceFeatures2 f2 = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
