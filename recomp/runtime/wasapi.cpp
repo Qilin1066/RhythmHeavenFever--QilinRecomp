@@ -197,6 +197,9 @@ void run(std::promise<Result> ready) {
             DWORD task = 0;
             const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
             if (FAILED(client->Start())) {
+                // (Opened again after every loss of the device: nothing of a refusal may stay.)
+                SDL_DestroyAudioStream(stream);
+                if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
                 CloseHandle(event);
                 fail("the device won't start");
                 goto done;
