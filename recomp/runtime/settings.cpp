@@ -587,8 +587,23 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
     bool ok = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && sync_file(out);
     ok = std::fclose(out) == 0 && ok;
     if (ok) {
+        // The rename itself on the disk too, or a power cut can bring the old
+        // file back after the new one was reported saved (the sister
+        // projects' cache_file): written through on Windows, the folder
+        // synced elsewhere.
+#if defined(_WIN32)
+        ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
         std::filesystem::rename(tmp, path, ec);
         ok = !ec;
+        if (ok) {
+            const std::filesystem::path parent = path.has_parent_path() ? path.parent_path() : std::filesystem::path(".");
+            if (const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
+                (void)fsync(dir);
+                close(dir);
+            }
+        }
+#endif
     }
     if (!ok) std::filesystem::remove(tmp, ec);
     return ok;
