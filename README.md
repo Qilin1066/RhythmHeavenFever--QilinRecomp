@@ -131,6 +131,8 @@ Every connected controller plays the remote, and rumble reaches them.
 
 The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`), or the folder `BEATTHEBEAT_SAVE_DIR` names (else `QILIN_SAVE_DIR`, the launcher's name for it; any folder name, made if missing): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, copied to the console where there is one; the run before's is `qilin_run.old.log`), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
 
+The five latest previous copies of each save are kept in `save-backups/` in the data folder, taken before the game writes or deletes it. To go back to one, open the settings menu (F1), Game, Save recovery, and choose **Restore and quit**: the copy is put back the next time the game starts, and the save it replaces is kept first.
+
 | `[display]` | |
 |---|---|
 | `preset` | `original` (the console's picture), `low-end` (Raspberry Pi 4–class), `desktop` (3× resolution, 16× anisotropic); later keys override it |

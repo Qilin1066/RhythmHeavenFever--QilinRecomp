@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Added
 
+- **A save history with recovery in the settings menu**, as Wii Sports/Play's and Punch-Out!!'s (their `save_history.cpp`, for this runtime's NAND, with their test): the five latest previous copies of each save, taken before the game writes or deletes it, in `save-backups/` in the data folder. The menu's Game page lists them under Save recovery; Restore and quit puts the chosen one back at the next start, the save it replaces kept first. A save that can't be copied first isn't changed (the game hears ACCESS), so a full disk can't take the last good save.
 - SMAA anti-aliasing and AMD FSR 1 upscaling with its sharpening (`[display] smaa`, `fsr`, `sharpness`; the menu's Picture section), as Billy Hatcher QilinRecomp has them. FSR runs where the picture is shown larger than it's drawn, not at whole multiples.
 - A playback device by name (`[audio] device`, the menu's Sound section; from the next start), falling back to the system's default when it isn't there or won't open, and opened again on the default when it's unplugged.
 - Mute while the game isn't in front (`[audio] mute_unfocused`) and the rumble's strength (`[controls] rumble_strength`).

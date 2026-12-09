@@ -30,6 +30,7 @@
 #include "path.hpp"
 #include "profile.hpp"
 #include "report.hpp"
+#include "save_history.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
 #if !defined(QILIN_IOS) && !defined(QILIN_HEADLESS_ONLY)
@@ -175,6 +176,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     rt::init_nand(build->disc_id);
+    // A save chosen in the settings menu's Save recovery goes back before the
+    // game opens a file (save_history.hpp). One that can't is said here and
+    // in the menu, and the game plays the save it has.
+    if (std::string error; !rt::nand_root().empty() && !rt::apply_save_restore(rt::nand_root(), error))
+        std::fprintf(stderr, "qilin_run: save recovery: %s\n", error.c_str());
     rt::fine_timers();
     rt::start_sampling();
     if (!rt::map_guest_memory()) {

@@ -199,6 +199,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/input.cpp
     recomp/runtime/audio.cpp
     recomp/runtime/nand.cpp
+    recomp/runtime/save_history.cpp
     recomp/runtime/profile.cpp
     recomp/runtime/coherence.cpp
     recomp/runtime/settings.cpp
@@ -695,6 +696,11 @@ target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warning
 foreach(mode game launcher settings lock)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
+# The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
+add_executable(qilin_save_history_test recomp/tests/save_history_test.cpp recomp/runtime/save_history.cpp recomp/runtime/settings.cpp)
+target_include_directories(qilin_save_history_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_save_history_test PRIVATE qilin_runtime qilin_warnings)
+add_test(NAME qilin_save_history_test COMMAND qilin_save_history_test)
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 

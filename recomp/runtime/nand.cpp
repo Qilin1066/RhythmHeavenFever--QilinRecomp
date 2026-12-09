@@ -26,6 +26,8 @@
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "path.hpp"
+#include "save_history.hpp"
 #include "settings.hpp"
 
 namespace qilin::rt {
@@ -204,6 +206,16 @@ QILIN_NATIVE(NANDWrite) {
         return;
     }
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
+    // The file as it was goes to the save history first (save_history.hpp), once for each opening;
+    // a file that can't be kept isn't written.
+    if (!f->written && c.r[5]) {
+        std::string error;
+        if (!keep_before_change(nand.root, f->path, error)) {
+            std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
+            c.r[3] = static_cast<uint32_t>(kAccess);
+            return;
+        }
+    }
     f->stream.clear();
     // A write after a read needs the file positioned between them (the C
     // library's rule, which a file stream's buffer keeps): put where the read
@@ -377,7 +389,11 @@ QILIN_NATIVE(NANDDelete) {
     std::error_code ec;
     if (p.empty()) c.r[3] = static_cast<uint32_t>(kInvalid);
     else if (!std::filesystem::exists(p, ec)) c.r[3] = static_cast<uint32_t>(kNoExists);
-    else c.r[3] = static_cast<uint32_t>(std::filesystem::remove_all(p, ec) && !ec ? kOk : kAccess);
+    else if (std::string error; !keep_before_change(nand.root, p, error)) {
+        // What is deleted goes to the save history first; what can't be kept isn't deleted.
+        std::fprintf(stderr, "qilin_run: saves: %s: %s isn't deleted\n", error.c_str(), qilin::utf8_path(p).c_str());
+        c.r[3] = static_cast<uint32_t>(kAccess);
+    } else c.r[3] = static_cast<uint32_t>(std::filesystem::remove_all(p, ec) && !ec ? kOk : kAccess);
 }
 
 // NANDGetType(path, u8* type): file 1, directory 2; NOEXISTS if neither.
@@ -391,6 +407,8 @@ QILIN_NATIVE(NANDGetType) {
 }
 
 }  // namespace
+
+const std::filesystem::path& nand_root() { return nand.root; }
 
 void init_nand(std::string_view disc_id) {
     // The title ID's low half is the game code's four characters, in hex.

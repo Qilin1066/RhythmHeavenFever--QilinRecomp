@@ -26,6 +26,8 @@
 #include <string>
 #include <vector>
 
+#include "save_history.hpp"
+
 union SDL_Event;
 struct SDL_Window;
 
@@ -84,6 +86,10 @@ private:
     bool wait_release_ = false;   // after one was taken: the mouse and the pad's navigation back once it's let go
     std::string note_;            // said under the table (what moved where)
     std::string report_note_;     // said under "Write a report"
+    // Save recovery: the backups as last listed (save_history.hpp), and why a restore wasn't asked for.
+    std::vector<SaveBackup> save_history_;
+    bool history_loaded_ = false;
+    std::string restore_note_;
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place until banner_until_).
     unsigned frames_wanted_ = 0;
