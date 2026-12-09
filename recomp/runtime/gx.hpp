@@ -272,6 +272,20 @@ inline bool copy_serves(uint32_t copy_bytes, uint32_t copy_w, uint32_t copy_h, u
 // formats through `tlut`. An unknown format stops.
 void decode_texture(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, const Tlut* tlut, uint8_t* out);
 
+// Saving the pipeline cache and its keys: a save that fails is tried again later, but once
+// kTries in a row have failed (a read-only or full folder) not again this session.
+struct SaveFailures {
+    static constexpr int kTries = 3;
+    int in_a_row = 0;
+    bool given_up() const { return in_a_row >= kTries; }
+    // Counts a save; true for the failure that gives up (to be told once).
+    bool record(bool saved) {
+        if (given_up()) return false;
+        in_a_row = saved ? 0 : in_a_row + 1;
+        return given_up();
+    }
+};
+
 // The renderer replaces the headless sink (gx_vulkan.cpp).
 void set_sink(Sink* s);
 
