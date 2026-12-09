@@ -11,10 +11,22 @@
 #include <sstream>
 #include <type_traits>
 #include <utility>
+#include <chrono>
+#include <cstring>
+#include <thread>
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -647,8 +659,32 @@ const std::vector<std::string>& settings_problems() {
     return g_problems;
 }
 
+std::filesystem::path env_path(const char* name) {
+#if defined(_WIN32)
+    // The wide variable, as LOCALAPPDATA's: the narrow one is in the ANSI
+    // code page, which may not hold the folder's name.
+    const std::wstring wide(name, name + std::strlen(name));
+    const wchar_t* p = _wgetenv(wide.c_str());
+#else
+    const char* p = std::getenv(name);
+#endif
+    return p && *p ? std::filesystem::path(p) : std::filesystem::path();
+}
+
 std::filesystem::path game_data_dir() {
     static const std::filesystem::path dir = [] {
+        // BEATTHEBEAT_SAVE_DIR, or QILIN_SAVE_DIR, which the player kit's
+        // launcher takes for the same folder (tools/player-kit/launcher/kit.hpp):
+        // its disc choice and build cache stay beside the saves (as the
+        // sister recomps' <GAME>_SAVE_DIR). Used as it is: no old folder moves.
+        std::filesystem::path chosen = env_path("BEATTHEBEAT_SAVE_DIR");
+        if (chosen.empty()) chosen = env_path("QILIN_SAVE_DIR");
+        if (!chosen.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(chosen, ec);
+            if (ec) std::fprintf(stderr, "qilin_run: the data folder %s can't be made (%s)\n", qilin::utf8_path(chosen).c_str(), ec.message().c_str());
+            return chosen;
+        }
         const std::filesystem::path base = user_data_base();
         if (base.empty()) return base;
         const std::filesystem::path now = base / "qilin" / "beatthebeat", before = base / "BeatTheBeat-QilinComp";
@@ -667,6 +703,72 @@ std::filesystem::path game_data_dir() {
         return now;
     }();
     return dir;
+}
+
+namespace {
+#if defined(_WIN32)
+HANDLE g_lock = INVALID_HANDLE_VALUE;  // the data folder's lock, opened unshared
+#elif !defined(QILIN_IOS)
+int g_lock = -1;  // the data folder's lock, under flock
+#endif
+}  // namespace
+
+bool lock_data_folder(unsigned wait_ms) {
+#if defined(QILIN_IOS)
+    (void)wait_ms;
+    return true;  // (an app runs once, in a container of its own)
+#else
+    const std::filesystem::path dir = game_data_dir();
+    if (dir.empty()) return true;  // (no data folder: nothing to share)
+    const std::filesystem::path path = dir / "beatthebeat.lock";
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    for (;;) {
+#if defined(_WIN32)
+        // No sharing: a second open fails with a sharing violation while this handle lives.
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            g_lock = h;
+            return true;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
+            std::fprintf(stderr, "qilin_run: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n",
+                         qilin::utf8_path(path).c_str(), static_cast<unsigned long>(error));
+            return true;
+        }
+#else
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            std::fprintf(stderr, "qilin_run: %s can't be opened (%s): another copy of the game on this folder won't be noticed\n",
+                         path.c_str(), std::strerror(errno));
+            return true;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+            g_lock = fd;
+            return true;
+        }
+        const int error = errno;
+        close(fd);
+        if (error != EWOULDBLOCK) {
+            std::fprintf(stderr, "qilin_run: %s can't be locked (%s): another copy of the game on this folder won't be noticed\n",
+                         path.c_str(), std::strerror(error));
+            return true;
+        }
+#endif
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+#endif
+}
+
+void unlock_data_folder() {
+#if defined(_WIN32)
+    if (g_lock != INVALID_HANDLE_VALUE) CloseHandle(g_lock), g_lock = INVALID_HANDLE_VALUE;
+#elif !defined(QILIN_IOS)
+    if (g_lock >= 0) close(g_lock), g_lock = -1;
+#endif
 }
 
 std::filesystem::path settings_path() {

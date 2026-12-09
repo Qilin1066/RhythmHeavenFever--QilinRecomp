@@ -16,6 +16,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - SMAA anti-aliasing and AMD FSR 1 upscaling with its sharpening (`[display] smaa`, `fsr`, `sharpness`; the menu's Picture section), as Billy Hatcher QilinRecomp has them. FSR runs where the picture is shown larger than it's drawn, not at whole multiples.
 - A playback device by name (`[audio] device`, the menu's Sound section; from the next start), falling back to the system's default when it isn't there or won't open, and opened again on the default when it's unplugged.
 - Mute while the game isn't in front (`[audio] mute_unfocused`) and the rumble's strength (`[controls] rumble_strength`).
+- The data folder can be chosen: `BEATTHEBEAT_SAVE_DIR`, else `QILIN_SAVE_DIR` (the launcher's name for it), as the sister projects' `<GAME>_SAVE_DIR`. One copy of the game to a data folder (Punch-Out's lock): a second copy started on the same folder says so in a message and ends with exit status 4 instead of overwriting the first one's saves, settings and log. Headless, hidden-window and bot runs aren't held to it.
 
 ### Changed
 

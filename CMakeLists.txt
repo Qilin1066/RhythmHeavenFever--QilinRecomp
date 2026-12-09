@@ -686,6 +686,14 @@ add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/c
 target_include_directories(qilin_capture_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
+# The data folder (BEATTHEBEAT_SAVE_DIR, QILIN_SAVE_DIR) and its lock (settings.cpp), a case a
+# process: the folder is worked out once a run (Punch-Out's paths and folder lock tests).
+add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
+target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
+foreach(mode game launcher lock)
+    add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
+endforeach()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 
