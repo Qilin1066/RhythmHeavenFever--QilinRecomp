@@ -486,6 +486,19 @@ void transition(VkCommandBuffer cb, Image& im, VkImageLayout to, VkImageAspectFl
     transition(cb, im.img, im.layout, to, aspect, im.levels);
     im.layout = to;
 }
+// Everything recorded before done writing before anything after starts:
+// for a write followed by another in the same layout (a clear, then a copy
+// or blit into the same image), where no transition stands between them
+// and the two could otherwise run in either order.
+void writes_done(VkCommandBuffer cb) {
+    VkMemoryBarrier2 m = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    m.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    m.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    m.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo d = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.memoryBarrierCount = 1, d.pMemoryBarriers = &m;
+    vkCmdPipelineBarrier2(cb, &d);
+}
 
 // ---- the swapchain ----
 bool make_swapchain() {
@@ -1258,6 +1271,7 @@ void r_begin_frame(unsigned slot, bool fresh) {
         const VkClearDepthStencilValue far{1.0f, 0};
         const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
         vkCmdClearDepthStencilImage(f.cb, g.efb_depth.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &depth_range);
+        writes_done(f.cb);  // (last_frame stays TRANSFER_DST for the frame's copy into it)
     }
 }
 
@@ -2712,6 +2726,7 @@ void finish_frame(Frame& f) {
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        writes_done(cb);  // the bars' black before the picture's blit over it
         if (g.last_w && g.last_h) {
             const VkRect2D r = picture_rect();
             const Shown shown = post_pass(f, cb, r);  // SMAA and FSR, if asked
