@@ -14,6 +14,18 @@
 #include <cstring>
 #include <limits>
 
+// The helpers lifted code calls at nearly every floating-point instruction are forced inline:
+// in a large lifted function MSVC's own budget otherwise leaves a call behind each (a sample of
+// the reverb callback, AXFXReverbHiExpCallback, 2026-12-09: to_single and ni_s alone were 14% of
+// the game's CPU, as calls). Their rare paths (a NaN, a denormal) stay out of line.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_HOT_INLINE __forceinline
+#define QILIN_RARE_PATH __declspec(noinline) inline
+#else
+#define QILIN_HOT_INLINE [[gnu::always_inline]] inline
+#define QILIN_RARE_PATH [[gnu::noinline, gnu::cold]] inline
+#endif
+
 namespace qilin::rt {
 
 static_assert(std::endian::native == std::endian::little, "hosts are little-endian; the guest is big-endian");
@@ -70,32 +82,32 @@ inline void check(uint32_t, uint32_t) {}
 #define QILIN_PC(a) ((void)0)
 #endif
 
-inline uint8_t ld8(uint32_t a) {
+QILIN_HOT_INLINE uint8_t ld8(uint32_t a) {
     check(a, 1);
     return g_mem[a];
 }
-inline uint16_t ld16(uint32_t a) {
+QILIN_HOT_INLINE uint16_t ld16(uint32_t a) {
     check(a, 2);
     uint16_t v;
     std::memcpy(&v, g_mem + a, 2);
     return std::byteswap(v);
 }
-inline uint32_t ld32(uint32_t a) {
+QILIN_HOT_INLINE uint32_t ld32(uint32_t a) {
     check(a, 4);
     uint32_t v;
     std::memcpy(&v, g_mem + a, 4);
     return std::byteswap(v);
 }
-inline void st8(uint32_t a, uint32_t v) {
+QILIN_HOT_INLINE void st8(uint32_t a, uint32_t v) {
     check(a, 1);
     g_mem[a] = static_cast<uint8_t>(v);
 }
-inline void st16(uint32_t a, uint32_t v) {
+QILIN_HOT_INLINE void st16(uint32_t a, uint32_t v) {
     check(a, 2);
     const uint16_t b = std::byteswap(static_cast<uint16_t>(v));
     std::memcpy(g_mem + a, &b, 2);
 }
-inline void st32(uint32_t a, uint32_t v) {
+QILIN_HOT_INLINE void st32(uint32_t a, uint32_t v) {
     check(a, 4);
     const uint32_t b = std::byteswap(v);
     std::memcpy(g_mem + a, &b, 4);
@@ -117,20 +129,20 @@ inline void dcbz(uint32_t ea) {
 // ---- condition register ----
 inline constexpr uint32_t kLt = 8, kGt = 4, kEq = 2, kSo = 1;  // a field's bits, as a 4-bit value
 
-inline uint32_t so_bit(uint32_t xer) { return xer >> 31; }
-inline uint32_t cmps(uint32_t a, uint32_t b, uint32_t xer) {
+QILIN_HOT_INLINE uint32_t so_bit(uint32_t xer) { return xer >> 31; }
+QILIN_HOT_INLINE uint32_t cmps(uint32_t a, uint32_t b, uint32_t xer) {
     const auto x = static_cast<int32_t>(a), y = static_cast<int32_t>(b);
     return (x < y ? kLt : x > y ? kGt : kEq) | so_bit(xer);
 }
-inline uint32_t cmpu(uint32_t a, uint32_t b, uint32_t xer) { return (a < b ? kLt : a > b ? kGt : kEq) | so_bit(xer); }
+QILIN_HOT_INLINE uint32_t cmpu(uint32_t a, uint32_t b, uint32_t xer) { return (a < b ? kLt : a > b ? kGt : kEq) | so_bit(xer); }
 // Set CR field f (0-7) to a 4-bit value.
-inline uint32_t set_crf(uint32_t cr, unsigned f, uint32_t v) {
+QILIN_HOT_INLINE uint32_t set_crf(uint32_t cr, unsigned f, uint32_t v) {
     const unsigned shift = 28 - 4 * f;
     return (cr & ~(0xFu << shift)) | (v << shift);
 }
 // The record forms: CR0 from the signed result and SO.
 inline uint32_t set_cr0(uint32_t cr, uint32_t result, uint32_t xer) { return set_crf(cr, 0, cmps(result, 0, xer)); }
-inline uint32_t crb(uint32_t cr, unsigned b) { return (cr >> (31 - b)) & 1; }
+QILIN_HOT_INLINE uint32_t crb(uint32_t cr, unsigned b) { return (cr >> (31 - b)) & 1; }
 inline uint32_t set_crb(uint32_t cr, unsigned b, uint32_t v) {
     return (cr & ~(1u << (31 - b))) | ((v & 1) << (31 - b));
 }
@@ -209,16 +221,16 @@ inline void stswx(Context& c, unsigned rs, uint32_t ea) {
 // stops (fp_unknown) instead of guessing: a single-precision multiply whose
 // frC isn't a single (Broadway rounds frC to fewer bits first), and a compare
 // of a denormal under NI.
-inline uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
-inline double dbl(uint64_t b) { return std::bit_cast<double>(b); }
+QILIN_HOT_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
+QILIN_HOT_INLINE double dbl(uint64_t b) { return std::bit_cast<double>(b); }
 
-inline uint64_t ld64(uint32_t a) {
+QILIN_HOT_INLINE uint64_t ld64(uint32_t a) {
     check(a, 8);
     uint64_t v;
     std::memcpy(&v, g_mem + a, 8);
     return std::byteswap(v);
 }
-inline void st64(uint32_t a, uint64_t v) {
+QILIN_HOT_INLINE void st64(uint32_t a, uint64_t v) {
     check(a, 8);
     const uint64_t b = std::byteswap(v);
     std::memcpy(g_mem + a, &b, 8);
@@ -243,28 +255,27 @@ inline constexpr double kMinNormalS = (std::numeric_limits<float>::min)();
 // NaN, infinity and sign tests on the bits: exact, and inline everywhere
 // (MSVC's std::isnan and std::isinf call into the C runtime, _dclass, which
 // was 3% of the game's CPU in a sample, 2026-11-20).
-inline bool is_nan(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
-inline bool is_inf(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; }
-inline bool sign_bit(double x) { return (bits(x) >> 63) != 0; }
+QILIN_HOT_INLINE bool is_nan(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
+QILIN_HOT_INLINE bool is_inf(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; }
+QILIN_HOT_INLINE bool sign_bit(double x) { return (bits(x) >> 63) != 0; }
 
 // Non-IEEE mode: a denormal (in the given format) becomes zero of its sign.
-inline double ni_d(double x) {
-    if (std::fabs(x) < kMinNormalD && x != 0.0) [[unlikely]] {
-        QILIN_NI_FLUSHED();
-        return std::copysign(0.0, x);
-    }
+// (The zero of x's sign from its bits: std::copysign is a call into the C runtime on MSVC.)
+QILIN_RARE_PATH double ni_flush(double x) {
+    QILIN_NI_FLUSHED();
+    return dbl(bits(x) & 0x8000000000000000ull);
+}
+QILIN_HOT_INLINE double ni_d(double x) {
+    if (std::fabs(x) < kMinNormalD && x != 0.0) [[unlikely]] return ni_flush(x);
     return x;
 }
-inline double ni_s(double x) {
-    if (std::fabs(x) < kMinNormalS && x != 0.0) [[unlikely]] {
-        QILIN_NI_FLUSHED();
-        return std::copysign(0.0, x);
-    }
+QILIN_HOT_INLINE double ni_s(double x) {
+    if (std::fabs(x) < kMinNormalS && x != 0.0) [[unlikely]] return ni_flush(x);
     return x;
 }
 inline bool denormal_d(double x) { return std::fabs(x) < kMinNormalD && x != 0.0; }
 // frC of a single-precision multiply: exactly a single's 24-bit significand.
-inline bool single_significand(double x) { return (bits(x) & 0x1FFFFFFFu) == 0; }
+QILIN_HOT_INLINE bool single_significand(double x) { return (bits(x) & 0x1FFFFFFFu) == 0; }
 
 // NaN results, as PowerPC chooses them (host CPUs choose differently): the
 // first NaN operand in the order frA, frB, frC, made quiet; else (an invalid
@@ -278,72 +289,75 @@ inline double nan_of(double a, double b, double c) {
 }
 // A NaN rounded to single precision keeps the top 23 fraction bits.
 inline double single_nan(double x) { return dbl(bits(x) & ~0x1FFFFFFFull); }
+// The NaN results of the arithmetic below (out of line: rare).
+QILIN_RARE_PATH double nan_result(double a, double b, double c) { return nan_of(a, b, c); }
+QILIN_RARE_PATH double single_nan_result(double a, double b, double c) { return single_nan(nan_of(a, b, c)); }
 // A double result rounded to single precision (double rounding, as Broadway
 // computes single-precision instructions), then NI.
-inline double to_single(double r) { return ni_s(static_cast<double>(static_cast<float>(r))); }
+QILIN_HOT_INLINE double to_single(double r) { return ni_s(static_cast<double>(static_cast<float>(r))); }
 
 // Double-precision arithmetic. Operand order is frA, frB, frC for NaNs.
-inline double fadd(double a, double b) {
+QILIN_HOT_INLINE double fadd(double a, double b) {
     const double r = ni_d(a) + ni_d(b);
-    return is_nan(r) ? nan_of(a, b, 0.0) : ni_d(r);
+    return is_nan(r) ? nan_result(a, b, 0.0) : ni_d(r);
 }
-inline double fsub(double a, double b) {
+QILIN_HOT_INLINE double fsub(double a, double b) {
     const double r = ni_d(a) - ni_d(b);
-    return is_nan(r) ? nan_of(a, b, 0.0) : ni_d(r);
+    return is_nan(r) ? nan_result(a, b, 0.0) : ni_d(r);
 }
-inline double fmul(double a, double c) {
+QILIN_HOT_INLINE double fmul(double a, double c) {
     const double r = ni_d(a) * ni_d(c);
-    return is_nan(r) ? nan_of(a, c, 0.0) : ni_d(r);
+    return is_nan(r) ? nan_result(a, c, 0.0) : ni_d(r);
 }
-inline double fdiv(double a, double b) {
+QILIN_HOT_INLINE double fdiv(double a, double b) {
     const double r = ni_d(a) / ni_d(b);
-    return is_nan(r) ? nan_of(a, b, 0.0) : ni_d(r);
+    return is_nan(r) ? nan_result(a, b, 0.0) : ni_d(r);
 }
 // Fused multiply-add (one rounding): a*c + b, a*c - b, and their negations.
 // The negated forms leave a NaN's sign alone.
-inline double fma_(double a, double c, double b, bool sub, bool neg) {
+QILIN_HOT_INLINE double fma_(double a, double c, double b, bool sub, bool neg) {
     const double r = std::fma(ni_d(a), ni_d(c), sub ? -ni_d(b) : ni_d(b));
-    if (is_nan(r)) return nan_of(a, b, c);
+    if (is_nan(r)) [[unlikely]] return nan_result(a, b, c);
     return ni_d(neg ? -r : r);
 }
 
 // Single precision: operands flushed by the single format, the double result
 // rounded to single.
-inline double fadds(double a, double b) {
+QILIN_HOT_INLINE double fadds(double a, double b) {
     const double r = ni_s(a) + ni_s(b);
-    return is_nan(r) ? single_nan(nan_of(a, b, 0.0)) : to_single(r);
+    return is_nan(r) ? single_nan_result(a, b, 0.0) : to_single(r);
 }
-inline double fsubs(double a, double b) {
+QILIN_HOT_INLINE double fsubs(double a, double b) {
     const double r = ni_s(a) - ni_s(b);
-    return is_nan(r) ? single_nan(nan_of(a, b, 0.0)) : to_single(r);
+    return is_nan(r) ? single_nan_result(a, b, 0.0) : to_single(r);
 }
-inline double fmuls(double a, double c) {
+QILIN_HOT_INLINE double fmuls(double a, double c) {
     const double r = ni_s(a) * ni_s(c);
-    return is_nan(r) ? single_nan(nan_of(a, c, 0.0)) : to_single(r);
+    return is_nan(r) ? single_nan_result(a, c, 0.0) : to_single(r);
 }
-inline double fdivs(double a, double b) {
+QILIN_HOT_INLINE double fdivs(double a, double b) {
     const double r = ni_s(a) / ni_s(b);
-    return is_nan(r) ? single_nan(nan_of(a, b, 0.0)) : to_single(r);
+    return is_nan(r) ? single_nan_result(a, b, 0.0) : to_single(r);
 }
-inline double fmas(double a, double c, double b, bool sub, bool neg) {
+QILIN_HOT_INLINE double fmas(double a, double c, double b, bool sub, bool neg) {
     const double r = std::fma(ni_s(a), ni_s(c), sub ? -ni_s(b) : ni_s(b));
-    if (is_nan(r)) return single_nan(nan_of(a, b, c));
+    if (is_nan(r)) [[unlikely]] return single_nan_result(a, b, c);
     return to_single(neg ? -r : r);
 }
-inline double frsp(double b) {
+QILIN_HOT_INLINE double frsp(double b) {
     const double x = ni_d(b);
     return is_nan(x) ? single_nan(quiet(x)) : to_single(x);
 }
 
 // Moves: bit operations, NaNs included.
-inline double fneg(double x) { return dbl(bits(x) ^ 0x8000000000000000ull); }
-inline double fabs_(double x) { return dbl(bits(x) & ~0x8000000000000000ull); }
+QILIN_HOT_INLINE double fneg(double x) { return dbl(bits(x) ^ 0x8000000000000000ull); }
+QILIN_HOT_INLINE double fabs_(double x) { return dbl(bits(x) & ~0x8000000000000000ull); }
 
 // fctiwz: truncate to a signed word, saturating; NaN gives 0x80000000. The
 // high word is undefined in the architecture; the 750 family's is 0xFFF80000,
 // and 0xFFF80001 for a negative value that truncates to zero (-0.0 to -0.99...:
 // Dolphin's hardware tests, Interpreter_FPUtils.h ConvertToInteger).
-inline double fctiwz(double b) {
+QILIN_HOT_INLINE double fctiwz(double b) {
     uint32_t v;
     if (is_nan(b)) v = 0x80000000u;
     else if (b >= 2147483648.0) v = 0x7FFFFFFFu;
@@ -394,14 +408,14 @@ inline double fres(double b, [[maybe_unused]] uint32_t pc) {  // single precisio
 }
 
 // fcmpu/fcmpo: the CR field (FL, FG, FE, FU). FPSCR's FPCC and VX bits aren't kept.
-inline uint32_t fcmp(double a, double b) {
+QILIN_HOT_INLINE uint32_t fcmp(double a, double b) {
     if (is_nan(a) || is_nan(b)) return 1;
     return a < b ? kLt : a > b ? kGt : kEq;
 }
 
 // lfs: single to double, exactly; NaNs keep their payload (and stay
 // signalling), which a host conversion wouldn't promise.
-inline double lfs(uint32_t w) {
+QILIN_HOT_INLINE double lfs(uint32_t w) {
     if ((w & 0x7F800000u) == 0x7F800000u)
         return dbl(uint64_t(w & 0x80000000u) << 32 | 0x7FF0000000000000ull | uint64_t(w & 0x007FFFFFu) << 29);
     return static_cast<double>(std::bit_cast<float>(w));
@@ -409,7 +423,7 @@ inline double lfs(uint32_t w) {
 // stfs: double to single by the architecture's bit copy (no rounding), with
 // denormalisation for values below the single range. Smaller values, where
 // the architecture leaves the result undefined, become zero of their sign.
-inline uint32_t stfs(double d) {
+QILIN_HOT_INLINE uint32_t stfs(double d) {
     const uint64_t x = bits(d);
     const unsigned e = static_cast<unsigned>(x >> 52) & 0x7FF;
     if (e > 896 || (x & 0x7FFFFFFFFFFFFFFFull) == 0)
@@ -442,13 +456,16 @@ inline int gqr_ld_scale(uint32_t g) { return static_cast<int32_t>(g << 2) >> 26;
 inline unsigned gqr_st_type(uint32_t g) { return g & 7; }
 inline int gqr_st_scale(uint32_t g) { return static_cast<int32_t>(g << 18) >> 26; }
 inline uint32_t quant_size(unsigned type) { return type == 0 ? 4 : (type & 1) ? 2 : 1; }
+// 2^e for a scale's -32..32, exactly: a value times it is std::ldexp's, rounded once the same
+// way (std::ldexp is a call into the C runtime on MSVC).
+QILIN_HOT_INLINE double pow2(int e) { return dbl(static_cast<uint64_t>(1023 + e) << 52); }
 
 inline double dequantize(uint32_t ea, unsigned type, int scale) {
     switch (type) {
-    case 4: return std::ldexp(static_cast<double>(ld8(ea)), -scale);
-    case 5: return std::ldexp(static_cast<double>(ld16(ea)), -scale);
-    case 6: return std::ldexp(static_cast<double>(static_cast<int8_t>(ld8(ea))), -scale);
-    case 7: return std::ldexp(static_cast<double>(static_cast<int16_t>(ld16(ea))), -scale);
+    case 4: return static_cast<double>(ld8(ea)) * pow2(-scale);
+    case 5: return static_cast<double>(ld16(ea)) * pow2(-scale);
+    case 6: return static_cast<double>(static_cast<int8_t>(ld8(ea))) * pow2(-scale);
+    case 7: return static_cast<double>(static_cast<int16_t>(ld16(ea))) * pow2(-scale);
     default: return lfs(ld32(ea));
     }
 }
@@ -472,8 +489,10 @@ inline void quantize(uint32_t ea, double v, unsigned type, int scale) {
     double x;
     if (is_nan(v)) x = sign_bit(v) ? lo : hi;
     else {
-        x = std::trunc(std::ldexp(v, scale));
-        x = x < lo ? lo : x > hi ? hi : x;
+        // Clamped, then truncated by the conversion: the same integer as truncating first, the
+        // bounds being integers (std::trunc is a call into the C runtime on MSVC).
+        const double y = v * pow2(scale);
+        x = y < lo ? lo : y > hi ? hi : y;
     }
     const auto i = static_cast<uint32_t>(static_cast<int32_t>(x));
     if constexpr (Fifo) {
