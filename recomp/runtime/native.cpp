@@ -3,6 +3,7 @@
 
 #include "interrupts.hpp"
 #include "profile.hpp"
+#include "report.hpp"
 #if defined(QILIN_IOS)
 #include "ios.hpp"
 #endif
@@ -181,6 +182,7 @@ void report_crash_context() {
 }
 
 void report_stop(const Stop& s) {
+    if (g_last_words) g_last_words();  // in the log file even past its cap
     report_stats();
     report_context();
     char pc[400], value[400];

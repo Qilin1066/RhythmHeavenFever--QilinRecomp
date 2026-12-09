@@ -32,5 +32,9 @@ void report_crash(const char* what);
 // report_crash_context: this thread's guest registers and call stack);
 // null in programs without one (the handler's own test).
 inline void (*g_crash_details)() = nullptr;
+// Called before a crash's or a stop's report (report_stop's): the log file
+// takes them even past its cap (machine.cpp's log_last_words, set when the
+// log is the file). Async-signal-safe; null where there is no such log.
+inline void (*g_last_words)() = nullptr;
 
 }  // namespace qilin::rt

@@ -2,11 +2,20 @@
 // kind and judged by what it prints: a bad access on a named host thread, a
 // stack overflow, which needs the handler's own stack (prepare_crash_stack),
 // and an exception nothing caught. Punch-Out's test, for this runtime.
+// "log": the log's 64 MiB cap (machine.cpp), with a crash's report still
+// written to the file past it.
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
+#include "machine.hpp"
 #include "report.hpp"
 
 namespace {
@@ -29,12 +38,58 @@ int deeper(int n) {
 }
 }  // namespace
 
+// 80 MiB of lines, then a crash's report: the file stops near 64 MiB with
+// the notice, and has the report after it.
+int log_cap() {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / "qilin_log_cap_test";
+    std::error_code ec;
+    fs::remove_all(folder, ec);  // (the last run's: its file was still open at its end)
+#if defined(_WIN32)
+    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
+    _putenv_s("QILIN_LOG", "");
+    const char* nowhere = "NUL";
+#else
+    setenv("BEATTHEBEAT_SAVE_DIR", folder.c_str(), 1);
+    unsetenv("QILIN_LOG");
+    const char* nowhere = "/dev/null";
+#endif
+    // The console copy goes nowhere: 80 MiB isn't for CTest's output.
+    if (!std::freopen(nowhere, "w", stderr)) return 2;
+    if (qilin::rt::log_to_file().empty()) {
+        std::printf("FAIL the log can't be the file\n");
+        return 1;
+    }
+    const std::string line = std::string(64 * 1024 - 1, 'x') + '\n';  // (long lines: stderr is unbuffered)
+    for (int chunk = 0; chunk < 8; ++chunk) {  // 10 MiB at a time; the size is looked at every 100 ms
+        for (int i = 0; i < 10 * 16; ++i) std::fwrite(line.data(), 1, line.size(), stderr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    std::fprintf(stderr, "the last ordinary line\n");
+    qilin::rt::report_crash("the test's report");
+    qilin::rt::flush_log();
+    std::ifstream in(folder / "qilin_run.log", std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+        if (!ok) ++failures;
+    };
+    const size_t notice = text.find("the log has reached 64 MiB"), report = text.find("qilin_run: crashed: the test's report");
+    check(text.size() >= (size_t(64) << 20) && text.size() < (size_t(76) << 20), "the file stops near 64 MiB");
+    check(notice != std::string::npos, "with a notice");
+    check(report != std::string::npos && report > notice, "a crash's report is in it after the cap");
+    check(text.find("the last ordinary line") == std::string::npos, "ordinary lines after the cap aren't");
+    return failures ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log\n");
         return 2;
     }
+    if (std::strcmp(argv[1], "log") == 0) return log_cap();
     rt::install_crash_handler();
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, exception = std::strcmp(argv[1], "exception") == 0;

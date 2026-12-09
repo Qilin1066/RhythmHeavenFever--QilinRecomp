@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -121,6 +122,78 @@ bool copy_to_console() {
     return true;
 }
 
+// The log stops taking ordinary lines at kLogMost (Billy Hatcher's, Mario
+// Kart's, Punch-Out!!'s and Wii Sports/Play's 64 MiB): a game left running
+// with a message a frame can't fill the disk. stderr is the file itself here,
+// written by every fprintf, so the size is watched instead: past the cap
+// stderr is turned to the console (else to nowhere), and turned back to the
+// file for a stop or a crash (log_last_words), so those are still in it.
+constexpr int64_t kLogMost = int64_t(64) << 20;
+int g_log_file = -1;       // the file, kept while stderr is turned away
+int g_log_elsewhere = -1;  // where stderr goes past the cap
+std::atomic<bool> g_log_full{false};
+
+int stderr_fd() {
+#if defined(_WIN32)
+    return _fileno(stderr);
+#else
+    return fileno(stderr);
+#endif
+}
+
+int64_t file_size(int fd) {
+#if defined(_WIN32)
+    struct _stat64 st;
+    return _fstat64(fd, &st) == 0 ? int64_t(st.st_size) : -1;
+#else
+    struct stat st;
+    return fstat(fd, &st) == 0 ? int64_t(st.st_size) : -1;
+#endif
+}
+
+int os_dup(int fd) {
+#if defined(_WIN32)
+    return _dup(fd);
+#else
+    return fcntl(fd, F_DUPFD_CLOEXEC, 3);
+#endif
+}
+
+int os_dup2(int from, int to) {
+#if defined(_WIN32)
+    return _dup2(from, to);
+#else
+    return dup2(from, to);
+#endif
+}
+
+int open_null() {
+#if defined(_WIN32)
+    int fd = -1;
+    return _wsopen_s(&fd, L"NUL", _O_WRONLY | _O_BINARY | _O_NOINHERIT, _SH_DENYNO, 0) == 0 ? fd : -1;
+#else
+    return open("/dev/null", O_WRONLY | O_CLOEXEC);
+#endif
+}
+
+// stderr's file, watched from here on (a thread of its own, a look every
+// 100 ms); `console` is where the lines go past the cap, -1 for nowhere.
+void watch_log_size(int console) {
+    g_log_file = os_dup(stderr_fd());
+    g_log_elsewhere = console >= 0 ? os_dup(console) : open_null();
+    if (g_log_file < 0 || g_log_elsewhere < 0) return;  // (unwatched: as before)
+    g_last_words = [] {  // (dup2 only: a crash handler's call)
+        if (g_log_full.load(std::memory_order_acquire)) os_dup2(g_log_file, stderr_fd());
+    };
+    std::thread([] {
+        while (file_size(g_log_file) < kLogMost) pause_ms(100);
+        static constexpr char kNotice[] = "qilin_run: the log has reached 64 MiB: what follows is only on the console (where there is one), but for a stop or a crash\n";
+        os_write(g_log_file, kNotice, sizeof kNotice - 1);
+        g_log_full.store(true, std::memory_order_release);
+        os_dup2(g_log_elsewhere, stderr_fd());
+    }).detach();
+}
+
 // The log file, written from the start (truncated). -1 if it can't be.
 int open_log(const std::filesystem::path& path) {
 #if defined(_WIN32)
@@ -159,6 +232,7 @@ std::string log_to_file() {
             // goes nowhere, and becomes the file.
             if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
             std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+            watch_log_size(-1);
             return qilin::utf8_path(path);
         }
 #endif
@@ -205,6 +279,7 @@ std::string log_to_file() {
             return {};
         }
         std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+        watch_log_size(console);
         if (console >= 0 && read_fd >= 0) {
             g_console = console, g_log_read = read_fd;
             std::atexit(flush_log);  // a return from main; the program's own ends call flush_log
