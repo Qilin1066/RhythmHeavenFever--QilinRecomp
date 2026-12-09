@@ -1930,6 +1930,21 @@ void test_texture_cache_bound() {
     CHECK(drop.size() == 3000 - gx::kTextureCacheEntries / 4 * 3 && drop[0] == 7 && drop[1] == 5);
 }
 
+// An EFB copy is what a texture read at its address shows only when the read takes the copy's
+// bytes: the same size, in a format of the same texel size (gx.hpp's copy_serves).
+void test_copy_reads() {
+    namespace gx = qilin::rt::gx;
+    const uint32_t i8 = gx::texture_bytes(gx::kTexI8, 64, 64), rgba8 = gx::texture_bytes(gx::kTexRgba8, 64, 64);
+    const uint32_t rgb565 = gx::texture_bytes(gx::kTexRgb565, 64, 64);
+    CHECK(gx::copy_serves(i8, 64, 64, gx::kTexI8, 64, 64) && gx::copy_serves(rgba8, 64, 64, gx::kTexRgba8, 64, 64));
+    CHECK(gx::copy_serves(i8, 64, 64, gx::kTexC8, 64, 64));            // (an 8-bit copy read through a palette)
+    CHECK(gx::copy_serves(rgb565, 64, 64, gx::kTexRgb5A3, 64, 64));    // (the same 16-bit texels)
+    CHECK(!gx::copy_serves(i8, 64, 64, gx::kTexRgba8, 64, 64));        // four times the bytes: past the copy
+    CHECK(!gx::copy_serves(rgba8, 64, 64, gx::kTexI4, 64, 64));        // an eighth of them, in another layout
+    CHECK(!gx::copy_serves(rgb565, 64, 64, gx::kTexI8, 64, 64));
+    CHECK(!gx::copy_serves(i8, 64, 64, gx::kTexI8, 32, 64) && !gx::copy_serves(i8, 64, 64, gx::kTexI8, 64, 32));
+}
+
 void test_textures() {
     using namespace rt::gx;
     std::vector<uint8_t> backing(0x500);
@@ -2397,6 +2412,7 @@ int main(int argc, char** argv) {
     test_textures();
     test_viewports();
     test_texture_cache_bound();
+    test_copy_reads();
     test_texture_packs();
     test_input_script();
     test_estimates();
