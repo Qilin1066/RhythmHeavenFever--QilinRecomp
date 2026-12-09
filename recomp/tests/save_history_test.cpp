@@ -113,6 +113,11 @@ int main() {
         bool kept = false;
         for (const auto& item : qilin::rt::save_backups(nand)) kept |= read(item.file) == "after the clock went back";
         check(kept, "is kept, not pruned at once as the oldest");
+        // A copy cut short by a crash left its .tmp under the name the set-back clock gives next.
+        std::ofstream(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
+        write("after a copy was cut short");
+        check(qilin::rt::backup_save(nand, save, error), "a backup where a crash left a copy under its name");
+        check(!fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
     }
     {
         // Before a write or a delete (nand.cpp): each file kept, a folder's too, but not the game's
