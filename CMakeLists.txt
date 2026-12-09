@@ -759,6 +759,7 @@ add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TA
 
 
 # Texture worker lifecycle: deterministic I/O stand-ins, no game or graphics.
+find_package(Threads REQUIRED)  # (the crash report test's, above, isn't built under the sanitizers)
 add_executable(qilin_texture_queue_test recomp/tests/texture_queue_test.cpp recomp/runtime/texture_packs.cpp)
 target_include_directories(qilin_texture_queue_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_texture_queue_test PRIVATE qilin_warnings Threads::Threads)
@@ -766,12 +767,16 @@ add_test(NAME qilin_texture_queue_test COMMAND qilin_texture_queue_test "${CMAKE
 set_tests_properties(qilin_texture_queue_test PROPERTIES TIMEOUT 15)
 
 # Bounded DOL loading, including an allocation-limited oversized-file regression.
-add_executable(qilin_dol_load_test recomp/tests/dol_load_test.cpp)
-target_link_libraries(qilin_dol_load_test PRIVATE qilin_dol qilin_warnings)
-if(COMMAND qilin_tool)
-    qilin_tool(qilin_dol_load_test)
+# Not under the sanitizers: the test replaces the global operator new, which their runtimes
+# define too (Clang's, linked whole, clash with it at the link).
+if(NOT QILIN_SANITIZE)
+    add_executable(qilin_dol_load_test recomp/tests/dol_load_test.cpp)
+    target_link_libraries(qilin_dol_load_test PRIVATE qilin_dol qilin_warnings)
+    if(COMMAND qilin_tool)
+        qilin_tool(qilin_dol_load_test)
+    endif()
+    add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
 endif()
-add_test(NAME qilin_dol_load_test COMMAND qilin_dol_load_test "${CMAKE_CURRENT_BINARY_DIR}/dol-load-check-$<CONFIG>")
 
 # Requested texture dumps survive normal shutdown of the asynchronous worker.
 add_executable(qilin_texture_shutdown_test recomp/tests/texture_shutdown_test.cpp recomp/runtime/texture_packs.cpp)

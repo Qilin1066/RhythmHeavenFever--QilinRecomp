@@ -2282,7 +2282,7 @@ void test_settings() {
         CHECK(rt::settings_text(rt::load_settings_file(dir / "sub", &problems, &unreadable)) == rt::settings_text(rt::Settings{}));
         CHECK(unreadable && problems.size() == 1 && fs::is_directory(dir / "sub"));
         // a move (NANDMove's, a save's last step): onto a file only when asked to replace it
-        const auto put = [](const fs::path& p, const char* text) { std::ofstream(p, std::ios::binary) << text; };
+        const auto put = [](const fs::path& p, const char* contents) { std::ofstream(p, std::ios::binary) << contents; };
         const auto got = [](const fs::path& p) { std::ifstream in(p, std::ios::binary); return std::string(std::istreambuf_iterator<char>(in), {}); };
         put(dir / "a", "a"), put(dir / "b", "b");
         CHECK(!rt::move_data_file(dir / "a", dir / "b", false) && got(dir / "a") == "a" && got(dir / "b") == "b");
