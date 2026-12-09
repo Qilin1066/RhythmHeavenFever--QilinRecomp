@@ -340,14 +340,16 @@ inline double fneg(double x) { return dbl(bits(x) ^ 0x8000000000000000ull); }
 inline double fabs_(double x) { return dbl(bits(x) & ~0x8000000000000000ull); }
 
 // fctiwz: truncate to a signed word, saturating; NaN gives 0x80000000. The
-// high word is undefined in the architecture; the 750 family's is 0xFFF80000.
+// high word is undefined in the architecture; the 750 family's is 0xFFF80000,
+// and 0xFFF80001 for a negative value that truncates to zero (-0.0 to -0.99...:
+// Dolphin's hardware tests, Interpreter_FPUtils.h ConvertToInteger).
 inline double fctiwz(double b) {
     uint32_t v;
     if (is_nan(b)) v = 0x80000000u;
     else if (b >= 2147483648.0) v = 0x7FFFFFFFu;
     else if (b <= -2147483649.0) v = 0x80000000u;
     else v = static_cast<uint32_t>(static_cast<int32_t>(b));
-    return dbl(0xFFF8000000000000ull | v);
+    return dbl(0xFFF8000000000000ull | v | (v == 0 && sign_bit(b) ? 0x100000000ull : 0));
 }
 
 // The estimates (frsqrte, fres): Broadway reads them from tables no source

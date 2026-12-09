@@ -1021,6 +1021,9 @@ void test_float() {
     CHECK(bits(rt::fctiwz(1e10)) == 0xFFF800007FFFFFFFull && bits(rt::fctiwz(-1e10)) == 0xFFF8000080000000ull);
     CHECK(bits(rt::fctiwz(dbl(0x7FF8000000000000ull))) == 0xFFF8000080000000ull);
     CHECK(bits(rt::fctiwz(-2147483648.9)) == 0xFFF8000080000000ull);
+    // A negative value that truncates to zero sets the high word's low bit; +0 and NaN don't.
+    CHECK(bits(rt::fctiwz(-0.0)) == 0xFFF8000100000000ull && bits(rt::fctiwz(-0.75)) == 0xFFF8000100000000ull);
+    CHECK(bits(rt::fctiwz(0.75)) == 0xFFF8000000000000ull && bits(rt::fctiwz(dbl(0xFFF8000000000000ull))) == 0xFFF8000080000000ull);
     // Compares: FL FG FE FU.
     CHECK(rt::fcmp(1.0, 2.0) == rt::kLt && rt::fcmp(2.0, 1.0) == rt::kGt && rt::fcmp(-0.0, 0.0) == rt::kEq);
     CHECK(rt::fcmp(dbl(0x7FF8000000000000ull), 1.0) == 1);

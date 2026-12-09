@@ -209,20 +209,22 @@ class Original:
 
     def _fctiwz(self, mu, address):
         # QEMU 5 (Unicorn 2.1) leaves fctiwz's high word 0, which the
-        # architecture leaves undefined and the 750 family sets to 0xFFF80000,
-        # and gives 0x80000000 for a positive overflow, where the architecture
+        # architecture leaves undefined and the 750 family sets to 0xFFF80000
+        # (0xFFF80001 for a negative value that truncates to zero), and gives 0x80000000 for a positive overflow, where the architecture
         # says 0x7FFFFFFF. The hook on the next instruction puts both right.
         if address not in self.fctiwz and self.pending is None:
             return
         if self.pending is not None:
-            frd, overflow = self.pending
+            frd, overflow, negative = self.pending
             low = 0x7FFFFFFF if overflow else mu.reg_read(P.UC_PPC_REG_FPR0 + frd) & 0xFFFFFFFF
-            mu.reg_write(P.UC_PPC_REG_FPR0 + frd, 0xFFF8000000000000 | low)
+            minus_zero = 0x100000000 if negative and low == 0 else 0
+            mu.reg_write(P.UC_PPC_REG_FPR0 + frd, 0xFFF8000000000000 | minus_zero | low)
             self.pending = None
         if address in self.fctiwz:
             frd, frb = self.fctiwz[address]
             b = struct.unpack("<d", struct.pack("<Q", mu.reg_read(P.UC_PPC_REG_FPR0 + frb)))[0]
-            self.pending = (frd, b == b and b >= 2147483648.0)
+            bits = mu.reg_read(P.UC_PPC_REG_FPR0 + frb)
+            self.pending = (frd, b == b and b >= 2147483648.0, b == b and bits >> 63 == 1)
 
     def _block(self, mu, address, size, data):
         if address in self.not_lifted and address != self.entry:
