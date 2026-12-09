@@ -223,17 +223,24 @@ QILIN_NATIVE(NANDSeek) {
         return;
     }
     const std::ios::seekdir dir = whence == 0 ? std::ios::beg : whence == 1 ? std::ios::cur : std::ios::end;
-    // A position outside the file: host streams allow it, what the console's
-    // file system answers isn't pinned down here, so it stops.
+    // A position outside the file: host streams allow one past the end, the
+    // console's file system doesn't. IOS's ISFS_Seek refuses it and keeps
+    // the position (Dolphin's HostFileSystem::SeekFile, "differs from
+    // POSIX"), and the SDK passes that on as INVALID; so does this (it
+    // stopped the game before, when the answer wasn't pinned down).
     f->stream.clear();
     const auto here = f->stream.tellg();
     f->stream.seekg(0, std::ios::end);
     const int64_t length = f->stream.tellg();
     const int64_t base = whence == 0 ? 0 : whence == 1 ? int64_t(here) : length;
     if (base + offset < 0 || base + offset > length) {
-        std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes\n", static_cast<long long>(base + offset),
-                     static_cast<long long>(length));
-        throw Stop{Stop::Unsupported, c.lr - 4, static_cast<uint32_t>(offset)};
+        std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes: refused, as the console does\n",
+                     static_cast<long long>(base + offset), static_cast<long long>(length));
+        f->stream.clear();
+        f->stream.seekg(here);
+        f->stream.seekp(here);
+        c.r[3] = static_cast<uint32_t>(kInvalid);
+        return;
     }
     f->stream.seekg(here);
     f->stream.seekg(offset, dir);
