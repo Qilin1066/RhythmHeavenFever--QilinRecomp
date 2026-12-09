@@ -234,10 +234,13 @@ void call_off(Context& c, uint32_t callback, uint32_t r3, uint32_t r4) {
     set_interrupts_enabled(enabled);
 }
 
+void release_drive(uint32_t block);
+
 // The drive's interrupt after a DVDCancelAsync of the running request, as the SDK's: the block
 // reads as cancelled, its callback hears -3, then the cancel's callback 0 (from an interrupt:
 // interrupts off already).
 void end_cancelled(Context& c, uint32_t block) {
+    release_drive(block);
     g_pending.erase(block);
     stats().dvd_pending = g_pending.size();
     const uint32_t cancel_callback = g_cancel_callback;
@@ -269,20 +272,15 @@ void end_cancelled(Context& c, uint32_t block) {
 constexpr uint64_t kDriveAccess = kTimeBaseHz / 100;            // 10 ms a request
 constexpr uint64_t kDriveBytesPerSecond = 8 * 1024 * 1024;      // 8 MB/s
 uint64_t g_drive_free = 0;                                       // when the drive finishes what it has (time base)
+// Each pending request's place in the drive's time, by block: when it was asked for, starts and ends.
+struct Slot {
+    uint64_t asked, start, end;
+    int32_t result;
+    uint32_t callback;
+};
+std::map<uint32_t, Slot> g_slots;
 
-uint64_t drive_time(uint32_t bytes) {
-    const uint64_t now = time_base();
-    const uint64_t start = std::max(now, g_drive_free);
-    g_drive_free = start + kDriveAccess + uint64_t(bytes) * kTimeBaseHz / kDriveBytesPerSecond;
-    return g_drive_free - now;
-}
-
-void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
-    const uint64_t request = g_next_request++;
-    if (g_canceling && g_canceling_block == fi)  // read again before its cancel ended: that cancel is dropped
-        g_canceling = false, g_canceling_block = 0, g_cancel_callback = 0;
-    g_pending[fi] = request;
-    stats().dvd_pending = g_pending.size();
+void post_completion(uint32_t fi, uint64_t request, int32_t result, uint32_t callback, uint64_t delay) {
     post_interrupt([fi, result, callback, request](Context& c) {
         const auto it = g_pending.find(fi);
         if (tracing())
@@ -292,6 +290,7 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
         if (it == g_pending.end() || it->second != request) return;
         if (g_canceling && g_canceling_block == fi) return end_cancelled(c, fi);  // done as the drive stopped
         g_pending.erase(it);
+        g_slots.erase(fi);
         stats().dvd_pending = g_pending.size();
         poke32(fi + kCbState, kStateEnd);
         if (result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
@@ -299,7 +298,48 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
         c.r[3] = static_cast<uint32_t>(result);
         c.r[4] = fi;
         call_guest(c, callback);
-    }, drive_time(bytes));
+    }, delay);
+}
+
+void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
+    const uint64_t request = g_next_request++;
+    if (g_canceling && g_canceling_block == fi)  // read again before its cancel ended: that cancel is dropped
+        g_canceling = false, g_canceling_block = 0, g_cancel_callback = 0;
+    g_pending[fi] = request;
+    stats().dvd_pending = g_pending.size();
+    const uint64_t now = time_base(), start = std::max(now, g_drive_free);
+    g_drive_free = start + kDriveAccess + uint64_t(bytes) * kTimeBaseHz / kDriveBytesPerSecond;
+    g_slots[fi] = {now, start, g_drive_free, result, callback};
+    post_completion(fi, request, result, callback, g_drive_free - now);
+}
+
+// A pending request taken off the drive (cancelled) gives back the time it had left: the running
+// one stops now, a waiting one never starts, and the requests behind it move up, each starting
+// when the one before it ends (or when it was asked for, if later), as the SDK's drive starts the
+// next request once a cancel ends (stateReady). Their completions are posted again for the new
+// times (under new numbers, in the same order; the old ones then find nothing).
+void release_drive(uint32_t block) {
+    const auto slot = g_slots.find(block);
+    const auto pending = g_pending.find(block);
+    if (slot == g_slots.end() || pending == g_pending.end()) return;
+    const uint64_t now = time_base(), request = pending->second;
+    uint64_t free = block == executing() ? std::min(slot->second.end, now) : slot->second.start;
+    g_slots.erase(slot);
+    std::vector<std::pair<uint64_t, uint32_t>> behind;
+    for (const auto& [b, r] : g_pending)
+        if (r > request) behind.emplace_back(r, b);
+    std::sort(behind.begin(), behind.end());
+    for (const auto& [r, b] : behind) {
+        Slot& s = g_slots.at(b);
+        const uint64_t ticks = s.end - s.start;
+        s.start = std::max(s.asked, free);
+        s.end = s.start + ticks;
+        free = s.end;
+        const uint64_t again = g_next_request++;
+        g_pending[b] = again;
+        post_completion(b, again, s.result, s.callback, s.end > now ? s.end - now : 0);
+    }
+    g_drive_free = free;
 }
 
 // A synchronous cancel (DVDCancel, and DVDClose's): as the SDK's, the request
@@ -309,6 +349,7 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
 // finds nothing to do.
 void cancel_now(Context& c, uint32_t block) {
     if (g_canceling && g_canceling_block == block) return;  // DVDCancelAsync's stop ends it
+    release_drive(block);
     if (!g_pending.erase(block)) return;
     stats().dvd_pending = g_pending.size();
     poke32(block + kCbState, kStateCanceled);
@@ -326,6 +367,7 @@ bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
         return true;
     }
     if (block != executing()) {
+        release_drive(block);
         g_pending.erase(block);
         stats().dvd_pending = g_pending.size();
         poke32(block + kCbState, kStateCanceled);
