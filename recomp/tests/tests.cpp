@@ -345,7 +345,7 @@ uint32_t canonical(const ppc::Spec& s) {
 struct FakeDisc {
     std::filesystem::path dir;
     explicit FakeDisc(std::string_view name) {
-        dir = std::filesystem::temp_directory_path() / std::format("qilin-identify-{}-{}", name, std::rand());
+        dir = std::filesystem::temp_directory_path() / std::format("qilin-identify-{}-{}", name, std::random_device{}());
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir / "sys");
         std::filesystem::create_directories(dir / "files");
@@ -557,7 +557,7 @@ void test_symbols() {
                                {'r', 21, 22, 20, 21}, {'e', 22, 31, 21, 30}, {'r', 31, 33, 30, 31}, {'e', 33, 40, 31, 38}})));
 
     // The decomp's files, read as port_symbols.py reads them.
-    const auto dir = std::filesystem::temp_directory_path() / std::format("qilin-symbols-{}", std::rand());
+    const auto dir = std::filesystem::temp_directory_path() / std::format("qilin-symbols-{}", std::random_device{}());
     std::filesystem::create_directories(dir);
     std::ofstream(dir / "symbols.txt", std::ios::binary)
         << "B = .init:0x80004008; // type:function size:0x8 scope:global\r\n"
@@ -1806,7 +1806,7 @@ void test_libraries() {
     CHECK(!runtime_plan(0x80006800u, "x", ""));
 
     // The PAL symbol list, as port_symbols.py writes it.
-    const auto path = std::filesystem::temp_directory_path() / "qilin_test_symbols.txt";
+    const auto path = std::filesystem::temp_directory_path() / std::format("qilin_test_symbols-{}.txt", std::random_device{}());
     {
         std::ofstream f(path);
         f << "main = .text:0x80038314; // size:0x14C us:0x80038204 match:anchored unit:Game/main.cpp\n"
@@ -2247,7 +2247,8 @@ void test_settings() {
     // the file itself: written whole, read back; a mistake keeps the rest, leaves <file>.bad and a clean file
     {
         namespace fs = std::filesystem;
-        const fs::path dir = fs::temp_directory_path() / "qilin_settings_test";
+        fs::path dir = fs::temp_directory_path() / "qilin_settings_test";
+        dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
         std::error_code ec;
         fs::remove_all(dir, ec);
         const fs::path file = dir / "sub" / "beatthebeat.ini", bad = dir / "sub" / "beatthebeat.ini.bad", tmp = dir / "sub" / "beatthebeat.ini.tmp";
@@ -2330,7 +2331,8 @@ void test_texture_packs() {
     CHECK(px.size() == 8 + 2 + 1 && px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
 
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "qilin_texture_packs_test";
+    fs::path dir = fs::temp_directory_path() / "qilin_texture_packs_test";
+    dir += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::error_code ec;
     fs::remove_all(dir, ec);
     name = "f281725135c725fc_I8_4x2.png";

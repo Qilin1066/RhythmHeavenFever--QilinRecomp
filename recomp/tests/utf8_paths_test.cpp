@@ -6,6 +6,7 @@
 // a save in it written, moved into place (as NANDMove does) and read back.
 // Windows allows that only where long paths are turned on (LongPathsEnabled, set
 // by an administrator or policy): elsewhere this is skipped (77).
+#include <random>
 #include <windows.h>
 
 #include <cstdio>
@@ -85,7 +86,8 @@ int main(int argc, char** argv) {
     check(aware != std::string_view::npos && manifest.substr(aware, manifest.find("</", aware) - aware).find(">true") != std::string_view::npos,
           "the embedded manifest says longPathAware");
     // Cyrillic, CJK and an emoji: outside every legacy code page at once.
-    const fs::path folder = fs::temp_directory_path() / fs::path(u8"beatthebeat-Дмитрий-測試-\U0001F941");
+    fs::path folder = fs::temp_directory_path() / fs::path(u8"beatthebeat-Дмитрий-測試-\U0001F941");
+    folder += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     std::error_code ec;
     fs::create_directories(folder, ec);
     check(!ec, "a folder with such a name is made");

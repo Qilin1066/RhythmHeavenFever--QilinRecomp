@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <streambuf>
@@ -34,7 +35,8 @@ int main() {
     check(qilin::rt::nand_read(broken, bytes, 8) == -64, "host error returns NAND_RESULT_UNKNOWN");
     check(broken.bad(), "hard error is available to the caller");
     // A file open both ways (NANDOpen's mode 3): a write, then a read straight after it.
-    const std::filesystem::path path = std::filesystem::temp_directory_path() / "qilin_nand_io_test.bin";
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() / ("qilin_nand_io_test-" + std::to_string(std::random_device{}()) + ".bin");
     {
         std::ofstream(path, std::ios::binary) << "abcdefgh";
         std::fstream both(path, std::ios::binary | std::ios::in | std::ios::out);

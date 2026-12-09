@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -27,7 +28,8 @@ void check(bool ok, const char* what) {
 
 int main() {
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / ("qilin_nand_test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path root = fs::temp_directory_path() / ("qilin_nand_test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    root += "-" + std::to_string(std::random_device{}());  // this run's own: runs at once can't share it
     fs::create_directories(root);
     qilin::rt::nand.root = root;
     qilin::rt::nand.home = "/title/00010000/534f4d50/data";
