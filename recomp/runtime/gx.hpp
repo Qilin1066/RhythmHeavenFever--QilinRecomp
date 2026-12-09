@@ -5,7 +5,9 @@
 // std::format.
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -188,6 +190,37 @@ inline bool viewport_fits(const float (&vp)[6], float scale, const uint32_t (&mo
     const float x = vp[0] * scale, y = vp[1] * scale, w = vp[2] * scale, h = vp[3] * scale;
     return w > 0.0f && h > 0.0f && w <= float(most[0]) && h <= float(most[1]) && x >= bounds[0] && y >= bounds[0] &&
            x + w <= bounds[1] && y + h <= bounds[1] && vp[4] == vp[4] && vp[5] == vp[5];  // (NaN fails each)
+}
+
+// The texture cache's bound besides time (gx_vulkan.cpp frees a texture unused for ten seconds).
+// A texture is cached by its address, size, format and TLUT, so textures at many places within ten
+// seconds (a movie or text decoded into a heap that moves on) would each stay: an image and a memory
+// allocation each, where some drivers allow 4096 allocations in all. Past kTextureCacheEntries or
+// kTextureCacheBytes (decoded, every level), the least recently drawn go until a quarter of the room
+// is free again, never one drawn in the frame just ended (a scene that draws more keeps them all).
+inline constexpr size_t kTextureCacheEntries = 2048;
+inline constexpr uint64_t kTextureCacheBytes = uint64_t(512) << 20;
+struct CachedTexture {
+    uint64_t last_used = 0, bytes = 0;  // the frame it was last drawn in; its decoded size
+};
+// Which of `cached` go as frame `frame` begins: indices, least recently drawn first; none while
+// the cache is within both bounds.
+inline std::vector<size_t> textures_past_bound(const std::vector<CachedTexture>& cached, uint64_t frame) {
+    uint64_t bytes = 0;
+    for (const CachedTexture& t : cached) bytes += t.bytes;
+    std::vector<size_t> out;
+    if (cached.size() <= kTextureCacheEntries && bytes <= kTextureCacheBytes) return out;
+    std::vector<size_t> old;
+    for (size_t i = 0; i < cached.size(); ++i)
+        if (cached[i].last_used + 1 < frame) old.push_back(i);
+    std::stable_sort(old.begin(), old.end(), [&](size_t a, size_t b) { return cached[a].last_used < cached[b].last_used; });
+    size_t left = cached.size();
+    for (const size_t i : old) {
+        if (left <= kTextureCacheEntries / 4 * 3 && bytes <= kTextureCacheBytes / 4 * 3) break;
+        out.push_back(i);
+        --left, bytes -= cached[i].bytes;
+    }
+    return out;
 }
 
 // A draw, decoded: its primitive, its vertex format and the raw vertex

@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
 #include <print>
 #include <random>
 #include <span>
@@ -1888,6 +1889,44 @@ void test_viewports() {
     for (const auto& v : wild) CHECK(!gx::viewport_fits(v, 1, most, bounds));
 }
 
+// The texture cache's bound (gx.hpp): textures at new places each frame keep no more than
+// kTextureCacheEntries, large ones no more than kTextureCacheBytes, and what the frame just ended
+// drew always stays.
+void test_texture_cache_bound() {
+    namespace gx = qilin::rt::gx;
+    std::vector<gx::CachedTexture> cache;
+    size_t most = 0;
+    bool kept_last = true;
+    const auto run = [&](unsigned frames, unsigned per_frame, uint64_t bytes) {
+        cache.clear(), most = 0;
+        for (uint64_t f = 1; f <= frames; ++f) {
+            std::vector<size_t> drop = gx::textures_past_bound(cache, f);  // as frame f begins
+            std::sort(drop.begin(), drop.end(), std::greater<>());
+            for (const size_t i : drop) {
+                if (cache[i].last_used + 1 >= f) kept_last = false;
+                cache.erase(cache.begin() + std::ptrdiff_t(i));
+            }
+            for (unsigned k = 0; k < per_frame; ++k) cache.push_back({f, bytes});
+            most = std::max(most, cache.size());
+        }
+    };
+    run(500, 6, 256);  // 3000 small textures in 500 frames
+    CHECK(most <= gx::kTextureCacheEntries + 6 && kept_last);
+    run(200, 1, uint64_t(1024) * 1024 * 4 * 4 / 3);  // a large one at a new place each frame
+    uint64_t total = 0;
+    for (const auto& t : cache) total += t.bytes;
+    CHECK(total <= gx::kTextureCacheBytes + uint64_t(1024) * 1024 * 4 * 4 / 3 && kept_last);
+    // Within both bounds nothing goes; a scene that draws more than the bound keeps it all.
+    std::vector<gx::CachedTexture> within(gx::kTextureCacheEntries, gx::CachedTexture{1, 4096});
+    CHECK(gx::textures_past_bound(within, 1000).empty());
+    std::vector<gx::CachedTexture> scene(3000, gx::CachedTexture{9, 4096});
+    CHECK(gx::textures_past_bound(scene, 10).empty());
+    // Past it, the least recently drawn go first, down to three quarters.
+    scene[5].last_used = 2, scene[7].last_used = 1;
+    const std::vector<size_t> drop = gx::textures_past_bound(scene, 11);
+    CHECK(drop.size() == 3000 - gx::kTextureCacheEntries / 4 * 3 && drop[0] == 7 && drop[1] == 5);
+}
+
 void test_textures() {
     using namespace rt::gx;
     std::vector<uint8_t> backing(0x500);
@@ -2325,6 +2364,7 @@ int main(int argc, char** argv) {
     test_settings();
     test_textures();
     test_viewports();
+    test_texture_cache_bound();
     test_texture_packs();
     test_input_script();
     test_estimates();

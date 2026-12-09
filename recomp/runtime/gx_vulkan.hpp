@@ -50,7 +50,9 @@ uint32_t internal_scale();
 // ---- for the settings menu (menu.cpp) ----
 // What ImGui's Vulkan backend needs to draw into the window's images
 // (Vulkan handles, as void*: this header doesn't include Vulkan's). False
-// if the window's images can't be drawn into: no menu then.
+// if the window's images can't be drawn into: no menu then. Their format is
+// VK_FORMAT_UNDEFINED (0) while there are none (a window minimised from the
+// start); overlay_format says what it is at each overlay.
 struct OverlayTarget {
     void *instance, *physical_device, *device, *queue;
     uint32_t queue_family, images, format;
@@ -60,6 +62,9 @@ bool overlay_target(OverlayTarget& t);
 // Something to draw over the picture in each frame (a VkCommandBuffer
 // inside a rendering pass on the window's image); empty: nothing.
 void set_overlay(std::function<void(void* command_buffer)> draw);
+// Inside the overlay: the format (a VkFormat) of the window's image it draws
+// into. A swapchain made again (on another display) can have another.
+uint32_t overlay_format();
 // While the game is parked (pause.hpp), on the main thread: a frame of the
 // picture last shown with the overlay over it.
 void present_paused();

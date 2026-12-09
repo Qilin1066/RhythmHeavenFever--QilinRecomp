@@ -1337,6 +1337,23 @@ void begin_frame() {
             if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
             return true;
         });
+    // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
+    // 64, even of GX's largest with every level, are within the size.)
+    if (g.textures.size() > 64) {
+        std::vector<CachedTexture> cached;
+        std::vector<decltype(g.textures)::iterator> where;
+        cached.reserve(g.textures.size()), where.reserve(g.textures.size());
+        for (auto it = g.textures.begin(); it != g.textures.end(); ++it) {
+            const Image& im = it->second.image;
+            uint64_t bytes = 0;
+            for (uint32_t l = 0; im.img && l < im.levels; ++l) bytes += uint64_t(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4;
+            cached.push_back({it->second.last_used, bytes}), where.push_back(it);
+        }
+        for (const size_t i : textures_past_bound(cached, g.frame_number)) {
+            if (where[i]->second.image.img) g.garbage.emplace_back(g.frame_number, where[i]->second.image);
+            g.textures.erase(where[i]);
+        }
+    }
     g.recording = true;
     const bool fresh = std::exchange(g.efb_fresh, false);
     record([slot, fresh] { r_begin_frame(slot, fresh); });
@@ -3256,13 +3273,21 @@ std::string vblank_report() {
 
 // ---- for the settings menu (on the main thread, while the game is parked) ----
 bool overlay_target(OverlayTarget& t) {
-    if (!g.device || !g.swap_drawable || g.swap_images.empty()) return false;
+    if (!g.device) return false;
+    // (Minimised from the start there are no images yet: the surface says whether they'll take drawing.)
+    VkSurfaceCapabilitiesKHR caps{};
+    const bool drawable = !g.swap_images.empty() ? g.swap_drawable
+                                                 : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps) == VK_SUCCESS &&
+                                                       (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (!drawable) return false;
     t.instance = g.instance, t.physical_device = g.gpu, t.device = g.device, t.queue = g.queue;
     t.queue_family = g.family, t.images = static_cast<uint32_t>(g.swap_images.size());
     t.format = static_cast<uint32_t>(g.swap_format);
     t.get_instance_proc_addr = reinterpret_cast<void (*)()>(vkGetInstanceProcAddr);
     return true;
 }
+
+uint32_t overlay_format() { return static_cast<uint32_t>(g.swap_format); }
 
 void set_overlay(std::function<void(void* command_buffer)> draw) {
     std::lock_guard l(g.overlay_lock);

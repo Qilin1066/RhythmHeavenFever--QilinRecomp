@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -204,7 +205,23 @@ void detach_pad(SDL_JoystickID id) {
 void note_joystick(SDL_JoystickID id) {
     if (SDL_IsGamepad(id)) return;
     const char* name = SDL_GetJoystickNameForID(id);
-    std::fprintf(stderr, "qilin_run: controller: %s isn't a gamepad SDL knows the layout of: not used\n", name ? name : "a game device");
+    std::fprintf(stderr,
+                 "qilin_run: controller: %s isn't a gamepad SDL knows the layout of: not used (its line in a gamecontrollerdb.txt "
+                 "next to the program gives it one)\n",
+                 name ? name : "a game device");
+}
+
+// Before SDL starts: a gamecontrollerdb.txt in the program's folder is read as
+// SDL starts. Its lines (SDL_GameControllerDB's, or a mapping tool's) give
+// controllers SDL has no layout for one, so they can play.
+// SDL_GAMECONTROLLERCONFIG_FILE in the environment, if set, wins.
+void use_controller_db() {
+    const char* folder = SDL_GetBasePath();
+    if (!folder) return;
+    const std::string path = std::string(folder) + "gamecontrollerdb.txt";
+    if (!SDL_GetPathInfo(path.c_str(), nullptr) || SDL_getenv("SDL_GAMECONTROLLERCONFIG_FILE")) return;
+    SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, path.c_str());
+    std::fprintf(stderr, "qilin_run: controllers: layouts from %s too\n", path.c_str());
 }
 
 // The gamepads already connected, from SDL's list (not only its "added"
@@ -772,6 +789,7 @@ void rumble(bool on) {
 // code paths as the game's (attach_pad, update_pad), with no game.
 bool test_controllers(unsigned seconds) {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    use_controller_db();
     if (!SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS)) {
         std::fprintf(stderr, "qilin_run: SDL can't start: %s\n", SDL_GetError());
         return false;
@@ -822,6 +840,7 @@ bool run(const std::function<void()>& game) {
     // their input in the background otherwise: a click elsewhere, an overlay,
     // and the controller seemed dead).
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    use_controller_db();
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
         std::fprintf(stderr, "qilin_run: SDL can't start: %s\n", SDL_GetError());
         return false;
