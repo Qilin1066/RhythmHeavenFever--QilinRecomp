@@ -98,7 +98,7 @@ namespace {
     X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR)                  \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkQueueSubmit2) X(vkDeviceWaitIdle) X(vkCreateCommandPool)        \
     X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer)               \
-    X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore)                 \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore)                 \
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetImageMemoryRequirements)   \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements)     \
     X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateSampler) X(vkCreateDescriptorSetLayout)                          \
@@ -328,6 +328,15 @@ struct Vk {
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
+    // VK_EXT_swapchain_maintenance1, where the GPU has it: each image's last
+    // present's fence, so that its `rendered` semaphore is signalled again,
+    // or destroyed with the old swapchain, only once that present is done
+    // with it (nothing else says so; vkDeviceWaitIdle doesn't cover the
+    // presentation engine). Without them (or once one doesn't come: bounded,
+    // then off) the device's idleness stands in, as before. The render
+    // thread's. QILIN_NO_PRESENT_FENCES=1 leaves the extension off.
+    bool present_fences = false;
+    std::vector<VkFence> presented;
     std::atomic<bool> resized{false};
     // Rebuilds for a swapchain the driver calls suboptimal, since the window
     // last changed: a few, then it is used as it is (a surface that stays
@@ -449,6 +458,29 @@ void transition(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayo
     d.imageMemoryBarrierCount = 1, d.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cb, &d);
 }
+// Waits for `fences` (some of g.presented) to be signalled: false, and the
+// fences no longer used, if they aren't within a second (a driver that never
+// signals them).
+bool wait_presented(const VkFence* fences, uint32_t n) {
+    if (!g.present_fences || n == 0) return false;
+    const VkResult r = vkWaitForFences(g.device, n, fences, VK_TRUE, 1'000'000'000);
+    if (r == VK_SUCCESS) return true;
+    if (r != VK_TIMEOUT) vk_check(r, "vkWaitForFences");
+    g.present_fences = false;
+    std::fprintf(stderr, "qilin_run: Vulkan: a present's fence never came: presents are no longer fenced\n");
+    return false;
+}
+// Every present done with its semaphores (before they or the swapchain go).
+void wait_all_presented() { wait_presented(g.presented.data(), uint32_t(g.presented.size())); }
+// One signalled fence for each of `n` images.
+void make_present_fences(size_t n) {
+    if (!g.present_fences) return;
+    VkFenceCreateInfo fi = vk_struct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (; g.presented.size() > n; g.presented.pop_back()) vkDestroyFence(g.device, g.presented.back(), nullptr);
+    while (g.presented.size() < n) vk_check(vkCreateFence(g.device, &fi, nullptr, &g.presented.emplace_back()), "vkCreateFence");
+}
+
 void transition(VkCommandBuffer cb, Image& im, VkImageLayout to, VkImageAspectFlags aspect) {
     if (im.layout == to) return;
     transition(cb, im.img, im.layout, to, aspect, im.levels);
@@ -559,6 +591,7 @@ bool make_swapchain() {
     }
     if (g.swapchain) {
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        wait_all_presented();  // (the old swapchain's presents, and the semaphores they wait on)
         for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
         vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
         for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
@@ -580,6 +613,7 @@ bool make_swapchain() {
         VkSemaphoreCreateInfo ci = vk_struct<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
         vk_check(vkCreateSemaphore(g.device, &ci, nullptr, &s), "vkCreateSemaphore");
     }
+    make_present_fences(n);
     return true;
 }
 
@@ -598,6 +632,7 @@ void recreate_surface() {
 #else
     if (++g.surfaces_lost > 5) stop("the window's surface is lost again and again: the display driver may have stopped");
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+    wait_all_presented();
     for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
     for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
     if (g.swapchain) vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
@@ -2666,6 +2701,10 @@ void finish_frame(Frame& f) {
         else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX;
         else if (g.acquire_stuck) image = UINT32_MAX;
         else if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
+        // This image's last present done with its semaphore before it is
+        // signalled again (this frame's submit), and its fence ready for this one.
+        if (image != UINT32_MAX && wait_presented(&g.presented[image], 1))
+            vk_check(vkResetFences(g.device, 1, &g.presented[image]), "vkResetFences");
     }
     if (image != UINT32_MAX) {
         const VkImage dst = g.swap_images[image];
@@ -2732,6 +2771,11 @@ void finish_frame(Frame& f) {
         VkPresentInfoKHR pi = vk_struct<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
         pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &g.rendered[image];
         pi.swapchainCount = 1, pi.pSwapchains = &g.swapchain, pi.pImageIndices = &image;
+        VkSwapchainPresentFenceInfoEXT fenced = vk_struct<VkSwapchainPresentFenceInfoEXT>(VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+        if (g.present_fences) {
+            fenced.swapchainCount = 1, fenced.pFences = &g.presented[image];
+            pi.pNext = &fenced;
+        }
         const VkResult r = vkQueuePresentKHR(g.queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true;
         else if (r == VK_SUBOPTIMAL_KHR) {
@@ -2906,6 +2950,8 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
     park_if_requested();
 }
 // ---- start-up ----
+bool g_surface_maintenance = false;  // the instance has what present fences need (init_vulkan)
+
 bool fail(const char* what) {
     std::fprintf(stderr, "qilin_run: Vulkan: %s\n", what);
     return false;
@@ -2970,6 +3016,22 @@ bool create_device() {
     vkEnumerateDeviceExtensionProperties(g.gpu, nullptr, &n, avail.data());
     for (const auto& e : avail)  // MoltenVK: must be enabled where it exists
         if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) exts.push_back("VK_KHR_portability_subset");
+    // Optional: a fence for each present (g.present_fences).
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fsm1 =
+        vk_struct<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT);
+    if (g_surface_maintenance && std::any_of(avail.begin(), avail.end(), [](const VkExtensionProperties& e) {
+            return std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0;
+        })) {
+        VkPhysicalDeviceFeatures2 q = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        q.pNext = &fsm1;
+        vkGetPhysicalDeviceFeatures2(g.gpu, &q);
+        if (fsm1.swapchainMaintenance1) {
+            g.present_fences = true;
+            exts.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            fsm1.pNext = want13.pNext;
+            want13.pNext = &fsm1;
+        }
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi = vk_struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qi.queueFamilyIndex = g.family, qi.queueCount = 1, qi.pQueuePriorities = &priority;
@@ -3342,6 +3404,24 @@ bool init_vulkan(SDL_Window* window) {
             }
     }
 #endif
+    // What VK_EXT_swapchain_maintenance1 (g.present_fences) needs of the
+    // instance, where it's offered (create_device asks the GPU for the rest).
+    if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); !(off && *off && *off != '0'))
+        if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"))) {
+            uint32_t offered_count = 0;
+            enumerate(nullptr, &offered_count, nullptr);
+            std::vector<VkExtensionProperties> offered(offered_count);
+            enumerate(nullptr, &offered_count, offered.data());
+            offered.resize(offered_count);
+            const auto offers = [&](const char* name) {
+                return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+            };
+            g_surface_maintenance = offers(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) && offers(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+            if (g_surface_maintenance)
+                for (const char* name : {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME})
+                    if (std::none_of(exts.begin(), exts.end(), [&](const char* e) { return std::strcmp(e, name) == 0; })) exts.push_back(name);
+        }
     VkApplicationInfo app = vk_struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.pApplicationName = "qilin_run", app.apiVersion = VK_API_VERSION_1_3;
     ii.pApplicationInfo = &app;
