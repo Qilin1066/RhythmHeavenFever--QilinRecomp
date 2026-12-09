@@ -27,6 +27,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - A click held while the window loses the focus no longer stays down.
 - Function discovery finds a callback whose address is built in a loop from a register set before it (CodeWarrior hoists the `lis` out of the loop), from Wii Sports + Wii Play QilinRecomp. Takes effect when the game is lifted again.
 - `QILIN_NAND` and `QILIN_SETTINGS` naming a folder or file outside Windows' ANSI code page (a Japanese name on an English Windows) are read whole: before, the name lost those letters, and the saves were looked for in a folder that isn't theirs.
+- A save the game writes is on the disk before the game is told it's done (synced at the close, as Punch-Out's): a power cut or a crash of the PC right after saving no longer loses it.
 
 ## [0.19.2] - 2026-12-08
 

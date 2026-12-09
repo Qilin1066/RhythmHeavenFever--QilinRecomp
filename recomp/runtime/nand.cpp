@@ -14,6 +14,13 @@
 #include <fstream>
 #include <map>
 #include <string>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "coherence.hpp"
 #include "interrupts.hpp"
@@ -36,7 +43,26 @@ constexpr uint32_t kModeRead = 1, kModeWrite = 2;  // NANDOpen's access bits
 struct OpenFile {
     std::fstream stream;
     uint32_t mode = 0;
+    std::filesystem::path path;  // where it is on the host
+    bool written = false;        // written to since it was opened (synced at the close)
 };
+
+// A file's bytes from the system's cache to the disk (fstream has no sync of
+// its own: the file is opened again for it, and a sync covers the file, not
+// the handle).
+bool sync_path(const std::filesystem::path& p) {
+#if defined(_WIN32)
+    const int fd = _wopen(p.c_str(), _O_RDWR | _O_BINARY);
+    if (fd < 0) return false;
+    const bool ok = _commit(fd) == 0;
+    return _close(fd) == 0 && ok;
+#else
+    const int fd = open(p.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+#endif
+}
 std::map<uint32_t, OpenFile> g_open;
 
 struct Nand {
@@ -179,6 +205,7 @@ QILIN_NATIVE(NANDWrite) {
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
     f->stream.clear();
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
+    f->written = true;
     c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
 }
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
@@ -222,7 +249,14 @@ QILIN_NATIVE(NANDGetLength) {
 QILIN_NATIVE(NANDClose) {
     OpenFile* f = open_file(c);
     f->stream.flush();
-    const bool ok = static_cast<bool>(f->stream);
+    bool ok = static_cast<bool>(f->stream);
+    f->stream.close();
+    ok = !f->stream.fail() && ok;
+    // A save written in place is on the disk before the game is told it's
+    // closed, as the console's flash has it (Punch-Out's): a power cut or a
+    // crash of the PC just after "saved" doesn't take it. A file only read is
+    // closed as before.
+    if (ok && f->written) ok = sync_path(f->path);
     g_open.erase(c.r[3]);
     c.r[3] = static_cast<uint32_t>(ok ? kOk : kUnknown);
 }
@@ -275,6 +309,7 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
     if (mode & kModeWrite) m |= std::ios::out | std::ios::in;
     f.stream.open(p, m);
     f.mode = mode;
+    f.path = p;
     if (!f.stream) {
         g_open.erase(fi);
         return kAccess;
