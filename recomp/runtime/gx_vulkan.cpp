@@ -532,18 +532,26 @@ bool make_swapchain() {
     std::vector<VkSurfaceFormatKHR> formats(n);
     vkGetPhysicalDeviceSurfaceFormatsKHR(g.gpu, g.surface, &n, formats.data());
     // An 8-bit UNORM format: GX's output is already gamma-encoded, so an
-    // sRGB format would encode it twice. It must take blits.
+    // sRGB format would encode it twice. It must take blits (and the CRT
+    // look's drawing). A display offering none (only 10-bit and sRGB
+    // formats): a 10- or 16-bit UNORM one.
     VkSurfaceFormatKHR format{VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    int best = 0;
     for (const auto& f : formats) {
-        if ((f.format != VK_FORMAT_B8G8R8A8_UNORM && f.format != VK_FORMAT_R8G8B8A8_UNORM) ||
-            f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-            continue;
+        const int rank = f.colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR                                ? 0
+                         : f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM ? 2
+                         : f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 || f.format == VK_FORMAT_A2R10G10B10_UNORM_PACK32 ||
+                                 f.format == VK_FORMAT_R16G16B16A16_UNORM
+                             ? 1
+                             : 0;
+        if (rank == 0 || rank < best) continue;
         VkFormatProperties fp;
         vkGetPhysicalDeviceFormatProperties(g.gpu, f.format, &fp);
-        if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) format = f;
+        constexpr VkFormatFeatureFlags kNeeded = VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        if ((fp.optimalTilingFeatures & kNeeded) == kNeeded) format = f, best = rank;
     }
     if (format.format == VK_FORMAT_UNDEFINED) {
-        std::fprintf(stderr, "qilin_run: Vulkan: the window has no 8-bit UNORM format that blits can write\n");
+        std::fprintf(stderr, "qilin_run: Vulkan: the window has no UNORM format that blits can write\n");
         throw Stop{Stop::Unsupported, 0, 0};
     }
     vkGetPhysicalDeviceSurfacePresentModesKHR(g.gpu, g.surface, &n, nullptr);
