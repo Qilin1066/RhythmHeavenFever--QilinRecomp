@@ -16,7 +16,6 @@
 #include <string_view>
 #include <system_error>
 #include <ctime>
-#include <thread>
 #if defined(_WIN32)
 #include <io.h>
 #else
@@ -278,14 +277,10 @@ bool apply_request(const fs::path& nand, std::string& error) {
     fs::remove(temporary, ec); ec.clear();
     if (!copy_flushed(backup, temporary, error)) return false;
     if (fs::exists(target, ec) && !backup_save(nand, target, error)) { fs::remove(temporary, ec); return false; }
+    // move_data_file waits up to a second for a save another program holds. (A loop here tried it
+    // 25 times more, for a restarted copy's overlap with the old one, which this runtime doesn't
+    // have: with that wait it could hold the start 26 s over a save a scanner or sync client keeps.)
     rename_file(temporary, target, ec);
-#if defined(_WIN32)
-    // A restarted child can reach this before the old process has finished closing its handles.
-    for (int attempt = 0; ec && attempt < 25; ++attempt) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        rename_file(temporary, target, ec);
-    }
-#endif
     if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot restore save", reason); }
     fs::remove(request, ec);
     if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
