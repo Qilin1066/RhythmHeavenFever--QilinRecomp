@@ -234,6 +234,10 @@ QILIN_NATIVE(GXCallDisplayList) {
                          list, cmd, p - 1 - list);
             throw Stop{Stop::Unsupported, c.lr - 4, cmd};
         }
+        if (p + 2 > list + bytes) {  // the vertex count isn't in the list: no byte past it is read
+            std::fprintf(stderr, "qilin_run: GX: display list %08X ends inside a draw\n", list);
+            throw Stop{Stop::Unsupported, c.lr - 4, list};
+        }
         const uint16_t count = peek16(p);
         p += 2;
         begin(cmd & 0xF8, cmd & 7, count, c.lr - 4);

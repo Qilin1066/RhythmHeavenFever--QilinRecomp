@@ -1,7 +1,7 @@
 // GX texture formats to RGBA8 (gx_texture in gx.hpp). GX stores texels in
 // tiles of 32 bytes (64 for RGBA8, whose AR and GB halves are separate),
 // tiles left to right, then top to bottom, rows of a texture padded to whole
-// tiles. APPROX: CMPR's two in-between colours use exact thirds and halves.
+// tiles.
 // Runtime code: no std::format.
 #include <cstdio>
 
@@ -99,12 +99,11 @@ void cmpr_block(uint32_t src, uint8_t* out, uint32_t stride, uint32_t x0, uint32
     rgb565(pal[0], c0);
     rgb565(pal[1], c1);
     for (unsigned k = 0; k < 3; ++k) {
-        if (c0 > c1) {
-            pal[2][k] = static_cast<uint8_t>((2 * pal[0][k] + pal[1][k]) / 3);
-            pal[3][k] = static_cast<uint8_t>((pal[0][k] + 2 * pal[1][k]) / 3);
-        } else {
-            pal[2][k] = static_cast<uint8_t>((pal[0][k] + pal[1][k]) / 2);
-            pal[3][k] = 0;
+        if (c0 > c1) {  // 5/8 and 3/8, as the console blends (not DXT1's thirds)
+            pal[2][k] = static_cast<uint8_t>((5 * pal[0][k] + 3 * pal[1][k]) >> 3);
+            pal[3][k] = static_cast<uint8_t>((3 * pal[0][k] + 5 * pal[1][k]) >> 3);
+        } else {  // the fourth is the average, transparent: not DXT1's black, which filtering would bleed into edges
+            pal[2][k] = pal[3][k] = static_cast<uint8_t>((pal[0][k] + pal[1][k]) / 2);
         }
     }
     pal[2][3] = 255, pal[3][3] = c0 > c1 ? 255 : 0;
