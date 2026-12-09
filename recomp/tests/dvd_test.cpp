@@ -152,6 +152,17 @@ int main() {
     deliver_all();
     check(rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}, {read1, 0xFFFFFFFDu, fi, false}, {rt::kTestCallback + 12, 0, fi, false}},
           "then the running read hears -3 and the callback (0, its block)");
+    // DVDCancel: done before it returns, the read's callback hearing -3 with interrupts off.
+    rt::g_calls.clear();
+    read_async(fi, 1, read1);
+    qilin::rt::set_interrupts_enabled(true);
+    c.r[3] = fi;
+    qilin::rt::qilin_native_DVDCancel(c);
+    check(c.r[3] == 0 && rt::g_calls == std::vector<Called>{{read1, 0xFFFFFFFDu, fi, false}} && rt::peek32(fi + rt::kCbState) == rt::kStateCanceled &&
+              qilin::rt::interrupts_enabled(),
+          "DVDCancel of a pending read: cancelled before it returns, its callback hearing -3 with interrupts off");
+    deliver_all();
+    check(rt::g_calls.size() == 1, "and its completion brings nothing more");
 
     fs::remove_all(root, ec);
     return failures ? 1 : 0;

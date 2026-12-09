@@ -304,19 +304,15 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
 
 // A synchronous cancel (DVDCancel, and DVDClose's): as the SDK's, the request
 // is finished before it returns, its callback run with DVD_RESULT_CANCELED,
-// so the game may free the block right after. Its queued completion then
+// interrupts off (the SDK calls it from DVDCancelAsync or the drive's
+// interrupt, both with them off), so the game may free the block right after. Its queued completion then
 // finds nothing to do.
 void cancel_now(Context& c, uint32_t block) {
     if (g_canceling && g_canceling_block == block) return;  // DVDCancelAsync's stop ends it
     if (!g_pending.erase(block)) return;
     stats().dvd_pending = g_pending.size();
     poke32(block + kCbState, kStateCanceled);
-    const uint32_t callback = peek32(block + kCallback);
-    if (!callback) return;
-    const uint32_t r3 = c.r[3], r4 = c.r[4];
-    c.r[3] = static_cast<uint32_t>(kResultCanceled), c.r[4] = block;
-    call_guest(c, callback);
-    c.r[3] = r3, c.r[4] = r4;
+    if (const uint32_t callback = peek32(block + kCallback)) call_off(c, callback, static_cast<uint32_t>(kResultCanceled), block);
 }
 
 // DVDCancelAsync's work: TRUE, or FALSE for the running request while a cancel of it is under
