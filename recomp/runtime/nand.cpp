@@ -45,7 +45,7 @@ struct Nand {
 } nand;
 
 std::filesystem::path default_root() {
-    if (const char* p = std::getenv("QILIN_NAND"); p && *p) return p;
+    if (std::filesystem::path p = env_path("QILIN_NAND"); !p.empty()) return p;  // (wide on Windows: any folder name)
     const std::filesystem::path dir = game_data_dir();
     return dir.empty() ? dir : dir / "nand";
 }

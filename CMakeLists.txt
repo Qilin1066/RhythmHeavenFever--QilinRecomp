@@ -691,7 +691,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher lock)
+foreach(mode game launcher settings lock)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.

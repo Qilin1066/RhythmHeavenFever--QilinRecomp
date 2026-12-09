@@ -772,7 +772,7 @@ void unlock_data_folder() {
 }
 
 std::filesystem::path settings_path() {
-    if (const char* p = std::getenv("QILIN_SETTINGS"); p && *p) return p;
+    if (std::filesystem::path p = env_path("QILIN_SETTINGS"); !p.empty()) return p;  // (wide on Windows: any file name)
     const std::filesystem::path dir = game_data_dir();
     return dir.empty() ? dir : dir / "beatthebeat.ini";
 }

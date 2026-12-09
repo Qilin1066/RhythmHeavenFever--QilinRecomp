@@ -3,6 +3,7 @@
 //   game      BEATTHEBEAT_SAVE_DIR names it, over QILIN_SAVE_DIR; a name
 //             outside the ANSI code page is kept whole
 //   launcher  QILIN_SAVE_DIR alone (the player kit's launcher's name)
+//   settings  QILIN_SETTINGS names the file, its name kept whole
 //   lock      taken once, refused to a second taker while held, taken again
 //             once let go (Punch-Out's folder_lock_test)
 #include <cstdio>
@@ -48,6 +49,10 @@ int main(int argc, char** argv) {
         if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", chosen)) return 2;
         check(qilin::rt::game_data_dir() == chosen, "the data folder is QILIN_SAVE_DIR's, BEATTHEBEAT_SAVE_DIR unset");
         check(std::filesystem::is_directory(chosen, ec), "and it is made");
+    } else if (mode == "settings") {
+        // QILIN_SETTINGS (and QILIN_NAND, read the same way) with a name outside the ANSI code page.
+        if (!set_env("QILIN_SETTINGS", chosen / "x.ini")) return 2;
+        check(qilin::rt::settings_path() == chosen / "x.ini", "the settings file is the one QILIN_SETTINGS names, its name whole");
     } else if (mode == "lock") {
         if (!set_env("BEATTHEBEAT_SAVE_DIR", chosen)) return 2;
         check(qilin::rt::game_data_dir() == chosen, "the folder is BEATTHEBEAT_SAVE_DIR's");
@@ -59,7 +64,7 @@ int main(int argc, char** argv) {
         check(qilin::rt::lock_data_folder(0), "once let go, it can be taken again");
         qilin::rt::unlock_data_folder();
     } else {
-        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | lock\n");
+        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock\n");
         return 2;
     }
     std::filesystem::remove_all(base, ec);
