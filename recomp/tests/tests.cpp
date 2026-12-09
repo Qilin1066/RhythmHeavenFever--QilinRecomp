@@ -1620,12 +1620,33 @@ void test_settings() {
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40;
+    for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
     w.controls[rt::kCtlB].push_back({rt::Binding::kKey, 0, "Keypad 5"});
     const std::string text = rt::settings_text(w);
     CHECK(parse(text.c_str(), s, error, line));
     CHECK(rt::settings_text(s) == text);
+    {  // ... every key: each one the file has is written otherwise for w than for the defaults (a key
+       // added to the file and not to w above would read back unchecked)
+        const auto keys = [](const std::string& file) {
+            std::map<std::string, std::string> out;
+            std::string section;
+            std::istringstream in(file);
+            for (std::string l; std::getline(in, l);) {
+                if (l.empty() || l[0] == '#') continue;
+                if (l[0] == '[') section = l;
+                else if (const size_t eq = l.find(" ="); eq != std::string::npos) out[section + l.substr(0, eq)] = l.substr(eq);
+            }
+            return out;
+        };
+        const auto written = keys(text), defaults = keys(rt::settings_text(rt::Settings{}));
+        std::string unchanged;
+        for (const auto& [key, value] : defaults)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
+        if (!unchanged.empty()) std::fprintf(stderr, "settings keys the round trip leaves at their defaults:%s\n", unchanged.c_str());
+        CHECK(!defaults.empty() && unchanged.empty());
+    }
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
