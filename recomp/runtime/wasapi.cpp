@@ -210,8 +210,19 @@ void run(std::promise<Result> ready) {
             ready.set_value(r);
 
             const int bytes = int(frames * block);
+            // A device asks every period while it runs. One that hasn't asked
+            // for 2 s (a driver that hung, a Bluetooth or USB output that went
+            // quiet without being removed) is taken as lost, as one whose
+            // buffer can't be had: the output is opened again (host.cpp).
+            // Before, the wait went on for ever, the queue filled, and every
+            // frame of the game's sound was dropped from then on.
+            unsigned stalls = 0;
             for (unsigned n = 0;; ++n) {
-                if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) continue;  // a stall: wait on
+                if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) {
+                    if (++stalls < 10) continue;  // a stall: wait on
+                    break;
+                }
+                stalls = 0;
                 if (FAILED(render->GetBuffer(frames, &data))) break;             // the device went away
                 int got = 0;
                 if (g_playing.load(std::memory_order_acquire)) got = std::max(SDL_GetAudioStreamData(stream, data, bytes), 0);
