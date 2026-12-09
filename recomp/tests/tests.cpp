@@ -1589,6 +1589,8 @@ void test_settings() {
                 s, error, line));
     CHECK(s.preset == "desktop" && s.internal_scale == 3 && s.anisotropy == 4 && s.language == 2 && !s.widescreen);
     CHECK(parse("[display]\npreset = original\n", s, error, line) && s.internal_scale == 1 && s.anisotropy == 1);
+    // a PAL Wii's languages, Dutch among them (the game reads 6), and no Japanese (0)
+    CHECK(parse("[console]\nlanguage = 6\n", s, error, line) && s.language == 6);
     // each malformed form names its line
     struct BadFile {
         const char* text;
@@ -1597,7 +1599,8 @@ void test_settings() {
     for (const BadFile& b : {BadFile{"[display]\ninternal_scale = 9\n", 2}, BadFile{"[display]\nanisotropy = 3\n", 2},
                          BadFile{"[display]\nvsync = yes\n", 2}, BadFile{"[nowhere]\n", 1}, BadFile{"[display]\npreset = fast\n", 2},
                          BadFile{"[display]\nnot_a_key = 1\n", 2}, BadFile{"[display]\nfullscreen\n", 2},
-                         BadFile{"[console]\nlanguage = -1\n", 2}, BadFile{"[display\n", 1}, BadFile{"[console]\nsound_mode = 3\n", 2},
+                         BadFile{"[console]\nlanguage = -1\n", 2}, BadFile{"[console]\nlanguage = 0\n", 2}, BadFile{"[console]\nlanguage = 7\n", 2},
+                         BadFile{"[display\n", 1}, BadFile{"[console]\nsound_mode = 3\n", 2},
                          BadFile{"[audio]\nlatency_ms = 4\n", 2}, BadFile{"[audio]\nlatency_ms = 201\n", 2},
                          BadFile{"[display]\nlatency_ms = 30\n", 2}, BadFile{"[display]\nlock_to_display = 1\n", 2},
                          BadFile{"[controls]\na = pad:Z\n", 2}, BadFile{"[controls]\na = key:Escape\n", 2}, BadFile{"[controls]\na = key:F9\n", 2},

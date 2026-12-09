@@ -106,7 +106,10 @@ struct Settings {
     uint32_t rumble_strength = 100;  // 0-100
     Controls controls = default_controls();  // each control's inputs
     // [console]: what the game reads as the Wii's own settings
-    uint8_t language = 1;          // 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch
+    // SC's codes: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch: a PAL Wii's choices (the
+    // game's text is English for Dutch; it and the Home Button Menu read 6). 0, Japanese, isn't one.
+    uint8_t language = 1;
+    static constexpr uint8_t kLanguageLeast = 1, kLanguageMost = 6;
     bool sixty_hz = true;          // EuRGB60 (60 Hz) rather than PAL 50 Hz
     bool widescreen = true;        // 16:9 rather than 4:3
     bool progressive = true;       // 480p

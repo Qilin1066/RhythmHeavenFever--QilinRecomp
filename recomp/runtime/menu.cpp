@@ -61,7 +61,8 @@ void check(VkResult r) {
     if (r < 0) std::fprintf(stderr, "qilin_run: settings menu: Vulkan error %d\n", int(r));
 }
 
-constexpr const char* kLanguages[] = {"Japanese", "English", "German", "French", "Spanish", "Italian"};
+constexpr const char* kLanguages[] = {"Japanese", "English", "German", "French", "Spanish", "Italian", "Dutch (the game's text in English)"};
+static_assert(std::size(kLanguages) == Settings::kLanguageMost + 1);
 
 // Every display with its name as the settings keep it: SDL's, and where
 // displays share one (two monitors of the same model), " (2)", " (3)" ...
@@ -808,9 +809,10 @@ void Menu::display_page() {
 void Menu::game_page() {
     Settings& s = settings();
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
-    int lang = std::clamp(int(s.language), 1, 5);  // this disc has English, German, French, Spanish and Italian
+    // A PAL Wii's languages (the disc has English, German, French, Spanish and Italian)
+    int lang = std::clamp(int(s.language), int(Settings::kLanguageLeast), int(Settings::kLanguageMost));
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
-        for (int i = 1; i <= 5; ++i)
+        for (int i = Settings::kLanguageLeast; i <= Settings::kLanguageMost; ++i)
             if (ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
         ImGui::EndCombo();
     }

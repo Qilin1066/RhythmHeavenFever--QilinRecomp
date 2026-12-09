@@ -320,7 +320,7 @@ std::string settings_text(const Settings& s) {
     line("");
     line("[console]");
     line("# What the game reads as the Wii's own settings (read when the game starts).");
-    line("# 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (this disc: 1-5).");
+    line("# 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch (the game's text in English).");
     line("language = " + std::to_string(s.language));
     line("# 60 Hz (EuRGB60); false: PAL 50 Hz.");
     line(std::string("sixty_hz = ") + b(s.sixty_hz));
@@ -508,7 +508,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         } else if (section == "audio" && key == "latency_ms") {
             number(s.audio_latency_ms, 5, 200);  // raised to what the device can keep up (host.cpp)
         } else if (section == "console" && key == "language") {
-            number(s.language, 0, 6);
+            number(s.language, Settings::kLanguageLeast, Settings::kLanguageMost);
         } else if (section == "console" && key == "sixty_hz") {
             boolean(s.sixty_hz);
         } else if (section == "console" && key == "widescreen") {
