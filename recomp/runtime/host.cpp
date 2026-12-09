@@ -1001,6 +1001,11 @@ bool run(const std::function<void()>& game) {
             }
         }
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
+            // The mouse's button is followed by its events, which the menu
+            // takes while it's up: one let go there (held into the menu,
+            // released in it) kept A held after it closed, until the next
+            // click. Read as it is now instead.
+            g_mouse_held = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
             update_keys();
             update_pad();
             g_menu_open = menu.is_open();
