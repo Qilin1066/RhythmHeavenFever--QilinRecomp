@@ -28,14 +28,18 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 
 #include "bot.hpp"
 #include "dpl2.hpp"
 #include "host.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
+#include "path.hpp"
 #include "profile.hpp"
+#include "settings.hpp"
 
 namespace {
 
@@ -77,11 +81,16 @@ void write_wav_sizes() {
 void dump_frame(uint32_t start) {
     if (!g_dump.checked) {
         g_dump.checked = true;
-        const char* path = std::getenv("QILIN_AUDIO_DUMP");
-        if (!path || !*path) return;
-        g_dump.f = std::fopen(path, "wb");
+        // (Wide on Windows: a file name outside the ANSI code page is kept.)
+        const std::filesystem::path path = env_path("QILIN_AUDIO_DUMP");
+        if (path.empty()) return;
+#if defined(_WIN32)
+        g_dump.f = _wfopen(path.c_str(), L"wb");
+#else
+        g_dump.f = std::fopen(path.c_str(), "wb");
+#endif
         if (!g_dump.f) {
-            std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: can't write %s\n", path);
+            std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: can't write %s\n", qilin::utf8_path(path).c_str());
             std::_Exit(2);
         }
         static const unsigned char header[] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
@@ -95,7 +104,17 @@ void dump_frame(uint32_t start) {
         const uint16_t s = peek16(start + i);
         le[i] = uint8_t(s), le[i + 1] = uint8_t(s >> 8);
     }
-    std::fwrite(le, 1, kFrameBytes, g_dump.f);
+    // A WAV's sizes are 32-bit: the dump ends before they would wrap (about
+    // 9 hours), and at a write that fails (a full disk), said, rather than
+    // leaving a file whose header no longer matches its data.
+    const bool room = g_dump.bytes <= UINT32_MAX - 36 - kFrameBytes;
+    if (!room || std::fwrite(le, 1, kFrameBytes, g_dump.f) != kFrameBytes) {
+        std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: %s: the dump ends here (%u bytes of sound)\n",
+                     room ? "can't write more" : "a WAV holds no more", g_dump.bytes);
+        std::fclose(g_dump.f);
+        g_dump.f = nullptr;
+        return;
+    }
     g_dump.bytes += kFrameBytes;
     write_wav_sizes();
 }
