@@ -42,7 +42,7 @@ bool sync_file(std::FILE* f) {
 #if defined(_WIN32)
     return _commit(_fileno(f)) == 0;
 #else
-    return fsync(fileno(f)) == 0;
+    return sync_descriptor(fileno(f));
 #endif
 }
 // A rename on the disk before it returns (settings.hpp's move_data_file).

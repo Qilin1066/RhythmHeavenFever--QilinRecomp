@@ -165,6 +165,13 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
 // `from` renamed to `to` (over it if `replace`), the rename on the disk
 // before it returns: write-through on Windows, the folders synced elsewhere.
 bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace);
+#if !defined(_WIN32)
+// fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the
+// data to the drive, whose own cache can still lose it at a power cut (Apple's
+// fsync(2)); F_FULLFSYNC has the drive write it out. A file system that
+// doesn't take it (some network or FAT ones) gets the fsync.
+bool sync_descriptor(int fd);
+#endif
 // The platform's per-user application data (%LOCALAPPDATA%, ~/Library/
 // Application Support, $XDG_DATA_HOME or ~/.local/share); empty if none.
 std::filesystem::path user_data_base();

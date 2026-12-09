@@ -63,7 +63,7 @@ bool sync_path(const std::filesystem::path& p) {
 #else
     const int fd = open(p.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
-    const bool ok = fsync(fd) == 0;
+    const bool ok = sync_descriptor(fd);
     return close(fd) == 0 && ok;
 #endif
 }

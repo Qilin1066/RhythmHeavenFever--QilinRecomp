@@ -541,7 +541,7 @@ bool sync_file(std::FILE* file) {
 #if defined(_WIN32)
     return _commit(_fileno(file)) == 0;
 #else
-    return fsync(fileno(file)) == 0;
+    return sync_descriptor(fileno(file));
 #endif
 }
 std::FILE* open_unique(const std::filesystem::path& path) {
@@ -601,6 +601,15 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
     return ok;
 }
 
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fd) == 0;
+}
+#endif
+
 bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace) {
     // The rename itself on the disk too, or a power cut can bring the old
     // file back after the new one was reported saved (the sister projects'
@@ -630,7 +639,7 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
     for (const std::filesystem::path& file : {to, from}) {
         const std::filesystem::path parent = file.has_parent_path() ? file.parent_path() : std::filesystem::path(".");
         if (const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
-            (void)fsync(dir);
+            (void)sync_descriptor(dir);
             close(dir);
         }
     }
