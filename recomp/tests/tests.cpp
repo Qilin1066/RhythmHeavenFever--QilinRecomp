@@ -11,6 +11,7 @@
 #include <format>
 #include <fstream>
 #include <print>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -33,6 +34,7 @@
 #include "libraries.hpp"
 #include "lifter.hpp"
 #include "native.hpp"
+#include "native_memory.hpp"
 #include "settings.hpp"
 #include "sha256.hpp"
 #include "symbols.hpp"
@@ -1155,6 +1157,58 @@ void test_paired() {
     CHECK(!r.ok && r.why == "floating-point estimate (Broadway's table not known): ps_rsqrte");
 }
 
+void test_native_memory_polling() {
+    constexpr uint32_t address = 0x80001000u;
+    uint8_t mem[160] = {};
+    auto* const saved_mem = rt::g_mem;
+    const uint32_t saved_tick = rt::g_poll_tick;
+    const bool saved_irq = rt::g_irq_pending.load();
+    rt::g_mem = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(mem) - address);
+    rt::g_irq_pending = false;
+
+    rt::Context c;
+    c.r[3] = address + 1;
+    c.r[4] = 0x53;
+    c.r[5] = 37;
+    // Three alignment bytes, one 32-byte block, then two tail bytes.
+    rt::g_poll_tick = 1018;
+    CHECK(!rt::try_native_fill_mem(c));
+    CHECK(rt::g_poll_tick == 1018 && mem[1] == 0 && c.r[5] == 37);
+    rt::g_poll_tick = 1017;
+    CHECK(rt::try_native_fill_mem(c));
+    CHECK(rt::g_poll_tick == 1023 && mem[1] == 0x53 && mem[37] == 0x53 && mem[38] == 0);
+
+    c.r[3] = address + 37;
+    rt::g_poll_tick = 1022;
+    CHECK(!rt::try_native_strlen(c));
+    CHECK(rt::g_poll_tick == 1022 && c.r[3] == address + 37);
+    rt::g_poll_tick = 1021;
+    CHECK(rt::try_native_strlen(c));
+    CHECK(rt::g_poll_tick == 1023 && c.r[3] == 1);
+
+    c.r[3] = address + 1;
+    c.r[4] = address + 2;
+    c.r[5] = 2;
+    rt::g_poll_tick = 1021;
+    CHECK(!rt::try_native_memcmp(c));
+    CHECK(rt::g_poll_tick == 1021 && c.r[3] == address + 1);
+    rt::g_poll_tick = 1020;
+    CHECK(rt::try_native_memcmp(c));
+    CHECK(rt::g_poll_tick == 1023 && c.r[3] == 0);
+
+    c.r[3] = address + 1;
+    c.r[4] = address + 2;
+    c.r[5] = 2;
+    rt::g_poll_tick = 1000;
+    rt::g_irq_pending = true;
+    CHECK(!rt::try_native_strncmp(c));
+    CHECK(rt::g_poll_tick == 1000 && rt::g_irq_pending.load() && c.r[3] == address + 1);
+
+    rt::g_irq_pending = saved_irq;
+    rt::g_poll_tick = saved_tick;
+    rt::g_mem = saved_mem;
+}
+
 void test_runtime() {
     // add3: carry out and signed overflow.
     auto s = rt::add3(0xFFFFFFFFu, 1, 0);
@@ -1353,9 +1407,10 @@ namespace {
 // Synthetic tiles in GX's documented layouts, decoded to RGBA8.
 void test_textures() {
     using namespace rt::gx;
-    std::vector<uint8_t> mem(0x400);
+    std::vector<uint8_t> backing(0x500);
+    auto mem = std::span(backing).subspan(0x100);
     uint8_t* const saved = rt::g_mem;
-    rt::g_mem = mem.data() - 0x100;  // guest 0x100 is mem[0]
+    rt::g_mem = backing.data();  // guest 0x100 is mem[0]
     auto px = [](const std::vector<uint8_t>& out, uint32_t w, uint32_t x, uint32_t y) {
         const uint8_t* p = out.data() + (size_t(y) * w + x) * 4;
         return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
@@ -1396,6 +1451,22 @@ void test_textures() {
     for (uint32_t i = 0; i < 16; ++i) mem[2 * i] = 0xA0, mem[2 * i + 1] = uint8_t(i), mem[32 + 2 * i] = 0x11, mem[33 + 2 * i] = 0x22;
     decode_texture(kTexRgba8, 0x100, 4, 4, nullptr, o16.data());
     CHECK(px(o16, 4, 1, 1) == 0x051122A0u);
+
+    // Unaligned source and output, one full tile and three clipped tiles.
+    constexpr uint32_t width = 7, height = 6;
+    for (uint32_t i = 0; i < 4 * 64; ++i) mem[1 + i] = uint8_t(i);
+    std::vector<uint8_t> clipped(width * height * 4 + 2, 0xDD);
+    decode_texture(kTexRgba8, 0x101, width, height, nullptr, clipped.data() + 1);
+    CHECK(clipped.front() == 0xDD && clipped.back() == 0xDD);
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint32_t tile = 64 * ((y / 4) * 2 + x / 4);
+            const uint32_t ar = tile + 2 * ((y % 4) * 4 + x % 4);
+            const uint8_t expected[] = {uint8_t(ar + 1), uint8_t(ar + 32), uint8_t(ar + 33), uint8_t(ar)};
+            const size_t offset = 1 + (y * width + x) * 4;
+            CHECK(std::memcmp(clipped.data() + offset, expected, sizeof expected) == 0);
+        }
+    }
 
     // C8 through an RGB565 TLUT at guest 0x300
     std::fill(mem.begin(), mem.begin() + 32, uint8_t{0});
@@ -1739,6 +1810,7 @@ int main(int argc, char** argv) {
     test_cfg_loop_callback();
     test_lifter();
     test_runtime();
+    test_native_memory_polling();
     test_float();
     test_paired();
     test_hwaccess();

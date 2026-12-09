@@ -20,11 +20,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 ### Changed
 
 - Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
+- Native paths for the PAL SDK's `memcpy`, `__fill_mem`, `strlen`, `memcmp` and `strncmp`, from Wii Sports and Wii Play's shared runtime. The paths preserve the SDK's register results and the runtime's timer poll count.
+- The GX decoder interleaves full RGBA8 tiles in vector rows on x86-64 and AArch64. Partial tiles still decode only their visible texels.
 
 ### Fixed
 
 - A click held while the window loses the focus no longer stays down.
 - Function discovery finds a callback whose address is built in a loop from a register set before it (CodeWarrior hoists the `lis` out of the loop), from Wii Sports + Wii Play QilinRecomp. Takes effect when the game is lifted again.
+- The lockstep test bot counts beats between countdown zeros even when the tutorial hides a digit.
 
 ## [0.19.2] - 2026-12-08
 

@@ -40,7 +40,7 @@ class Emitter {
 public:
     Emitter(const Cfg& cfg, const Function& f) : cfg_(cfg), f_(f) {}
 
-    LiftResult run();
+    LiftResult run(const char* native_memory);
 
 private:
     void line(const std::string& s) { body_ += "    " + s + "\n"; }
@@ -880,7 +880,7 @@ UseDef use_def(std::string_view t) {
     return u;
 }
 
-LiftResult Emitter::run() {
+LiftResult Emitter::run(const char* native_memory) {
     LiftResult r;
     struct Node {
         uint32_t pc = 0;
@@ -1011,6 +1011,7 @@ LiftResult Emitter::run() {
     }
 
     std::string code = std::format("void {}(rt::Context& c) {{\n", fn_name(f_.start));
+    if (native_memory) code += std::format("    if (rt::{}(c)) return;\n", native_memory);
     // One declaration per local: MSVC applies [[maybe_unused]] only to the
     // first declarator of a declaration (C4189 on the rest).
     if (!gprs_.empty()) {
@@ -1038,6 +1039,6 @@ LiftResult Emitter::run() {
 
 }  // namespace
 
-LiftResult Lifter::lift(const Function& f) const { return Emitter(cfg_, f).run(); }
+LiftResult Lifter::lift(const Function& f, const char* native_memory) const { return Emitter(cfg_, f).run(native_memory); }
 
 }  // namespace qilin
