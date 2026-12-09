@@ -465,9 +465,14 @@ bool make_swapchain() {
     vk_check(got, "surface capabilities");
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
+        // The surface leaves the size to the swapchain (Wayland): the
+        // window's, within the sizes the surface takes (none still none:
+        // minimised). Outside them vkCreateSwapchainKHR's VUID-01274.
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(g.window, &w, &h);
-        extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+        const auto within = [](int v, uint32_t least, uint32_t most) { return v <= 0 ? 0u : std::clamp(uint32_t(v), least, most); };
+        extent = {within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                  within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
     }
     if (extent.width == 0 || extent.height == 0) return false;  // minimised
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
