@@ -80,7 +80,18 @@ void on_signal(int sig, siginfo_t* info, void*) {
 #endif
 }  // namespace
 
-void set_thread_role(const char* role) { t_role = role; }
+void set_thread_role(const char* role) {
+    t_role = role;
+#if defined(_WIN32)
+    // Also the thread's description, which debuggers and QILIN_SAMPLE's report show
+    // (SetThreadDescription: Windows 10 1607 and newer).
+    using SetDescription = HRESULT(WINAPI*)(HANDLE, PCWSTR);
+    static const auto set_description =
+        reinterpret_cast<SetDescription>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadDescription")));
+    wchar_t wide[128];
+    if (set_description && MultiByteToWideChar(CP_UTF8, 0, role, -1, wide, 128) > 0) set_description(GetCurrentThread(), wide);
+#endif
+}
 
 void report_crash(const char* what) {
     if (g_last_words) g_last_words();
