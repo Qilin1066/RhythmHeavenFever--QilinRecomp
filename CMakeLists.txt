@@ -681,6 +681,12 @@ add_executable(qilin_dvd_test recomp/tests/dvd_test.cpp recomp/runtime/native.cp
 target_link_libraries(qilin_dvd_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_dvd_test)
 add_test(NAME qilin_dvd_test COMMAND qilin_dvd_test)
+# GX display lists (gx_fifo.cpp) called from synthetic guest memory.
+add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
+    recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
+target_link_libraries(qilin_gx_fifo_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_gx_fifo_test)
+add_test(NAME qilin_gx_fifo_test COMMAND qilin_gx_fifo_test)
 # The crash handler (recomp/runtime/report.cpp), run once for each kind of
 # end and judged by the report it writes: a bad access on a named host
 # thread, a stack overflow (which needs the handler's own stack) and an
