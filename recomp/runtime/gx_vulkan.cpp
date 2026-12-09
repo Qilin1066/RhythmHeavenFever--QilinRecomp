@@ -1337,6 +1337,23 @@ void begin_frame() {
             if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
             return true;
         });
+    // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
+    // 64, even of GX's largest with every level, are within the size.)
+    if (g.textures.size() > 64) {
+        std::vector<CachedTexture> cached;
+        std::vector<decltype(g.textures)::iterator> where;
+        cached.reserve(g.textures.size()), where.reserve(g.textures.size());
+        for (auto it = g.textures.begin(); it != g.textures.end(); ++it) {
+            const Image& im = it->second.image;
+            uint64_t bytes = 0;
+            for (uint32_t l = 0; im.img && l < im.levels; ++l) bytes += uint64_t(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4;
+            cached.push_back({it->second.last_used, bytes}), where.push_back(it);
+        }
+        for (const size_t i : textures_past_bound(cached, g.frame_number)) {
+            if (where[i]->second.image.img) g.garbage.emplace_back(g.frame_number, where[i]->second.image);
+            g.textures.erase(where[i]);
+        }
+    }
     g.recording = true;
     const bool fresh = std::exchange(g.efb_fresh, false);
     record([slot, fresh] { r_begin_frame(slot, fresh); });
