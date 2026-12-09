@@ -292,8 +292,10 @@ QILIN_NATIVE(NANDMove) {
         c.r[3] = static_cast<uint32_t>(kExists);
         return;
     }
-    std::filesystem::rename(from, to, ec);
-    c.r[3] = static_cast<uint32_t>(ec ? kAccess : kOk);
+    // On the disk before the game hears it: the move is the save's last step
+    // (the file was synced at its close), and a power cut just after it
+    // could otherwise leave the save in /tmp, where the next start doesn't look.
+    c.r[3] = static_cast<uint32_t>(move_data_file(from, to, false) ? kOk : kAccess);
 }
 
 // ---- asynchronous requests ----
