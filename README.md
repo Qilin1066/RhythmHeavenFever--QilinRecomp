@@ -129,7 +129,7 @@ Every connected controller plays the remote, and rumble reaches them.
 
 ### Saves and settings
 
-The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, copied to the console where there is one; the run before's is `qilin_run.old.log`), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
+The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`), or the folder `BEATTHEBEAT_SAVE_DIR` names (else `QILIN_SAVE_DIR`, the launcher's name for it; any folder name, made if missing): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, copied to the console where there is one; the run before's is `qilin_run.old.log`), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
 
 | `[display]` | |
 |---|---|
@@ -231,6 +231,9 @@ Port the decomp's US function names to PAL addresses. `qilin symbols` is the C++
 | `QILIN_SAMPLE=1` | sampling profiler (Windows) |
 | `QILIN_DVD_TRACE=1` | log the disc's operations |
 | `QILIN_LOG=console` | the log on stderr only: no `qilin_run.log` in the data folder (the bot sets it) |
+| `BEATTHEBEAT_SAVE_DIR=<folder>` | another data folder (saves, settings, cache, log), e.g. for a second copy of the game beside the first |
+
+One copy of the game runs on a data folder at a time: a second one started on the same folder says so and ends (exit status 4), since the two would overwrite each other's saves and settings. Runs with `QILIN_HEADLESS`, `QILIN_HIDDEN` or `QILIN_BOT` aren't held to it, so scripts and bots still run side by side and beside a game being played.
 
 Timed presses don't get past the timing calibration reliably, since the beat starts at a different moment each run. The lockstep bot does: it hears the beat in the game's audio, and the game's clock stops while it decides.
 

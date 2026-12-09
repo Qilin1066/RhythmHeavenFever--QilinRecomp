@@ -14,6 +14,13 @@
 #include <fstream>
 #include <map>
 #include <string>
+#if defined(_WIN32)
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include "coherence.hpp"
 #include "interrupts.hpp"
@@ -36,7 +43,26 @@ constexpr uint32_t kModeRead = 1, kModeWrite = 2;  // NANDOpen's access bits
 struct OpenFile {
     std::fstream stream;
     uint32_t mode = 0;
+    std::filesystem::path path;  // where it is on the host
+    bool written = false;        // written to since it was opened (synced at the close)
 };
+
+// A file's bytes from the system's cache to the disk (fstream has no sync of
+// its own: the file is opened again for it, and a sync covers the file, not
+// the handle).
+bool sync_path(const std::filesystem::path& p) {
+#if defined(_WIN32)
+    const int fd = _wopen(p.c_str(), _O_RDWR | _O_BINARY);
+    if (fd < 0) return false;
+    const bool ok = _commit(fd) == 0;
+    return _close(fd) == 0 && ok;
+#else
+    const int fd = open(p.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return false;
+    const bool ok = fsync(fd) == 0;
+    return close(fd) == 0 && ok;
+#endif
+}
 std::map<uint32_t, OpenFile> g_open;
 
 struct Nand {
@@ -45,7 +71,7 @@ struct Nand {
 } nand;
 
 std::filesystem::path default_root() {
-    if (const char* p = std::getenv("QILIN_NAND"); p && *p) return p;
+    if (std::filesystem::path p = env_path("QILIN_NAND"); !p.empty()) return p;  // (wide on Windows: any folder name)
     const std::filesystem::path dir = game_data_dir();
     return dir.empty() ? dir : dir / "nand";
 }
@@ -178,7 +204,12 @@ QILIN_NATIVE(NANDWrite) {
     }
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
     f->stream.clear();
+    // A write after a read needs the file positioned between them (the C
+    // library's rule, which a file stream's buffer keeps): put where the read
+    // left it, or the write may land elsewhere (Punch-Out's fix).
+    f->stream.seekp(f->stream.tellg());
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
+    f->written = true;
     c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
 }
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
@@ -192,17 +223,24 @@ QILIN_NATIVE(NANDSeek) {
         return;
     }
     const std::ios::seekdir dir = whence == 0 ? std::ios::beg : whence == 1 ? std::ios::cur : std::ios::end;
-    // A position outside the file: host streams allow it, what the console's
-    // file system answers isn't pinned down here, so it stops.
+    // A position outside the file: host streams allow one past the end, the
+    // console's file system doesn't. IOS's ISFS_Seek refuses it and keeps
+    // the position (Dolphin's HostFileSystem::SeekFile, "differs from
+    // POSIX"), and the SDK passes that on as INVALID; so does this (it
+    // stopped the game before, when the answer wasn't pinned down).
     f->stream.clear();
     const auto here = f->stream.tellg();
     f->stream.seekg(0, std::ios::end);
     const int64_t length = f->stream.tellg();
     const int64_t base = whence == 0 ? 0 : whence == 1 ? int64_t(here) : length;
     if (base + offset < 0 || base + offset > length) {
-        std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes\n", static_cast<long long>(base + offset),
-                     static_cast<long long>(length));
-        throw Stop{Stop::Unsupported, c.lr - 4, static_cast<uint32_t>(offset)};
+        std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes: refused, as the console does\n",
+                     static_cast<long long>(base + offset), static_cast<long long>(length));
+        f->stream.clear();
+        f->stream.seekg(here);
+        f->stream.seekp(here);
+        c.r[3] = static_cast<uint32_t>(kInvalid);
+        return;
     }
     f->stream.seekg(here);
     f->stream.seekg(offset, dir);
@@ -222,7 +260,14 @@ QILIN_NATIVE(NANDGetLength) {
 QILIN_NATIVE(NANDClose) {
     OpenFile* f = open_file(c);
     f->stream.flush();
-    const bool ok = static_cast<bool>(f->stream);
+    bool ok = static_cast<bool>(f->stream);
+    f->stream.close();
+    ok = !f->stream.fail() && ok;
+    // A save written in place is on the disk before the game is told it's
+    // closed, as the console's flash has it (Punch-Out's): a power cut or a
+    // crash of the PC just after "saved" doesn't take it. A file only read is
+    // closed as before.
+    if (ok && f->written) ok = sync_path(f->path);
     g_open.erase(c.r[3]);
     c.r[3] = static_cast<uint32_t>(ok ? kOk : kUnknown);
 }
@@ -275,6 +320,7 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
     if (mode & kModeWrite) m |= std::ios::out | std::ios::in;
     f.stream.open(p, m);
     f.mode = mode;
+    f.path = p;
     if (!f.stream) {
         g_open.erase(fi);
         return kAccess;

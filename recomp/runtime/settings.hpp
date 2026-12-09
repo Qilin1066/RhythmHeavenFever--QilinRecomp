@@ -142,8 +142,21 @@ bool apply_preset(Settings& s, const std::string& name);
 // Where the file is.
 std::filesystem::path settings_path();
 // The game's data folder: saves, the settings file, the pipeline cache.
-// <per-user data>/qilin/beatthebeat, as the other Qilin recomps keep theirs.
+// <per-user data>/qilin/beatthebeat, as the other Qilin recomps keep theirs,
+// or BEATTHEBEAT_SAVE_DIR if set, else QILIN_SAVE_DIR (the launcher's name
+// for it); made if missing.
 std::filesystem::path game_data_dir();
+// An environment variable's path (wide on Windows: any folder name); empty if unset or empty.
+std::filesystem::path env_path(const char* name);
+// One copy of the game to a data folder: two would overwrite each other's
+// settings, saves, pipeline cache and log. Takes beatthebeat.lock in
+// game_data_dir() for this process (the system drops it with the process,
+// however it ends); false if another process holds it after waiting up to
+// `wait_ms`. A folder that can't be locked at all (a file system without
+// locks) is said on stderr and gives true: the lock never stops the game on
+// its own account. Always true on iPadOS/iOS. (Punch-Out's, from Mario Kart.)
+bool lock_data_folder(unsigned wait_ms);
+void unlock_data_folder();
 // Replaces settings or a cache only after its bytes are written and flushed.
 bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes);
 // The platform's per-user application data (%LOCALAPPDATA%, ~/Library/

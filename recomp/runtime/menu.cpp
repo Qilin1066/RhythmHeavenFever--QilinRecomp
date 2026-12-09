@@ -423,7 +423,11 @@ void Menu::finish_capture() {
     const std::filesystem::path dir = game_data_dir() / "captures";
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    const std::string name = std::string("capture-") + stamp;
+    // A second capture within the same second gets a name of its own instead of replacing the first
+    // (the sister projects' fix).
+    const std::string base = std::string("capture-") + stamp;
+    std::string name = base;
+    for (int n = 2; n < 100 && std::filesystem::exists(dir / (name + ".tar"), ec); ++n) name = base + "-" + std::to_string(n);
     const std::filesystem::path file = dir / (name + ".tar");
     qilin::host::TarWriter tar(file);
     for (size_t i = 0; i < frames_.size(); ++i)

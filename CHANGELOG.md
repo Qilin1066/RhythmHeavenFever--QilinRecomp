@@ -16,6 +16,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - SMAA anti-aliasing and AMD FSR 1 upscaling with its sharpening (`[display] smaa`, `fsr`, `sharpness`; the menu's Picture section), as Billy Hatcher QilinRecomp has them. FSR runs where the picture is shown larger than it's drawn, not at whole multiples.
 - A playback device by name (`[audio] device`, the menu's Sound section; from the next start), falling back to the system's default when it isn't there or won't open, and opened again on the default when it's unplugged.
 - Mute while the game isn't in front (`[audio] mute_unfocused`) and the rumble's strength (`[controls] rumble_strength`).
+- The data folder can be chosen: `BEATTHEBEAT_SAVE_DIR`, else `QILIN_SAVE_DIR` (the launcher's name for it), as the sister projects' `<GAME>_SAVE_DIR`. One copy of the game to a data folder (Punch-Out's lock): a second copy started on the same folder says so in a message and ends with exit status 4 instead of overwriting the first one's saves, settings and log. Headless, hidden-window and bot runs aren't held to it.
 
 ### Changed
 
@@ -28,6 +29,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - A click held while the window loses the focus no longer stays down.
 - Function discovery finds a callback whose address is built in a loop from a register set before it (CodeWarrior hoists the `lis` out of the loop), from Wii Sports + Wii Play QilinRecomp. Takes effect when the game is lifted again.
 - The lockstep test bot counts beats between countdown zeros even when the tutorial hides a digit.
+- `QILIN_NAND` and `QILIN_SETTINGS` naming a folder or file outside Windows' ANSI code page (a Japanese name on an English Windows) are read whole: before, the name lost those letters, and the saves were looked for in a folder that isn't theirs.
+- A save the game writes is on the disk before the game is told it's done (synced at the close, as Punch-Out's): a power cut or a crash of the PC right after saving no longer loses it.
+- The settings file and the pipeline cache are replaced durably: the rename that puts the new file in place is written through to the disk (Windows) or its folder synced (elsewhere), so a power cut just after a save can't bring the old one back.
+- Exclusive sound: a device that refuses to start no longer leaves its converter behind and the thread's "Pro Audio" priority set.
+- Exclusive sound: a device that stops asking for sound without being removed (a hung driver, a Bluetooth or USB output gone quiet) is opened again after 2 s, instead of the game's sound being dropped from then on.
+- Sound: a device that stops taking sound without being removed (shared mode) is opened again after 2 s, instead of the game's sound being dropped for the rest of the run.
 
 ## [0.19.2] - 2026-12-08
 

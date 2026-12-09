@@ -8,7 +8,8 @@
 // replaced function, the hardware address or the instruction, and where it
 // was reached from. Exit status: 0 the game ended itself, 1 it stopped,
 // 2 the runtime couldn't start, 3 the time limit (QILIN_RUN_SECONDS) ended
-// it, 70 it crashed (report.hpp: the report is in the log). Runtime code:
+// it, 4 another copy of the game has the data folder, 70 it crashed
+// (report.hpp: the report is in the log). Runtime code:
 // no std::format.
 #include <chrono>
 #include <cstdio>
@@ -29,7 +30,13 @@
 #include "path.hpp"
 #include "profile.hpp"
 #include "report.hpp"
+#include "settings.hpp"
 #include "threads.hpp"
+#if !defined(QILIN_IOS) && !defined(QILIN_HEADLESS_ONLY)
+#include <SDL3/SDL_messagebox.h>
+
+#include <string>
+#endif
 #if defined(QILIN_IOS)
 #include <SDL3/SDL_main.h>  // SDL's own main starts UIKit, then calls ours on the main thread
 
@@ -123,6 +130,23 @@ int main(int argc, char** argv) {
         return 2;
     }
     rt::bot::at_end = rt::report_threads;  // a bot's run ends with where the threads are
+#if !defined(QILIN_IOS) && !defined(QILIN_HEADLESS_ONLY)  // (an app runs once, in a container of its own)
+    // One copy of the game to a data folder (settings.hpp), taken before the
+    // log is turned over: two would overwrite each other's saves, settings
+    // and log. Not for scripted runs, which may run side by side and beside
+    // a player's game: no window (QILIN_HEADLESS), a hidden one
+    // (QILIN_HIDDEN) or a bot's (QILIN_BOT). Side-by-side games:
+    // BEATTHEBEAT_SAVE_DIR. Exit status 4 (3 is the time limit's).
+    const char* hidden = std::getenv("QILIN_HIDDEN");
+    const bool scripted = !rt::host::windowed() || rt::bot::active() || (hidden && *hidden && *hidden != '0');
+    if (!scripted && !rt::lock_data_folder(3000)) {
+        const std::string text = "Beat the Beat is already running with the data folder " + utf8_path(rt::game_data_dir()) +
+                                 ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Beat the Beat", text.c_str(), nullptr);
+        return 4;
+    }
+#endif
     if (const std::string log = rt::log_to_file(); !log.empty())
         std::fprintf(stderr, "qilin_run: the log of this run: %s\n", log.c_str());
     // From here a fault or an exception nothing caught leaves a report in the
