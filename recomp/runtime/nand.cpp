@@ -204,6 +204,10 @@ QILIN_NATIVE(NANDWrite) {
     }
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
     f->stream.clear();
+    // A write after a read needs the file positioned between them (the C
+    // library's rule, which a file stream's buffer keeps): put where the read
+    // left it, or the write may land elsewhere (Punch-Out's fix).
+    f->stream.seekp(f->stream.tellg());
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
     f->written = true;
     c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
