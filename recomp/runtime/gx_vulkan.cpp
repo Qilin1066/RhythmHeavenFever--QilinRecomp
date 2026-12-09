@@ -2998,6 +2998,10 @@ bool create_device() {
     if (!f13.dynamicRendering || !f13.synchronization2) return fail("the GPU lacks dynamic rendering or synchronization2");
     VkPhysicalDeviceVulkan13Features want13 = vk_struct<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     want13.dynamicRendering = VK_TRUE, want13.synchronization2 = VK_TRUE;
+    // gx.frag's discard is SPIR-V's demote to a helper invocation (glslang's
+    // for Vulkan 1.3): a feature every 1.3 device has, but one to enable
+    // (VUID-VkShaderModuleCreateInfo-pCode-08740).
+    want13.shaderDemoteToHelperInvocation = f13.shaderDemoteToHelperInvocation;
     // Anisotropic filtering, wherever the GPU has it (the settings menu can
     // turn it on while the game runs).
     VkPhysicalDeviceFeatures2 want = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
