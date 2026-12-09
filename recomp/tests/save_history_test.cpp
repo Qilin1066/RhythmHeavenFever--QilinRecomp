@@ -104,6 +104,19 @@ int main() {
     fs::create_directory(blocked);
     check(!qilin::rt::backup_save(nand, blocked, error), "non-file destination reports failure");
     {
+        // A rename that fails says why (before, every failure read "input/output error").
+        fs::create_directory(folder / "restore-save.txt");
+#if defined(_WIN32)
+        const std::string why = std::error_code(5, std::system_category()).message();  // ERROR_ACCESS_DENIED
+#else
+        const std::string why = std::make_error_code(std::errc::is_a_directory).message();
+#endif
+        check(!qilin::rt::request_save_restore(nand, qilin::rt::save_backups(nand).back().file, error) && error.ends_with(": " + why),
+              "a failed rename gives its own reason");
+        std::printf("  (%s)\n", error.c_str());
+        fs::remove(folder / "restore-save.txt");
+    }
+    {
         // The clock set back: a new copy is named after the newest kept, so the pruning doesn't take it at once.
         for (int i = 0; i < 5; ++i)
             std::ofstream(folder / "save-backups" / "title/game/save.dat.history" /

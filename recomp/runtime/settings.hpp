@@ -18,6 +18,7 @@
 #include <istream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace qilin::rt {
@@ -164,7 +165,8 @@ void unlock_data_folder();
 bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes);
 // `from` renamed to `to` (over it if `replace`), the rename on the disk
 // before it returns: write-through on Windows, the folders synced elsewhere.
-bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace);
+// A failure's reason goes to `error` if given.
+bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, std::error_code* error = nullptr);
 #if !defined(_WIN32)
 // fsync, but on macOS and iOS F_FULLFSYNC first: their fsync only hands the
 // data to the drive, whose own cache can still lose it at a power cut (Apple's

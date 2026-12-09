@@ -610,7 +610,7 @@ bool sync_descriptor(int fd) {
 }
 #endif
 
-bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace) {
+bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, std::error_code* error) {
     // The rename itself on the disk too, or a power cut can bring the old
     // file back after the new one was reported saved (the sister projects'
     // cache_file): written through on Windows, the folders synced elsewhere.
@@ -623,19 +623,27 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
     // file of that name, ALREADY_EXISTS.)
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(from.c_str(), to.c_str(), (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) return true;
-        const DWORD error = GetLastError();
+        const DWORD failure = GetLastError();
         const DWORD attributes = GetFileAttributesW(to.c_str());
         if (tries == 100 ||
-            (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
-            (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))))
+            (failure != ERROR_ACCESS_DENIED && failure != ERROR_SHARING_VIOLATION && failure != ERROR_LOCK_VIOLATION) ||
+            (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
+            if (error) *error = std::error_code(static_cast<int>(failure), std::system_category());
             return false;
+        }
         Sleep(10);
     }
 #else
     std::error_code ec;
-    if (!replace && std::filesystem::exists(to, ec)) return false;
+    if (!replace && std::filesystem::exists(to, ec)) {
+        if (error) *error = std::make_error_code(std::errc::file_exists);
+        return false;
+    }
     std::filesystem::rename(from, to, ec);
-    if (ec) return false;
+    if (ec) {
+        if (error) *error = ec;
+        return false;
+    }
     for (const std::filesystem::path& file : {to, from}) {
         const std::filesystem::path parent = file.has_parent_path() ? file.parent_path() : std::filesystem::path(".");
         if (const int dir = open(parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {

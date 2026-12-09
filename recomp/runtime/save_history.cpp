@@ -47,7 +47,7 @@ bool sync_file(std::FILE* f) {
 // A rename on the disk before it returns (settings.hpp's move_data_file).
 void rename_file(const fs::path& from, const fs::path& to, std::error_code& ec) {
     ec.clear();
-    if (!move_data_file(from, to, true)) ec = std::make_error_code(std::errc::io_error);
+    if (!move_data_file(from, to, true, &ec) && !ec) ec = std::make_error_code(std::errc::io_error);
 }
 bool fail(std::string& error, const std::string& text, const std::error_code& ec = {}) {
     error = text + (ec ? ": " + ec.message() : ""); return false;
