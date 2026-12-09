@@ -325,6 +325,8 @@ struct Vk {
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
     float max_lod_bias = 2;        // the GPU's maxSamplerLodBias (Vulkan's least, until create_device)
+    uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
+    float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
@@ -2087,6 +2089,7 @@ void Renderer::draw(const State& s, const Draw& d) {
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
     if (s.scissor_offset[0] != 0 || s.scissor_offset[1] != 0) unsupported("a scissor box offset", s.scissor_offset[0]);
     if (!(s.viewport[2] > 0) || !(s.viewport[3] > 0)) unsupported("a viewport without a positive size", 0);
+    if (!viewport_fits(s.viewport, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
 
     // vertices, transformed (into buffers kept from draw to draw: no
     // allocation per draw)
@@ -3005,6 +3008,8 @@ bool create_device() {
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
     g.max_lod_bias = props.limits.maxSamplerLodBias;
+    std::copy_n(props.limits.maxViewportDimensions, 2, g.max_viewport);
+    std::copy_n(props.limits.viewportBoundsRange, 2, g.viewport_bounds);
 
     VkPhysicalDeviceVulkan13Features f13 = vk_struct<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     VkPhysicalDeviceFeatures2 f2 = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);

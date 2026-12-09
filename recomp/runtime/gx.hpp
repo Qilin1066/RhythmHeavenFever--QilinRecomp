@@ -181,6 +181,15 @@ struct State {
 
 State& state();
 
+// Whether a viewport (State's) at an internal scale is one a Vulkan device with these limits
+// (maxViewportDimensions, viewportBoundsRange) can take: XF registers left wild, not a number or
+// millions of pixels across, give one it can't (VUIDs 01234/01235, 01770-01777), not drawn.
+inline bool viewport_fits(const float (&vp)[6], float scale, const uint32_t (&most)[2], const float (&bounds)[2]) {
+    const float x = vp[0] * scale, y = vp[1] * scale, w = vp[2] * scale, h = vp[3] * scale;
+    return w > 0.0f && h > 0.0f && w <= float(most[0]) && h <= float(most[1]) && x >= bounds[0] && y >= bounds[0] &&
+           x + w <= bounds[1] && y + h <= bounds[1] && vp[4] == vp[4] && vp[5] == vp[5];  // (NaN fails each)
+}
+
 // A draw, decoded: its primitive, its vertex format and the raw vertex
 // bytes as they arrived (direct attributes; indices for indexed ones). The
 // renderer decodes the attributes with the state at the time of the draw.

@@ -1405,6 +1405,22 @@ namespace {
 
 // ---------------------------------------------------------------- GX textures
 // Synthetic tiles in GX's documented layouts, decoded to RGBA8.
+// A viewport the device can take, at the internal scale (gx.hpp): the game's own, up to 8x, fit the
+// least a Vulkan device has; XF registers left wild (not a number, or millions of pixels across)
+// don't, and that draw is skipped rather than handed to Vulkan.
+void test_viewports() {
+    namespace gx = qilin::rt::gx;
+    const uint32_t most[2] = {4096, 4096};
+    const float bounds[2] = {-8192, 8191}, nan = std::numeric_limits<float>::quiet_NaN();
+    const float whole[6] = {0, 0, 640, 528, 1, 0}, wide[6] = {-160, 0, 960, 528, 0, 1};
+    CHECK(gx::viewport_fits(whole, 1, most, bounds) && gx::viewport_fits(whole, 6, most, bounds) && gx::viewport_fits(wide, 4, most, bounds));
+    CHECK(!gx::viewport_fits(whole, 8, most, bounds));  // (5120 across: past the least device's 4096)
+    const float wild[][6] = {{nan, 0, 640, 528, 1, 0}, {0, 0, nan, 528, 1, 0}, {0, 0, 640, 528, nan, 0}, {0, 0, 640, 528, 1, nan},
+                             {0, 0, 1.0e7f, 528, 1, 0}, {-4.0e6f, 0, 640, 528, 1, 0}, {0, 0, std::numeric_limits<float>::infinity(), 528, 1, 0},
+                             {0, 0, 0, 528, 1, 0}};
+    for (const auto& v : wild) CHECK(!gx::viewport_fits(v, 1, most, bounds));
+}
+
 void test_textures() {
     using namespace rt::gx;
     std::vector<uint8_t> backing(0x500);
@@ -1834,6 +1850,7 @@ int main(int argc, char** argv) {
     test_dpl2();
     test_settings();
     test_textures();
+    test_viewports();
     test_texture_packs();
     test_input_script();
     test_estimates();
