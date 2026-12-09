@@ -98,7 +98,7 @@ namespace {
     X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR)                  \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkQueueSubmit2) X(vkDeviceWaitIdle) X(vkCreateCommandPool)        \
     X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkResetCommandBuffer)               \
-    X(vkCreateFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore)                 \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore)                 \
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetImageMemoryRequirements)   \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements)     \
     X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateSampler) X(vkCreateDescriptorSetLayout)                          \
@@ -324,9 +324,21 @@ struct Vk {
     std::mutex overlay_lock;
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
+    float max_lod_bias = 2;        // the GPU's maxSamplerLodBias (Vulkan's least, until create_device)
+    uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
+    float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
+    // VK_EXT_swapchain_maintenance1, where the GPU has it: each image's last
+    // present's fence, so that its `rendered` semaphore is signalled again,
+    // or destroyed with the old swapchain, only once that present is done
+    // with it (nothing else says so; vkDeviceWaitIdle doesn't cover the
+    // presentation engine). Without them (or once one doesn't come: bounded,
+    // then off) the device's idleness stands in, as before. The render
+    // thread's. QILIN_NO_PRESENT_FENCES=1 leaves the extension off.
+    bool present_fences = false;
+    std::vector<VkFence> presented;
     std::atomic<bool> resized{false};
     // Rebuilds for a swapchain the driver calls suboptimal, since the window
     // last changed: a few, then it is used as it is (a surface that stays
@@ -448,10 +460,46 @@ void transition(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayo
     d.imageMemoryBarrierCount = 1, d.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cb, &d);
 }
+// Waits for `fences` (some of g.presented) to be signalled: false, and the
+// fences no longer used, if they aren't within a second (a driver that never
+// signals them).
+bool wait_presented(const VkFence* fences, uint32_t n) {
+    if (!g.present_fences || n == 0) return false;
+    const VkResult r = vkWaitForFences(g.device, n, fences, VK_TRUE, 1'000'000'000);
+    if (r == VK_SUCCESS) return true;
+    if (r != VK_TIMEOUT) vk_check(r, "vkWaitForFences");
+    g.present_fences = false;
+    std::fprintf(stderr, "qilin_run: Vulkan: a present's fence never came: presents are no longer fenced\n");
+    return false;
+}
+// Every present done with its semaphores (before they or the swapchain go).
+void wait_all_presented() { wait_presented(g.presented.data(), uint32_t(g.presented.size())); }
+// One signalled fence for each of `n` images.
+void make_present_fences(size_t n) {
+    if (!g.present_fences) return;
+    VkFenceCreateInfo fi = vk_struct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    for (; g.presented.size() > n; g.presented.pop_back()) vkDestroyFence(g.device, g.presented.back(), nullptr);
+    while (g.presented.size() < n) vk_check(vkCreateFence(g.device, &fi, nullptr, &g.presented.emplace_back()), "vkCreateFence");
+}
+
 void transition(VkCommandBuffer cb, Image& im, VkImageLayout to, VkImageAspectFlags aspect) {
     if (im.layout == to) return;
     transition(cb, im.img, im.layout, to, aspect, im.levels);
     im.layout = to;
+}
+// Everything recorded before done writing before anything after starts:
+// for a write followed by another in the same layout (a clear, then a copy
+// or blit into the same image), where no transition stands between them
+// and the two could otherwise run in either order.
+void writes_done(VkCommandBuffer cb) {
+    VkMemoryBarrier2 m = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
+    m.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    m.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    m.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo d = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
+    d.memoryBarrierCount = 1, d.pMemoryBarriers = &m;
+    vkCmdPipelineBarrier2(cb, &d);
 }
 
 // ---- the swapchain ----
@@ -465,9 +513,14 @@ bool make_swapchain() {
     vk_check(got, "surface capabilities");
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == 0xFFFFFFFFu) {
+        // The surface leaves the size to the swapchain (Wayland): the
+        // window's, within the sizes the surface takes (none still none:
+        // minimised). Outside them vkCreateSwapchainKHR's VUID-01274.
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(g.window, &w, &h);
-        extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+        const auto within = [](int v, uint32_t least, uint32_t most) { return v <= 0 ? 0u : std::clamp(uint32_t(v), least, most); };
+        extent = {within(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                  within(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
     }
     if (extent.width == 0 || extent.height == 0) return false;  // minimised
     if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
@@ -536,7 +589,12 @@ bool make_swapchain() {
             }
     si.oldSwapchain = g.swapchain;
     VkSwapchainKHR sc;
-    vk_check(vkCreateSwapchainKHR(g.device, &si, nullptr, &sc), "vkCreateSwapchainKHR");
+    const VkResult made = vkCreateSwapchainKHR(g.device, &si, nullptr, &sc);
+    if (made == VK_ERROR_SURFACE_LOST_KHR) {  // as above (the old swapchain is retired: recreate_surface destroys it)
+        g.surface_lost = true;
+        return false;
+    }
+    vk_check(made, "vkCreateSwapchainKHR");
     static VkPresentModeKHR said = VK_PRESENT_MODE_MAX_ENUM_KHR;
     if (mode != said) {  // once per change: which mode, since it decides the lag
         said = mode;
@@ -548,6 +606,7 @@ bool make_swapchain() {
     }
     if (g.swapchain) {
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        wait_all_presented();  // (the old swapchain's presents, and the semaphores they wait on)
         for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
         vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
         for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
@@ -569,6 +628,7 @@ bool make_swapchain() {
         VkSemaphoreCreateInfo ci = vk_struct<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
         vk_check(vkCreateSemaphore(g.device, &ci, nullptr, &s), "vkCreateSemaphore");
     }
+    make_present_fences(n);
     return true;
 }
 
@@ -587,6 +647,7 @@ void recreate_surface() {
 #else
     if (++g.surfaces_lost > 5) stop("the window's surface is lost again and again: the display driver may have stopped");
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+    wait_all_presented();
     for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
     for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
     if (g.swapchain) vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
@@ -894,7 +955,9 @@ VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1) {
     if ((min_code & 3) && levels > 1) {
         si.maxLod = std::min(float((mode1 >> 8) & 0xFF) / 16.0f, float(levels - 1));
         si.minLod = std::min(float(mode1 & 0xFF) / 16.0f, si.maxLod);  // Vulkan needs minLod <= maxLod
-        si.mipLodBias = float(static_cast<int8_t>((mode0 >> 9) & 0xFF)) / 32.0f;
+        // GX's -4 to +3.97, within what the GPU takes (VUID-VkSamplerCreateInfo-mipLodBias-01069:
+        // Vulkan promises only 2; most GPUs take 15 or more).
+        si.mipLodBias = std::clamp(float(static_cast<int8_t>((mode0 >> 9) & 0xFF)) / 32.0f, -g.max_lod_bias, g.max_lod_bias);
     }
     VkSampler s;
     vk_check(vkCreateSampler(g.device, &si, nullptr, &s), "vkCreateSampler");
@@ -1210,6 +1273,7 @@ void r_begin_frame(unsigned slot, bool fresh) {
         const VkClearDepthStencilValue far{1.0f, 0};
         const VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
         vkCmdClearDepthStencilImage(f.cb, g.efb_depth.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &depth_range);
+        writes_done(f.cb);  // (last_frame stays TRANSFER_DST for the frame's copy into it)
     }
 }
 
@@ -2025,6 +2089,7 @@ void Renderer::draw(const State& s, const Draw& d) {
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
     if (s.scissor_offset[0] != 0 || s.scissor_offset[1] != 0) unsupported("a scissor box offset", s.scissor_offset[0]);
     if (!(s.viewport[2] > 0) || !(s.viewport[3] > 0)) unsupported("a viewport without a positive size", 0);
+    if (!viewport_fits(s.viewport, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
 
     // vertices, transformed (into buffers kept from draw to draw: no
     // allocation per draw)
@@ -2653,6 +2718,10 @@ void finish_frame(Frame& f) {
         else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX;
         else if (g.acquire_stuck) image = UINT32_MAX;
         else if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
+        // This image's last present done with its semaphore before it is
+        // signalled again (this frame's submit), and its fence ready for this one.
+        if (image != UINT32_MAX && wait_presented(&g.presented[image], 1))
+            vk_check(vkResetFences(g.device, 1, &g.presented[image]), "vkResetFences");
     }
     if (image != UINT32_MAX) {
         const VkImage dst = g.swap_images[image];
@@ -2660,6 +2729,7 @@ void finish_frame(Frame& f) {
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
+        writes_done(cb);  // the bars' black before the picture's blit over it
         if (g.last_w && g.last_h) {
             const VkRect2D r = picture_rect();
             const Shown shown = post_pass(f, cb, r);  // SMAA and FSR, if asked
@@ -2719,6 +2789,11 @@ void finish_frame(Frame& f) {
         VkPresentInfoKHR pi = vk_struct<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
         pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &g.rendered[image];
         pi.swapchainCount = 1, pi.pSwapchains = &g.swapchain, pi.pImageIndices = &image;
+        VkSwapchainPresentFenceInfoEXT fenced = vk_struct<VkSwapchainPresentFenceInfoEXT>(VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT);
+        if (g.present_fences) {
+            fenced.swapchainCount = 1, fenced.pFences = &g.presented[image];
+            pi.pNext = &fenced;
+        }
         const VkResult r = vkQueuePresentKHR(g.queue, &pi);
         if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true;
         else if (r == VK_SUBOPTIMAL_KHR) {
@@ -2893,6 +2968,8 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
     park_if_requested();
 }
 // ---- start-up ----
+bool g_surface_maintenance = false;  // the instance has what present fences need (init_vulkan)
+
 bool fail(const char* what) {
     std::fprintf(stderr, "qilin_run: Vulkan: %s\n", what);
     return false;
@@ -2930,6 +3007,9 @@ bool create_device() {
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
+    g.max_lod_bias = props.limits.maxSamplerLodBias;
+    std::copy_n(props.limits.maxViewportDimensions, 2, g.max_viewport);
+    std::copy_n(props.limits.viewportBoundsRange, 2, g.viewport_bounds);
 
     VkPhysicalDeviceVulkan13Features f13 = vk_struct<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     VkPhysicalDeviceFeatures2 f2 = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
@@ -2938,6 +3018,10 @@ bool create_device() {
     if (!f13.dynamicRendering || !f13.synchronization2) return fail("the GPU lacks dynamic rendering or synchronization2");
     VkPhysicalDeviceVulkan13Features want13 = vk_struct<VkPhysicalDeviceVulkan13Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES);
     want13.dynamicRendering = VK_TRUE, want13.synchronization2 = VK_TRUE;
+    // gx.frag's discard is SPIR-V's demote to a helper invocation (glslang's
+    // for Vulkan 1.3): a feature every 1.3 device has, but one to enable
+    // (VUID-VkShaderModuleCreateInfo-pCode-08740).
+    want13.shaderDemoteToHelperInvocation = f13.shaderDemoteToHelperInvocation;
     // Anisotropic filtering, wherever the GPU has it (the settings menu can
     // turn it on while the game runs).
     VkPhysicalDeviceFeatures2 want = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
@@ -2956,6 +3040,22 @@ bool create_device() {
     vkEnumerateDeviceExtensionProperties(g.gpu, nullptr, &n, avail.data());
     for (const auto& e : avail)  // MoltenVK: must be enabled where it exists
         if (std::strcmp(e.extensionName, "VK_KHR_portability_subset") == 0) exts.push_back("VK_KHR_portability_subset");
+    // Optional: a fence for each present (g.present_fences).
+    VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT fsm1 =
+        vk_struct<VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT);
+    if (g_surface_maintenance && std::any_of(avail.begin(), avail.end(), [](const VkExtensionProperties& e) {
+            return std::strcmp(e.extensionName, VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) == 0;
+        })) {
+        VkPhysicalDeviceFeatures2 q = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        q.pNext = &fsm1;
+        vkGetPhysicalDeviceFeatures2(g.gpu, &q);
+        if (fsm1.swapchainMaintenance1) {
+            g.present_fences = true;
+            exts.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            fsm1.pNext = want13.pNext;
+            want13.pNext = &fsm1;
+        }
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi = vk_struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qi.queueFamilyIndex = g.family, qi.queueCount = 1, qi.pQueuePriorities = &priority;
@@ -3328,6 +3428,24 @@ bool init_vulkan(SDL_Window* window) {
             }
     }
 #endif
+    // What VK_EXT_swapchain_maintenance1 (g.present_fences) needs of the
+    // instance, where it's offered (create_device asks the GPU for the rest).
+    if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); !(off && *off && *off != '0'))
+        if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+                vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"))) {
+            uint32_t offered_count = 0;
+            enumerate(nullptr, &offered_count, nullptr);
+            std::vector<VkExtensionProperties> offered(offered_count);
+            enumerate(nullptr, &offered_count, offered.data());
+            offered.resize(offered_count);
+            const auto offers = [&](const char* name) {
+                return std::any_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; });
+            };
+            g_surface_maintenance = offers(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) && offers(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
+            if (g_surface_maintenance)
+                for (const char* name : {VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME, VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME})
+                    if (std::none_of(exts.begin(), exts.end(), [&](const char* e) { return std::strcmp(e, name) == 0; })) exts.push_back(name);
+        }
     VkApplicationInfo app = vk_struct<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
     app.pApplicationName = "qilin_run", app.apiVersion = VK_API_VERSION_1_3;
     ii.pApplicationInfo = &app;

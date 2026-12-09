@@ -1869,6 +1869,22 @@ namespace {
 
 // ---------------------------------------------------------------- GX textures
 // Synthetic tiles in GX's documented layouts, decoded to RGBA8.
+// A viewport the device can take, at the internal scale (gx.hpp): the game's own, up to 8x, fit the
+// least a Vulkan device has; XF registers left wild (not a number, or millions of pixels across)
+// don't, and that draw is skipped rather than handed to Vulkan.
+void test_viewports() {
+    namespace gx = qilin::rt::gx;
+    const uint32_t most[2] = {4096, 4096};
+    const float bounds[2] = {-8192, 8191}, nan = std::numeric_limits<float>::quiet_NaN();
+    const float whole[6] = {0, 0, 640, 528, 1, 0}, wide[6] = {-160, 0, 960, 528, 0, 1};
+    CHECK(gx::viewport_fits(whole, 1, most, bounds) && gx::viewport_fits(whole, 6, most, bounds) && gx::viewport_fits(wide, 4, most, bounds));
+    CHECK(!gx::viewport_fits(whole, 8, most, bounds));  // (5120 across: past the least device's 4096)
+    const float wild[][6] = {{nan, 0, 640, 528, 1, 0}, {0, 0, nan, 528, 1, 0}, {0, 0, 640, 528, nan, 0}, {0, 0, 640, 528, 1, nan},
+                             {0, 0, 1.0e7f, 528, 1, 0}, {-4.0e6f, 0, 640, 528, 1, 0}, {0, 0, std::numeric_limits<float>::infinity(), 528, 1, 0},
+                             {0, 0, 0, 528, 1, 0}};
+    for (const auto& v : wild) CHECK(!gx::viewport_fits(v, 1, most, bounds));
+}
+
 void test_textures() {
     using namespace rt::gx;
     std::vector<uint8_t> backing(0x500);
@@ -2053,6 +2069,8 @@ void test_settings() {
                 s, error, line));
     CHECK(s.preset == "desktop" && s.internal_scale == 3 && s.anisotropy == 4 && s.language == 2 && !s.widescreen);
     CHECK(parse("[display]\npreset = original\n", s, error, line) && s.internal_scale == 1 && s.anisotropy == 1);
+    // a PAL Wii's languages, Dutch among them (the game reads 6), and no Japanese (0)
+    CHECK(parse("[console]\nlanguage = 6\n", s, error, line) && s.language == 6);
     // each malformed form names its line
     struct BadFile {
         const char* text;
@@ -2061,7 +2079,8 @@ void test_settings() {
     for (const BadFile& b : {BadFile{"[display]\ninternal_scale = 9\n", 2}, BadFile{"[display]\nanisotropy = 3\n", 2},
                          BadFile{"[display]\nvsync = yes\n", 2}, BadFile{"[nowhere]\n", 1}, BadFile{"[display]\npreset = fast\n", 2},
                          BadFile{"[display]\nnot_a_key = 1\n", 2}, BadFile{"[display]\nfullscreen\n", 2},
-                         BadFile{"[console]\nlanguage = -1\n", 2}, BadFile{"[display\n", 1}, BadFile{"[console]\nsound_mode = 3\n", 2},
+                         BadFile{"[console]\nlanguage = -1\n", 2}, BadFile{"[console]\nlanguage = 0\n", 2}, BadFile{"[console]\nlanguage = 7\n", 2},
+                         BadFile{"[display\n", 1}, BadFile{"[console]\nsound_mode = 3\n", 2},
                          BadFile{"[audio]\nlatency_ms = 4\n", 2}, BadFile{"[audio]\nlatency_ms = 201\n", 2},
                          BadFile{"[display]\nlatency_ms = 30\n", 2}, BadFile{"[display]\nlock_to_display = 1\n", 2},
                          BadFile{"[controls]\na = pad:Z\n", 2}, BadFile{"[controls]\na = key:Escape\n", 2}, BadFile{"[controls]\na = key:F9\n", 2},
@@ -2084,12 +2103,33 @@ void test_settings() {
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40;
+    for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
     w.controls[rt::kCtlB].push_back({rt::Binding::kKey, 0, "Keypad 5"});
     const std::string text = rt::settings_text(w);
     CHECK(parse(text.c_str(), s, error, line));
     CHECK(rt::settings_text(s) == text);
+    {  // ... every key: each one the file has is written otherwise for w than for the defaults (a key
+       // added to the file and not to w above would read back unchecked)
+        const auto keys = [](const std::string& file) {
+            std::map<std::string, std::string> out;
+            std::string section;
+            std::istringstream in(file);
+            for (std::string l; std::getline(in, l);) {
+                if (l.empty() || l[0] == '#') continue;
+                if (l[0] == '[') section = l;
+                else if (const size_t eq = l.find(" ="); eq != std::string::npos) out[section + l.substr(0, eq)] = l.substr(eq);
+            }
+            return out;
+        };
+        const auto written = keys(text), defaults = keys(rt::settings_text(rt::Settings{}));
+        std::string unchanged;
+        for (const auto& [key, value] : defaults)
+            if (!written.contains(key) || written.at(key) == value) unchanged += " " + key;
+        if (!unchanged.empty()) std::fprintf(stderr, "settings keys the round trip leaves at their defaults:%s\n", unchanged.c_str());
+        CHECK(!defaults.empty() && unchanged.empty());
+    }
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
@@ -2104,6 +2144,20 @@ void test_settings() {
     CHECK(parse("[display]\ninternal_scale = 0\n", s, error, line) && s.internal_scale == 0);  // 0: from the screen's height
     // an input listed twice is kept once; the default layout presses A with the right shoulder
     CHECK(parse("[controls]\none = key:1, key:1, pad:X\n", s, error, line) && s.controls[rt::kCtlOne].size() == 2);
+    {  // the comma key (SDL names it ",", the menu binds it so) is written key:, and reads back, first or last in a list
+        rt::Settings commas;
+        commas.controls[rt::kCtlA] = {{rt::Binding::kKey, 0, ","}, {rt::Binding::kPad, rt::kPadB, {}}};
+        commas.controls[rt::kCtlB] = {{rt::Binding::kPad, rt::kPadA, {}}, {rt::Binding::kKey, 0, ","}};
+        commas.controls[rt::kCtlOne] = {{rt::Binding::kKey, 0, ","}};
+        commas.controls[rt::kCtlTwo] = {{rt::Binding::kKey, 0, "Keypad ,"}, {rt::Binding::kPad, rt::kPadX, {}}};  // the keypad's
+        commas.controls[rt::kCtlPlus] = {{rt::Binding::kPad, rt::kPadY, {}}, {rt::Binding::kKey, 0, "Keypad ,"}};
+        CHECK(parse(rt::settings_text(commas).c_str(), s, error, line) && s.controls == commas.controls);
+        CHECK(!parse("[controls]\na = key:, pad:B\n", s, error, line) && line == 2);  // key: before another input: no name
+        // a key whose name has a # (the keypad's) isn't cut short at it, as a comment
+        rt::Settings hashes;
+        hashes.controls[rt::kCtlA] = {{rt::Binding::kKey, 0, "Keypad #"}, {rt::Binding::kPad, rt::kPadB, {}}};
+        CHECK(parse(rt::settings_text(hashes).c_str(), s, error, line) && s.controls == hashes.controls);
+    }
     const rt::Settings defaults;
     CHECK(std::find(defaults.controls[rt::kCtlA].begin(), defaults.controls[rt::kCtlA].end(),
                     rt::Binding{rt::Binding::kPad, rt::kPadRB, {}}) != defaults.controls[rt::kCtlA].end());
@@ -2267,6 +2321,7 @@ int main(int argc, char** argv) {
     test_dpl2();
     test_settings();
     test_textures();
+    test_viewports();
     test_texture_packs();
     test_input_script();
     test_estimates();

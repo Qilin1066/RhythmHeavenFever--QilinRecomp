@@ -63,11 +63,28 @@ void check(VkResult r) {
     if (r < 0) std::fprintf(stderr, "qilin_run: settings menu: Vulkan error %d\n", int(r));
 }
 
-constexpr const char* kLanguages[] = {"Japanese", "English", "German", "French", "Spanish", "Italian"};
+constexpr const char* kLanguages[] = {"Japanese", "English", "German", "French", "Spanish", "Italian", "Dutch (the game's text in English)"};
+static_assert(std::size(kLanguages) == Settings::kLanguageMost + 1);
 
-std::string display_name(SDL_DisplayID id) {
-    const char* n = SDL_GetDisplayName(id);
-    return n ? n : "";
+// Every display with its name as the settings keep it: SDL's, and where
+// displays share one (two monitors of the same model), " (2)", " (3)" ...
+// after the second's and later ones', so that each can be chosen (by its
+// name alone, the first was always the one taken at the next start).
+std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
+    std::vector<std::pair<SDL_DisplayID, std::string>> out;
+    std::vector<std::string> plain;  // SDL's names of those so far
+    int n = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+        for (int i = 0; i < n; ++i) {
+            const char* name = SDL_GetDisplayName(ids[i]);
+            const std::string own = name ? name : "";
+            const auto same = std::count(plain.begin(), plain.end(), own);
+            plain.push_back(own);
+            out.emplace_back(ids[i], same ? own + " (" + std::to_string(same + 1) + ")" : own);
+        }
+        SDL_free(ids);
+    }
+    return out;
 }
 
 #if !defined(QILIN_IOS)  // iPadOS: one display, the whole screen
@@ -108,14 +125,8 @@ void menu_navigation(bool on) {
 uint32_t chosen_display() {
     const std::string& want = settings().monitor;
     if (!want.empty()) {
-        int n = 0;
-        if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
-            SDL_DisplayID found = 0;
-            for (int i = 0; i < n && !found; ++i)
-                if (display_name(ids[i]) == want) found = ids[i];
-            SDL_free(ids);
-            if (found) return found;
-        }
+        for (const auto& [id, name] : named_displays())
+            if (name == want) return id;
         std::fprintf(stderr, "qilin_run: the settings' display \"%s\" isn't connected; using the main one\n", want.c_str());
     }
     return SDL_GetPrimaryDisplay();
@@ -635,26 +646,23 @@ void Menu::display_page() {
         s.fullscreen = full;
     }
     {
-        int n = 0;
-        SDL_DisplayID* ids = SDL_GetDisplays(&n);
         const std::string current = s.monitor.empty() ? "The main display" : s.monitor;
         if (ImGui::BeginCombo("Display", current.c_str())) {
             if (ImGui::Selectable("The main display", s.monitor.empty())) {
                 s.monitor.clear();
                 move_to_display(window_, SDL_GetPrimaryDisplay());
             }
-            for (int i = 0; i < n; ++i) {
-                const std::string name = display_name(ids[i]);
-                ImGui::PushID(i);
+            int i = 0;
+            for (const auto& [id, name] : named_displays()) {
+                ImGui::PushID(i++);
                 if (ImGui::Selectable(name.c_str(), name == s.monitor)) {
                     s.monitor = name;
-                    move_to_display(window_, ids[i]);
+                    move_to_display(window_, id);
                 }
                 ImGui::PopID();
             }
             ImGui::EndCombo();
         }
-        SDL_free(ids);
     }
 #endif
 
@@ -803,9 +811,10 @@ void Menu::display_page() {
 void Menu::game_page() {
     Settings& s = settings();
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
-    int lang = std::clamp(int(s.language), 1, 5);  // this disc has English, German, French, Spanish and Italian
+    // A PAL Wii's languages (the disc has English, German, French, Spanish and Italian)
+    int lang = std::clamp(int(s.language), int(Settings::kLanguageLeast), int(Settings::kLanguageMost));
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
-        for (int i = 1; i <= 5; ++i)
+        for (int i = Settings::kLanguageLeast; i <= Settings::kLanguageMost; ++i)
             if (ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
         ImGui::EndCombo();
     }

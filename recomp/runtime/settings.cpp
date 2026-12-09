@@ -311,14 +311,16 @@ std::string settings_text(const Settings& s) {
     line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program. The settings menu sets these by pressing them.");
     for (unsigned c = 0; c < kControlCount; ++c) {
-        std::string l = std::string(control_name(Control(c))) + " =";
-        for (size_t i = 0; i < s.controls[c].size(); ++i) l += (i ? ", " : " ") + binding_text(s.controls[c][i]);
-        line(l);
+        std::string list;
+        for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
+        // In quotes where a key's name has a # (SDL's "Keypad #"): else
+        // the rest of the line is a comment, and reads back as "Keypad".
+        line(std::string(control_name(Control(c))) + " =" + (list.empty() ? "" : " " + q(list)));
     }
     line("");
     line("[console]");
     line("# What the game reads as the Wii's own settings (read when the game starts).");
-    line("# 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian (this disc: 1-5).");
+    line("# 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch (the game's text in English).");
     line("language = " + std::to_string(s.language));
     line("# 60 Hz (EuRGB60); false: PAL 50 Hz.");
     line(std::string("sixty_hz = ") + b(s.sixty_hz));
@@ -466,8 +468,16 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             // aside: a list with a mistake in it leaves the control as it was.
             std::vector<Binding> list;
             for (size_t at = 0; at <= value.size();) {
-                const size_t comma = std::min(value.find(',', at), value.size());
-                const std::string item = trim(value.substr(at, comma - at));
+                size_t comma = std::min(value.find(',', at), value.size());
+                std::string item = trim(value.substr(at, comma - at));
+                // The comma key is written key:, (the menu binds a key by
+                // SDL's name, ","): a "key:" that a comma ends, with only
+                // spaces before the next comma or the end, takes that comma.
+                // So does "key:Keypad" (the keypad's comma is "Keypad ,").
+                if (comma < value.size() && (lower(item) == "key:" || lower(item) == "key:keypad")) {
+                    const size_t next = std::min(value.find(',', comma + 1), value.size());
+                    if (trim(value.substr(comma + 1, next - comma - 1)).empty()) item = trim(value.substr(at, comma + 1 - at)), comma = next;
+                }
                 at = comma + 1;
                 if (item.empty()) {
                     if (comma == value.size()) break;
@@ -498,7 +508,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         } else if (section == "audio" && key == "latency_ms") {
             number(s.audio_latency_ms, 5, 200);  // raised to what the device can keep up (host.cpp)
         } else if (section == "console" && key == "language") {
-            number(s.language, 0, 6);
+            number(s.language, Settings::kLanguageLeast, Settings::kLanguageMost);
         } else if (section == "console" && key == "sixty_hz") {
             boolean(s.sixty_hz);
         } else if (section == "console" && key == "widescreen") {
