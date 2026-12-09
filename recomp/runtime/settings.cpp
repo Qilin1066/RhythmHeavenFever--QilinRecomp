@@ -606,7 +606,21 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
     // file back after the new one was reported saved (the sister projects'
     // cache_file): written through on Windows, the folders synced elsewhere.
 #if defined(_WIN32)
-    return MoveFileExW(from.c_str(), to.c_str(), (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH) != 0;
+    // A replacement fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file it
+    // replaces is held: by a virus scanner or the search indexer reading the save just written, a
+    // sync client, or another program's rename to the same name. Tried again for up to a second, not
+    // for a folder or a read-only file in its place, which no wait undoes. (One such moment failed
+    // the save, or the settings.)
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(from.c_str(), to.c_str(), (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) return true;
+        const DWORD error = GetLastError();
+        const DWORD attributes = GetFileAttributesW(to.c_str());
+        if (!replace || tries == 100 ||
+            (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) ||
+            (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))))
+            return false;
+        Sleep(10);
+    }
 #else
     std::error_code ec;
     if (!replace && std::filesystem::exists(to, ec)) return false;

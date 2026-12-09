@@ -3,6 +3,7 @@
 // program, and the runtime helpers lifted code calls. No game files required (runs in CI).
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <print>
 #include <random>
 #include <span>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -2284,6 +2287,20 @@ void test_settings() {
         CHECK(!rt::move_data_file(dir / "a", dir / "b", false) && got(dir / "a") == "a" && got(dir / "b") == "b");
         CHECK(rt::move_data_file(dir / "a", dir / "c", false) && !fs::exists(dir / "a") && got(dir / "c") == "a");
         CHECK(rt::move_data_file(dir / "c", dir / "b", true) && !fs::exists(dir / "c") && got(dir / "b") == "a");
+        // a replacement over a file held for a moment (a virus scanner or the search indexer reading the
+        // file just written; the C runtime's open doesn't share deletion, as theirs don't) waits for it
+        put(dir / "c", "c");
+        {
+            auto held = std::make_unique<std::ifstream>(dir / "b", std::ios::binary);
+            CHECK(held->is_open());
+            std::thread release([&held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                held.reset();
+            });
+            const bool moved = rt::move_data_file(dir / "c", dir / "b", true);
+            release.join();
+            CHECK(moved && !fs::exists(dir / "c") && got(dir / "b") == "c");
+        }
         fs::remove_all(dir, ec);
     }
 }
