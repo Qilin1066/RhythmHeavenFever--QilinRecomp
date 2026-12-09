@@ -541,7 +541,12 @@ bool make_swapchain() {
             }
     si.oldSwapchain = g.swapchain;
     VkSwapchainKHR sc;
-    vk_check(vkCreateSwapchainKHR(g.device, &si, nullptr, &sc), "vkCreateSwapchainKHR");
+    const VkResult made = vkCreateSwapchainKHR(g.device, &si, nullptr, &sc);
+    if (made == VK_ERROR_SURFACE_LOST_KHR) {  // as above (the old swapchain is retired: recreate_surface destroys it)
+        g.surface_lost = true;
+        return false;
+    }
+    vk_check(made, "vkCreateSwapchainKHR");
     static VkPresentModeKHR said = VK_PRESENT_MODE_MAX_ENUM_KHR;
     if (mode != said) {  // once per change: which mode, since it decides the lag
         said = mode;
