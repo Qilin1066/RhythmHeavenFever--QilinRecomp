@@ -121,9 +121,17 @@ QILIN_NATIVE(NANDGetHomeDir) {
 
 // NANDCheck(blocks, inodes, u32* answer): whether a save of that size fits;
 // the answer's bits name the limits it would exceed (the game reads 5 as "no
-// space" and 10 as "too many files"). A host folder has room: 0.
+// space" and 10 as "too many files"). The console answers from its flash's
+// free blocks; here from the free space of the disk the folder is on, so a
+// save the disk can't take is said not to fit before it's begun
+// (NAND_CHECK_SYS_INSSPACE), as on a full console, rather than failing
+// partway through its writing (Punch-Out's). Files have no limit here.
 QILIN_NATIVE(NANDCheck) {
-    poke32(c.r[5], 0);
+    constexpr uint64_t kBlockBytes = 16 * 1024;  // NAND_FSBLOCK_SIZE
+    constexpr uint32_t kSystemFull = 0x4;        // NAND_CHECK_SYS_INSSPACE
+    std::error_code ec;
+    const std::filesystem::space_info room = std::filesystem::space(nand.root, ec);
+    poke32(c.r[5], !ec && room.available / kBlockBytes < c.r[3] ? kSystemFull : 0);
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 
