@@ -45,6 +45,7 @@ struct OpenFile {
     uint32_t mode = 0;
     std::filesystem::path path;  // where it is on the host
     bool written = false;        // written to since it was opened (synced at the close)
+    bool failed = false;         // a write failed: the file isn't what the game wrote (an error at the close too)
 };
 
 // A file's bytes from the system's cache to the disk (fstream has no sync of
@@ -210,6 +211,9 @@ QILIN_NATIVE(NANDWrite) {
     f->stream.seekp(f->stream.tellg());
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
     f->written = true;
+    // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
+    // write after a failed one could otherwise leave a file with a hole that closes as saved.
+    if (!f->stream) f->failed = true;
     c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
 }
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
@@ -260,7 +264,7 @@ QILIN_NATIVE(NANDGetLength) {
 QILIN_NATIVE(NANDClose) {
     OpenFile* f = open_file(c);
     f->stream.flush();
-    bool ok = static_cast<bool>(f->stream);
+    bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();
     ok = !f->stream.fail() && ok;
     // A save written in place is on the disk before the game is told it's
