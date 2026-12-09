@@ -3273,13 +3273,21 @@ std::string vblank_report() {
 
 // ---- for the settings menu (on the main thread, while the game is parked) ----
 bool overlay_target(OverlayTarget& t) {
-    if (!g.device || !g.swap_drawable || g.swap_images.empty()) return false;
+    if (!g.device) return false;
+    // (Minimised from the start there are no images yet: the surface says whether they'll take drawing.)
+    VkSurfaceCapabilitiesKHR caps{};
+    const bool drawable = !g.swap_images.empty() ? g.swap_drawable
+                                                 : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps) == VK_SUCCESS &&
+                                                       (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    if (!drawable) return false;
     t.instance = g.instance, t.physical_device = g.gpu, t.device = g.device, t.queue = g.queue;
     t.queue_family = g.family, t.images = static_cast<uint32_t>(g.swap_images.size());
     t.format = static_cast<uint32_t>(g.swap_format);
     t.get_instance_proc_addr = reinterpret_cast<void (*)()>(vkGetInstanceProcAddr);
     return true;
 }
+
+uint32_t overlay_format() { return static_cast<uint32_t>(g.swap_format); }
 
 void set_overlay(std::function<void(void* command_buffer)> draw) {
     std::lock_guard l(g.overlay_lock);

@@ -215,9 +215,21 @@ Menu::Menu(SDL_Window* window) : window_(window) {
         std::fprintf(stderr, "qilin_run: the settings menu can't start (its Vulkan side)\n");
         return;
     }
-    gx::set_overlay([](void* cb) {
+    gx::set_overlay([device = ii.Device](void* cb) {
         std::lock_guard l(g_draw_lock);
-        if (g_has_draw) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), static_cast<VkCommandBuffer>(cb));
+        if (!g_has_draw) return;
+        // Its pipeline for the window's format as it is now: a window minimised at the start had
+        // none yet (no swapchain), and one made again (on another display) can have another.
+        if (const auto now = static_cast<VkFormat>(gx::overlay_format()); now != format && now != VK_FORMAT_UNDEFINED) {
+            format = now;
+            reinterpret_cast<PFN_vkDeviceWaitIdle>(load("vkDeviceWaitIdle", nullptr))(device);  // (the old pipeline out of use)
+            ImGui_ImplVulkan_PipelineInfo pi{};
+            pi.PipelineRenderingCreateInfo = {};
+            pi.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+            pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1, pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+        }
+        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), static_cast<VkCommandBuffer>(cb));
     });
     ok_ = true;
     hint_ = true;
