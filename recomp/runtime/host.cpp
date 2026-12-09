@@ -49,6 +49,7 @@ SDL_Window* g_window = nullptr;
 // be opened at start), used by the game's (play_audio).
 std::atomic<SDL_AudioStream*> g_audio{nullptr};
 std::atomic<int> g_floor_ms{0};  // the least latency the open device can be held at (open_audio)
+double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
 std::atomic<double> g_audio_ms{0};    // the sound queued, smoothed (the F3 readout)
 std::atomic<double> g_display_hz{0};  // the window's display's refresh now (the F3 readout)
 #if defined(_WIN32)
@@ -407,11 +408,40 @@ bool open_audio(bool retry = false) {
     g_ios_routes_seen = qilin_ios_audio_route_changes();
     ios_audio_output("");
 #else
-    if (out.freq > 0 && frames > 0) set_audio_floor(1000.0 * frames / out.freq);
+    g_device_period_ms = out.freq > 0 && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    if (g_device_period_ms > 0) set_audio_floor(g_device_period_ms);
 #endif
     g_audio.store(stream, std::memory_order_release);
     return true;
 }
+
+#if !defined(QILIN_IOS)
+// Twice a second from the main loop: SDL moves a stream on the system's
+// default output to the new default when the system's changes, and that
+// device takes its sound in pieces of its own size: the short buffer asked
+// for at opening (128 samples) isn't asked of it. The queue's floor follows
+// the period read again, so a longer one doesn't run the queue dry until a
+// restart. (It was read only at opening. iPadOS measures its output again
+// itself: ios_audio_tick.)
+void follow_audio_period() {
+    static uint64_t next = 0;
+    const uint64_t now = SDL_GetTicks();
+    if (now < next) return;
+    next = now + 500;
+#if defined(_WIN32)
+    if (g_exclusive.load(std::memory_order_relaxed)) return;  // (its own device, never moved)
+#endif
+    SDL_AudioStream* const audio = g_audio.load(std::memory_order_acquire);
+    SDL_AudioSpec out{};
+    int frames = 0;
+    if (!audio || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &out, &frames) || out.freq <= 0 || frames <= 0) return;
+    const double period = 1000.0 * frames / out.freq;
+    if (std::abs(period - g_device_period_ms) < 0.5) return;
+    std::fprintf(stderr, "qilin_run: audio: the device's buffer is now %d samples (%.1f ms, was %.1f)\n", frames, period, g_device_period_ms);
+    g_device_period_ms = period;
+    set_audio_floor(period);
+}
+#endif
 
 // With vsync, the game's clock follows the display when they nearly agree:
 // a 60 Hz display shows the game's 59.94 Hz frames with one shown twice
@@ -991,6 +1021,8 @@ bool run(const std::function<void()>& game) {
 #endif
 #if defined(QILIN_IOS)
         ios_audio_tick();  // an interruption parks the game; a changed output is measured again
+#else
+        follow_audio_period();  // a device SDL moved to takes its sound in pieces of another size
 #endif
         // No sound device yet (it couldn't be opened): try again every 2 s.
         if (!hidden() && !g_audio.load(std::memory_order_relaxed)) {
