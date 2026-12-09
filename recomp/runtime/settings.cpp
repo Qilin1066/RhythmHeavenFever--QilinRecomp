@@ -311,9 +311,11 @@ std::string settings_text(const Settings& s) {
     line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program. The settings menu sets these by pressing them.");
     for (unsigned c = 0; c < kControlCount; ++c) {
-        std::string l = std::string(control_name(Control(c))) + " =";
-        for (size_t i = 0; i < s.controls[c].size(); ++i) l += (i ? ", " : " ") + binding_text(s.controls[c][i]);
-        line(l);
+        std::string list;
+        for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
+        // In quotes where a key's name has a # (SDL's "Keypad #"): else
+        // the rest of the line is a comment, and reads back as "Keypad".
+        line(std::string(control_name(Control(c))) + " =" + (list.empty() ? "" : " " + q(list)));
     }
     line("");
     line("[console]");

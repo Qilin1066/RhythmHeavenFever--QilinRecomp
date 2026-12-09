@@ -1647,6 +1647,10 @@ void test_settings() {
         commas.controls[rt::kCtlOne] = {{rt::Binding::kKey, 0, ","}};
         CHECK(parse(rt::settings_text(commas).c_str(), s, error, line) && s.controls == commas.controls);
         CHECK(!parse("[controls]\na = key:, pad:B\n", s, error, line) && line == 2);  // key: before another input: no name
+        // a key whose name has a # (the keypad's) isn't cut short at it, as a comment
+        rt::Settings hashes;
+        hashes.controls[rt::kCtlA] = {{rt::Binding::kKey, 0, "Keypad #"}, {rt::Binding::kPad, rt::kPadB, {}}};
+        CHECK(parse(rt::settings_text(hashes).c_str(), s, error, line) && s.controls == hashes.controls);
     }
     const rt::Settings defaults;
     CHECK(std::find(defaults.controls[rt::kCtlA].begin(), defaults.controls[rt::kCtlA].end(),
