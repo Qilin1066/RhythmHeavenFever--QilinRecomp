@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <vector>
 #if defined(_WIN32)
 #include <fcntl.h>
 #include <io.h>
@@ -432,6 +433,17 @@ void init_nand(std::string_view disc_id) {
         std::error_code ec;
         std::filesystem::create_directories(nand.root / "title" / "00010000" / code / "data", ec);
         std::filesystem::create_directories(nand.root / "tmp", ec);
+        // The console's file system empties /tmp at every start (IOS's FS; Dolphin's
+        // FileSystem::Init likewise), so a game finds it empty. What a run cut short left there (a
+        // save written in /tmp and not yet moved home, the backup manager's last step) stayed, and
+        // the game's next NANDCreate of that name was refused (EXISTS). It goes, as on a console:
+        // the save it was to replace is still home.
+        std::vector<std::filesystem::path> left;
+        for (std::filesystem::directory_iterator it(nand.root / "tmp", ec), end; !ec && it != end; it.increment(ec)) left.push_back(it->path());
+        for (const std::filesystem::path& p : left) std::filesystem::remove_all(p, ec);
+        if (!left.empty())
+            std::fprintf(stderr, "qilin_run: NAND: /tmp held %zu file%s left by a run cut short: emptied, as a console does at its start\n",
+                         left.size(), left.size() == 1 ? "" : "s");
     }
 }
 
