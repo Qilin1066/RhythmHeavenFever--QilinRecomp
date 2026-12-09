@@ -714,6 +714,12 @@ add_executable(qilin_save_history_test recomp/tests/save_history_test.cpp recomp
 target_include_directories(qilin_save_history_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_save_history_test PRIVATE qilin_runtime qilin_warnings)
 add_test(NAME qilin_save_history_test COMMAND qilin_save_history_test)
+# The flash's replacements (nand.cpp) called as the game calls them, on a temporary folder.
+add_executable(qilin_nand_test recomp/tests/nand_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
+    recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp recomp/runtime/save_history.cpp)
+target_link_libraries(qilin_nand_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_nand_test)
+add_test(NAME qilin_nand_test COMMAND qilin_nand_test)
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 
