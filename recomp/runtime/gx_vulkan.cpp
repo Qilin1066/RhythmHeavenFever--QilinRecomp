@@ -1777,7 +1777,7 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
             off += desc == kIndex8 ? 1 : 2;
             const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride;
             const uint32_t n = (a == kClr0 || a == kClr1) ? 4 : 3 * 4;  // at most one element's bytes
-            if (!((at >= kMem1 && at + n <= kMem1 + kMem1Bytes) || (at >= kMem2 && at + n <= kMem2 + kMem2Bytes)))
+            if (!guest_range_ok(at, n))  // (summed in 64 bits: an element at FFFFFFF8 doesn't wrap into MEM2's bounds)
                 unsupported("an indexed vertex attribute outside MEM1 and MEM2", at);
             src = g_mem + at;
         }
