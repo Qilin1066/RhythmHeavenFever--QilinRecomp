@@ -31,6 +31,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The settings file and the pipeline cache are replaced durably: the rename that puts the new file in place is written through to the disk (Windows) or its folder synced (elsewhere), so a power cut just after a save can't bring the old one back.
 - Exclusive sound: a device that refuses to start no longer leaves its converter behind and the thread's "Pro Audio" priority set.
 - Exclusive sound: a device that stops asking for sound without being removed (a hung driver, a Bluetooth or USB output gone quiet) is opened again after 2 s, instead of the game's sound being dropped from then on.
+- Sound: a device that stops taking sound without being removed (shared mode) is opened again after 2 s, instead of the game's sound being dropped for the rest of the run.
 
 ## [0.19.2] - 2026-12-08
 

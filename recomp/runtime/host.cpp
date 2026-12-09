@@ -84,6 +84,7 @@ struct AudioClock {
     bool primed = false;  // the device is playing (the queue reached the target once)
     double depth = 0;     // the queue's depth, smoothed (bytes)
     unsigned frames = 0;  // since the ratio was last set
+    uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
 } g_clock;
 
 bool hidden();
@@ -636,8 +637,25 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     if (queued < 0) return;  // the device is gone
     if (queued > target + max_extra_bytes(target)) {
         ++st.audio_frames_dropped;
+        // Two seconds of the game's sound dropped in a row: the device has
+        // stopped taking it (a driver that hung, an output gone quiet without
+        // being removed, which SDL doesn't report). Let go of it (left as it
+        // is, as for a removed one) and the main loop opens the output again;
+        // before, every frame was dropped for the rest of the run. (The
+        // exclusive output watches its device itself: wasapi.cpp.)
+        g_clock.dropped_in_row += frames;
+        if (g_clock.dropped_in_row >= 2 * kSampleRate && g_clock.dropped_in_row - frames < 2 * kSampleRate
+#if defined(_WIN32)
+            && !g_exclusive.load(std::memory_order_relaxed)
+#endif
+        ) {
+            SDL_AudioStream* expected = audio;
+            if (g_audio.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel))
+                std::fprintf(stderr, "qilin_run: audio: the device stopped taking sound for 2 s; opening the output again\n");
+        }
         return;
     }
+    g_clock.dropped_in_row = 0;
     if (g_clock.primed && queued == 0) {
         // Ran dry (a stall, or the pause for the menu): silence up to the
         // target at once, so the lag is the target again, not whatever the
