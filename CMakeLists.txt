@@ -706,7 +706,10 @@ set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
 # The log's 64 MiB cap (machine.cpp): 80 MiB written, a crash's report after.
 add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
-set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
+set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED qilin_log_cap)
+# Its 80 MiB folder removed after it, however it ended (it can't itself: the log is open until it exits).
+add_test(NAME qilin_crash_report_test_log_cleanup COMMAND qilin_crash_report_test log-cleanup)
+set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLEANUP qilin_log_cap)
 endif()
 # A capture's files (F9: capture.cpp's PNG and tar writers), read back by an
 # independent reading of each format (Ridge Racer 7's, Mario Kart: Double

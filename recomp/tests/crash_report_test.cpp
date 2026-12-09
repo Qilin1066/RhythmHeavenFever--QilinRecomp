@@ -3,7 +3,9 @@
 // stack overflow, which needs the handler's own stack (prepare_crash_stack),
 // and an exception nothing caught. Punch-Out's test, for this runtime.
 // "log": the log's 64 MiB cap (machine.cpp), with a crash's report still
-// written to the file past it.
+// written to the file past it. "log-cleanup", after it (CTest's fixture, run
+// however "log" ended): its folder and the 80 MiB file removed, which "log"
+// can't do itself (the log stays open until the process ends).
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -38,11 +40,13 @@ int deeper(int n) {
 }
 }  // namespace
 
+std::filesystem::path log_cap_folder() { return std::filesystem::temp_directory_path() / "qilin_log_cap_test"; }
+
 // 80 MiB of lines, then a crash's report: the file stops near 64 MiB with
 // the notice, and has the report after it.
 int log_cap() {
     namespace fs = std::filesystem;
-    const fs::path folder = fs::temp_directory_path() / "qilin_log_cap_test";
+    const fs::path folder = log_cap_folder();
     std::error_code ec;
     fs::remove_all(folder, ec);  // (the last run's: its file was still open at its end)
 #if defined(_WIN32)
@@ -90,6 +94,15 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
+    if (std::strcmp(argv[1], "log-cleanup") == 0) {
+        std::error_code ec;
+        std::filesystem::remove_all(log_cap_folder(), ec);
+        if (ec || std::filesystem::exists(log_cap_folder(), ec)) {
+            std::printf("FAIL %s can't be removed: %s\n", log_cap_folder().string().c_str(), ec.message().c_str());
+            return 1;
+        }
+        return 0;
+    }
     rt::install_crash_handler();
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, exception = std::strcmp(argv[1], "exception") == 0;
