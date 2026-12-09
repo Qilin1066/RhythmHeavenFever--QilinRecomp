@@ -1,6 +1,7 @@
 // Indirect calls through the generated function table, and the special
 // registers lifted code may read or write. Runtime code: no std::format.
 #include <algorithm>
+#include <atomic>
 
 #include "guest.hpp"
 
@@ -10,11 +11,24 @@ namespace qilin::rt {
 extern const FnEntry g_functions[];
 extern const size_t g_function_count;
 
+namespace {
+// The targets found last, by address: a binary search of the table (thousands of functions, a
+// cache miss or more per step) for every indirect call was 1-2% of the game's CPU (2026-12-09).
+// A slot holds the address (high word) and its entry's index + 1 (0: empty). Any thread may call;
+// a slot is one atomic word, so it always holds a pair the search found.
+std::atomic<uint64_t> g_call_cache[4096];
+}  // namespace
+
 void call(Context& c, uint32_t target, uint32_t from) {
+    std::atomic<uint64_t>& slot = g_call_cache[(target >> 2) & 4095];
+    const uint64_t hit = slot.load(std::memory_order_relaxed);
+    if (static_cast<uint32_t>(hit >> 32) == target && static_cast<uint32_t>(hit) != 0) [[likely]]
+        return g_functions[static_cast<uint32_t>(hit) - 1].fn(c);
     const FnEntry* end = g_functions + g_function_count;
     const FnEntry* it = std::lower_bound(g_functions, end, target,
                                          [](const FnEntry& e, uint32_t a) { return e.addr < a; });
     if (it == end || it->addr != target) bad_jump(from, target);
+    slot.store(uint64_t{target} << 32 | static_cast<uint32_t>(it - g_functions + 1), std::memory_order_relaxed);
     it->fn(c);
 }
 
