@@ -660,6 +660,12 @@ if(WIN32)
 endif()
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The disc's reads (dvd.cpp) on a synthetic extracted disc.
+add_executable(qilin_dvd_test recomp/tests/dvd_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
+    recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
+target_link_libraries(qilin_dvd_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_dvd_test)
+add_test(NAME qilin_dvd_test COMMAND qilin_dvd_test)
 # The crash handler (recomp/runtime/report.cpp), run once for each kind of
 # end and judged by the report it writes: a bad access on a named host
 # thread, a stack overflow (which needs the handler's own stack) and an

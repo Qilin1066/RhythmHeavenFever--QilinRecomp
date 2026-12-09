@@ -130,10 +130,29 @@ bool fast_open(int32_t entry, uint32_t fi) {
     return true;
 }
 
+// Disc bytes [at, at + count) after a file's end, into out: the next files'
+// bytes where they lie (the disc packs files 4 bytes apart, so a read
+// rounded up to the drive's 32 bytes reaches into the next one), zeros
+// between them. A file that can't be read leaves its part zero.
+void read_following(uint64_t at, uint8_t* out, uint32_t count) {
+    std::memset(out, 0, count);
+    auto it = disc.by_offset.upper_bound(static_cast<uint32_t>(at >> 2));
+    if (it != disc.by_offset.begin()) --it;
+    for (; it != disc.by_offset.end() && (uint64_t{it->first} << 2) < at + count; ++it) {
+        const Entry& f = disc.entries[it->second];
+        const uint64_t start = uint64_t{f.disc_offset} << 2;
+        const uint64_t lo = std::max(at, start), hi = std::min(at + count, start + f.size);
+        if (lo >= hi) continue;
+        std::ifstream in(disc.root / "files" / std::filesystem::path(f.path), std::ios::binary);
+        if (!in.seekg(static_cast<std::streamoff>(lo - start)) || !in.read(reinterpret_cast<char*>(out + (lo - at)), static_cast<std::streamsize>(hi - lo)))
+            std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
+    }
+}
+
 // Reads a file's bytes into guest memory. The file is found as the SDK
-// finds it, by the disc offset its open stored in the file info. Bytes past
-// the file's end (the game rounds lengths up to 32) are zero: on the
-// console they would be whatever follows on the disc.
+// finds it, by the disc offset (in words) its open stored in the file info.
+// Bytes past the file's end (the game rounds lengths up to 32) are what
+// follows it on the disc, as the console's drive returns them.
 bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     const auto it = disc.by_offset.find(peek32(fi + kStart));
     if (it == disc.by_offset.end()) {
@@ -150,6 +169,10 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     }
     std::memset(g_mem + addr, 0, length);
     note_guest_write(addr, length);  // DMA: the GPU sees it without a flush
+    if (uint64_t{offset} + length > e.size) {
+        const uint32_t from = std::max(offset, e.size);
+        read_following((uint64_t{e.disc_offset} << 2) + from, g_mem + addr + (from - offset), static_cast<uint32_t>(uint64_t{offset} + length - from));
+    }
     if (offset >= e.size) return true;
     const uint32_t n = std::min(length, e.size - offset);
     const std::filesystem::path host = disc.root / "files" / std::filesystem::path(e.path);
