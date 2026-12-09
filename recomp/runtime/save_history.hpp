@@ -26,7 +26,8 @@ std::vector<SaveBackup> save_backups(const std::filesystem::path& nand);
 // A restore is asked for now (restore-save.txt beside the flash's folder) and
 // carried out at the next start, before the game opens a file; the save it
 // replaces goes into the history first. A request that can't be carried out
-// is set aside (restore-save.failed.txt) and the error given.
+// is set aside (restore-save.failed.txt) and the error given. apply_save_restore
+// also removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
 bool request_save_restore(const std::filesystem::path& nand, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& nand, std::string& error);
 // The last failed restore's reason (apply_save_restore), for the settings menu; empty if none.
