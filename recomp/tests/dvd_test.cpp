@@ -13,7 +13,15 @@ extern const NativeEntry g_natives[] = {{0, "", ""}};
 extern const size_t g_native_count = 0;
 extern const Symbol g_symbols[] = {{0, ""}};
 extern const size_t g_symbol_count = 0;
-void call(Context&, uint32_t target, uint32_t from) { bad_jump(from, target); }
+// (The one guest function the test has: a callback that notes its arguments and the interrupt enable.)
+constexpr uint32_t kTestCallback = 0x80300000u;
+uint32_t g_called = 0, g_called_r3 = ~0u, g_called_r4 = 0;
+bool g_called_enabled = true;
+void call(Context& c, uint32_t target, uint32_t from) {
+    if (target != kTestCallback) bad_jump(from, target);
+    ++g_called, g_called_r3 = c.r[3], g_called_r4 = c.r[4], g_called_enabled = interrupts_enabled();
+    c.ret = from;
+}
 void report_profile() {}
 }  // namespace qilin::rt
 
@@ -66,6 +74,20 @@ int main() {
     c.r[3] = fi, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 8, c.r[7] = 2;
     qilin::rt::qilin_native_DVDReadPrio(c);
     check(std::memcmp(memory.data() + 0x1000, "BBBBBBBB", 8) == 0, "a read starting past the end");
+
+    // DVDCancelAsync of a block with nothing pending: the callback (0, block) before the call returns, interrupts off.
+    namespace rt = qilin::rt;
+    qilin::rt::set_interrupts_enabled(true);
+    c.r[3] = fi, c.r[4] = rt::kTestCallback;
+    qilin::rt::qilin_native_DVDCancelAsync(c);
+    check(c.r[3] == 1 && rt::g_called == 1 && rt::g_called_r3 == 0 && rt::g_called_r4 == fi && !rt::g_called_enabled &&
+              qilin::rt::interrupts_enabled(),
+          "DVDCancelAsync of an ended read calls its callback at once, interrupts off");
+    c.r[3] = rt::kTestCallback;
+    qilin::rt::qilin_native_DVDCancelAllAsync(c);
+    check(c.r[3] == 1 && rt::g_called == 2 && rt::g_called_r3 == 0 && rt::g_called_r4 == 0 && !rt::g_called_enabled &&
+              qilin::rt::interrupts_enabled(),
+          "DVDCancelAllAsync with nothing in flight calls its callback (0, NULL) at once, interrupts off");
 
     fs::remove_all(root, ec);
     return failures ? 1 : 0;

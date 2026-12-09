@@ -330,10 +330,29 @@ QILIN_NATIVE(DVDCancel) {
     cancel_now(c, c.r[3]);
     c.r[3] = 0;
 }
+// A cancel's callback(0, block) when nothing is in flight: the SDK calls it
+// before it returns, interrupts off.
+void call_cancel_callback(Context& c, uint32_t callback, uint32_t block) {
+    const bool enabled = interrupts_enabled();
+    set_interrupts_enabled(false);
+    const uint32_t r3 = c.r[3], r4 = c.r[4];
+    c.r[3] = 0, c.r[4] = block;
+    call_guest(c, callback);
+    c.r[3] = r3, c.r[4] = r4;
+    set_interrupts_enabled(enabled);
+}
+
 // DVDCancelAsync(block, callback): the pending completion reports the
-// cancel, then the cancel's own callback runs.
+// cancel, then the cancel's own callback runs. For a block with nothing
+// pending (ended, failed or cancelled) the SDK calls the callback at once
+// (800ED980 in the PAL game's DVDCancelAsync).
 QILIN_NATIVE(DVDCancelAsync) {
     const uint32_t block = c.r[3], callback = c.r[4];
+    if (!g_pending.contains(block)) {
+        if (callback) call_cancel_callback(c, callback, block);
+        c.r[3] = 1;
+        return;
+    }
     cancel_later(block);
     if (callback)
         post_interrupt([block, callback](Context& ctx) {
@@ -343,8 +362,15 @@ QILIN_NATIVE(DVDCancelAsync) {
         }, kIoLatency);
     c.r[3] = 1;
 }
+// DVDCancelAllAsync(callback): with nothing in flight the SDK calls the
+// callback (0, NULL) at once (800EDDE8).
 QILIN_NATIVE(DVDCancelAllAsync) {
     const uint32_t callback = c.r[3];
+    if (g_pending.empty()) {
+        if (callback) call_cancel_callback(c, callback, 0);
+        c.r[3] = 1;
+        return;
+    }
     for (const auto& pending : g_pending) g_cancelled.insert(pending.first);
     if (callback)
         post_interrupt([callback](Context& ctx) {
