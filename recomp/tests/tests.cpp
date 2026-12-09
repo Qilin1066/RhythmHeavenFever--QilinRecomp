@@ -1640,6 +1640,14 @@ void test_settings() {
     CHECK(parse("[display]\ninternal_scale = 0\n", s, error, line) && s.internal_scale == 0);  // 0: from the screen's height
     // an input listed twice is kept once; the default layout presses A with the right shoulder
     CHECK(parse("[controls]\none = key:1, key:1, pad:X\n", s, error, line) && s.controls[rt::kCtlOne].size() == 2);
+    {  // the comma key (SDL names it ",", the menu binds it so) is written key:, and reads back, first or last in a list
+        rt::Settings commas;
+        commas.controls[rt::kCtlA] = {{rt::Binding::kKey, 0, ","}, {rt::Binding::kPad, rt::kPadB, {}}};
+        commas.controls[rt::kCtlB] = {{rt::Binding::kPad, rt::kPadA, {}}, {rt::Binding::kKey, 0, ","}};
+        commas.controls[rt::kCtlOne] = {{rt::Binding::kKey, 0, ","}};
+        CHECK(parse(rt::settings_text(commas).c_str(), s, error, line) && s.controls == commas.controls);
+        CHECK(!parse("[controls]\na = key:, pad:B\n", s, error, line) && line == 2);  // key: before another input: no name
+    }
     const rt::Settings defaults;
     CHECK(std::find(defaults.controls[rt::kCtlA].begin(), defaults.controls[rt::kCtlA].end(),
                     rt::Binding{rt::Binding::kPad, rt::kPadRB, {}}) != defaults.controls[rt::kCtlA].end());

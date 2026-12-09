@@ -466,8 +466,15 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             // aside: a list with a mistake in it leaves the control as it was.
             std::vector<Binding> list;
             for (size_t at = 0; at <= value.size();) {
-                const size_t comma = std::min(value.find(',', at), value.size());
-                const std::string item = trim(value.substr(at, comma - at));
+                size_t comma = std::min(value.find(',', at), value.size());
+                std::string item = trim(value.substr(at, comma - at));
+                // The comma key is written key:, (the menu binds a key by
+                // SDL's name, ","): a "key:" that a comma ends, with only
+                // spaces before the next comma or the end, takes that comma.
+                if (comma < value.size() && lower(item) == "key:") {
+                    const size_t next = std::min(value.find(',', comma + 1), value.size());
+                    if (trim(value.substr(comma + 1, next - comma - 1)).empty()) item += ',', comma = next;
+                }
                 at = comma + 1;
                 if (item.empty()) {
                     if (comma == value.size()) break;
