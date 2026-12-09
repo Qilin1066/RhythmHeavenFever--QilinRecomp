@@ -735,14 +735,20 @@ std::filesystem::path game_data_dir() {
         // Up to v0.16.0 the folder was named after the project, which was
         // then called BeatTheBeat-QilinComp (the old name stays here: it's
         // the folder's). What's there (saves above all) moves to the new
-        // place once.
+        // place once. A move that fails (a file in it held open by another
+        // program) leaves this run in the old place, and the next start tries
+        // again: before, the run went on in a new, empty folder, whose being
+        // there stopped every later move, so the saves stayed behind for good.
         std::error_code ec;
         if (std::filesystem::is_directory(before, ec) && !std::filesystem::exists(now, ec)) {
             std::filesystem::create_directories(now.parent_path(), ec);
             std::filesystem::rename(before, now, ec);
-            if (ec) std::fprintf(stderr, "qilin_run: can't move %s to %s (%s): your saves are still in the old place\n",
-                                 qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str(), ec.message().c_str());
-            else std::fprintf(stderr, "qilin_run: moved %s to %s\n", qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str());
+            if (ec) {
+                std::fprintf(stderr, "qilin_run: can't move %s to %s (%s): playing from the old place; the move is tried again at the next start\n",
+                             qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str(), ec.message().c_str());
+                return before;
+            }
+            std::fprintf(stderr, "qilin_run: moved %s to %s\n", qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str());
         }
         return now;
     }();

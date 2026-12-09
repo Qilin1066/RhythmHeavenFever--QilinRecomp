@@ -6,14 +6,30 @@
 //   settings  QILIN_SETTINGS names the file, its name kept whole
 //   lock      taken once, refused to a second taker while held, taken again
 //             once let go (Punch-Out's folder_lock_test)
+//   move      none named: the per-user folder, the old one (up to v0.16.0)
+//             moved to it
+//   move-held that move refused (a file in the old folder held open): the run
+//             stays in the old place, and nothing in the new one stops the
+//             next start's move (Windows: elsewhere an open file doesn't stop it)
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 
 #include "settings.hpp"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 int g_failures = 0;
@@ -65,8 +81,36 @@ int main(int argc, char** argv) {
         qilin::rt::unlock_data_folder();
         check(qilin::rt::lock_data_folder(0), "once let go, it can be taken again");
         qilin::rt::unlock_data_folder();
+    } else if (mode == "move" || mode == "move-held") {
+#if defined(_WIN32)
+        const char* per_user = "LOCALAPPDATA";
+#elif defined(__APPLE__)
+        const char* per_user = "HOME";
+#else
+        const char* per_user = "XDG_DATA_HOME";
+#endif
+        if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", {}) || !set_env(per_user, chosen)) return 2;
+        namespace fs = std::filesystem;
+        const fs::path data = qilin::rt::user_data_base(), before = data / "BeatTheBeat-QilinComp", now = data / "qilin" / "beatthebeat";
+        fs::create_directories(before, ec);
+        std::ofstream(before / "save.bin") << "the save";
+        if (mode == "move") {
+            check(qilin::rt::game_data_dir() == now, "the old folder moves to the new place");
+            check(fs::exists(now / "save.bin", ec) && !fs::exists(before, ec), "with what was in it");
+        } else {
+#if defined(_WIN32)
+            const HANDLE held = CreateFileW((before / "save.bin").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            check(held != INVALID_HANDLE_VALUE, "a file in the old folder is held open");
+            check(qilin::rt::game_data_dir() == before, "the move refused, the run is in the old place, with the saves");
+            if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+            check(fs::exists(before / "save.bin", ec) && !fs::exists(now, ec), "nothing in the new place: the next start moves it");
+#else
+            std::puts("(an open file stops a folder's move on Windows only: nothing to check here)");
+#endif
+        }
     } else {
-        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock\n");
+        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held\n");
         return 2;
     }
     std::filesystem::remove_all(base, ec);

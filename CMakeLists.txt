@@ -733,7 +733,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher settings lock)
+foreach(mode game launcher settings lock move move-held)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
