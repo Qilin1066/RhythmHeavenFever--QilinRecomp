@@ -2,6 +2,7 @@
 // Broadway decoder, function discovery and the lifter on a synthetic
 // program, and the runtime helpers lifted code calls. No game files required (runs in CI).
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <format>
 #include <fstream>
 #include <print>
+#include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -1209,6 +1211,432 @@ void test_native_memory_polling() {
     rt::g_mem = saved_mem;
 }
 
+// The SDK routines the native paths replace, step by step as their instructions run
+// (each loop, register and CR field as the PowerPC code leaves it, and the safe points
+// its backward branches pass), against the native paths from random states: registers,
+// CR, XER, CTR, FPRs, memory and the poll counter must agree, and a call the native path
+// declines must leave everything as it was (the lifted body then runs from the start).
+namespace sdk_model {
+
+unsigned g_checks = 0;  // the safe points the lifted routine would pass (one per backward branch)
+
+uint32_t rotl(uint32_t v, unsigned n) { return n ? (v << n) | (v >> (32 - n)) : v; }
+void set_field(rt::Context& c, unsigned f, uint32_t v) {
+    const unsigned shift = 28 - 4 * f;
+    c.cr = (c.cr & ~(0xFu << shift)) | (v << shift);
+}
+void cr0_record(rt::Context& c, uint32_t v) { set_field(c, 0, rt::cmps(v, 0, c.xer)); }
+// addic. rX,rX,-1
+void decrement(rt::Context& c, uint32_t& r) {
+    c.xer = rt::set_ca(c.xer, r != 0);
+    --r;
+    cr0_record(c, r);
+}
+uint64_t load64(const rt::Context&, uint32_t a) {
+    uint64_t v;
+    std::memcpy(&v, rt::g_mem + a, 8);
+    return std::byteswap(v);
+}
+void store64(rt::Context&, uint32_t a, uint64_t v) {
+    v = std::byteswap(v);
+    std::memcpy(rt::g_mem + a, &v, 8);
+}
+void store32(rt::Context&, uint32_t a, uint32_t v) {
+    v = std::byteswap(v);
+    std::memcpy(rt::g_mem + a, &v, 4);
+}
+
+// The 2009 SDK's memcpy, for 128 bytes or more: bytes to align, blocks of four doubles
+// through f1-f4, then the tail; a byte loop when the two alignments differ.
+void memcpy_2009(rt::Context& c) {
+    auto& r = c.r;
+    set_field(c, 1, rt::cmpu(r[5], 0, c.xer));
+    if (r[5] == 0) return;
+    set_field(c, 1, rt::cmpu(r[4], r[3], c.xer));
+    auto copy = [&](uint32_t& s, uint32_t& d, int step) {  // lbz(u)/stb(u) by `step`, CTR times
+        do {
+            if (step < 0) --s, --d;
+            r[9] = rt::g_mem[s];
+            rt::g_mem[d] = static_cast<uint8_t>(r[9]);
+            if (step > 0) ++s, ++d;
+        } while (++g_checks, --c.ctr != 0);
+    };
+    if (r[4] >= r[3]) {
+        if (r[4] == r[3]) return;
+        r[6] = 128;
+        set_field(c, 5, rt::cmpu(r[5], r[6], c.xer));
+        if (r[5] < 128) return;  // (the small copy: not a native path's)
+        r[9] = r[4] & 7;
+        r[10] = r[3] & 7;
+        r[8] = r[3] - r[10];
+        r[11] = r[10] ^ r[9];
+        cr0_record(c, r[11]);
+        if (r[11] != 0) {
+            r[7] = r[4] - 1;
+            r[8] = r[3] - 1;
+            c.ctr = r[5];
+            do {
+                r[9] = rt::g_mem[++r[7]];
+                rt::g_mem[++r[8]] = static_cast<uint8_t>(r[9]);
+            } while (++g_checks, --c.ctr != 0);
+            return;
+        }
+        r[10] &= 7;
+        cr0_record(c, r[10]);
+        if (r[10] != 0) {
+            r[6] = 8;
+            r[9] = r[6] - r[9];
+            r[8] = r[3];
+            c.ctr = r[9];
+            r[5] -= r[9];
+            copy(r[4], r[8], 1);
+        }
+        r[6] = r[5] >> 5;
+        c.ctr = r[6];
+        do {
+            for (unsigned i = 0; i < 4; ++i) c.f[1 + i] = std::bit_cast<double>(load64(c, r[4] + 8 * i));
+            r[4] += 32;
+            for (unsigned i = 0; i < 4; ++i) store64(c, r[8] + 8 * i, std::bit_cast<uint64_t>(c.f[1 + i]));
+            r[8] += 32;
+        } while (++g_checks, --c.ctr != 0);
+        r[6] = r[5] & 31;
+        cr0_record(c, r[6]);
+        if (r[6] == 0) return;
+        r[4] -= 1;
+        c.ctr = r[6];
+        r[8] -= 1;
+        do {
+            r[9] = rt::g_mem[++r[4]];
+            rt::g_mem[++r[8]] = static_cast<uint8_t>(r[9]);
+        } while (++g_checks, --c.ctr != 0);
+        return;
+    }
+    r[4] += r[5];
+    r[12] = r[3] + r[5];
+    r[6] = 128;
+    set_field(c, 5, rt::cmpu(r[5], r[6], c.xer));
+    if (r[5] < 128) return;
+    r[9] = r[4] & 7;
+    r[10] = r[12] & 7;
+    r[11] = r[10] ^ r[9];
+    cr0_record(c, r[11]);
+    if (r[11] != 0) {
+        c.ctr = r[5];
+        copy(r[4], r[12], -1);
+        return;
+    }
+    r[10] &= 7;
+    cr0_record(c, r[10]);
+    if (r[10] != 0) {
+        c.ctr = r[10];
+        copy(r[4], r[12], -1);
+    }
+    r[5] -= r[10];
+    r[6] = r[5] >> 5;
+    c.ctr = r[6];
+    do {
+        for (unsigned i = 0; i < 4; ++i) c.f[1 + i] = std::bit_cast<double>(load64(c, r[4] - 8 * (i + 1)));
+        r[4] -= 32;
+        for (unsigned i = 0; i < 4; ++i) store64(c, r[12] - 8 * (i + 1), std::bit_cast<uint64_t>(c.f[1 + i]));
+        r[12] -= 32;
+    } while (++g_checks, --c.ctr != 0);
+    r[6] = r[5] & 31;
+    cr0_record(c, r[6]);
+    if (r[6] == 0) return;
+    c.ctr = r[6];
+    copy(r[4], r[12], -1);
+}
+
+// The RVL SDK's __fill_mem (memset's body): bytes to a word boundary, eight words at a
+// time, single words, then the last bytes.
+void fill_mem_rvl(rt::Context& c) {
+    auto& r = c.r;
+    set_field(c, 0, rt::cmpu(r[5], 32, c.xer));
+    r[7] = r[4] & 0xFF;
+    r[6] = r[3] - 1;
+    if (r[5] >= 32) {
+        r[0] = ~r[6] & 3;
+        cr0_record(c, r[0]);
+        if (r[0] != 0) {
+            r[5] -= r[0];
+            do {
+                decrement(c, r[0]);
+                rt::g_mem[++r[6]] = static_cast<uint8_t>(r[7]);
+            } while (++g_checks, r[0] != 0);
+        }
+        set_field(c, 0, rt::cmps(r[7], 0, c.xer));
+        if (r[7] != 0) {
+            r[4] = rotl(r[7], 8) & 0xFFFFFF00u;
+            r[3] = rotl(r[7], 24) & 0xFF000000u;
+            r[0] = rotl(r[7], 16) & 0xFFFF0000u;
+            r[4] = r[7] | r[4];
+            r[0] = r[3] | r[0];
+            r[7] = r[4] | r[0];
+        }
+        r[0] = r[5] >> 5;
+        cr0_record(c, r[0]);
+        r[3] = r[6] - 3;
+        if (r[0] != 0) {
+            do {
+                store32(c, r[3] + 4, r[7]);
+                decrement(c, r[0]);
+                for (uint32_t k = 8; k < 32; k += 4) store32(c, r[3] + k, r[7]);
+                r[3] += 32;
+                store32(c, r[3], r[7]);
+            } while (++g_checks, r[0] != 0);
+        }
+        r[0] = (r[5] >> 2) & 7;
+        cr0_record(c, r[0]);
+        if (r[0] != 0) {
+            do {
+                decrement(c, r[0]);
+                r[3] += 4;
+                store32(c, r[3], r[7]);
+            } while (++g_checks, r[0] != 0);
+        }
+        r[6] = r[3] + 3;
+        r[5] &= 3;
+    }
+    set_field(c, 0, rt::cmps(r[5], 0, c.xer));
+    if (r[5] == 0) return;
+    do {
+        decrement(c, r[5]);
+        rt::g_mem[++r[6]] = static_cast<uint8_t>(r[7]);
+    } while (++g_checks, r[5] != 0);
+}
+
+void strlen(rt::Context& c) {
+    auto& r = c.r;
+    r[4] = r[3] - 1;
+    r[3] = UINT32_MAX;
+    do {
+        r[0] = rt::g_mem[++r[4]];
+        r[3] += 1;
+        set_field(c, 0, rt::cmps(r[0], 0, c.xer));
+    } while (++g_checks, r[0] != 0);
+}
+
+void memcmp(rt::Context& c) {
+    auto& r = c.r;
+    r[7] = r[4] - 1;
+    r[6] = r[3] - 1;
+    r[4] = r[5] + 1;
+    for (;;) {
+        decrement(c, r[4]);
+        ++g_checks;
+        if (r[4] == 0) {
+            r[3] = 0;
+            return;
+        }
+        r[3] = rt::g_mem[++r[6]];
+        r[0] = rt::g_mem[++r[7]];
+        set_field(c, 0, rt::cmpu(r[3], r[0], c.xer));
+        if (r[3] == r[0]) continue;
+        r[4] = rt::g_mem[r[6]];
+        r[3] = 1;
+        r[0] = rt::g_mem[r[7]];
+        set_field(c, 0, rt::cmpu(r[4], r[0], c.xer));
+        if (r[4] < r[0]) r[3] = UINT32_MAX;
+        return;
+    }
+}
+
+void strncmp(rt::Context& c) {
+    auto& r = c.r;
+    r[3] -= 1;
+    r[4] -= 1;
+    r[6] = r[5] + 1;
+    for (;;) {
+        decrement(c, r[6]);
+        ++g_checks;
+        if (r[6] == 0) break;
+        r[0] = rt::g_mem[++r[3]];
+        r[5] = rt::g_mem[++r[4]];
+        set_field(c, 0, rt::cmpu(r[0], r[5], c.xer));
+        if (r[0] != r[5]) {
+            r[3] = r[0] - r[5];
+            return;
+        }
+        set_field(c, 0, rt::cmps(r[0], 0, c.xer));
+        if (r[0] == 0) break;
+    }
+    r[3] = 0;
+}
+
+}  // namespace sdk_model
+
+
+std::string context_difference(const rt::Context& a, const rt::Context& b) {
+    for (unsigned n = 0; n < 32; ++n)
+        if (a.r[n] != b.r[n]) return std::format("r{} {:08X} vs {:08X}", n, a.r[n], b.r[n]);
+    if (a.cr != b.cr) return std::format("cr {:08X} vs {:08X}", a.cr, b.cr);
+    if (a.xer != b.xer) return std::format("xer {:08X} vs {:08X}", a.xer, b.xer);
+    if (a.ctr != b.ctr) return std::format("ctr {:08X} vs {:08X}", a.ctr, b.ctr);
+    if (a.lr != b.lr || a.ret != b.ret) return std::format("lr/ret {:08X}/{:08X} vs {:08X}/{:08X}", a.lr, a.ret, b.lr, b.ret);
+    for (unsigned n = 0; n < 32; ++n) {
+        if (std::bit_cast<uint64_t>(a.f[n]) != std::bit_cast<uint64_t>(b.f[n])) return std::format("f{}", n);
+        if (std::bit_cast<uint64_t>(a.ps1[n]) != std::bit_cast<uint64_t>(b.ps1[n])) return std::format("f{} ps1", n);
+    }
+    return {};
+}
+
+void test_native_memory_model() {
+    // Windows of the banks, two ending where the bank does (an access past them faults).
+    struct Window {
+        uint32_t lo, hi, bank_end;
+    };
+    static constexpr Window windows[] = {{0x80100000u, 0x80110000u, 0x81800000u},
+                                         {0x817F0000u, 0x81800000u, 0x81800000u},
+                                         {0x90100000u, 0x90110000u, 0x94000000u},
+                                         {0x93FF0000u, 0x94000000u, 0x94000000u}};
+    std::vector<uint8_t> banks[std::size(windows)];
+    for (auto& bank : banks) bank.resize(0x10000);
+    auto* const saved_mem = rt::g_mem;
+    const uint32_t saved_tick = rt::g_poll_tick;
+    const bool saved_irq = rt::g_irq_pending.load();
+
+    enum Kind { kCopy, kFill, kString, kCompare, kStringCompare };
+    struct Routine {
+        const char* name;
+        bool (*native)(rt::Context&);
+        void (*model)(rt::Context&);
+        Kind kind;
+        uint32_t min_size;
+    };
+    static constexpr Routine routines[] = {
+        {"memcpy", rt::try_native_memcpy, sdk_model::memcpy_2009, kCopy, 128},
+        {"fill_mem", rt::try_native_fill_mem, sdk_model::fill_mem_rvl, kFill, 32},
+        {"strlen", rt::try_native_strlen, sdk_model::strlen, kString, 0},
+        {"memcmp", rt::try_native_memcmp, sdk_model::memcmp, kCompare, 1},
+        {"strncmp", rt::try_native_strncmp, sdk_model::strncmp, kStringCompare, 1},
+    };
+    std::mt19937 rng(20261209);
+    auto below = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    std::vector<uint8_t> before, after;
+    for (const Routine& routine : routines) {
+        unsigned failed = 0, accepted = 0;
+        for (unsigned trial = 0; trial < 3000 && failed < 3; ++trial) {
+            const unsigned which = below(std::size(windows));
+            const Window& w = windows[which];
+            rt::g_mem = banks[which].data() - w.lo;
+            const uint32_t room = w.hi - w.lo;
+            // The size: often just above the native path's minimum, sometimes below it, and
+            // mostly short enough to come before the next timer poll.
+            uint32_t size = below(4) == 0 ? routine.min_size + below(80) : below(8) == 0 ? below(routine.min_size + 1) : below(1500);
+            if (routine.kind == kString) size = below(3) == 0 ? below(40) : below(1000);
+            // The first range; the second near it (overlapping, for copies) or anywhere in the
+            // window; or one ending at the bank's end, or just past it.
+            uint32_t a = w.lo + 64 + below(room - size - 128);
+            uint32_t b = below(2) ? a + below(96) - 48 : w.lo + 64 + below(room - size - 128);
+            if (b < w.lo || b > w.hi - size) b = a;
+            if (w.hi == w.bank_end && below(3) == 0)
+                a = w.hi - size - below(3) + (routine.kind != kString && below(4) == 0 ? 3 : 0);
+            if (below(2)) std::swap(a, b);
+            const bool two = routine.kind == kCopy || routine.kind == kCompare || routine.kind == kStringCompare;
+            const bool past_end = (two ? std::max(a, b) : a) > w.hi - size;
+            const bool uncached = below(40) == 0;
+
+            rt::Context c0{};
+            for (uint32_t& r : c0.r) r = static_cast<uint32_t>(rng());
+            c0.cr = static_cast<uint32_t>(rng());
+            c0.xer = static_cast<uint32_t>(rng()) & 0xE000007Fu;
+            c0.ctr = static_cast<uint32_t>(rng());
+            c0.lr = static_cast<uint32_t>(rng());
+            c0.ret = static_cast<uint32_t>(rng());
+            for (unsigned n = 0; n < 32; ++n) {
+                c0.f[n] = std::bit_cast<double>((uint64_t{rng()} << 32) | rng());
+                c0.ps1[n] = std::bit_cast<double>((uint64_t{rng()} << 32) | rng());
+            }
+            uint8_t* const m = rt::g_mem;
+            // The bytes the routine may see, with the ranges' surroundings, in the window.
+            const uint32_t low = two ? std::min(a, b) : a;
+            const uint32_t span_lo = low - std::min(low - w.lo, 32u);
+            const uint32_t span_hi = std::min(w.hi, std::max(a, two ? b : a) + size + 32);
+            for (uint32_t x = span_lo; x < span_hi; ++x) m[x] = static_cast<uint8_t>(rng());
+            bool expect = size >= routine.min_size && !past_end;
+            switch (routine.kind) {
+            case kCopy:
+                if (a == b) expect = false;  // (the copy returns at once)
+                break;
+            case kFill:
+                c0.r[3] = a, c0.r[5] = size;
+                if (below(4) == 0) c0.r[4] &= ~0xFFu;
+                break;
+            case kString:
+                // A terminator at `size`, or none before the bank's end.
+                for (uint32_t x = a; x < a + size; ++x) m[x] |= m[x] ? 0 : 0x20;
+                if (a + size < w.hi) m[a + size] = 0;
+                else expect = false;
+                if (w.hi == w.bank_end && below(4) == 0) {
+                    for (uint32_t x = a; x < w.hi; ++x) m[x] |= m[x] ? 0 : 1;
+                    expect = false;
+                }
+                c0.r[3] = a;
+                break;
+            case kCompare:
+            case kStringCompare:
+                if (past_end) break;
+                std::memmove(m + b, m + a, size);
+                if (routine.kind == kStringCompare)
+                    for (uint32_t x = 0; x < size; ++x) m[a + x] = m[b + x] = std::max<uint8_t>(m[a + x], 1);
+                if (size && below(3)) m[b + below(size)] ^= static_cast<uint8_t>(1 + below(255));  // a difference
+                if (size && routine.kind == kStringCompare && below(2)) m[a + below(size)] = 0;   // a terminator
+                if (size && routine.kind == kStringCompare && below(3) == 0) m[b + below(size)] = 0;
+                break;
+            }
+            if (two) c0.r[3] = routine.kind == kCopy ? b : a, c0.r[4] = routine.kind == kCopy ? a : b, c0.r[5] = size;
+            if (uncached) {
+                c0.r[3] += 0x40000000u;
+                expect = false;
+            }
+
+            before.assign(m + span_lo, m + span_hi);
+            // The model first, for the safe points it passes: a native path that would pass a
+            // timer poll, or any with an interrupt pending, declines.
+            rt::Context model = c0;
+            sdk_model::g_checks = 0;
+            if (expect) {
+                routine.model(model);
+                model.ret = model.lr;
+            }
+            std::vector<uint8_t> modelled(m + span_lo, m + span_hi);
+            std::memcpy(m + span_lo, before.data(), before.size());
+            const uint32_t tick = below(4) == 0 ? 1024 - std::min(sdk_model::g_checks + below(3), 1024u) : static_cast<uint32_t>(rng());
+            const bool irq = below(30) == 0;
+            if (expect && (irq || (tick & 1023u) + sdk_model::g_checks >= 1024)) expect = false;
+            rt::g_poll_tick = tick;
+            rt::g_irq_pending = irq;
+
+            rt::Context native = c0;
+            const bool took = routine.native(native);
+            after.assign(m + span_lo, m + span_hi);
+            std::string why;
+            if (took != expect) {
+                why = std::format("native path {} (expected {})", took ? "taken" : "declined", expect ? "taken" : "declined");
+            } else if (!took) {
+                why = context_difference(native, c0);
+                if (why.empty() && after != before) why = "memory changed";
+                if (why.empty() && rt::g_poll_tick != tick) why = "poll counter changed";
+            } else {
+                ++accepted;
+                why = context_difference(native, model);
+                if (why.empty() && after != modelled) why = "memory differs";
+                if (why.empty() && rt::g_poll_tick != tick + sdk_model::g_checks)
+                    why = std::format("{} safe points passed, the routine passes {}", rt::g_poll_tick - tick, sdk_model::g_checks);
+            }
+            if (!why.empty()) {
+                ++failed;
+                std::println(stderr, "native {}: trial {}: {:08X} {:08X} {}: {}", routine.name, trial, c0.r[3], c0.r[4], c0.r[5], why);
+                ++failures;
+            }
+        }
+        CHECK(accepted > 500);  // (the cases above reach the native paths)
+    }
+    rt::g_irq_pending = saved_irq;
+    rt::g_poll_tick = saved_tick;
+    rt::g_mem = saved_mem;
+}
+
 void test_runtime() {
     // add3: carry out and signed overflow.
     auto s = rt::add3(0xFFFFFFFFu, 1, 0);
@@ -1811,6 +2239,7 @@ int main(int argc, char** argv) {
     test_lifter();
     test_runtime();
     test_native_memory_polling();
+    test_native_memory_model();
     test_float();
     test_paired();
     test_hwaccess();
