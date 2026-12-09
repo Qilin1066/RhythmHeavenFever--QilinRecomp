@@ -1538,10 +1538,11 @@ uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t h) {
 }
 
 // How many levels a texture map's object has: one without mipmaps, else up
-// to its maximum LOD (mode1 bits 8-15, times 16), at most down to 1x1.
+// to its maximum LOD (mode1 bits 8-15, times 16; a fraction reaches the level
+// after, 3.5 blending levels 3 and 4), at most down to 1x1.
 uint32_t texture_levels(const TexMap& t) {
     if (!t.mipmap) return 1;
-    const uint32_t max_lod = ((t.mode1 >> 8) & 0xFF) / 16;
+    const uint32_t max_lod = (((t.mode1 >> 8) & 0xFF) + 15) / 16;
     const uint32_t full = std::bit_width(std::max<uint32_t>(t.width, t.height));
     return std::min(max_lod + 1, full);
 }
