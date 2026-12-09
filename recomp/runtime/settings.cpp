@@ -473,9 +473,10 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
                 // The comma key is written key:, (the menu binds a key by
                 // SDL's name, ","): a "key:" that a comma ends, with only
                 // spaces before the next comma or the end, takes that comma.
-                if (comma < value.size() && lower(item) == "key:") {
+                // So does "key:Keypad" (the keypad's comma is "Keypad ,").
+                if (comma < value.size() && (lower(item) == "key:" || lower(item) == "key:keypad")) {
                     const size_t next = std::min(value.find(',', comma + 1), value.size());
-                    if (trim(value.substr(comma + 1, next - comma - 1)).empty()) item += ',', comma = next;
+                    if (trim(value.substr(comma + 1, next - comma - 1)).empty()) item = trim(value.substr(at, comma + 1 - at)), comma = next;
                 }
                 at = comma + 1;
                 if (item.empty()) {

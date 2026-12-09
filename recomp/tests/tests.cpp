@@ -1666,6 +1666,8 @@ void test_settings() {
         commas.controls[rt::kCtlA] = {{rt::Binding::kKey, 0, ","}, {rt::Binding::kPad, rt::kPadB, {}}};
         commas.controls[rt::kCtlB] = {{rt::Binding::kPad, rt::kPadA, {}}, {rt::Binding::kKey, 0, ","}};
         commas.controls[rt::kCtlOne] = {{rt::Binding::kKey, 0, ","}};
+        commas.controls[rt::kCtlTwo] = {{rt::Binding::kKey, 0, "Keypad ,"}, {rt::Binding::kPad, rt::kPadX, {}}};  // the keypad's
+        commas.controls[rt::kCtlPlus] = {{rt::Binding::kPad, rt::kPadY, {}}, {rt::Binding::kKey, 0, "Keypad ,"}};
         CHECK(parse(rt::settings_text(commas).c_str(), s, error, line) && s.controls == commas.controls);
         CHECK(!parse("[controls]\na = key:, pad:B\n", s, error, line) && line == 2);  // key: before another input: no name
         // a key whose name has a # (the keypad's) isn't cut short at it, as a comment
