@@ -77,6 +77,7 @@ private:
     SDL_Window* window_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool sdl_backend_ = false, vulkan_backend_ = false;
+    float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool hint_ = false, peek_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
     // Setting a control by pressing it.

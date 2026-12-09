@@ -120,6 +120,27 @@ void menu_navigation(bool on) {
     else io.ConfigFlags = (io.ConfigFlags & ~ImGuiConfigFlags_NavEnableGamepad) | ImGuiConfigFlags_NoMouse;
 }
 
+// The menu's scale: 1.25x, as the other recomps have it, times the display's own.
+float menu_scale(SDL_Window* window) {
+    float dpi = SDL_GetWindowDisplayScale(window);
+    if (!(dpi > 0.0f)) dpi = 1.0f;
+    return dpi;
+}
+// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+void scale_style(float dpi) {
+    ImGuiStyle style;
+    ImGui::StyleColorsDark(&style);
+    style.ScaleAllSizes(1.25f * dpi);
+    style.FontScaleMain = 1.25f;
+    style.FontScaleDpi = dpi;
+    ImGui::GetStyle() = style;
+}
+// Again when the window has moved to a display with another scale (the menu's own Display
+// choice, a drag), or its display's scale was changed: the menu was left at the first one's.
+void follow_scale(SDL_Window* window, float& dpi) {
+    if (const float now = menu_scale(window); now != dpi) dpi = now, scale_style(now);
+}
+
 }  // namespace
 
 uint32_t chosen_display() {
@@ -144,13 +165,8 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     io.IniFilename = nullptr;  // the settings file is the only file
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
-    ImGui::StyleColorsDark();
-    // 1.25x, as the other recomps have it, times the display's own scale.
-    float dpi = SDL_GetWindowDisplayScale(window);
-    if (!(dpi > 0.0f)) dpi = 1.0f;
-    ImGui::GetStyle().ScaleAllSizes(1.25f * dpi);
-    ImGui::GetStyle().FontScaleMain = 1.25f;
-    ImGui::GetStyle().FontScaleDpi = dpi;
+    dpi_ = menu_scale(window);
+    scale_style(dpi_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
     // Every controller works the menu, not only the first one SDL lists
@@ -353,6 +369,7 @@ void Menu::tick() {
     if (open_) {
         {
             std::lock_guard l(g_draw_lock);
+            follow_scale(window_, dpi_);
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             ImGui::NewFrame();
@@ -378,6 +395,7 @@ void Menu::tick() {
         g_has_draw = false;
         return;
     }
+    follow_scale(window_, dpi_);
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
