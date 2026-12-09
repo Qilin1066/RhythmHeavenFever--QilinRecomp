@@ -247,16 +247,22 @@ QILIN_NATIVE(WPADDisconnect) {
     if (!wpad.connected[ch]) return;
     wpad.connected[ch] = false;
     wpad.dpd[ch] = false, g_speaker_on[ch] = false;
+    if (ch == 0) host::rumble(false);  // (a remote that drops its connection stops its motor)
     if (const uint32_t cb = wpad.connect_cb[ch])
         post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController)); }, kIoLatency);
 }
 // WPADControlMotor(chan, command): rumble on (1) or off (0), on the
-// controller playing the remote (host.cpp), while rumble is enabled.
+// controller playing the remote (host.cpp), while rumble is enabled and the
+// remote connected (WPAD ignores a channel with none). Disabling rumble stops
+// a running motor, as WPADEnableMotor(FALSE) does.
 QILIN_NATIVE(WPADControlMotor) {
     const uint32_t ch = channel(c);
-    if (ch == 0) host::rumble(c.r[4] == 1 && wpad.motor_enabled);
+    if (ch == 0) host::rumble(c.r[4] == 1 && wpad.motor_enabled && wpad.connected[0]);
 }
-QILIN_NATIVE(WPADEnableMotor) { wpad.motor_enabled = c.r[3] & 0xFF; }
+QILIN_NATIVE(WPADEnableMotor) {
+    wpad.motor_enabled = c.r[3] & 0xFF;
+    if (!wpad.motor_enabled) host::rumble(false);
+}
 QILIN_NATIVE(WPADIsMotorEnabled) { c.r[3] = wpad.motor_enabled ? 1 : 0; }
 
 // ---- pairing ("simple sync": the console's SYNC button, the game's screen

@@ -261,6 +261,13 @@ enum : uint32_t {
 // The bytes a texture's first level takes in guest memory; 0 for a format
 // GX doesn't define.
 uint32_t texture_bytes(uint32_t format, uint32_t w, uint32_t h);
+// Whether a texture read at an EFB copy's address is that copy: the same size, in a format of the
+// copy's texel size (`copy_bytes`: texture_bytes of the format the copy is in memory), so the read
+// takes just the bytes the copy stands for (Dolphin likewise matches a copy by those bytes' hash).
+// One of another texel size covers other bytes in another layout: not the copy's picture.
+inline bool copy_serves(uint32_t copy_bytes, uint32_t copy_w, uint32_t copy_h, uint32_t format, uint32_t w, uint32_t h) {
+    return copy_w == w && copy_h == h && texture_bytes(format, w, h) == copy_bytes;
+}
 // The first level as RGBA8 (r, g, b, a bytes, w * h * 4); colour-indexed
 // formats through `tlut`. An unknown format stops.
 void decode_texture(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, const Tlut* tlut, uint8_t* out);

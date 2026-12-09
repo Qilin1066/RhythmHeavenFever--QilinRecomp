@@ -1591,9 +1591,13 @@ const Image& texture(const State& s, const TexMap& t) {
     if (!bytes) unsupported("texture format", t.format);
     if (auto it = g_copies.find(norm_addr(t.image)); it != g_copies.end()) {
         EfbCopy& c = it->second;
-        if (c.width == t.width && c.height == t.height && newest_write(t.image, c.guest_bytes) <= c.made) return c.image;
-        g.garbage.emplace_back(g.frame_number, c.image);  // the CPU rewrote it, or it's read as something else
-        g_copies.erase(it);
+        if (newest_write(t.image, c.guest_bytes) > c.made) {  // the CPU rewrote it: those bytes are a texture again
+            g.garbage.emplace_back(g.frame_number, c.image);
+            g_copies.erase(it);
+        } else if (copy_serves(c.guest_bytes, c.width, c.height, t.format, t.width, t.height)) {
+            return c.image;
+        }
+        // (else read as something else: memory as it is, and the copy stays for reads as it was made)
     }
     const bool indexed = t.format == kTexC4 || t.format == kTexC8 || t.format == kTexC14X2;
     const Tlut* tlut = nullptr;
