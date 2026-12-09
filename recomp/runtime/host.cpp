@@ -87,6 +87,7 @@ struct AudioClock {
     double depth = 0;     // the queue's depth, smoothed (bytes)
     unsigned frames = 0;  // since the ratio was last set
     uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
+    float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
 } g_clock;
 
 bool hidden();
@@ -720,14 +721,22 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     // (whose stream's gain is Windows' own volume, wasapi.cpp). At 100 they
     // go as they are.
     // Silent (the clock kept) while another window has the focus, if asked.
+    // A change of either reaches the samples over 10 ms: in one step, in the
+    // middle of a waveform, it clicked.
     const bool muted = settings().mute_unfocused && g_unfocused.load(std::memory_order_relaxed);
-    if (const uint32_t volume = muted ? 0 : std::min<uint32_t>(settings().audio_volume, 100); volume == 100) {
+    const float gain = muted ? 0.0f : float(std::min<uint32_t>(settings().audio_volume, 100)) / 100.0f;
+    if (g_clock.gain < 0) g_clock.gain = gain;
+    if (gain == 1.0f && g_clock.gain == 1.0f) {
         SDL_PutAudioStreamData(audio, lr, bytes);
     } else {
+        constexpr float kStep = 1.0f / float(kSampleRate / 100);
         int16_t part[2 * 256];
         for (uint32_t done = 0; done < frames;) {
             const uint32_t n = std::min<uint32_t>(frames - done, 256);
-            for (uint32_t i = 0; i < 2 * n; ++i) part[i] = static_cast<int16_t>(int32_t(lr[2 * done + i]) * int32_t(volume) / 100);
+            for (uint32_t i = 0; i < n; ++i) {
+                if (g_clock.gain != gain) g_clock.gain = g_clock.gain < gain ? std::min(gain, g_clock.gain + kStep) : std::max(gain, g_clock.gain - kStep);
+                for (uint32_t c = 0; c < 2; ++c) part[2 * i + c] = static_cast<int16_t>(float(lr[2 * (done + i) + c]) * g_clock.gain);
+            }
             SDL_PutAudioStreamData(audio, part, int(n * 4));
             done += n;
         }
