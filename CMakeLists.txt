@@ -429,12 +429,24 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
         # The launcher's icon for the game too, which the player's PC links
         # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
         if(QILIN_WINDOWS_RESOURCES)
-            add_library(qilin_game_icon OBJECT tools/player-kit/game_icon.rc)
+            # (recomp/res/game.rc: the icon and the game's manifest, UTF-8 and long paths)
+            add_library(qilin_game_icon OBJECT recomp/res/game.rc)
         elseif(QILIN_PLAYER_KIT)
-            message(FATAL_ERROR "the player kit needs QILIN_WINDOWS_RESOURCES=ON (the game's icon)")
+            message(FATAL_ERROR "the player kit needs QILIN_WINDOWS_RESOURCES=ON (the game's icon and manifest)")
         endif()
     endif()
 endif()
+
+# Windows: the game's manifest (UTF-8 for every narrow path and string, long paths, so a data
+# folder deeper than 260 characters works): MSVC's linker takes the .manifest, MinGW links the
+# resource (where there is a resource compiler: QILIN_WINDOWS_RESOURCES, launcher.cmake's).
+function(beatthebeat_manifest target)
+    if(MSVC)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/beatthebeat.manifest)
+    elseif(WIN32 AND QILIN_WINDOWS_RESOURCES)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/game.rc)
+    endif()
+endfunction()
 
 # The game: qilin_run, from `qilin lift --runtime` output.
 # Checked memory for now (bring-up): an access outside the memory lifted code
@@ -458,6 +470,7 @@ if(QILIN_RUNTIME_GEN_DIR)
         target_compile_options(qilin_gen_runtime PRIVATE /wd4702)  # as for qilin_gen_checked
     endif()
     add_executable(qilin_run ${QILIN_RUN_SOURCES})
+    beatthebeat_manifest(qilin_run)
     target_link_libraries(qilin_run PRIVATE qilin_gen_runtime qilin_dol qilin_warnings)
     if(WIN32)
         target_link_libraries(qilin_run PRIVATE ${QILIN_RUN_WIN32_LIBRARIES})
@@ -555,6 +568,7 @@ if(TARGET qilin_imgui AND NOT QILIN_RUNTIME_GEN_DIR)
     endif()
     if(NOT QILIN_PLAYER_KIT AND NOT QILIN_IOS)
         add_executable(beatthebeat_runtime_check tools/player-kit/link_check.cpp)
+        beatthebeat_manifest(beatthebeat_runtime_check)
         target_include_directories(beatthebeat_runtime_check PRIVATE recomp/runtime)
         target_link_libraries(beatthebeat_runtime_check PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,beatthebeat_runtime>" qilin_warnings)
     endif()
@@ -630,7 +644,7 @@ if(QILIN_PLAYER_KIT)
         add_dependencies(beatthebeat_kit_link_check beatthebeat_kit)
         if(WIN32)
             target_link_options(beatthebeat_kit_link_check PRIVATE -static)
-            # The game's icon (the launcher's), linked into it on the player's PC.
+            # The game's icon (the launcher's) and manifest, linked into it on the player's PC.
             add_dependencies(beatthebeat_kit qilin_game_icon)
             install(FILES $<TARGET_OBJECTS:qilin_game_icon> DESTINATION kit/lib RENAME icon.o COMPONENT beatthebeat)
         endif()
@@ -720,6 +734,16 @@ add_executable(qilin_nand_test recomp/tests/nand_test.cpp recomp/runtime/native.
 target_link_libraries(qilin_nand_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_nand_test)
 add_test(NAME qilin_nand_test COMMAND qilin_nand_test)
+if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths in any script, and long ones
+    add_executable(qilin_utf8_paths_test recomp/tests/utf8_paths_test.cpp recomp/runtime/settings.cpp)
+    target_include_directories(qilin_utf8_paths_test PRIVATE recomp/runtime)
+    target_link_libraries(qilin_utf8_paths_test PRIVATE qilin_runtime qilin_warnings)
+    beatthebeat_manifest(qilin_utf8_paths_test)
+    add_test(NAME qilin_utf8_paths_test COMMAND qilin_utf8_paths_test)
+    # A data folder past 260 characters: skipped where the system doesn't allow long paths.
+    add_test(NAME qilin_long_paths_test COMMAND qilin_utf8_paths_test long)
+    set_tests_properties(qilin_long_paths_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 
