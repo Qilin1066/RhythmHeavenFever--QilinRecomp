@@ -49,6 +49,10 @@
 
 using namespace qilin;
 
+#ifndef QILIN_VERSION  // (CMake's project version)
+#define QILIN_VERSION "?"
+#endif
+
 namespace {
 
 // What __start has done by the time it calls OSInit, in the supported build
@@ -150,6 +154,10 @@ int main(int argc, char** argv) {
 #endif
     if (const std::string log = rt::log_to_file(); !log.empty())
         std::fprintf(stderr, "qilin_run: the log of this run: %s\n", log.c_str());
+    // The build, first in the log and named again in a crash's or a stop's report (which may be
+    // sent on its own, or be all that is left of a log past its 64 MiB).
+    rt::g_build = "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION;
+    std::fprintf(stderr, "qilin_run: %s\n", rt::g_build);
     // From here a fault or an exception nothing caught leaves a report in the
     // log (the guest's registers and call stack with it) instead of nothing,
     // and on the console too.

@@ -216,6 +216,7 @@ void report_stop(const Stop& s) {
                      s.value);
         break;
     }
+    if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
 #if defined(QILIN_IOS)
     // Nobody sees an app's log: the stop is shown before the app ends.
     std::fflush(stderr);

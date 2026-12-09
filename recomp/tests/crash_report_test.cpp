@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     rt::install_crash_handler();
+    rt::g_build = "the test's build 1.2.3";  // (named in the report)
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, exception = std::strcmp(argv[1], "exception") == 0;
     std::thread([overflow, exception] {

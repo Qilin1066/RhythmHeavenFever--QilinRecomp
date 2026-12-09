@@ -228,6 +228,7 @@ set(QILIN_RUN_GEN_SIDE_SOURCES recomp/runtime/dispatch.cpp recomp/runtime/timeba
 # exclusive mode; dbghelp: the sampling profiler's names.
 set(QILIN_RUN_WIN32_LIBRARIES winmm avrt dwmapi ole32 dbghelp shell32)  # shell32: CommandLineToArgvW
 set_source_files_properties(recomp/runtime/menu.cpp PROPERTIES COMPILE_DEFINITIONS QILIN_VERSION="${PROJECT_VERSION}")  # the menu's About
+set_source_files_properties(recomp/runtime/run.cpp PROPERTIES COMPILE_DEFINITIONS QILIN_VERSION="${PROJECT_VERSION}")  # the log's first line
 
 # Lifted code from `qilin lift --runtime` (a second directory: the
 # difftest's lifts every library, this one calls native code for the
@@ -697,13 +698,13 @@ if(WIN32)
 endif()
 add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
 set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
 set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
+    PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
 set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
-    PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
+    PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 # The log's 64 MiB cap (machine.cpp): 80 MiB written, a crash's report after.
 add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
 set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED qilin_log_cap)
