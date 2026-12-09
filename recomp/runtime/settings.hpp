@@ -159,6 +159,9 @@ bool lock_data_folder(unsigned wait_ms);
 void unlock_data_folder();
 // Replaces settings or a cache only after its bytes are written and flushed.
 bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes);
+// `from` renamed to `to` (over it if `replace`), the rename on the disk
+// before it returns: write-through on Windows, the folders synced elsewhere.
+bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace);
 // The platform's per-user application data (%LOCALAPPDATA%, ~/Library/
 // Application Support, $XDG_DATA_HOME or ~/.local/share); empty if none.
 std::filesystem::path user_data_base();

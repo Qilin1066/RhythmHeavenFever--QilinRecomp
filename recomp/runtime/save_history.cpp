@@ -1,0 +1,304 @@
+// The save history (save_history.hpp), Wii Sports/Play's and Punch-Out!!'s
+// (rp/src/save_history.cpp) for this runtime's NAND. Runtime code: no
+// std::format.
+#include "save_history.hpp"
+#include "path.hpp"
+#include "settings.hpp"
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <string_view>
+#include <system_error>
+#include <ctime>
+#include <thread>
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace qilin::rt {
+namespace fs = std::filesystem;
+namespace {
+std::string g_restore_failure;  // apply_save_restore's last, for the menu
+constexpr size_t kKeep = 5;
+constexpr const char* kSuffix = ".history";
+std::FILE* open_file(const fs::path& p, const char* mode) {
+#if defined(_WIN32)
+    const std::wstring wide(mode, mode + std::char_traits<char>::length(mode));
+    return _wfopen(p.c_str(), wide.c_str());
+#else
+    return std::fopen(p.c_str(), mode);
+#endif
+}
+bool sync_file(std::FILE* f) {
+    if (std::fflush(f) != 0) return false;
+#if defined(_WIN32)
+    return _commit(_fileno(f)) == 0;
+#else
+    return fsync(fileno(f)) == 0;
+#endif
+}
+// A rename on the disk before it returns (settings.hpp's move_data_file).
+void rename_file(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    ec.clear();
+    if (!move_data_file(from, to, true)) ec = std::make_error_code(std::errc::io_error);
+}
+bool fail(std::string& error, const std::string& text, const std::error_code& ec = {}) {
+    error = text + (ec ? ": " + ec.message() : ""); return false;
+}
+bool relative_safe(const fs::path& path) {
+    if (path.empty() || path.is_absolute() || path.has_root_name()) return false;
+    for (const auto& part : path)
+        if (part == "." || part == ".." || qilin::utf8_path(part).find_first_of("\\:") != std::string::npos) return false;
+    return true;
+}
+// Reject symlinks in either the history or the destination, not just '..'.
+bool plain_path(const fs::path& root, const fs::path& relative) {
+    if (!relative_safe(relative)) return false;
+    std::error_code ec;
+    fs::path at = root;
+    if (fs::is_symlink(fs::symlink_status(root, ec))) return false;
+    for (const auto& part : relative) {
+        at /= part;
+        ec.clear();
+        const auto status = fs::symlink_status(at, ec);
+        if (fs::is_symlink(status)) return false;
+        if (ec && ec != std::errc::no_such_file_or_directory) return false;
+    }
+    return true;
+}
+bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) {
+    std::error_code ec;
+    fs::copy_file(from, to, fs::copy_options::none, ec);
+    if (ec) { const auto reason = ec; fs::remove(to, ec); return fail(error, "cannot copy save", reason); }
+    FILE* f = open_file(to, "r+b");
+    if (!f) { fs::remove(to, ec); return fail(error, "cannot flush save copy"); }
+    bool ok = sync_file(f);
+    ok = std::fclose(f) == 0 && ok;
+    if (!ok) { fs::remove(to, ec); return fail(error, "save copy flush/close failed"); }
+    return true;
+}
+bool backup_paths(const fs::path& nand, const fs::path& backup, fs::path& relative, fs::path& target, std::string& error) {
+    const fs::path history = nand.parent_path() / "save-backups";
+    relative = backup.lexically_relative(history);
+    if (!plain_path(history, relative) || backup.extension() != ".bak") return fail(error, "invalid backup path");
+    std::string parent = qilin::utf8_path(relative.parent_path().filename());
+    if (!parent.ends_with(kSuffix)) return fail(error, "invalid backup directory");
+    parent.resize(parent.size() - std::char_traits<char>::length(kSuffix));
+    const fs::path destination = relative.parent_path().parent_path() / qilin::native_path(parent);
+    if (!plain_path(nand, destination)) return fail(error, "invalid save destination");
+    target = nand / destination;
+    std::error_code ec;
+    if (!fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
+    return true;
+}
+}  // namespace
+
+bool backup_save(const fs::path& nand, const fs::path& file, std::string& error) {
+    const fs::path relative = file.lexically_relative(nand);
+    if (!plain_path(nand, relative)) return fail(error, "invalid save path");
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) return fail(error, "save is not a regular file", ec);
+    const fs::path history_root = nand.parent_path() / "save-backups";
+    fs::path history_relative = relative;
+    history_relative += kSuffix;
+    if (!plain_path(history_root, history_relative)) return fail(error, "invalid history path");
+    const fs::path dir = history_root / history_relative;
+    fs::create_directories(dir, ec);
+    if (ec) return fail(error, "cannot create save history", ec);
+    // Named by the time, so that the names sort in the order the copies were made and pruning takes
+    // the oldest. A clock set back (by hand, a flat CMOS battery) would name a new copy before the
+    // ones kept, and the pruning below would take it at once: it is named after the newest instead.
+    long long ticks = std::max<long long>(
+        0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string kept = qilin::utf8_path(it->path().filename());
+        long long stamp = 0;
+        if (kept.size() <= 20 || !kept.ends_with(".bak")) continue;
+        const auto read = std::from_chars(kept.data(), kept.data() + 20, stamp);
+        if (read.ec == std::errc() && read.ptr == kept.data() + 20 && stamp < std::numeric_limits<long long>::max())
+            ticks = std::max(ticks, stamp + 1);
+    }
+    if (ec) return fail(error, "cannot list the save's backups", ec);
+    fs::path destination;
+    for (unsigned sequence = 0;; ++sequence) {
+        std::ostringstream name;
+        name << std::setw(20) << std::setfill('0') << ticks << '-' << std::setw(6) << sequence << ".bak";
+        destination = dir / name.str();
+        const bool exists = fs::exists(destination, ec);
+        if (ec) return fail(error, "cannot inspect a backup name", ec);
+        if (!exists) break;
+    }
+    fs::path temporary = destination; temporary += ".tmp";
+    if (!copy_flushed(file, temporary, error)) return false;
+    rename_file(temporary, destination, ec);
+    if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot commit save backup", reason); }
+    std::vector<fs::path> backups;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
+    if (ec) return fail(error, "cannot list the save's backups to prune them", ec);
+    std::sort(backups.begin(), backups.end());
+    for (size_t i = 0; i + kKeep < backups.size(); ++i) {
+        fs::remove(backups[i], ec);
+        if (ec) return fail(error, "cannot remove an expired backup", ec);
+    }
+    error.clear(); return true;
+}
+
+bool keep_before_change(const fs::path& nand, const fs::path& path, std::string& error) {
+    error.clear();
+    std::error_code ec;
+    std::vector<fs::path> files;
+    const fs::file_status status = fs::status(path, ec);
+    if (status.type() == fs::file_type::not_found) return true;  // a new file: nothing to keep
+    if (fs::is_regular_file(status)) files.push_back(path);
+    else if (fs::is_directory(status))
+        for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
+            if (it->is_regular_file(ec)) files.push_back(it->path());
+    if (ec) return fail(error, "cannot list what is to be kept", ec);
+    for (const fs::path& file : files) {
+        // /tmp is the game's own staging (a save written there, then moved into its folder): not a save yet.
+        const fs::path relative = file.lexically_relative(nand);
+        if (!relative.empty() && *relative.begin() == "tmp") continue;
+        // An empty file (just created, NANDCreate) holds no save.
+        if (std::error_code size_ec; fs::file_size(file, size_ec) == 0 && !size_ec) continue;
+        if (!backup_save(nand, file, error)) return false;
+    }
+    return true;
+}
+
+std::vector<SaveBackup> save_backups(const fs::path& nand) {
+    const fs::path folder = nand.parent_path();
+    std::vector<SaveBackup> out;
+    const fs::path root = folder / "save-backups";
+    std::error_code ec;
+    if (!fs::exists(root, ec)) return out;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!it->is_regular_file(ec) || it->path().extension() != ".bak") continue;
+        fs::path relative, target;
+        std::string error;
+        if (backup_paths(nand, it->path(), relative, target, error))
+        {
+            const std::string stamp = qilin::utf8_path(it->path().stem()).substr(0, 20);
+            const auto seconds = static_cast<std::time_t>(std::strtoll(stamp.c_str(), nullptr, 10) / 1000000);
+            std::tm calendar{};
+#if defined(_WIN32)
+            localtime_s(&calendar, &seconds);
+#else
+            localtime_r(&seconds, &calendar);
+#endif
+            char label[64]{};
+            std::strftime(label, sizeof label, "%Y-%m-%d %H:%M:%S", &calendar);
+            // A game's own save is in its title's data folder, title/00010000/<the game code in hex>/data.
+            const std::u8string relative_save = target.lexically_relative(nand).generic_u8string();
+            const std::u8string_view prefix = u8"title/00010000/", data = u8"/data/";
+            const bool game_save = relative_save.starts_with(prefix) && relative_save.size() > prefix.size() + 8 + data.size() &&
+                                   std::all_of(relative_save.begin() + prefix.size(), relative_save.begin() + prefix.size() + 8,
+                                               [](char8_t ch) { return (ch >= u8'0' && ch <= u8'9') || (ch >= u8'a' && ch <= u8'f'); }) &&
+                                   relative_save.compare(prefix.size() + 8, data.size(), data) == 0;
+            const std::string kind = game_save ? "Game save: " : "Wii data: ";
+            out.push_back({it->path(), kind + qilin::utf8_path(target.filename()) + " / " + label});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const SaveBackup& a, const SaveBackup& b) { return a.file.filename() > b.file.filename(); });
+    return out;
+}
+
+bool request_save_restore(const fs::path& nand, const fs::path& backup, std::string& error) {
+    const fs::path folder = nand.parent_path();
+    fs::path relative, target;
+    if (!backup_paths(nand, backup, relative, target, error)) return false;
+    const fs::path temporary = folder / "restore-save.txt.tmp";
+    const std::u8string line = relative.generic_u8string();
+    const std::string text = std::string(line.begin(), line.end()) + '\n';
+    // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
+    // a power cut or a crash between could otherwise leave an empty request, set aside at the next
+    // start as a failed one, and the chosen save never restored.
+    std::FILE* out = open_file(temporary, "wb");
+    bool written = out && std::fwrite(text.data(), 1, text.size(), out) == text.size() && sync_file(out);
+    if (out) written = std::fclose(out) == 0 && written;
+    if (!written) {
+        std::error_code ignored;
+        fs::remove(temporary, ignored);
+        return fail(error, "cannot request save restore");
+    }
+    std::error_code ec;
+    rename_file(temporary, folder / "restore-save.txt", ec);
+    if (ec) return fail(error, "cannot commit restore request", ec);
+    error.clear(); return true;
+}
+
+namespace {
+bool apply_request(const fs::path& nand, std::string& error) {
+    const fs::path folder = nand.parent_path();
+    const fs::path request = folder / "restore-save.txt";
+    std::error_code ec;
+    if (!fs::exists(request, ec)) return ec ? fail(error, "cannot inspect restore request", ec) : true;
+    std::string name;
+    {
+        // Closed before the request is removed at the end: Windows won't
+        // delete a file that is still open. A request is one line of at most
+        // 1024 bytes; one saved by a Windows editor may start with a UTF-8
+        // byte-order mark and end with CR LF.
+        std::ifstream in(request, std::ios::binary);
+        name.resize(1025);
+        in.read(name.data(), std::streamsize(name.size()));
+        if (in.bad()) return fail(error, "cannot read the restore request");
+        name.resize(static_cast<size_t>(in.gcount()));
+        if (name.size() > 1024) return fail(error, "the restore request is longer than 1024 bytes");
+    }
+    if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
+    if (name.ends_with('\n')) name.pop_back();
+    if (name.ends_with('\r')) name.pop_back();
+    if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
+    fs::path relative, target;
+    const fs::path backup = folder / "save-backups" / qilin::native_path(name);
+    if (!backup_paths(nand, backup, relative, target, error)) return false;
+    // Stage the selected backup before snapshotting the present save: retention
+    // may remove the selected old backup when the present copy is added.
+    fs::create_directories(target.parent_path(), ec);
+    if (ec) return fail(error, "cannot create restore destination", ec);
+    fs::path temporary = target; temporary += ".restore.tmp";
+    fs::remove(temporary, ec); ec.clear();
+    if (!copy_flushed(backup, temporary, error)) return false;
+    if (fs::exists(target, ec) && !backup_save(nand, target, error)) { fs::remove(temporary, ec); return false; }
+    rename_file(temporary, target, ec);
+#if defined(_WIN32)
+    // A restarted child can reach this before the old process has finished closing its handles.
+    for (int attempt = 0; ec && attempt < 25; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        rename_file(temporary, target, ec);
+    }
+#endif
+    if (ec) { const auto reason = ec; fs::remove(temporary, ec); return fail(error, "cannot restore save", reason); }
+    fs::remove(request, ec);
+    if (ec) return fail(error, "save restored but restore request cannot be removed", ec);
+    error.clear(); return true;
+}
+}  // namespace
+
+bool apply_save_restore(const fs::path& nand, std::string& error) {
+    const fs::path folder = nand.parent_path();
+    if (apply_request(nand, error)) return true;
+    // A request that can't be carried out is set aside, so the next start plays the current save
+    // rather than stopping at the same request every time.
+    std::error_code ec;
+    const fs::path request = folder / "restore-save.txt", failed = folder / "restore-save.failed.txt";
+    if (fs::exists(request, ec)) {
+        fs::remove(failed, ec);
+        fs::rename(request, failed, ec);
+        if (!ec) error += " (the request was set aside as restore-save.failed.txt; the next start plays the current save)";
+    }
+    g_restore_failure = error;
+    return false;
+}
+
+const std::string& last_restore_failure() { return g_restore_failure; }
+}  // namespace qilin::rt

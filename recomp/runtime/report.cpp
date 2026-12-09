@@ -83,6 +83,7 @@ void on_signal(int sig, siginfo_t* info, void*) {
 void set_thread_role(const char* role) { t_role = role; }
 
 void report_crash(const char* what) {
+    if (g_last_words) g_last_words();
     std::fprintf(stderr, "qilin_run: crashed: %s\n", what);
     if (t_role) std::fprintf(stderr, "qilin_run: on %s\n", t_role);
     if (g_crash_details) g_crash_details();

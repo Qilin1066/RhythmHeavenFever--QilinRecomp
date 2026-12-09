@@ -199,6 +199,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/input.cpp
     recomp/runtime/audio.cpp
     recomp/runtime/nand.cpp
+    recomp/runtime/save_history.cpp
     recomp/runtime/profile.cpp
     recomp/runtime/coherence.cpp
     recomp/runtime/settings.cpp
@@ -672,10 +673,14 @@ add_test(NAME qilin_dvd_test COMMAND qilin_dvd_test)
 # exception nothing caught. Punch-Out's test. Not under the sanitizers,
 # which take these faults themselves.
 if(NOT QILIN_SANITIZE)
-add_executable(qilin_crash_report_test recomp/tests/crash_report_test.cpp recomp/runtime/report.cpp)
+add_executable(qilin_crash_report_test recomp/tests/crash_report_test.cpp recomp/runtime/report.cpp recomp/runtime/machine.cpp
+               recomp/runtime/settings.cpp)
 target_include_directories(qilin_crash_report_test PRIVATE recomp/runtime)
 find_package(Threads REQUIRED)
-target_link_libraries(qilin_crash_report_test PRIVATE qilin_warnings Threads::Threads)
+target_link_libraries(qilin_crash_report_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
+if(WIN32)
+    target_link_libraries(qilin_crash_report_test PRIVATE ${QILIN_RUN_WIN32_LIBRARIES})
+endif()
 add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
 set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: .the details")
@@ -685,6 +690,9 @@ set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
 add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
 set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: .the details")
+# The log's 64 MiB cap (machine.cpp): 80 MiB written, a crash's report after.
+add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
+set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120)
 endif()
 # A capture's files (F9: capture.cpp's PNG and tar writers), read back by an
 # independent reading of each format (Ridge Racer 7's, Mario Kart: Double
@@ -701,6 +709,11 @@ target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warning
 foreach(mode game launcher settings lock)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
+# The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
+add_executable(qilin_save_history_test recomp/tests/save_history_test.cpp recomp/runtime/save_history.cpp recomp/runtime/settings.cpp)
+target_include_directories(qilin_save_history_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_save_history_test PRIVATE qilin_runtime qilin_warnings)
+add_test(NAME qilin_save_history_test COMMAND qilin_save_history_test)
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
 

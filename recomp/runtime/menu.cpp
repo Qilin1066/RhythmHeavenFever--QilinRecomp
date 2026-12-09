@@ -21,9 +21,11 @@
 #include "gx_vulkan.hpp"
 #include "host.hpp"
 #include "machine.hpp"
+#include "nand.hpp"
 #include "native.hpp"
 #include "path.hpp"
 #include "pause.hpp"
+#include "save_history.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
 
@@ -818,6 +820,30 @@ void Menu::game_page() {
     ImGui::Checkbox("Sensor bar above the TV", &s.sensor_bar_above);
     int dpd = std::clamp(int(s.dpd_sensitivity), 1, 5);
     if (ImGui::SliderInt("Pointer sensitivity", &dpd, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) s.dpd_sensitivity = uint8_t(dpd);
+
+    ImGui::SeparatorText("Save recovery");
+    // The save as it was before each of the last five changes (save_history.hpp).
+    ImGui::TextWrapped("The five latest previous copies of each save are kept. A restore takes effect when the game starts "
+                       "again: Restore and quit closes the game, and the save it has now is kept first.");
+    if (!last_restore_failure().empty()) ImGui::TextWrapped("The last restore didn't take place: %s", last_restore_failure().c_str());
+    if (nand_root().empty()) {
+        ImGui::TextDisabled("No folder for the saves (set QILIN_NAND).");
+    } else if (ImGui::TreeNode("Previous saves")) {
+        if (!history_loaded_ || ImGui::Button("Refresh previous saves")) {
+            save_history_ = save_backups(nand_root());
+            history_loaded_ = true;
+        }
+        if (save_history_.empty()) ImGui::TextDisabled("No previous saves yet.");
+        for (size_t i = 0; i < save_history_.size(); ++i) {
+            ImGui::PushID(int(i));
+            ImGui::TextWrapped("%s", save_history_[i].label.c_str());
+            ImGui::SameLine();
+            if (ImGui::Button("Restore and quit") && request_save_restore(nand_root(), save_history_[i].file, restore_note_)) quit_ = true;
+            ImGui::PopID();
+        }
+        ImGui::TreePop();
+    }
+    if (!restore_note_.empty()) ImGui::TextWrapped("The restore wasn't asked for: %s", restore_note_.c_str());
 
     ImGui::SeparatorText("If the game is stuck");
     // The game is parked while the menu is open: every guest thread is still,

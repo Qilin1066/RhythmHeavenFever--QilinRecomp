@@ -43,6 +43,9 @@ void start_guest_thread(std::function<void()> fn, bool wait = false);
 // from the file as they come; started without one (a Windows shortcut, the
 // iPad) the file is all there is.
 std::string log_to_file();
+// The file takes ordinary lines up to 64 MiB, then a notice, and the rest go
+// to the console only; a stop's or a crash's report goes into the file all
+// the same (report.hpp's g_last_words).
 // Everything in the log so far is on the console too: before the program
 // ends with std::_Exit (a return from main does this itself).
 void flush_log();

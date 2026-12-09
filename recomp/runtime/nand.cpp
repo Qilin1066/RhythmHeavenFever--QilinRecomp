@@ -26,6 +26,8 @@
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "path.hpp"
+#include "save_history.hpp"
 #include "settings.hpp"
 
 namespace qilin::rt {
@@ -45,6 +47,7 @@ struct OpenFile {
     uint32_t mode = 0;
     std::filesystem::path path;  // where it is on the host
     bool written = false;        // written to since it was opened (synced at the close)
+    bool failed = false;         // a write failed: the file isn't what the game wrote (an error at the close too)
 };
 
 // A file's bytes from the system's cache to the disk (fstream has no sync of
@@ -204,6 +207,16 @@ QILIN_NATIVE(NANDWrite) {
         return;
     }
     require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
+    // The file as it was goes to the save history first (save_history.hpp), once for each opening;
+    // a file that can't be kept isn't written.
+    if (!f->written && c.r[5]) {
+        std::string error;
+        if (!keep_before_change(nand.root, f->path, error)) {
+            std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
+            c.r[3] = static_cast<uint32_t>(kAccess);
+            return;
+        }
+    }
     f->stream.clear();
     // A write after a read needs the file positioned between them (the C
     // library's rule, which a file stream's buffer keeps): put where the read
@@ -211,6 +224,9 @@ QILIN_NATIVE(NANDWrite) {
     f->stream.seekp(f->stream.tellg());
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
     f->written = true;
+    // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
+    // write after a failed one could otherwise leave a file with a hole that closes as saved.
+    if (!f->stream) f->failed = true;
     c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
 }
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
@@ -261,7 +277,7 @@ QILIN_NATIVE(NANDGetLength) {
 QILIN_NATIVE(NANDClose) {
     OpenFile* f = open_file(c);
     f->stream.flush();
-    bool ok = static_cast<bool>(f->stream);
+    bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();
     ok = !f->stream.fail() && ok;
     // A save written in place is on the disk before the game is told it's
@@ -293,8 +309,10 @@ QILIN_NATIVE(NANDMove) {
         c.r[3] = static_cast<uint32_t>(kExists);
         return;
     }
-    std::filesystem::rename(from, to, ec);
-    c.r[3] = static_cast<uint32_t>(ec ? kAccess : kOk);
+    // On the disk before the game hears it: the move is the save's last step
+    // (the file was synced at its close), and a power cut just after it
+    // could otherwise leave the save in /tmp, where the next start doesn't look.
+    c.r[3] = static_cast<uint32_t>(move_data_file(from, to, false) ? kOk : kAccess);
 }
 
 // ---- asynchronous requests ----
@@ -372,7 +390,11 @@ QILIN_NATIVE(NANDDelete) {
     std::error_code ec;
     if (p.empty()) c.r[3] = static_cast<uint32_t>(kInvalid);
     else if (!std::filesystem::exists(p, ec)) c.r[3] = static_cast<uint32_t>(kNoExists);
-    else c.r[3] = static_cast<uint32_t>(std::filesystem::remove_all(p, ec) && !ec ? kOk : kAccess);
+    else if (std::string error; !keep_before_change(nand.root, p, error)) {
+        // What is deleted goes to the save history first; what can't be kept isn't deleted.
+        std::fprintf(stderr, "qilin_run: saves: %s: %s isn't deleted\n", error.c_str(), qilin::utf8_path(p).c_str());
+        c.r[3] = static_cast<uint32_t>(kAccess);
+    } else c.r[3] = static_cast<uint32_t>(std::filesystem::remove_all(p, ec) && !ec ? kOk : kAccess);
 }
 
 // NANDGetType(path, u8* type): file 1, directory 2; NOEXISTS if neither.
@@ -386,6 +408,8 @@ QILIN_NATIVE(NANDGetType) {
 }
 
 }  // namespace
+
+const std::filesystem::path& nand_root() { return nand.root; }
 
 void init_nand(std::string_view disc_id) {
     // The title ID's low half is the game code's four characters, in hex.
