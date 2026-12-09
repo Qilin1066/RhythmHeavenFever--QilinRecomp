@@ -2302,6 +2302,19 @@ void test_settings() {
             release.join();
             CHECK(moved && !fs::exists(dir / "c") && got(dir / "b") == "c");
         }
+        // and a move of a file held for a moment (NANDMove's of a save just written in /tmp) too
+        put(dir / "d", "d");
+        {
+            auto held = std::make_unique<std::ifstream>(dir / "d", std::ios::binary);
+            CHECK(held->is_open());
+            std::thread release([&held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                held.reset();
+            });
+            const bool moved = rt::move_data_file(dir / "d", dir / "e", false);
+            release.join();
+            CHECK(moved && !fs::exists(dir / "d") && got(dir / "e") == "d");
+        }
         fs::remove_all(dir, ec);
     }
 }
