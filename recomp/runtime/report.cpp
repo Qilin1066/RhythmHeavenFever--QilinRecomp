@@ -86,6 +86,7 @@ void report_crash(const char* what) {
     if (g_last_words) g_last_words();
     std::fprintf(stderr, "qilin_run: crashed: %s\n", what);
     if (t_role) std::fprintf(stderr, "qilin_run: on %s\n", t_role);
+    if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
 }

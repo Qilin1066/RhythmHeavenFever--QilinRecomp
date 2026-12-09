@@ -36,5 +36,8 @@ inline void (*g_crash_details)() = nullptr;
 // takes them even past its cap (machine.cpp's log_last_words, set when the
 // log is the file). Async-signal-safe; null where there is no such log.
 inline void (*g_last_words)() = nullptr;
+// The game and its version (run.cpp: "Beat the Beat: Rhythm Paradise QilinRecomp 0.19.2"), named
+// in a crash's and a stop's report: one sent on its own says which build it came from.
+inline const char* g_build = nullptr;
 
 }  // namespace qilin::rt
