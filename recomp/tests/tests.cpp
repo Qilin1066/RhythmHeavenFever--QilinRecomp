@@ -2003,16 +2003,16 @@ void test_textures() {
     decode_texture(kTexC8, 0x100, 8, 4, &tlut, o8.data());
     CHECK(px(o8, 8, 0, 0) == 0xFF0000FFu);
 
-    // CMPR: four 4x4 blocks; c0 > c1 gives four opaque colours, c0 <= c1 a
-    // transparent fourth
+    // CMPR: four 4x4 blocks; c0 > c1 gives four opaque colours (the middle two 5/8 and 3/8 of the
+    // way, as the console blends), c0 <= c1 a transparent fourth with the average's colour
     std::fill(mem.begin(), mem.begin() + 32, uint8_t{0});
     mem[0] = 0xFF, mem[1] = 0xFF, mem[2] = 0x00, mem[3] = 0x00, mem[4] = 0x1B;  // white, black; row 0: 0 1 2 3
     mem[8] = 0x00, mem[9] = 0x00, mem[10] = 0xFF, mem[11] = 0xFF, mem[12] = 0xC0;  // black <= white; texel 0: index 3
     std::vector<uint8_t> oc(8 * 8 * 4);
     decode_texture(kTexCmpr, 0x100, 8, 8, nullptr, oc.data());
     CHECK(px(oc, 8, 0, 0) == 0xFFFFFFFFu && px(oc, 8, 1, 0) == 0x000000FFu);
-    CHECK(px(oc, 8, 2, 0) == 0xAAAAAAFFu && px(oc, 8, 3, 0) == 0x555555FFu);
-    CHECK(px(oc, 8, 4, 0) == 0x00000000u);  // second block (top right): transparent
+    CHECK(px(oc, 8, 2, 0) == 0x9F9F9FFFu && px(oc, 8, 3, 0) == 0x5F5F5FFFu);
+    CHECK(px(oc, 8, 4, 0) == 0x7F7F7F00u);  // second block (top right): transparent, not black
 
     bool stopped = false;
     try {
