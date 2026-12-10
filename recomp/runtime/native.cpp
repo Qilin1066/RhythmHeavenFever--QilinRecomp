@@ -245,6 +245,12 @@ void report_stats() {
                  "qilin_run:          host: %" PRIu64 " frames presented, %" PRIu64 " texture uploads, %" PRIu64
                  " audio frames dropped (output behind), the draws in %" PRIu64 " batches\n",
                  s.frames_presented, s.textures_uploaded, s.audio_frames_dropped, s.draw_batches);
+    if (s.draws)
+        std::fprintf(stderr, "qilin_run:          %.1f%% of draws translated as the draw before\n",
+                     100.0 * double(s.state_cache_hits) / double(s.draws));
+    if (s.state_cache_checked)
+        std::fprintf(stderr, "qilin_run:          state cache checked (QILIN_CHECK_STATE_CACHE): %" PRIu64 " draws translated again, %" PRIu64
+                     " differed\n", s.state_cache_checked, s.state_cache_differed);
     if (s.audio_queue_count)
         std::fprintf(stderr,
                      "qilin_run:          audio out: queued %.1f ms on average (%.1f-%.1f), %" PRIu64

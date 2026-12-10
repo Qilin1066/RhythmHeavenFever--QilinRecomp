@@ -36,6 +36,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdlib>
 #include <exception>
 #include <utility>
 #include <cstdint>
@@ -47,6 +49,7 @@
 #include <iterator>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -1255,6 +1258,33 @@ void render_loop() {
 }
 
 // ---- the render thread's side ----
+// The frame's descriptor sets for draws, by what they hold (the uniform
+// ring's buffer, the textures and samplers; the block's place in the ring is
+// the dynamic offset): a flat open-addressing table, emptied at each frame's
+// start (its pool is reset then) by a new generation. Most of a frame's
+// draws share a few sets (a layout's panes, a font's glyphs), each written
+// once. The render thread's. Every image and sampler a set names lives
+// at least until the frame is done (images are retired to the garbage list,
+// samplers remade only with the renderer drained, at a frame's end).
+struct SetKey {
+    VkBuffer ubo;
+    VkImageView views[8];
+    VkSampler samps[8];
+};
+static_assert(std::is_trivially_copyable_v<SetKey>);
+struct SetCache {
+    static constexpr uint32_t kSlots = 1024, kMost = 768;  // past kMost in a frame, sets aren't kept (a fresh one each)
+    struct Entry {
+        uint64_t generation = 0;
+        SetKey key;
+        VkDescriptorSet set;
+    };
+    std::array<Entry, kSlots> table{};
+    uint64_t generation = 1;
+    uint32_t count = 0;
+    void clear() { ++generation, count = 0; }
+} g_sets;
+
 unsigned g_rslot = 0;      // the frame slot being recorded
 // The picture last shown (last_frame) has been changed by commands not yet
 // submitted: its layout as recorded isn't yet the GPU's (read_shown_picture).
@@ -1263,6 +1293,8 @@ bool g_rendering = false;  // inside a rendering pass on the EFB
 struct Recorded {          // what this rendering pass has bound and set
     bool valid = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    uint32_t ubo_offset = 0;  // the set's dynamic offset
     VkViewport vp{};
     VkRect2D sc{};
     VkCullModeFlags cull = 0;
@@ -1276,6 +1308,7 @@ void r_begin_frame(unsigned slot, bool fresh) {
     Frame& f = rcur();
     for (VkDescriptorPool p : f.pools) vk_check(vkResetDescriptorPool(g.device, p, 0), "vkResetDescriptorPool");
     f.pool = 0, f.sets = 0;
+    g_sets.clear();  // (the sets came from the pools just reset)
     VkCommandBufferBeginInfo bi = vk_struct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vk_check(vkResetCommandBuffer(f.cb, 0), "vkResetCommandBuffer");
@@ -1412,6 +1445,7 @@ struct Batch {
     VkDeviceSize voffset = 0;
     uint32_t count = 0;
 } g_batch;
+uint64_t g_batch_ubo_frame = 0;  // the frame (number + 1) g_batch.ubo's block was written in; 0: none
 
 // What a batch's draw needs on the render thread (the block is in the ring).
 struct BatchDraw {
@@ -1430,24 +1464,62 @@ struct BatchDraw {
     uint32_t count;
 };
 
-void r_draw(const BatchDraw& b) {
-    r_begin_rendering();
-    Frame& f = rcur();
+uint32_t set_hash(const SetKey& k) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    static_assert(sizeof(SetKey) % 8 == 0);  // handles are 64-bit: the key is whole words
+    const auto* p = reinterpret_cast<const unsigned char*>(&k);
+    for (size_t i = 0; i < sizeof(SetKey); i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = std::rotl((h ^ w) * 0x9E3779B97F4A7C15ull, 29);
+    }
+    return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
+VkDescriptorSet draw_set(Frame& f, const BatchDraw& b) {
+    SetKey key;
+    std::memset(&key, 0, sizeof key);
+    key.ubo = b.ubo;
+    std::memcpy(key.views, b.views, sizeof key.views);
+    std::memcpy(key.samps, b.samps, sizeof key.samps);
+    SetCache::Entry* slot = nullptr;
+    for (uint32_t i = set_hash(key) % SetCache::kSlots, n = 0; n < SetCache::kSlots; i = (i + 1) % SetCache::kSlots, ++n) {
+        SetCache::Entry& e = g_sets.table[i];
+        if (e.generation != g_sets.generation) {
+            slot = &e;
+            break;
+        }
+        if (std::memcmp(&e.key, &key, sizeof key) == 0) return e.set;
+    }
     const VkDescriptorSet set = allocate_set(f, g.set_layout);
-    VkDescriptorBufferInfo bi{b.ubo, b.ubo_offset, sizeof(DrawBlock)};
+    g_sets_written.fetch_add(1, std::memory_order_relaxed);
+    VkDescriptorBufferInfo bi{b.ubo, 0, sizeof(DrawBlock)};
     VkDescriptorImageInfo ii[8];
     for (unsigned m = 0; m < 8; ++m) ii[m] = {b.samps[m], b.views[m], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w[2]{};
     w[0].sType = w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w[0].dstSet = set, w[0].dstBinding = 0, w[0].descriptorCount = 1;
-    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, w[0].pBufferInfo = &bi;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, w[0].pBufferInfo = &bi;
     w[1].dstSet = set, w[1].dstBinding = 1, w[1].descriptorCount = 8;
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w[1].pImageInfo = ii;
     vkUpdateDescriptorSets(g.device, 2, w, 0, nullptr);
+    if (slot && g_sets.count < SetCache::kMost) {
+        slot->generation = g_sets.generation, slot->key = key, slot->set = set;
+        ++g_sets.count;
+    }
+    return set;
+}
+
+void r_draw(const BatchDraw& b) {
+    r_begin_rendering();
+    Frame& f = rcur();
+    const VkDescriptorSet set = draw_set(f, b);
+    const auto ubo_offset = static_cast<uint32_t>(b.ubo_offset);  // (a ring is far below 4 GB)
     VkCommandBuffer cb = f.cb;
     const bool all = !g_rec.valid;
     if (all || g_rec.pipeline != b.pipeline) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, b.pipeline);
-    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 0, nullptr);
+    if (all || g_rec.set != set || g_rec.ubo_offset != ubo_offset)
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 1, &set, 1, &ubo_offset);
     vkCmdBindVertexBuffers(cb, 0, 1, &b.vbuf, &b.voffset);
     if (all || std::memcmp(&g_rec.vp, &b.vp, sizeof b.vp) != 0) vkCmdSetViewport(cb, 0, 1, &b.vp);
     if (all || std::memcmp(&g_rec.sc, &b.sc, sizeof b.sc) != 0) vkCmdSetScissor(cb, 0, 1, &b.sc);
@@ -1457,7 +1529,8 @@ void r_draw(const BatchDraw& b) {
     if (all || g_rec.zwrite != b.zwrite) vkCmdSetDepthWriteEnable(cb, b.zwrite);
     if (all || g_rec.zop != b.zop) vkCmdSetDepthCompareOp(cb, b.zop);
     vkCmdDraw(cb, b.count, 1, 0, 0);
-    g_rec.valid = true, g_rec.pipeline = b.pipeline, g_rec.vp = b.vp, g_rec.sc = b.sc, g_rec.cull = b.cull;
+    g_rec.valid = true, g_rec.pipeline = b.pipeline, g_rec.set = set, g_rec.ubo_offset = ubo_offset;
+    g_rec.vp = b.vp, g_rec.sc = b.sc, g_rec.cull = b.cull;
     g_rec.ztest = b.ztest, g_rec.zwrite = b.zwrite, g_rec.zop = b.zop;
 }
 
@@ -1523,11 +1596,12 @@ Ring make_ring(VkDeviceSize size, VkBufferUsageFlags usage) {
 }
 
 VkDescriptorPool make_pool() {
-    const VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSetsPerPool},
+    const VkDescriptorPoolSize sizes[4] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSetsPerPool},  // the draws'
+                                           {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSetsPerPool * 8},
                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16}};  // FSR's two passes a frame
     VkDescriptorPoolCreateInfo dp = vk_struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
-    dp.maxSets = kSetsPerPool, dp.poolSizeCount = 3, dp.pPoolSizes = sizes;
+    dp.maxSets = kSetsPerPool, dp.poolSizeCount = 4, dp.pPoolSizes = sizes;
     VkDescriptorPool p;
     vk_check(vkCreateDescriptorPool(g.device, &dp, nullptr, &p), "vkCreateDescriptorPool");
     return p;
@@ -2032,6 +2106,72 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         w[3] = uint32_t(t.kcolor_sel) | uint32_t(t.kalpha_sel) << 8 | uint32_t(t.ras_swap & 3) << 16 | uint32_t(t.tex_swap & 3) << 18;
     }
 }
+// ---- the draw state, translated once for a run of draws alike ----
+// pack_draw's and pipeline_key's results, kept with the bytes of the state
+// they read (a superset: the TEV block from the stage count to the fog
+// colour, the manual texture-coordinate scales and the depth range). A draw
+// whose bytes there are the draw before's takes its block, specialisation
+// and pipeline as they are (a run of draws of one material: a layout's
+// panes, a font's glyphs). The bytes are compared where they are, and copied
+// only when they differ. QILIN_CHECK_STATE_CACHE=1 translates every such
+// draw again too and reports any difference (and the count at the end).
+static_assert(std::is_standard_layout_v<State>);
+constexpr size_t kTevBytesFrom = offsetof(State, num_tev_stages), kTevBytesTo = offsetof(State, fog_range_adj);
+constexpr size_t kScaleBytesFrom = offsetof(State, tex_scale_manual), kScaleBytesTo = offsetof(State, cyl_wrap_s);
+static_assert(kTevBytesFrom < offsetof(State, fog_color) && offsetof(State, fog_color) + sizeof(Color) <= kTevBytesTo);
+static_assert(kScaleBytesFrom < offsetof(State, tex_scale_t) && offsetof(State, tex_scale_t) + sizeof(State::tex_scale_t) <= kScaleBytesTo);
+struct DrawStateCache {
+    bool valid = false;
+    uint8_t tev[kTevBytesTo - kTevBytesFrom];
+    uint8_t scales[kScaleBytesTo - kScaleBytesFrom];
+    float depth[2];
+    DrawBlock block;
+    PipelineKey key;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+} g_state_cache;
+
+bool check_state_cache() {
+    static const bool on = [] {
+        const char* v = std::getenv("QILIN_CHECK_STATE_CACHE");
+        return v && *v && *v != '0';
+    }();
+    return on;
+}
+
+// The draw's block and pipeline: the cached ones if the state they come
+// from is unchanged, else made again (and kept).
+const DrawStateCache& translate_draw(const State& s) {
+    DrawStateCache& c = g_state_cache;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(&s);
+    if (c.valid && std::memcmp(c.tev, bytes + kTevBytesFrom, sizeof c.tev) == 0 &&
+        std::memcmp(c.scales, bytes + kScaleBytesFrom, sizeof c.scales) == 0 && std::memcmp(c.depth, &s.viewport[4], sizeof c.depth) == 0) {
+        ++stats().state_cache_hits;
+        if (check_state_cache()) {
+            DrawBlock block{};
+            PipelineKey key;
+            pack_draw(s, block, key.spec);
+            key.blend = pipeline_key(s);
+            ++stats().state_cache_checked;
+            if (std::memcmp(&block, &c.block, sizeof block) != 0 || !(key == c.key)) {
+                if (++stats().state_cache_differed <= 20)
+                    std::fprintf(stderr, "qilin_run: state cache: draw %llu kept a translation that differs (%s)\n",
+                                 static_cast<unsigned long long>(stats().draws),
+                                 std::memcmp(&block, &c.block, sizeof block) != 0 ? "the uniform block" : "the pipeline key");
+            }
+        }
+        return c;
+    }
+    c.valid = false;  // (pack_draw may stop the game: not kept half-made)
+    pack_draw(s, c.block, c.key.spec);
+    c.key.blend = pipeline_key(s);
+    c.pipeline = pipeline(c.key);
+    std::memcpy(c.tev, bytes + kTevBytesFrom, sizeof c.tev);
+    std::memcpy(c.scales, bytes + kScaleBytesFrom, sizeof c.scales);
+    std::memcpy(c.depth, &s.viewport[4], sizeof c.depth);
+    c.valid = true;
+    return c;
+}
+
 // ---- the sink ----
 class Renderer final : public Sink {
 public:
@@ -2205,10 +2345,10 @@ void Renderer::draw(const State& s, const Draw& d) {
     const std::vector<GpuVertex>& src = use_wide ? wide : v;
     const uint32_t n = static_cast<uint32_t>(use_wide ? wide.size() : order.size());
 
-    DrawBlock block{};  // whole, so two blocks compare by their bytes
-    PipelineKey key;
-    pack_draw(s, block, key.spec);
-    key.blend = pipeline_key(s);
+    const DrawStateCache& translated = translate_draw(s);
+    // Whole blocks, so two compare by their bytes; copied only to be changed.
+    const DrawBlock* blockp = &translated.block;
+    static DrawBlock scaled;  // (the game's thread's, as the vertex buffers above)
     const VkSampler plain = sampler(0);  // looked up once (the menu remakes samplers: not kept across draws)
     VkImageView views[8];
     VkSampler samps[8];
@@ -2228,19 +2368,17 @@ void Renderer::draw(const State& s, const Draw& d) {
         // texture's size in the game's pixels (exact for whole multiples). Such
         // an image is a texture pack's replacement, or an EFB copy made at an
         // internal resolution above 1x (copy_texture: the scale times larger).
-        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height))
-            block.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width),
-            block.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
+        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height)) {
+            if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
+            scaled.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width);
+            scaled.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
+        }
     }
+    const DrawBlock& block = *blockp;
 
     begin_rendering();
     Frame& f = cur();
-    // The pipeline: the last draw's, if the key is the same (a compare is
-    // cheaper than the map's hash).
-    static PipelineKey last_key;
-    static VkPipeline last_pipe = VK_NULL_HANDLE;
-    if (!last_pipe || !(key == last_key)) last_key = key, last_pipe = pipeline(key);
-    const VkPipeline pipe = last_pipe;
+    const VkPipeline pipe = translated.pipeline;  // (pipelines are never destroyed while the game runs)
     // GX's viewport and scissor are in EFB pixels: times the internal scale.
     const float k = float(g.scale);
     VkViewport vp{s.viewport[0] * k, s.viewport[1] * k, s.viewport[2] * k, s.viewport[3] * k, s.viewport[4], s.viewport[5]};
@@ -2275,9 +2413,15 @@ void Renderer::draw(const State& s, const Draw& d) {
     }
     flush_batch();
 
-    const Slice us = take(f.ubo, sizeof block, g.ubo_align);  // the render thread makes the descriptor set
-    std::memcpy(us.ptr, &block, sizeof block);
-    b.open = true, b.pipeline = pipe, b.ubo = us.buf, b.ubo_offset = us.offset, b.block = block, b.vp = vp, b.sc = sc, b.cull = cull;
+    // The uniform block: the batch before's if this frame's and the same
+    // (a draw that differs only in its state, its depth or its place),
+    // so the render thread finds the same set at the same offset bound.
+    if (!(g_batch_ubo_frame == g.frame_number + 1 && std::memcmp(&b.block, &block, sizeof block) == 0)) {
+        const Slice us = take(f.ubo, sizeof block, g.ubo_align);  // the render thread makes the descriptor set
+        std::memcpy(us.ptr, &block, sizeof block);
+        b.ubo = us.buf, b.ubo_offset = us.offset, g_batch_ubo_frame = g.frame_number + 1;
+    }
+    b.open = true, b.pipeline = pipe, b.block = block, b.vp = vp, b.sc = sc, b.cull = cull;
     b.ztest = ztest, b.zwrite = zwrite, b.zop = zop, b.vbuf = vs.buf, b.voffset = vs.offset, b.count = n;
     std::memcpy(b.views, views, sizeof views);
     std::memcpy(b.samps, samps, sizeof samps);
@@ -3174,8 +3318,11 @@ bool create_resources() {
     g.blank = make_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT);
 
+    // The uniform block at a dynamic offset: a set names the uniform ring's
+    // buffer and the textures, not where in the ring the block is, so draws
+    // with the same textures share one (r_draw's set cache).
     VkDescriptorSetLayoutBinding b[2]{};
-    b[0].binding = 0, b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, b[0].descriptorCount = 1;
+    b[0].binding = 0, b[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, b[0].descriptorCount = 1;
     b[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     b[1].binding = 1, b[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, b[1].descriptorCount = 8;
     b[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;

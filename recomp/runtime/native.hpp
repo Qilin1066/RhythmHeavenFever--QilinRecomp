@@ -102,6 +102,10 @@ struct Stats {
     uint64_t remotes_connected = 0, remote_reports = 0, voice_frames = 0, audio_frames_dropped = 0;
     uint64_t textures_uploaded = 0, frames_presented = 0;
     uint64_t draw_batches = 0;  // the renderer's vkCmdDraws: consecutive draws alike become one
+    // Draws whose state the renderer translated as the draw before's
+    // (gx_vulkan.cpp's translate_draw), and with QILIN_CHECK_STATE_CACHE
+    // how many were translated again to check, and how many differed.
+    uint64_t state_cache_hits = 0, state_cache_checked = 0, state_cache_differed = 0;
     // The audio output's queue (host.cpp): how often it ran dry, and its
     // depth when each frame was queued (sum and count for the mean, in bytes
     // of 32 kHz stereo: 128 a millisecond).

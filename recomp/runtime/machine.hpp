@@ -23,6 +23,11 @@ bool map_guest_memory();
 // Host timers fine enough for the audio clock's 3 ms (Windows: 1 ms
 // resolution; elsewhere the default already is).
 void fine_timers();
+// Windows: the process at above-normal priority (QILIN_PRIORITY=normal
+// leaves it normal), so a busy machine's other programs (a build) don't
+// keep the threads outside MMCSS's "Games" class (the window's, the disc's,
+// the log's) from the processor. Nothing elsewhere.
+void run_above_background();
 // Called on each host thread that runs guest code as it starts: on Windows,
 // the multimedia scheduler's "Games" class, so background work doesn't
 // delay the retrace and the audio DMA.

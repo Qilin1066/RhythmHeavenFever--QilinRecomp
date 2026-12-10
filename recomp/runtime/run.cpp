@@ -190,6 +190,7 @@ int main(int argc, char** argv) {
     if (std::string error; !rt::nand_root().empty() && !rt::apply_save_restore(rt::nand_root(), error))
         std::fprintf(stderr, "qilin_run: save recovery: %s\n", error.c_str());
     rt::fine_timers();
+    rt::run_above_background();
     rt::start_sampling();
     if (!rt::map_guest_memory()) {
         std::fprintf(stderr, "qilin_run: cannot map the guest's memory (4 GB of address space, 88 MB of RAM)\n");

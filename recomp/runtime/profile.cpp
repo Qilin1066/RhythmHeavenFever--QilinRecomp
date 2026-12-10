@@ -349,6 +349,8 @@ void report_profile() {
                  "uploads, %llu descriptor sets\n",
                  static_cast<unsigned long long>(g_peak_vertex_bytes >> 10), static_cast<unsigned long long>(g_peak_uniform_bytes >> 10),
                  static_cast<unsigned long long>(g_peak_upload_bytes >> 10), static_cast<unsigned long long>(g_peak_sets));
+    std::fprintf(stderr, "qilin_run:          %llu descriptor sets written for draws\n",
+                 static_cast<unsigned long long>(g_sets_written.load()));
 }
 
 }  // namespace qilin::rt

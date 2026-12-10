@@ -62,6 +62,7 @@ struct Stream {
     bool open = false;
     Draw draw;
     uint32_t expected = 0;  // bytes
+    uint32_t filled = 0;    // of them arrived (draw.vertices is sized for all of them while open)
 } g_stream;
 
 // GXBeginDisplayList .. GXEndDisplayList: the command stream goes to guest
@@ -107,7 +108,8 @@ void begin(uint8_t primitive, uint8_t vtxfmt, uint16_t count, uint32_t pc) {
         if (!g_rec.on) finish(d);
         return;
     }
-    d.vertices.reserve(g_stream.expected);
+    d.vertices.resize(g_stream.expected);  // written in place as the stores arrive (append)
+    g_stream.filled = 0;
     g_stream.open = true;
 }
 
@@ -118,15 +120,20 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
         throw Stop{Stop::Unsupported, store_pc(), v};
     }
     Draw& d = g_stream.draw;
-    for (unsigned i = bytes; i-- > 0;) d.vertices.push_back(static_cast<uint8_t>(v >> (8 * i)));
-    if (d.vertices.size() > g_stream.expected) {
+    const uint32_t at = g_stream.filled;
+    if (at + bytes > g_stream.expected) {
         std::fprintf(stderr, "qilin_run: GX: more vertex data than the draw's %u vertices of %u bytes\n", d.count,
                      d.vertex_size);
-        throw Stop{Stop::Unsupported, store_pc(), static_cast<uint32_t>(d.vertices.size())};
+        throw Stop{Stop::Unsupported, store_pc(), at + bytes};
     }
+    // The store's bytes, big-endian, written in place (the draw's bytes
+    // were sized at its start), not a push_back each.
+    uint8_t* out = d.vertices.data() + at;
+    for (unsigned i = 0; i < bytes; ++i) out[i] = static_cast<uint8_t>(v >> (8 * (bytes - 1 - i)));
+    g_stream.filled = at + bytes;
     if (g_rec.on)  // into the list, as the bytes arrive (big-endian, as the pipe writes them)
         for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i), store_pc());
-    if (d.vertices.size() == g_stream.expected) {
+    if (g_stream.filled == g_stream.expected) {
         g_stream.open = false;
         if (g_rec.on) d.vertices.clear();
         else finish(d);
@@ -211,7 +218,7 @@ QILIN_NATIVE(GXEndDisplayList) {
     }
     if (g_stream.open) {
         std::fprintf(stderr, "qilin_run: GX: GXEndDisplayList inside a draw (%u of its vertex bytes missing)\n",
-                     g_stream.expected - static_cast<uint32_t>(g_stream.draw.vertices.size()));
+                     g_stream.expected - g_stream.filled);
         throw Stop{Stop::Unsupported, c.lr - 4, g_rec.start};
     }
     while (g_rec.pos & 31) record8(0, c.lr - 4);

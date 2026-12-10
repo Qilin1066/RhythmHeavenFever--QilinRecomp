@@ -38,6 +38,10 @@ private:
     std::chrono::steady_clock::time_point start_;
 };
 
+// Descriptor sets the renderer wrote for draws (the render thread's set
+// cache: a set is written once a frame for each set of textures).
+inline std::atomic<uint64_t> g_sets_written{0};
+
 // The renderer's per-frame ring use, for sizing them (the peaks so far).
 inline uint64_t g_peak_vertex_bytes = 0, g_peak_uniform_bytes = 0, g_peak_upload_bytes = 0, g_peak_sets = 0;
 inline void note_ring_peaks(uint64_t vtx, uint64_t ubo, uint64_t upload, uint64_t sets) {

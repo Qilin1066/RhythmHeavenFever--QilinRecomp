@@ -56,6 +56,15 @@ void fine_timers() {
 #endif
 }
 
+void run_above_background() {
+#if defined(_WIN32)
+    const char* e = std::getenv("QILIN_PRIORITY");
+    if (e && std::strcmp(e, "normal") == 0) return;
+    if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        std::fprintf(stderr, "qilin_run: the process's priority stays normal (error %lu)\n", static_cast<unsigned long>(GetLastError()));
+#endif
+}
+
 bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns) {
 #if defined(_WIN32)
     // The compositor's timing: the last vblank and the refresh period, on
