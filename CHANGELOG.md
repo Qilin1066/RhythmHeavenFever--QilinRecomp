@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-10
+
 ### Added
 
 - **A save history with recovery in the settings menu**, as Wii Sports/Play's and Punch-Out!!'s (their `save_history.cpp`, for this runtime's NAND, with their test): the five latest previous copies of each save, taken before the game writes or deletes it, in `save-backups/` in the data folder. The menu's Game page lists them under Save recovery; Restore and quit puts the chosen one back at the next start, the save it replaces kept first. A save that can't be copied first isn't changed (the game hears ACCESS), so a full disk can't take the last good save.
@@ -19,6 +21,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - A playback device by name (`[audio] device`, the menu's Sound section; from the next start), falling back to the system's default when it isn't there or won't open, and opened again on the default when it's unplugged.
 - Mute while the game isn't in front (`[audio] mute_unfocused`) and the rumble's strength (`[controls] rumble_strength`).
 - The data folder can be chosen: `BEATTHEBEAT_SAVE_DIR`, else `QILIN_SAVE_DIR` (the launcher's name for it), as the sister projects' `<GAME>_SAVE_DIR`. One copy of the game to a data folder (Punch-Out's lock): a second copy started on the same folder says so in a message and ends with exit status 4 instead of overwriting the first one's saves, settings and log. Headless, hidden-window and bot runs aren't held to it.
+- `QILIN_SAMPLE`'s sampling profiler counts each thread's CPU time (a thread blocked in a wait is idle, not a hot spot) and reports each busy thread's share and its own hottest functions.
 
 ### Changed
 
@@ -31,6 +34,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Launcher 16 (`tools/player-kit/launcher/`): the same launcher folder as every sister project, the union of their copies (Toy Commander's several games per download, Wii Play's Dolphin disc images, Road Rage's image extraction, shader preparation, disc library scan and crash report, Metropolis Street Racer's bounded file reads and safer program swaps, and the shared JSON, version and command parser tests). Each game-specific feature is a `game.txt` key, off by default, so nothing changes for this game's players beyond the shared fixes; ADOPTING.md lists the keys.
 - Native paths for the PAL SDK's `memcpy`, `__fill_mem`, `strlen`, `memcmp` and `strncmp`, from Wii Sports and Wii Play's shared runtime. The paths preserve the SDK's register results and the runtime's timer poll count.
 - The GX decoder interleaves full RGBA8 tiles in vector rows on x86-64 and AArch64. Partial tiles still decode only their visible texels.
+- Indirect calls (`bctrl`, `bctr`, `blrl`) find their target through a 4096-slot cache before searching the function table, as in the Qilin recomps: in the bot's first game `rt::call` went from 1.4-2.1% of the game's CPU to 0.65-0.95%.
+- The lifted code's floating-point helpers, loads and stores are forced inline (MSVC had left them as calls in large functions), their rare NI-flush and NaN paths out of line; `psq_l`/`psq_st`'s integer types scale and clamp without C runtime calls, with the same results (checked on 42 million values). The reverb callback's thread used 14% less CPU in the bot's first game.
 
 ### Fixed
 
@@ -43,6 +48,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Exclusive sound: a device that refuses to start no longer leaves its converter behind and the thread's "Pro Audio" priority set.
 - Exclusive sound: a device that stops asking for sound without being removed (a hung driver, a Bluetooth or USB output gone quiet) is opened again after 2 s, instead of the game's sound being dropped from then on.
 - Sound: a device that stops taking sound without being removed (shared mode) is opened again after 2 s, instead of the game's sound being dropped for the rest of the run.
+- More of the sister projects' shared fixes (the GameCube/Wii family's `improve/runtime`, `improve/audio` and `improve/display`, rounds 1 and 2):
+  - Saves: NANDMove reaches the disk before the game hears it, and is tried again when the save is held for a moment, as is any replacement of a save or the settings; saves are synced to the drive itself on macOS and iOS; a write that failed is still an error at the close; NAND refuses a seek outside the file, lands a write straight after a read where the read ended (and a read after a write where the write ended), says through NANDCheck that a save the disk can't hold doesn't fit, and empties `/tmp` at every start, as a console does. The save history keeps a read-only save, removes copies cut short at the start (or left under the next backup's name), no longer refuses a save over an old copy it can't remove, says why a failed rename failed, and a held save no longer holds the start for 26 s. A failed move from the old data folder's name plays from there and is tried again at the next start.
+  - DVD: cancels end as the SDK orders them, call their callback at once when nothing is in flight and with interrupts off, and give back the drive's time a cancelled read had left; a read past a file's end gets what follows the file on the disc.
+  - Renderer and textures: CMPR's in-between colours are 5/8 and 3/8 of the way and its transparent fourth the average's colour, as the console decodes (no dark fringe on cut-outs); a fractional maximum LOD keeps the mip level above it; an EFB copy is read only as a format of its texel size; the texture cache is bounded in count and size; a texture's LOD bias stays within the GPU's limit; a clear finishes before the copy or blit over it; a draw whose viewport the device can't take is skipped; a display list ending part way through a draw's command stops instead of reading past it, and an indexed attribute's bound can't wrap past 4 GB; the swapchain keeps within the surface's limits and a surface lost as it is made is made again; a display offering no 8-bit UNORM format takes a 10- or 16-bit one; presents are fenced where the driver can; pipelines that can't be saved are said once and not retried; texture packs refuse a picture too large by its PNG header.
+  - Sound and controls: a volume change or the background mute fades over 10 ms; the queue's floor follows the device's buffer after SDL moves the stream, and the refill after running dry reads no further than its silence; `WPADEnableMotor(FALSE)` stops a running rumble, and a disconnected remote doesn't rumble; a controller plugged in while the menu is closed works the menu; a `gamecontrollerdb.txt` next to the program gives SDL layouts.
+  - Menu, settings and the rest: keys are shown as the keyboard's layout labels them, and the comma, the keypad's comma and keys whose name has a `#` can be bound; the language is one a PAL Wii has, Dutch among them; the menu follows the display's scale and the window's pixel format, gives Close and Quit a line of their own in a narrow window, and lets two monitors of one model each be chosen; a click let go in the menu doesn't stay held; `fctiwz` of a negative value that truncates to zero sets the high word's low bit; the recompiler looks further back for a switch's bound check (from Wii Sports QilinRecomp); captures are never left half made nor replaced within the same second, and `QILIN_AUDIO_DUMP` takes any file name; the log names the build first and the run before's log is kept even while another program holds it; Windows builds carry the game's manifest (UTF-8, long paths); the iOS kit builds again.
 
 ## [0.19.2] - 2026-12-08
 
