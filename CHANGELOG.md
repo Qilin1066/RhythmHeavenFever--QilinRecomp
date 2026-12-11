@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster texture decoding**, with Punch-Out!! QilinRecomp's decoders (its `texture.cpp`), adapted to this runtime and giving exactly the old decoders' bytes (a test compares them on random texels in every format, at sizes of whole and part tiles): RGB565 and RGB5A3 eight texels at a time (SSE2; elsewhere a whole tile at a time), C4 and C8 through the TLUT's colours made once, and CMPR a row of four texels at a time from each block's four colours. Measured by themselves on the development PC (MSVC, medians of 31 alternated runs, old against new), 256x256: RGB565 290 to 30 µs, RGB5A3 600-1,000 to 50 µs, C4 750 to 63 µs, C8 710 to 86 µs, CMPR 182 to 73 µs; 64x64: 8-11 times faster, CMPR 2.5 times. The other formats decode as before. Not measured in the game: its disc wasn't to hand.
+
 ## [0.20.0] - 2026-12-10
 
 ### Added

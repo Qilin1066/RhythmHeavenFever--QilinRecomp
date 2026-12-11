@@ -2053,6 +2053,55 @@ void test_textures() {
     rt::g_mem = saved;
 }
 
+// decode_texture's faster paths (whole RGB565 and RGB5A3 tiles, C4 and C8 through a TLUT made
+// once, CMPR's blocks a row at a time) against the texel-at-a-time decoder, byte for byte: random
+// texels, every format and TLUT format, sizes of whole tiles and of part ones, source and output
+// unaligned, and TLUTs short of the format's indices (both stop at the same texel).
+void test_texture_paths() {
+    using namespace rt::gx;
+    std::mt19937 rng(20261211);
+    std::vector<uint8_t> backing(0x40000);
+    uint8_t* const saved = rt::g_mem;
+    rt::g_mem = backing.data();
+    constexpr uint32_t kTlutAt = 0x30000;  // (16,384 entries of 2 bytes reach the end)
+    const uint32_t formats[] = {kTexI4, kTexI8, kTexIA4, kTexIA8, kTexRgb565, kTexRgb5A3, kTexRgba8, kTexC4, kTexC8, kTexC14X2, kTexCmpr};
+    const uint32_t sizes[][2] = {{1, 1}, {3, 5}, {4, 4}, {7, 6}, {8, 8}, {8, 4}, {13, 9}, {16, 16}, {33, 17}, {32, 32}, {40, 31}, {64, 64}, {100, 60}};
+    const auto run = [](auto&& decode, uint32_t& stop) {
+        try {
+            decode();
+        } catch (const rt::Stop& e) {
+            stop = e.value;
+        }
+    };
+    unsigned compared = 0;
+    for (const uint32_t format : formats) {
+        const bool indexed = format == kTexC4 || format == kTexC8 || format == kTexC14X2;
+        for (const auto& size : sizes) {
+            for (unsigned trial = 0; trial < (indexed ? 6u : 2u); ++trial) {
+                const uint32_t w = size[0], h = size[1], addr = 0x100 + trial % 2;
+                for (auto& b : backing) b = uint8_t(rng());
+                if (format == kTexRgb5A3 && trial == 1)  // every texel in one form, then the other
+                    for (uint32_t i = 0; i < texture_bytes(format, w, h); i += 2) backing[addr + i] = uint8_t((backing[addr + i] & 0x7F) | (i & 2 ? 0x80 : 0));
+                Tlut tlut;
+                tlut.loaded = true, tlut.data = kTlutAt, tlut.format = trial / 2, tlut.entries = 16384;
+                if (trial % 3 == 2) tlut.entries = format == kTexC4 ? 15 : format == kTexC8 ? 200 : 16000;  // (some indices past it)
+                const size_t bytes = size_t(w) * h * 4;
+                std::vector<uint8_t> fast(bytes + 2, 0xDD), slow(bytes + 2, 0xDD);
+                uint32_t fast_stop = UINT32_MAX, slow_stop = UINT32_MAX;
+                run([&] { decode_texture(format, addr, w, h, indexed ? &tlut : nullptr, fast.data() + 1); }, fast_stop);
+                run([&] { decode_texture_reference(format, addr, w, h, indexed ? &tlut : nullptr, slow.data() + 1); }, slow_stop);
+                CHECK(fast_stop == slow_stop);
+                if (slow_stop == UINT32_MAX) {
+                    CHECK(fast == slow);
+                    ++compared;
+                }
+            }
+        }
+    }
+    CHECK(compared > 200);
+    rt::g_mem = saved;
+}
+
 // ---------------------------------------------------------------- input script
 void test_input_script() {
     std::vector<rt::ScriptedPress> p;
@@ -2424,6 +2473,7 @@ int main(int argc, char** argv) {
     test_dpl2();
     test_settings();
     test_textures();
+    test_texture_paths();
     test_viewports();
     test_texture_cache_bound();
     test_pipeline_save_failures();
