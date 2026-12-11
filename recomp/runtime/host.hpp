@@ -34,6 +34,11 @@ bool run(const std::function<void()>& game);
 // if it gets through, else returns false.
 bool self_test_display();
 #endif
+#if defined(QILIN_ANDROID)
+// Android: nobody sees the app's log, so what stopped the game is shown
+// before the app ends (with how to save the log); once, from any thread.
+void show_fatal(const char* message);
+#endif
 // qilin_run --controllers: lists the game devices SDL sees and shows the
 // Wii Remote buttons the controllers make as they're pressed, for `seconds`.
 bool test_controllers(unsigned seconds);

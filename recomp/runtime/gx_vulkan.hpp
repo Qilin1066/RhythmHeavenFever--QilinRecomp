@@ -17,10 +17,10 @@ namespace qilin::rt::gx {
 bool init_vulkan(SDL_Window* window);
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
-#if defined(QILIN_IOS)
-// The app is going to the background (iPadOS allows no GPU work there), with
-// the game parked: what was handed to the render thread is submitted, and
-// the GPU has finished it.
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+// The app is going to the background (iPadOS allows no GPU work there, and
+// Android takes the window's surface away), with the game parked: what was
+// handed to the render thread is submitted, and the GPU has finished it.
 void wait_gpu_idle();
 #endif
 // The display lock is on at `speed` (host.cpp, whenever the display changes;

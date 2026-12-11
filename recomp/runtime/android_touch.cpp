@@ -1,0 +1,85 @@
+// The Android touch controls' bridge (android_touch.hpp). The state is a few
+// atomics, written by Android's UI thread and the main thread and read by
+// the game's; the JNI functions are the app's GameActivity's natives
+// (QILIN_ANDROID builds only: the desktop's test checks the rest).
+// Runtime code: no std::format.
+#include "android_touch.hpp"
+
+#include <atomic>
+
+#include "touch.hpp"
+
+#if defined(QILIN_ANDROID)
+#include <jni.h>
+#endif
+
+namespace qilin::rt::android_touch {
+
+namespace {
+
+std::atomic<uint32_t> g_held{0};
+// Off until the activity says otherwise (nativeConfigure, at its start).
+std::atomic<bool> g_enabled{false}, g_resumed{false};
+// The menu is open or opening (the main thread's), or asked for by the
+// Settings button and not yet seen by the main thread.
+std::atomic<bool> g_menu{false}, g_request{false};
+
+}  // namespace
+
+uint16_t buttons() {
+    const bool menu = g_menu.load(std::memory_order_acquire) || g_request.load(std::memory_order_acquire);
+    return touch_buttons(g_held.load(std::memory_order_acquire), g_enabled.load(std::memory_order_acquire),
+                         g_resumed.load(std::memory_order_acquire), menu);
+}
+
+bool take_menu_request() { return g_request.exchange(false, std::memory_order_acq_rel); }
+
+void set_menu(bool active) {
+    // The menu took the fingers: what they held before goes, so nothing is
+    // held when it closes (the overlay sends again as fingers land).
+    if (active) g_held.store(0, std::memory_order_release);
+    g_menu.store(active, std::memory_order_release);
+}
+
+void set_buttons(uint32_t held) { g_held.store(held, std::memory_order_release); }
+
+void configure(bool touch) {
+    g_held.store(0, std::memory_order_release);
+    g_enabled.store(touch, std::memory_order_release);
+}
+
+void set_resumed(bool resumed) {
+    g_held.store(0, std::memory_order_release);
+    g_resumed.store(resumed, std::memory_order_release);
+}
+
+void request_menu() {
+    g_held.store(0, std::memory_order_release);
+    g_request.store(true, std::memory_order_release);
+}
+
+bool menu_active() { return g_menu.load(std::memory_order_acquire) || g_request.load(std::memory_order_acquire); }
+
+}  // namespace qilin::rt::android_touch
+
+#if defined(QILIN_ANDROID)
+// GameActivity's natives (io.github.qilin1066.beatthebeat), on Android's UI thread.
+extern "C" {
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeTouch(JNIEnv*, jclass, jint buttons) {
+    qilin::rt::android_touch::set_buttons(static_cast<uint32_t>(buttons));
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeConfigure(JNIEnv*, jclass, jboolean touch) {
+    qilin::rt::android_touch::configure(touch != JNI_FALSE);
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeResumed(JNIEnv*, jclass, jboolean resumed) {
+    qilin::rt::android_touch::set_resumed(resumed != JNI_FALSE);
+}
+// Bit 0: the settings menu is open or asked for (the overlay hides, the Settings button says Close).
+JNIEXPORT jint JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeUiState(JNIEnv*, jclass) {
+    return qilin::rt::android_touch::menu_active() ? 1 : 0;
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeSettings(JNIEnv*, jclass) {
+    qilin::rt::android_touch::request_menu();
+}
+}
+#endif

@@ -1,0 +1,68 @@
+package io.github.qilin1066.beatthebeat;
+
+// The Android overlay's pointer model (TouchLayout.java) on a desktop JVM:
+// tools/tests/android_touch_test.py compiles and runs it (CTest, where a JDK
+// is installed).
+public final class TouchLayoutTest {
+    static int checks;
+    static void check(boolean value, String message) {
+        ++checks;
+        if (!value) throw new AssertionError(message);
+    }
+    static TouchLayout.Button button(TouchLayout l, int code) {
+        for (TouchLayout.Button b : l.buttons) if (b.code == code) return b;
+        throw new AssertionError("missing button " + code);
+    }
+    public static void main(String[] args) {
+        TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
+        l.mode(true,false);
+        TouchLayout.Button a=l.a, b=l.b, both=l.both, up=button(l,TouchLayout.UP), plus=button(l,TouchLayout.PLUS);
+        check(a.code == 0x0800 && b.code == 0x0400 && both.code == 0x0C00, "A, B and A+B are the Wii Remote's bits (input.hpp)");
+        check(button(l,TouchLayout.DOWN).code == 0x0004 && button(l,TouchLayout.LEFT).code == 0x0001 && button(l,TouchLayout.RIGHT).code == 0x0002
+              && up.code == 0x0008 && plus.code == 0x0010 && button(l,TouchLayout.MINUS).code == 0x1000 && button(l,TouchLayout.HOME).code == 0x8000,
+              "the d-pad, -, HOME and + are the Wii Remote's bits (input.hpp)");
+        for (TouchLayout.Button x : l.buttons)
+            check((x.code & ~(0x0800|0x0400|0x0008|0x0004|0x0001|0x0002|0x0010|0x1000|0x8000)) == 0,
+                  "no 1, 2 or other bits: the game doesn't use them");
+        check(a.radius >= 2*up.radius && b.radius >= 2*up.radius, "A and B are the large buttons, for rhythm");
+        check(a.x > l.both.x - 1 && a.y > both.y, "A+B sits above A");
+        check(b.x < a.x && Math.abs(b.y-a.y) < a.radius, "B is across from A, for the other thumb");
+
+        check(l.down(10,a.x,a.y) && l.held == 0x0800, "a tap on A holds A at once");
+        check(l.down(11,b.x,b.y) && l.held == (0x0800|0x0400), "a second thumb on B holds both");
+        l.up(10); check(l.held == 0x0400, "letting go of A keeps B");
+        l.up(11); check(l.held == 0, "letting go of B holds nothing");
+        check(l.down(12,both.x,both.y) && l.held == (0x0800|0x0400), "A+B holds both with one finger");
+        l.up(12);
+        check(l.down(13,a.x+a.radius*0.9f,a.y) && l.held == 0x0800, "A's edge still counts");
+        l.move(13,a.x,a.y-a.radius*3); check(l.held == 0, "dragging off A releases it");
+        l.move(13,a.x,a.y); check(l.held == 0x0800, "dragging back onto A holds it again");
+        l.move(13,both.x,both.y); check(l.held == 0, "a finger only holds the button it landed on");
+        l.up(13);
+        check(l.down(20,up.x,up.y) && l.down(21,a.x,a.y) && l.held == (0x0008|0x0800), "a menu's arrow and A together");
+        l.clear(); check(l.held == 0, "cancel/background cannot leave a button held");
+
+        l.mode(true,true); check(l.held == 0, "opening the settings menu lets go of everything");
+        check(!l.down(1,a.x,a.y), "the overlay doesn't take taps meant for the settings menu, at A's place");
+        check(!l.down(2,960,540), "nor in the open space");
+        l.mode(true,false);
+        check(!l.down(3,960,540), "taps between the buttons go on to the game's surface");
+        l.mode(false,false);
+        check(!l.down(4,a.x,a.y), "the launcher's switch turns the buttons off");
+
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3},{3200,1440,4}}) {
+            float left=32, top=16, right=24, bottom=16;
+            l=new TouchLayout(size[0],size[1],size[2],left,top,right,bottom);
+            for (TouchLayout.Button x : l.buttons) {
+                check(x.x-x.radius >= left && x.x+x.radius <= size[0]-right && x.y-x.radius >= top && x.y+x.radius <= size[1]-bottom,
+                      "buttons stay in the safe area");
+                for (TouchLayout.Button y : l.buttons) if (x != y)
+                    check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius,"button hit areas do not overlap");
+                // GameActivity's Settings button: 96 x 48 dp, 8 dp down and 12 dp in from the top right.
+                float d=size[2], sx0=size[0]-right-12*d-96*d, sy1=top+8*d+48*d;
+                check(x.x+x.radius < sx0 || x.y-x.radius > sy1, "nothing lies under the Settings button");
+            }
+        }
+        System.out.println("Touch layout: " + checks + " checks passed");
+    }
+}

@@ -46,6 +46,12 @@
 
 #include "ios.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+#include <SDL3/SDL_hints.h>
+#include <SDL3/SDL_main.h>  // SDL's Java activity loads the app's library and calls ours on its own thread
+
+#include <exception>
+#endif
 
 using namespace qilin;
 
@@ -117,6 +123,8 @@ void call_from(rt::Context& c, uint32_t fn, uint32_t return_to) {
 
 #if defined(QILIN_IOS)
 static int qilin_run_main(int argc, char** argv) {  // iOS's main (below) gives it the folder in Documents
+#elif defined(QILIN_ANDROID)
+static int qilin_run_main(int argc, char** argv) {  // Android's main (below) runs it on a thread of its own
 #else
 int main(int argc, char** argv) {
 #endif
@@ -135,7 +143,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     rt::bot::at_end = rt::report_threads;  // a bot's run ends with where the threads are
-#if !defined(QILIN_IOS) && !defined(QILIN_HEADLESS_ONLY)  // (an app runs once, in a container of its own)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID) && !defined(QILIN_HEADLESS_ONLY)  // (an app runs once, in a container of its own)
     // One copy of the game to a data folder (settings.hpp), taken before the
     // log is turned over: two would overwrite each other's saves, settings
     // and log. Not for scripted runs, which may run side by side and beside
@@ -326,6 +334,46 @@ int main(int, char**) {
     const int code = rt::ios::run_on_big_stack(on_big_stack, &a, rt::kGuestStackBytes);
     // qilin_run's start-up came back: it couldn't start (the reason is logged).
     rt::ios::show_fatal("The game couldn't start.");
+    return code;
+}
+#endif
+
+#if defined(QILIN_ANDROID)
+// Android (experimental; Mario Kart: Double Dash!! QilinRecomp's start-up):
+// SDL's Java activity (tools/player-kit/android, GameActivity.java) loads
+// the app's library and calls this on its own thread, with the extracted
+// disc's folder, which the app copied into its files, as the argument. That
+// thread's stack is Java's 1 MB or so, and the main loop (the window, the
+// renderer's start-up, the menu) runs where qilin_run_main runs: so it runs
+// on a thread of the guest threads' size (machine.hpp), which starts SDL's
+// video and keeps it, as one thread must.
+int main(int argc, char** argv) {
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+    // The activity's pause doesn't hold SDL's thread: the main loop parks
+    // the game and pauses its sound itself (host.cpp, the background).
+    SDL_SetHint(SDL_HINT_ANDROID_BLOCK_ON_PAUSE, "0");
+    // A tap is the mouse's click for the settings menu (Dear ImGui's mouse
+    // input); the touch controls are the app's overlay (android_touch.hpp).
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
+    int code = 2;
+    try {
+        rt::start_guest_thread(
+            [argc, argv, &code] {
+                try {  // nothing may be thrown out of a thread
+                    code = qilin_run_main(argc, argv);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "qilin_run: %s\n", e.what());
+                } catch (...) {
+                    std::fprintf(stderr, "qilin_run: the start-up threw something that isn't an exception\n");
+                }
+            },
+            true);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "qilin_run: %s\n", e.what());
+    }
+    // qilin_run's start-up came back: it couldn't start (the reason is logged).
+    std::fflush(stderr);
+    rt::host::show_fatal("The game couldn't start.");
     return code;
 }
 #endif

@@ -13,11 +13,14 @@ namespace qilin::rt {
 
 // The main thread: ask for the pause, or end it.
 void request_pause(bool on);
-#if defined(QILIN_IOS)
-// The main thread, on iPadOS: the app went to the background (true) or came
-// back (false). Apart from the menu's: the game parks while either asks.
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+// The main thread, on iPadOS and Android: the app went to the background
+// (true) or came back (false). Apart from the menu's: the game parks while
+// either asks.
 void request_background_pause(bool on);
-// The same for the system interrupting the sound (a call, an alarm, Siri):
+#endif
+#if defined(QILIN_IOS)
+// iPadOS: the same for the system interrupting the sound (a call, an alarm, Siri):
 // a rhythm game mustn't run on in silence.
 void request_interruption_pause(bool on);
 #endif

@@ -47,6 +47,8 @@ public:
 
     bool ok() const { return ok_; }
     bool is_open() const { return open_; }
+    // Open, or opening (asked for, waiting for the game to park).
+    bool is_active() const { return open_ || opening_; }
     // Every SDL event, before the runtime's own handling; true if the menu
     // took it (the game mustn't see it).
     bool handle(const SDL_Event& e);

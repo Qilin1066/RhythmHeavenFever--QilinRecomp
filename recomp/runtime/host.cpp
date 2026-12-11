@@ -30,6 +30,9 @@
 #include "ios.hpp"
 #include "pause.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+#include "android_touch.hpp"
+#endif
 #include "gx_vulkan.hpp"
 #include "input.hpp"
 #include "machine.hpp"
@@ -510,8 +513,8 @@ void set_fullscreen_mode(const SDL_DisplayMode* want) {
 
 void choose_fullscreen_mode() {
     g_have_fullscreen_mode = false;
-#if defined(QILIN_IOS)
-    return;  // iPadOS: the whole screen at the display's own refresh, no modes to choose
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+    return;  // iPadOS and Android: the whole screen at the display's own refresh, no modes to choose
 #endif
     const bool wanted = !hidden() && settings().vsync && settings().match_refresh && !settings().variable_refresh;
     if (!wanted) {
@@ -603,6 +606,10 @@ SDL_Window* open_window() {
     // The whole screen, always (the status bar hidden with it), its surface
     // from a Metal layer (gx_vulkan.cpp's init_vulkan).
     return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
+#elif defined(QILIN_ANDROID)
+    // The whole screen, always (the activity's, landscape: run.cpp's hints),
+    // its surface from SDL's Vulkan support as on the desktops.
+    return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
 #endif
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (hidden()) flags |= SDL_WINDOW_HIDDEN;
@@ -616,7 +623,7 @@ SDL_Window* open_window() {
     return w;
 }
 
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 // iPadOS: the app's lifecycle. From "will enter background" (the app no
 // longer in front: the home screen, Control Centre, a call) the game parks
 // as for the menu, at the end of its frame (its time stopped: pause.hpp),
@@ -626,6 +633,11 @@ SDL_Window* open_window() {
 // settings menu is open the menu keeps its own pause. SDL calls this on the
 // main thread, inside UIKit's notification (an event watch, not the queue:
 // the app may be suspended before the main loop would see the event).
+// Android the same (Mario Kart's port): SDL calls it from the main loop's
+// event pump, where it handles the activity's pause and resume (run.cpp
+// asks it not to block there), and the window's surface, which Android
+// takes away in the background, is made again at the next frame
+// (gx_vulkan.cpp's recreate_surface).
 std::atomic<bool> g_background{false};
 bool g_audio_paused_here = false;  // main thread
 
@@ -643,9 +655,11 @@ void enter_background() {
 }
 
 void leave_background() {
+#if defined(QILIN_IOS)
     // The app is active again: an interruption of the sound is over whether
     // or not the system said so (SDL starts its queue again here too).
     qilin_ios_audio_interruption_over();
+#endif
     if (!g_background.exchange(false)) return;
     gx::window_resized();  // the window's images again: they may be out of date
     if (g_audio_paused_here)
@@ -673,7 +687,13 @@ bool windowed() {
 }
 
 uint16_t keyboard_buttons() {
+#if defined(QILIN_ANDROID)
+    // The touch controls too, as the finger lands (android_touch.hpp): the
+    // remote's report reads them here, with no frame between.
+    return g_keys.load(std::memory_order_relaxed) | g_pad_buttons.load(std::memory_order_relaxed) | android_touch::buttons();
+#else
     return g_keys.load(std::memory_order_relaxed) | g_pad_buttons.load(std::memory_order_relaxed);
+#endif
 }
 
 void play_audio(const int16_t* lr, uint32_t frames) {
@@ -788,6 +808,17 @@ int sound_path_ms() { return g_ios_path_ms.load(std::memory_order_relaxed); }
 const std::string& mode_note() { return g_mode_note; }
 void display_settings_changed() { apply_display_mode(); }
 
+#if defined(QILIN_ANDROID)
+void show_fatal(const char* message) {
+    static std::atomic<bool> shown{false};  // a stop while showing one: the first is enough
+    if (shown.exchange(true)) return;
+    const std::string text = std::string(message) +
+                             "\n\nOn the start screen, Save troubleshooting log keeps the log (qilin_run.log) where you choose.";
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Beat the Beat stopped", text.c_str(), nullptr))
+        std::fprintf(stderr, "qilin_run: can't show the message: %s\n", SDL_GetError());
+}
+#endif
+
 void rumble(bool on) {
     if (g_rumble.exchange(on) == on || !g_wake_event) return;
     SDL_Event e{};
@@ -857,7 +888,7 @@ bool run(const std::function<void()>& game) {
         return false;
     }
     g_wake_event = SDL_RegisterEvents(1);
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     SDL_AddEventWatch(on_app_event, nullptr);
 #endif
     g_window = open_window();
@@ -952,7 +983,7 @@ bool run(const std::function<void()>& game) {
                 quit();
                 break;
             case SDL_EVENT_KEY_DOWN:
-#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
                 if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                     const bool full = !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
                     SDL_SetWindowFullscreen(g_window, full);
@@ -1028,10 +1059,18 @@ bool run(const std::function<void()>& game) {
                 toggles.erase(toggles.begin());
                 menu.toggle();
             }
-#if defined(QILIN_IOS)
+#if defined(QILIN_ANDROID)
+            // The touch overlay's Settings button: the menu opens or closes,
+            // and while it is open or opening the fingers are its own.
+            if (android_touch::take_menu_request()) menu.toggle();
+#endif
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
             if (!g_background.load(std::memory_order_relaxed))  // no GPU work in the background
 #endif
             menu.tick();
+#if defined(QILIN_ANDROID)
+            android_touch::set_menu(menu.is_active());
+#endif
         } catch (const Stop& s) {
             report_stop(s);
             std::fflush(stderr);

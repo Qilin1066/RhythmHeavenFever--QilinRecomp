@@ -1,0 +1,95 @@
+package io.github.qilin1066.beatthebeat;
+
+import java.util.HashMap;
+import java.util.Map;
+
+// The touch controls' geometry and multi-finger input, without Android:
+// the desktop's JVM test (tools/tests/android/TouchLayoutTest.java) runs
+// this same code. Each button holds Wii Remote buttons, the runtime's own
+// bits (recomp/runtime/input.hpp), which GameActivity hands to the game as
+// the finger lands (android_touch.hpp).
+//
+// Laid out for a rhythm game played with two thumbs: a large A at the
+// bottom right and a large B at the bottom left, so both can be pressed
+// together, and an A+B button above A for doing it with one thumb. The
+// d-pad at the top left and the remote's -, HOME and + at the top are for
+// the game's menus. Nothing is drawn where the Settings button sits (top
+// right, GameActivity's).
+final class TouchLayout {
+    static final int A = 0x0800, B = 0x0400, PLUS = 0x0010, MINUS = 0x1000, HOME = 0x8000,
+                     UP = 0x0008, DOWN = 0x0004, LEFT = 0x0001, RIGHT = 0x0002;
+    static final class Button {
+        final String label;
+        final int code;
+        final float x, y, radius;
+        Button(String label, int code, float x, float y, float radius) {
+            this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
+        }
+        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+    }
+    private static final class Pointer {
+        final Button button;
+        float x, y;
+        Pointer(Button button, float x, float y) { this.button = button; this.x = x; this.y = y; }
+    }
+    final float scale;
+    final Button a, b, both;
+    final Button[] buttons;
+    private final Map<Integer, Pointer> pointers = new HashMap<>();
+    boolean menu, enabled;
+    int held;
+    // The view's size and its safe insets (system bars, a camera's cut-out),
+    // in pixels; density: pixels per dp. Designed on an 800 x 420 area and
+    // scaled to the safe area, each part kept to its corner.
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+        float w = width-left-right, h = height-top-bottom, edge = height-bottom, roof = top;
+        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        float margin = 20*scale;
+        float ar = 78*scale, br = 70*scale, bothr = 36*scale, padr = 26*scale, small = 22*scale;
+        a = new Button("A", A, width-right-margin-ar, edge-margin-ar, ar);
+        b = new Button("B", B, left+margin+br, edge-margin-br, br);
+        both = new Button("A+B", A|B, a.x, a.y-ar-14*scale-bothr, bothr);
+        float pad = 2.2f*padr, cx = left+margin+pad+padr, cy = roof+margin+pad+padr;
+        float mid = left+w/2, row = roof+margin+small;
+        buttons = new Button[] {
+            a, b, both,
+            new Button("▲", UP, cx, cy-pad, padr),
+            new Button("▼", DOWN, cx, cy+pad, padr),
+            new Button("◀", LEFT, cx-pad, cy, padr),
+            new Button("▶", RIGHT, cx+pad, cy, padr),
+            new Button("-", MINUS, mid-64*scale, row, small),
+            new Button("HOME", HOME, mid, row, small),
+            new Button("+", PLUS, mid+64*scale, row, small)
+        };
+    }
+    // Touch controls on (the launcher's choice) and the settings menu shut:
+    // the buttons take fingers. Any change lets go of everything held.
+    void mode(boolean enabled, boolean menu) {
+        if (this.enabled != enabled || this.menu != menu) clear();
+        this.enabled = enabled; this.menu = menu;
+    }
+    // A finger landing: false if it isn't on a button, so it goes on to
+    // what is under the overlay (the settings menu's surface).
+    boolean down(int id, float x, float y) {
+        Button found = null;
+        if (enabled && !menu)
+            for (Button button : buttons) if (button.contains(x,y)) found = button;
+        if (found == null) return false;
+        pointers.put(id,new Pointer(found,x,y)); sample(); return true;
+    }
+    // A finger moving: its button is held while it stays on it, and again
+    // if it comes back (a finger only ever holds the button it landed on).
+    void move(int id, float x, float y) {
+        Pointer p = pointers.get(id);
+        if (p != null) { p.x=x; p.y=y; sample(); }
+    }
+    void up(int id) {
+        pointers.remove(id);
+        sample();
+    }
+    void clear() { pointers.clear(); held=0; }
+    private void sample() {
+        held=0;
+        for (Pointer p : pointers.values()) if (p.button.contains(p.x,p.y)) held |= p.button.code;
+    }
+}

@@ -272,8 +272,8 @@ std::string log_to_file() {
         const bool moved = (console < 0 || read_fd >= 0) && _dup2(fd, 2) == 0;
         _close(fd);
 #else
-#if defined(QILIN_IOS)
-        const int console = -1;  // nobody sees an app's stderr
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        const int console = -1;  // nobody sees an app's stderr (Android's logcat doesn't take it either)
 #else
         // A terminal (or the launcher's pipe) keeps the log's lines too,
         // copied from the file (the file first: a crash or a hang loses none

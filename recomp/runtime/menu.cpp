@@ -41,6 +41,8 @@ constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 #if defined(QILIN_IOS)
 constexpr const char* kHint = "Controller: Back + Start (a keyboard: Esc): settings";
+#elif defined(QILIN_ANDROID)
+constexpr const char* kHint = "Settings, at the top right (controller: Back + Start): settings";
 #else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 #endif
@@ -87,7 +89,7 @@ std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
     return out;
 }
 
-#if !defined(QILIN_IOS)  // iPadOS: one display, the whole screen
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: one display, the whole screen
 // Centres the window on a display; full screen moves with it.
 void move_to_display(SDL_Window* w, SDL_DisplayID id) {
     const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
@@ -100,11 +102,12 @@ void move_to_display(SDL_Window* w, SDL_DisplayID id) {
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
-// iPadOS: the menu, the hint and the frame times keep to the screen's safe
-// area (the rounded corners, the home indicator's strip); the picture uses
-// the whole screen. After each NewFrame, which sets the viewport's work area.
+// iPadOS and Android: the menu, the hint and the frame times keep to the
+// screen's safe area (the rounded corners, the home indicator's strip, a
+// camera's cut-out); the picture uses the whole screen. After each NewFrame,
+// which sets the viewport's work area.
 void keep_to_safe_area([[maybe_unused]] SDL_Window* w) {
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     SDL_Rect r{};
     if (!SDL_GetWindowSafeArea(w, &r) || r.w <= 0 || r.h <= 0) return;
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -608,6 +611,8 @@ void Menu::controls_page() {
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
 #if defined(QILIN_IOS)
     if (n == 0) ImGui::TextDisabled("None connected. The game needs a controller (or a keyboard): a tap on the screen only presses A.");
+#elif defined(QILIN_ANDROID)
+    if (n == 0) ImGui::TextDisabled("None connected: the buttons on the screen play the Wii Remote (unless the start screen turned them off).");
 #else
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard and mouse play the Wii Remote.");
 #endif
@@ -679,6 +684,9 @@ void Menu::controls_page() {
 #if defined(QILIN_IOS)
     ImGui::TextDisabled("An input added to one button moves there from another. A tap on the screen counts as the mouse's click.");
     ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu. A keyboard's F3: frame times.");
+#elif defined(QILIN_ANDROID)
+    ImGui::TextDisabled("An input added to one button moves there from another. The buttons on the screen are the app's own, not set here.");
+    ImGui::TextDisabled("Settings at the top right, or a controller's Back + Start (a keyboard: F1 or Esc): this menu.");
 #else
     ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3, F9 and F11 are kept for the program.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
@@ -687,7 +695,7 @@ void Menu::controls_page() {
 
 void Menu::display_page() {
     Settings& s = settings();
-#if !defined(QILIN_IOS)  // iPadOS: the whole screen, always, on the one display
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -757,7 +765,7 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
 
-#if !defined(QILIN_IOS)  // iPadOS: the display's own refresh, no modes to choose
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_lock = s.lock_to_display, was_match = s.match_refresh, was_vrr = s.variable_refresh, was_vsync = s.vsync;
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync, VRR: on in the driver too)", &s.variable_refresh);

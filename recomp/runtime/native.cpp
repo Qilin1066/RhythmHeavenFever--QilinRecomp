@@ -7,6 +7,9 @@
 #if defined(QILIN_IOS)
 #include "ios.hpp"
 #endif
+#if defined(QILIN_ANDROID)
+#include "host.hpp"
+#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -221,6 +224,9 @@ void report_stop(const Stop& s) {
     // Nobody sees an app's log: the stop is shown before the app ends.
     std::fflush(stderr);
     ios::show_fatal("The game stopped: it reached something the recompilation can't do yet.");
+#elif defined(QILIN_ANDROID) && !defined(QILIN_HEADLESS_ONLY)  // (the tests have no window)
+    std::fflush(stderr);
+    host::show_fatal("The game stopped: it reached something the recompilation can't do yet.");
 #endif
 }
 

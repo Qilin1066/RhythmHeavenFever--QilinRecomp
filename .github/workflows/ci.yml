@@ -71,6 +71,11 @@ jobs:
       - name: Decoder sweep
         if: matrix.sweep
         run: python3 tools/check/verify_decoder.py --qilin build/qilin --sweep
+      # The Android setup's backend and build-apk.py, with stand-ins for the
+      # tools and the downloads (no game data, nothing installed).
+      - name: Android builder
+        if: matrix.sweep
+        run: python3 tools/tests/android_builder_test.py
 
   # The recompiler's and the runtime's unit tests under AddressSanitizer and
   # UndefinedBehaviorSanitizer (Mario Kart's job): the first report fails the test.

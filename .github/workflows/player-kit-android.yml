@@ -1,0 +1,166 @@
+name: Experimental Android download
+
+# Builds the experimental Android kit (tools/player-kit/package-android.py),
+# as Mario Kart: Double Dash!! QilinRecomp's: the runtime cross-built for
+# Android ARM64 (NDK r29, API 33), its link checked, the kit audited, and a
+# check APK assembled from it with synthetic code in place of the lifted
+# game's (never uploaded). Then the Windows setup download: the kit, the
+# matching qilin.exe and the setup window. On a version tag both are
+# attached to that tag's GitHub Release. No game data is used or included:
+# players build a personal APK from their own extracted disc.
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the release and attach the download
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  PACKAGE: RhythmHeavenFever--QilinRecomp
+  NDK_VERSION: 29.0.14206865
+  NOTES: "Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls (A, B, A+B, the d-pad, -, HOME and +) can be switched off on the start screen; Settings opens the settings menu, which takes taps. The maintainer has not tested a physical Android device. Build a personal APK from your own extracted disc with the Windows setup or the included README; no game code or playable APK is distributed."
+
+jobs:
+  android:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the tags, for the version of an untagged build
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Ninja (Linux)
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - name: Android build tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" 'platforms;android-35' 'build-tools;35.0.0' 'cmake;3.31.6'
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "ASSET=$PACKAGE-$version-android-arm64.zip" >> "$GITHUB_ENV"
+      - name: Touch controls (the overlay's pointer model, on the JVM)
+        run: python3 tools/tests/android_touch_test.py
+      - name: Configure (ARM64, API 33)
+        run: |
+          cmake -S . -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+      - name: Cross-compile the runtime and link it whole
+        run: cmake --build build-android --target beatthebeat_android_link_check --parallel 2
+      - name: Package the runtime and the app's project
+        run: |
+          root=$PWD; build=$PWD/build-android
+          . tools/player-kit/licenses.sh
+          project_licenses "$PWD/android-licenses"
+          mkdir -p android-licenses/Gradle
+          curl -sSfL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle/LICENSE.txt
+          python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
+            --licenses android-licenses --version "$VERSION" --output "$ASSET"
+          python3 tools/tests/android_kit_test.py "$ASSET" \
+            --readelf "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" \
+            --library build-android/libbeatthebeat_android_link_check.so
+      # The complete app's packaging, without the game's code: link_check.cpp
+      # stands in for the lifted code. This APK is never uploaded or released.
+      - name: Assemble an APK with synthetic code
+        run: |
+          unzip -q "$ASSET" -d android-check
+          kit=$(find android-check -mindepth 1 -maxdepth 1 -type d)
+          mkdir "$kit/generated"
+          cp tools/player-kit/link_check.cpp "$kit/generated/"
+          chmod +x "$kit/gradlew"
+          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-experimental
+          path: ${{ env.ASSET }}
+          retention-days: 14
+      # The release may already be there (another download's workflow made
+      # it), or be made at the same moment: upload if it exists, else create
+      # it, and once more after a pause if that lost the race.
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          attach() {
+            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+              gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
+              gh release view "$GITHUB_REF_NAME" --json body --jq .body > android-release-notes.txt
+              if ! grep -Fq 'Experimental Android kit' android-release-notes.txt; then
+                printf '\n\n%s\n' "$NOTES" >> android-release-notes.txt
+                gh release edit "$GITHUB_REF_NAME" --notes-file android-release-notes.txt
+              fi
+            else
+              gh release create "$GITHUB_REF_NAME" "$ASSET" --title "Beat the Beat: Rhythm Paradise QilinRecomp $VERSION" \
+                --notes "$NOTES See README.md and CHANGELOG.md for all platforms."
+            fi
+          }
+          attach || { sleep 20; attach; }
+
+  windows-builder:
+    needs: android
+    timeout-minutes: 30
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-arm64-experimental
+          path: android-runtime
+      - name: Build the matching recompiler (qilin.exe)
+        shell: pwsh
+        run: |
+          cmake -S . -B build-desktop -DQILIN_WERROR=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build-desktop --config Release --parallel 2 --target qilin
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and check the setup window
+        shell: pwsh
+        run: |
+          tools/player-kit/android-builder/build.ps1 -Output "$PWD/Set up Beat the Beat for Android.exe"
+          $process = Start-Process -FilePath "$PWD/Set up Beat the Beat for Android.exe" -ArgumentList @('--smoke-test', "$PWD/ui-check") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { exit $process.ExitCode }
+          $process = Start-Process -FilePath "$PWD/Set up Beat the Beat for Android.exe" -ArgumentList @("--job-test", (Get-Command python).Source) -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode) { exit $process.ExitCode }
+          python tools/tests/android_builder_test.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package the Windows Android setup
+        shell: pwsh
+        run: |
+          $kit = (Get-ChildItem android-runtime -Filter '*-android-arm64.zip').FullName
+          $asset = (Split-Path $kit -Leaf) -replace '-android-arm64\.zip$', '-android-setup-windows-x64.zip'
+          python tools/player-kit/package-android-windows.py "$kit" --tools build-desktop/Release --builder 'Set up Beat the Beat for Android.exe' --output "$asset"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "WINDOWS_ASSET=$asset" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-windows-builder
+          path: ${{ env.WINDOWS_ASSET }}
+          retention-days: 14
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$env:GITHUB_REF_NAME" "$env:WINDOWS_ASSET" --clobber
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -55,6 +55,18 @@ if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
 else()
     set(QILIN_IOS OFF)
 endif()
+# Android (experimental; the NDK's toolchain file sets ANDROID): the game's
+# runtime only, for ARM64 phones and tablets (the Android kit,
+# tools/player-kit/android.cmake). QILIN_ANDROID is defined for every
+# compile: the #if defined(QILIN_ANDROID) parts of the runtime, and the
+# touch controls' bridge (recomp/runtime/android_touch.cpp).
+if(ANDROID)
+    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    endif()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # linked into the app's shared library
+    add_compile_definitions(QILIN_ANDROID=1)
+endif()
 
 # Sanitizers (GCC and Clang; Mario Kart's option): -DQILIN_SANITIZE=address,undefined
 # builds everything with them, and the first report stops the program. CI runs the
@@ -219,6 +231,10 @@ if(QILIN_IOS)
     # in); the audio session's I/O buffer (docs/platforms.md, the iPad).
     list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/ios.cpp recomp/runtime/moltenvk.cpp recomp/runtime/ios_audio.m)
 endif()
+if(ANDROID)
+    # The touch controls' bridge: the app's Java overlay to the Wii Remote's buttons.
+    list(APPEND QILIN_RUN_HOST_SOURCES recomp/runtime/android_touch.cpp)
+endif()
 # Compiled with the lifted code in a developer's build (qilin_gen_runtime),
 # into the player kit's runtime otherwise.
 set(QILIN_RUN_GEN_SIDE_SOURCES recomp/runtime/dispatch.cpp recomp/runtime/timebase.cpp)
@@ -274,6 +290,11 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
         set(SDL_TESTS OFF CACHE BOOL "" FORCE)
         set(SDL_INSTALL OFF CACHE BOOL "" FORCE)    # the kit installs only its own files
         set(SDL_X11_XTEST OFF CACHE BOOL "" FORCE)  # synthetic input: not needed
+        if(ANDROID)
+            # Not used on Android: OpenGL ES (the renderer is Vulkan's) and the camera.
+            set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
+            set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+        endif()
         if(QILIN_IOS)
             # Not used on iPadOS: OpenGL ES (no OpenGL anywhere), the camera,
             # and HIDAPI, whose Bluetooth controllers would need a Bluetooth
@@ -423,7 +444,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # The downloads' launcher, `Play Beat the Beat` (Windows: .exe; macOS:
     # the app's program), which reads kit/game.txt (tools/player-kit/launcher).
     find_package(Threads REQUIRED)
-    if(NOT QILIN_IOS)  # the launcher is the Mac's: the iOS kit is the game alone
+    if(NOT QILIN_IOS AND NOT ANDROID)  # the launcher is the Mac's: the iOS and Android kits are the game alone
         qilin_launcher_program(IMGUI_DIR ${imgui_SOURCE_DIR} LIBRARIES qilin_imgui qilin_volk SDL3::SDL3 Threads::Threads)
     endif()
     if(WIN32)
@@ -537,8 +558,12 @@ endif()
 # rules, QILIN_APPROX_ESTIMATES).
 set(QILIN_LIFTED_OPTIONS -ffp-contract=off -fno-fast-math -DQILIN_APPROX_ESTIMATES)
 # The iOS kit (iPadOS and iOS, a device or the Simulator) is the Mac
-# download's too, but built for iOS: tools/player-kit/ios.cmake.
-if(QILIN_IOS)
+# download's too, but built for iOS: tools/player-kit/ios.cmake. The
+# experimental Android kit (ARM64) is a download of its own, which builds an
+# app on the player's PC: tools/player-kit/android.cmake.
+if(ANDROID)
+    include(tools/player-kit/android.cmake)
+elseif(QILIN_IOS)
     include(tools/player-kit/ios.cmake)
 elseif(APPLE)
     include(tools/player-kit/macos.cmake)
@@ -567,7 +592,7 @@ if(TARGET qilin_imgui AND NOT QILIN_RUNTIME_GEN_DIR)
         # A Metal window and MoltenVK's Vulkan types (VK_EXT_metal_surface).
         target_compile_definitions(beatthebeat_runtime PRIVATE VK_USE_PLATFORM_METAL_EXT)
     endif()
-    if(NOT QILIN_PLAYER_KIT AND NOT QILIN_IOS)
+    if(NOT QILIN_PLAYER_KIT AND NOT QILIN_IOS AND NOT ANDROID)
         add_executable(beatthebeat_runtime_check tools/player-kit/link_check.cpp)
         beatthebeat_manifest(beatthebeat_runtime_check)
         target_include_directories(beatthebeat_runtime_check PRIVATE recomp/runtime)
@@ -583,7 +608,9 @@ if(QILIN_PLAYER_KIT)
     set(kit_runtime "${CMAKE_BINARY_DIR}/kit/libbeatthebeat_kit.a")
     set(kit_archive "${CMAKE_BINARY_DIR}/kit/libbeatthebeat_libs.a")
     string(JOIN " " lifted_text ${QILIN_LIFTED_OPTIONS})
-    if(QILIN_IOS)
+    if(ANDROID)
+        qilin_player_kit_android()  # tools/player-kit/android.cmake
+    elseif(QILIN_IOS)
         qilin_player_kit_ios()  # tools/player-kit/ios.cmake
     elseif(APPLE)
         qilin_player_kit_macos()  # tools/player-kit/macos.cmake
@@ -759,6 +786,20 @@ if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths i
 endif()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
+# The Android touch controls' bridge (android_touch.cpp, its JNI side left out): the Wii Remote's
+# buttons the overlay holds, and when the game must not see them (the settings menu, the background).
+add_executable(qilin_touch_test recomp/tests/touch_test.cpp recomp/runtime/android_touch.cpp)
+target_include_directories(qilin_touch_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_touch_test PRIVATE qilin_warnings)
+qilin_tool(qilin_touch_test)
+add_test(NAME qilin_touch_test COMMAND qilin_touch_test)
+# The Android overlay's own pointer model (TouchLayout.java) on a desktop JVM, where there is one.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+find_package(Java QUIET COMPONENTS Runtime Development)
+if(Python3_FOUND AND Java_FOUND)
+    add_test(NAME qilin_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
+             --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+endif()
 
 
 # Texture worker lifecycle: deterministic I/O stand-ins, no game or graphics.

@@ -48,6 +48,8 @@ std::filesystem::path user_data_base() {
 #elif defined(__APPLE__)
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / "Library" / "Application Support";
 #else
+    // (Android: the app sets BEATTHEBEAT_SAVE_DIR to a folder in its own
+    // private files before the game starts, GameActivity.java: game_data_dir.)
     if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
@@ -116,7 +118,7 @@ std::string binding_text(const Binding& b) {
 
 std::string binding_label(const Binding& b) {
     switch (b.kind) {
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     case Binding::kMouse: return "Tap";  // a touch is SDL's mouse there
 #else
     case Binding::kMouse: return "Mouse";

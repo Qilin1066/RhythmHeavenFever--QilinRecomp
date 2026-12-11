@@ -919,9 +919,10 @@ void start_precompiling() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "qilin_run: %zu pipelines made ahead in %.0f ms\n", made, ms);
     };
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     // MoltenVK translates each pipeline's shaders on the thread that makes
-    // it; a thread of our own here, not the system's 512 KB one.
+    // it; a thread of our own here, not the system's 512 KB one. Android's
+    // drivers compile them there too, and its threads get about 1 MB.
     start_guest_thread(std::move(precompile));
 #else
     std::thread(std::move(precompile)).detach();
@@ -3370,7 +3371,7 @@ bool create_resources() {
 
 void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
 
-#if defined(QILIN_IOS)
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 void wait_gpu_idle() {
     try {
         drain();
@@ -3681,8 +3682,8 @@ bool init_vulkan(SDL_Window* window) {
     } catch (const Stop&) {
         return false;
     }
-#if defined(QILIN_IOS)
-    start_guest_thread(render_loop);  // not the system's 512 KB: MoltenVK translates the CRT pass's shaders here
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+    start_guest_thread(render_loop);  // not the system's 512 KB (Android's 1 MB): the CRT pass's shaders are compiled here
 #else
     std::thread(render_loop).detach();  // runs what create_resources queued, then the game's frames
 #endif

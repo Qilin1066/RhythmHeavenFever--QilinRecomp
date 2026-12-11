@@ -1,6 +1,6 @@
 # RhythmHeavenFever--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux and iPad / iPhone (iOS)**, with an experimental Android build. The Mac download installs it on your iPad or iPhone.
 
 A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 2012; *Rhythm Heaven Fever* in North America) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
@@ -52,6 +52,7 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 | Windows installer | ✅ |
 | Downloads (Windows, Linux x86-64 and ARM64, macOS) | ✅ built and checked by CI |
 | iPad and iPhone (Play on iPad, from the Mac download) | ✅ built by CI and started in an iPad Simulator (`docs/platforms.md`) |
+| Android phones and tablets (experimental) | 🧪 cross-built and assembled into an APK by CI; not yet played on a device |
 | Lockstep test bot | ✅ plays through the first rhythm tests |
 
 ## Playing
@@ -68,6 +69,7 @@ A built game can't be shared: it is compiled from the game's own code. So the do
    | Linux on ARM64 (Raspberry Pi 4 or 5 with the 64-bit Raspberry Pi OS) | `RhythmHeavenFever--QilinRecomp-X.Y.Z-linux-arm64.tar.gz` |
    | macOS 14.5 or newer, Apple silicon or Intel | `RhythmHeavenFever--QilinRecomp-X.Y.Z-macos.dmg` |
    | iPad or iPhone, iOS 16 or newer | through the Mac download: build the game on the Mac, then **Play on iPad** |
+   | Android 13 or newer, ARM64, Vulkan 1.3 (experimental) | `RhythmHeavenFever--QilinRecomp-X.Y.Z-android-setup-windows-x64.zip`, on a Windows PC (below) |
 
 3. Unpack it and double-click **Play Beat the Beat** (on a Mac, drag **Beat the Beat.app** to Applications and open it; the first time, allow it in System Settings, Privacy & Security, Open Anyway).
 4. Choose the folder holding `sys` and `files` (or drag it onto the window). It says at once if it is another game, region or revision, a disc image, or an incomplete extraction.
@@ -76,6 +78,8 @@ A built game can't be shared: it is compiled from the game's own code. So the do
 The download holds the recompiler (`qilin`), the prebuilt runtime, a C++ compiler (LLVM-MinGW on Windows, zig on Linux; a Mac uses Apple's command line tools, which the app offers to install) and the Rhythm Heaven Fever decompilation's function names. Building runs `qilin symbols` (the names matched to your `main.dol`) and `qilin lift`, then compiles and links the result; nothing made from the game leaves your computer. Saves and settings are in the data folder below, shared with any earlier build. Each download's `README.txt` has the details, and "Check for updates" fetches new releases. Graphics need a Vulkan 1.3 driver.
 
 **On an iPad** (or iPhone, iOS 16 or newer): a Mac is needed, with Xcode (free, from the App Store). Once the Mac app has built the game, its **Play on iPad** builds it for the iPad too, signs it with your own Apple ID (a free one works; the game must then be reinstalled every 7 days, "Reinstall on iPad") and installs it over a cable with a copy of your extracted disc. Two things are worth knowing first. **It needs a controller** (MFi, Xbox or PlayStation; or a keyboard): there are no buttons on the screen, and a tap only presses A. **Its sound is later than on a computer**: about 40 to 50 ms from the game to the iPad's speaker or wired headphones, where Windows gets under 20; most of it is buffering in the sound library on Apple's systems that the game can't shorten yet, and the game has no setting to make up for it. Wireless headphones add a tenth of a second or more. `docs/platforms.md` has the details.
+
+**On Android** (experimental; Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver; not yet tried on a real device): a Windows PC builds the app. Unzip the `android-setup-windows-x64` download, open **Set up Beat the Beat for Android**, choose your extracted disc's folder and click **Create Android app**. The first time, it downloads Python, Java and the Android build tools from their official sources into `%LOCALAPPDATA%\qilin\beatthebeat-android-builder`. It then lifts the game from your disc on the PC and builds `BeatTheBeat-Android.apk`, a personal app signed with your PC's own Android key. Copy the APK and your extracted disc's folder to the phone, install the app, open it, choose the folder (it is copied into the app) and tap Play. On the screen, **A** (bottom right) and **B** (bottom left) are large, for a thumb each, with **A+B** above A for both at once; the arrows at the top left, and −, HOME and +, are for the game's menus. A touch reaches the game at the Wii Remote's next report, not a frame later. **Settings** at the top right opens the settings menu, which takes taps. The start screen can switch the touch controls off, for a controller. Sound on a phone comes later than on a computer. Linux and macOS users can build the APK by hand from the `android-arm64` kit: its `README.txt` has the steps.
 
 **If you used the installer before:** `install.cmd` (below) installed the game into `%LOCALAPPDATA%\Programs\Beat the Beat - Rhythm Paradise`, which the download leaves alone. To remove it, use Settings, Apps, Installed apps, "Beat the Beat: Rhythm Paradise (Qilin recompilation)", Uninstall (or `Uninstall.cmd` in that folder); saves and settings stay.
 
@@ -257,7 +261,7 @@ Keep `DIR` out of the repository: its pictures come from the game.
 | `tools/analysis/` | `port_symbols.py` and other analysis scripts |
 | `tools/bot/` | The lockstep test bot |
 | `tools/install/` | The Windows installer behind `install.cmd` |
-| `tools/player-kit/` | The downloads: the launcher (`launcher/`, copied unchanged from Toy Commander's), the packaging scripts and their checks |
+| `tools/player-kit/` | The downloads: the launcher (`launcher/`, copied unchanged from Toy Commander's), the Android app and its Windows setup (`android/`, `android-builder/`, from Mario Kart: Double Dash!! QilinRecomp's), the packaging scripts and their checks |
 | `third_party/rhf/` | The Rhythm Heaven Fever decomp's symbols and splits (CC0) |
 | `docs/` | Roadmap and design targets, prior art, analysis and status notes |
 
