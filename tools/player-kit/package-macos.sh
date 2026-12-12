@@ -1,7 +1,7 @@
 #!/bin/sh
 # Builds the macOS download (what package.sh is for Windows), as Toy Commander's
 # and Punch-Out's:
-#   tools/player-kit/package-macos.sh <version> <out.dmg>
+#   tools/player-kit/package-macos.sh <version> <out.dmg> [<recomplauncher.zip>]
 #
 # On a Mac with Xcode 16 or newer, universal (arm64 and x86_64), into a disk
 # image holding the app, a link to /Applications and README.txt:
@@ -36,6 +36,8 @@
 set -eu
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+zip_out=
+if [ -n "${3:-}" ]; then zip_out=$(cd "$(dirname "$3")" && pwd)/$(basename "$3"); fi
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 . "$here/games.sh"
@@ -163,6 +165,7 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 # The disk image: the app, a link to /Applications to drag it onto, the readme.
+cp "$root/recomplauncher.json" "$image/"
 ln -s /Applications "$image/Applications"
 rm -f "$out"
 made=no
@@ -173,5 +176,12 @@ for attempt in 1 2 3; do
     sleep 5
 done
 [ "$made" = yes ] || { echo "can't make the disk image" >&2; exit 1; }
+if [ -n "$zip_out" ]; then
+    # The launcher extracts an archive. Its ZIP holds the signed app and
+    # manifest at the root, without the DMG's Applications shortcut.
+    rm "$image/Applications"
+    rm -f "$zip_out"
+    ditto -c -k "$image" "$zip_out"
+fi
 rm -rf "$stage"
 echo "Packaged $out ($(du -h "$out" | cut -f1))"

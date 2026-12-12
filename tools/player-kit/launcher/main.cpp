@@ -30,10 +30,12 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -131,6 +133,87 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
         case Stage::Done: return {"Done", 1.0f};
     }
     return {"", 0.0f};
+}
+
+// RecompLauncher runs these modes without initializing SDL video or opening our
+// launcher. The remembered input stays where the player extracted it.
+int recomplauncher_main(bool prepare, std::string_view selected) {
+    const auto fail = [](const std::string& reason) {
+        std::fprintf(stderr, "%s\n", reason.c_str());
+        return 1;
+    };
+    const char* data = SDL_getenv("RECOMPLAUNCHER_DATA");
+    if (!data || !*data || !from_utf8(data).is_absolute())
+        return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
+    auto loaded = load_kit(own_path(), from_utf8(data));
+    if (!loaded) return fail(loaded.error());
+    Kit& kit = *loaded;
+    kit.work = kit.user / "work";
+    if (!claim_folder(kit)) return fail("This folder's launcher is already open.");
+
+    std::string disc(selected);
+    if (disc.empty()) {
+        const auto remembered = read_file(kit.disc_file(), 64 * 1024);
+        if (remembered) disc = *remembered;
+    }
+    if (disc.empty())
+        return fail("Choose your extracted disc folder in RecompLauncher setup first.");
+    std::error_code ec;
+    const fs::path input = fs::absolute(from_utf8(disc), ec);
+    if (ec) return fail("Couldn't resolve the disc folder: " + ec.message());
+
+    const auto identity = build_identity(kit);
+    if (!identity) return fail(identity.error());
+    const bool current = up_to_date(kit, *identity);
+    if (!prepare) {
+        if (!current) return fail("Run RecompLauncher setup to build this version of the game.");
+        if (!fs::is_directory(input, ec))
+            return fail("The extracted disc folder has moved. Choose it again in RecompLauncher setup.");
+        auto command = game_command(kit, input);
+        if (!command) return fail(command.error());
+#if defined(__APPLE__)
+        command->environment = apple_game_environment(kit);
+#endif
+        command->environment.emplace_back("BEATTHEBEAT_SAVE_DIR", show(kit.user));
+        const auto result = run(*command);
+        if (!result) return fail("The game didn't start: " + result.error());
+        return static_cast<int>(*result);
+    }
+
+    std::puts("progress 0 Checking the extracted Wii disc");
+    std::fflush(stdout);
+    const InputCheck check = check_input(kit, input);
+    if (!check.ok) {
+        std::printf("wrong-input game %s\n", check.message.c_str());
+        return 1;
+    }
+
+    if (!current) {
+        BuildOptions options;
+        options.check_input = false;  // checked above so the launcher can reopen the input picker
+#if defined(__APPLE__)
+        const auto apple = check_apple_tools(kit);
+        if (apple.result != AppleToolsCheck::Result::Ready) return fail(apple.message);
+        options.game_environment = apple_game_environment(kit);
+#endif
+        options.game_environment.emplace_back("BEATTHEBEAT_SAVE_DIR", show(kit.user));
+        BuildProgress progress;
+        const std::atomic<bool> cancel{false};
+        auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
+        std::pair<std::string, float> last;
+        while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
+            const auto status = build_progress(kit, progress);
+            if (status == last || status.second >= 1.0f) continue;
+            last = status;
+            std::printf("progress %.3f %s\n", static_cast<double>(status.second), status.first.c_str());
+            std::fflush(stdout);
+        }
+        if (const auto result = build.get(); !result) return fail(result.error());
+    }
+
+    if (const auto saved = write_file(kit.disc_file(), show(input)); !saved) return fail(saved.error());
+    std::puts(current ? "progress 1 Already built" : "progress 1 Ready to play");
+    return 0;
 }
 
 // One game of the download, and where it is.
@@ -835,6 +918,10 @@ void App::draw_disc_prompt(bool focus) {
 }
 
 void App::draw_update() {
+    if (const char* managed = SDL_getenv("RECOMPLAUNCHER"); managed && std::string_view(managed) == "1") {
+        ImGui::TextColored(kQuiet, "RecompLauncher keeps this game up to date.");
+        return;
+    }
     ImGui::Separator();
     const bool idle = !busy_;
     const bool building = building_ >= 0;
@@ -1245,6 +1332,16 @@ void App::draw_row(std::size_t index) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1) {
+        const std::string_view mode = argv[1];
+        if (mode == "--recomplauncher-prepare" || mode == "--recomplauncher-play") {
+            constexpr std::string_view disc_arg = "--disc=";
+            const std::string_view arg = argc > 2 ? argv[2] : "";
+            return recomplauncher_main(mode == "--recomplauncher-prepare", arg.starts_with(disc_arg) ? arg.substr(disc_arg.size())
+                                                                                                   : std::string_view());
+        }
+    }
+
     // `--game <name>`: a game's own shortcut, in a download of several.
     std::string wanted_game;
     for (int i = 1; i + 1 < argc; ++i)

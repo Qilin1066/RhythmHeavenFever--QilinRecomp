@@ -1,9 +1,8 @@
 name: macOS download
 
 # Builds the macOS download (tools/player-kit/package-macos.sh), as Toy
-# Commander's: one universal disk image,
-# RhythmHeavenFever--QilinRecomp-X.Y.Z-macos.dmg, for Apple silicon and Intel
-# Macs, whose app carries the iOS kit for the launcher's "Play on iPad"
+# Commander's: a universal disk image and a ZIP for RecompLauncher, for Apple
+# silicon and Intel Macs. Both carry the iOS kit for the launcher's "Play on iPad"
 # (tools/player-kit/package-ios-kit.sh, built in the ios-kit job for a device
 # and for the Simulator; check-ios-kit.sh links an app from each and runs the
 # Simulator's in its self test). On every push, as an artifact to check,
@@ -131,13 +130,19 @@ jobs:
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           clang++ --version
-          tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg"
+          tools/player-kit/package-macos.sh "$version" "$PWD/$PACKAGE-$version-macos.dmg" "$PWD/$PACKAGE-$version-macos-universal.zip"
       - name: Check (Apple silicon)
-        run: tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+        run: |
+          tools/player-kit/check-macos.sh "$PWD/$PACKAGE-$VERSION-macos.dmg"
+          zip="$PWD/$PACKAGE-$VERSION-macos-universal.zip"
+          unzip -p "$zip" recomplauncher.json | cmp recomplauncher.json -
+          unzip -Z -1 "$zip" | grep -Fx "$TITLE.app/Contents/MacOS/Play $TITLE"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos
-          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+          path: |
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos.dmg
+            ${{ env.PACKAGE }}-${{ env.VERSION }}-macos-universal.zip
           retention-days: 14
 
   # The same download on an Intel Mac: the x86_64 half, and Apple clang's
@@ -186,12 +191,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           dmg="$PACKAGE-$VERSION-macos.dmg"
+          zip="$PACKAGE-$VERSION-macos-universal.zip"
+          test -f "$zip" || exit 1
           mac="On a Mac (macOS 14.5 or newer, Apple silicon or Intel): download $dmg, open it and drag $TITLE.app onto Applications, then open it. The app isn't signed by an Apple developer account, so the first time macOS stops it: open System Settings, Privacy & Security, click Open Anyway beside \"$TITLE was blocked\" and confirm; macOS asks only once. The game is compiled with Apple's own compiler: if the Mac doesn't have Apple's command line tools yet, the app offers Apple's installer. On an iPad (or iPhone, iOS 16 or newer): through this Mac download. Once the game is built for the Mac, the app's Play on iPad builds it for the iPad with Xcode (free, from the App Store), signs it with your own Apple ID and installs it with a copy of your extracted disc; with a free Apple ID it must be reinstalled every 7 days (Reinstall on iPad). It needs a controller there, and the sound reaches the speaker later than on a computer (README.txt in the download says how much)."
           attach() {
             # The Windows and Linux workflows attach theirs to the same release:
             # whichever comes first creates it.
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber || return 1
+              gh release upload "$GITHUB_REF_NAME" "$dmg" "$zip" --clobber || return 1
               # Another workflow wrote the notes: add the Mac's steps once.
               body=$(gh release view "$GITHUB_REF_NAME" --json body --jq .body) || return 1
               case "$body" in
@@ -199,7 +206,7 @@ jobs:
                 *) gh release edit "$GITHUB_REF_NAME" --notes "$body"$'\n\n'"$mac" || return 1 ;;
               esac
             else
-              gh release create "$GITHUB_REF_NAME" "$dmg" --title "Beat the Beat: Rhythm Paradise QilinRecomp $VERSION" \
+              gh release create "$GITHUB_REF_NAME" "$dmg" "$zip" --title "Beat the Beat: Rhythm Paradise QilinRecomp $VERSION" \
                 --notes "$mac You need your own copy of the game, $DISC: choose its folder in the app (or drag it onto the window), and the first start builds the game from it in a few minutes. Changes: CHANGELOG.md."
             fi
           }

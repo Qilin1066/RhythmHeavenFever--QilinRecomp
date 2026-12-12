@@ -1,0 +1,109 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Beat the Beat: Rhythm Paradise",
+  "repo": "Qilin1066/RhythmHeavenFever--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Extracted Wii disc (SOMP01, revision 0)",
+      "help": "In Dolphin, extract the Europe/Australia disc and select the folder containing sys and files. Keep that folder for play and updates.",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "ids": [
+          "SOMP01"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Beat the Beat.exe",
+      "Play Beat the Beat",
+      "Beat the Beat.app"
+    ],
+    "args": [
+      "--recomplauncher-play"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Beat the Beat.exe",
+      "Play Beat the Beat",
+      "Beat the Beat.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--disc={input:game}"
+    ],
+    "label": "Build Beat the Beat from your extracted Wii disc",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/beatthebeat.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "group": "Display",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "group": "Audio",
+      "defaults": {
+        "audio/volume": "100"
+      },
+      "slider": {
+        "key": "audio/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  },
+  "saves": [
+    "{data}/nand"
+  ]
+}

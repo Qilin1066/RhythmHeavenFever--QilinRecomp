@@ -57,6 +57,8 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 
 ## Playing
 
+[RecompLauncher](https://recomplauncher.com/) can also set up and launch the desktop releases. In its setup, choose the extracted Europe/Australia disc folder containing `sys` and `files`. Keep that folder for play and updates. RecompLauncher manages its own copy of the settings and saves, and can back up the saves from its managed install. On macOS, install Apple's Command Line Tools before setup (`xcode-select --install`).
+
 A built game can't be shared: it is compiled from the game's own code. So the downloads carry everything else, and the first start builds the game on your computer from your own disc.
 
 1. Extract your disc to a folder with Dolphin: right-click the game, Properties, Filesystem, right-click the disc, Extract Entire Disc. It must be the Europe/Australia release, disc `SOMP01`, revision 0. A `.wbfs`, `.iso` or `.rvz` isn't read as it is.
