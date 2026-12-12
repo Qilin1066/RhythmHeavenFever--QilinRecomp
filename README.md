@@ -31,6 +31,8 @@ A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 201
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows (with an installer too), Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ## Status
 
 Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings menu; small improvements may still come. A feature the port doesn't meet stops the run with a message (listed in `docs/runtime.md`).
@@ -141,7 +143,6 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 
 | `[display]` | |
 |---|---|
-| `preset` | `original` (the console's picture), `low-end` (Raspberry Pi 4–class), `desktop` (3× resolution, 16× anisotropic); later keys override it |
 | `fullscreen` | `true` / `false` |
 | `internal_scale` | 1–8× the console's 640×528, or `0` for automatic |
 | `anisotropy` | 1, 2, 4, 8 or 16 |

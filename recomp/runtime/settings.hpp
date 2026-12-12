@@ -1,11 +1,9 @@
 // The settings file (settings.cpp): enhancements and the console's own
-// settings, with presets, as in the other Qilin recomps ("settings, not
-// platform branches": docs/roadmap-and-design-targets.md).
+// settings, as in the other Qilin recomps.
 //
 //   <the game's data folder>/beatthebeat.ini   (QILIN_SETTINGS=<file> instead)
 //
-// Written with every key, commented, on the first run. A preset sets the
-// enhancements' defaults; any key after it overrides one. A key that isn't
+// Written with every key, commented, on the first run. A key that isn't
 // known or a value that doesn't fit is said (in the log and in the window,
 // with its line) and left at its default: the rest of the file is kept, and
 // the file as it was is kept beside it as beatthebeat.ini.bad (nothing is
@@ -14,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <filesystem>
 #include <istream>
 #include <string>
@@ -75,7 +74,7 @@ Controls default_controls();
 
 struct Settings {
     // [display]
-    std::string preset = "original";  // original, low-end, desktop
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     bool fullscreen = false;          // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     std::string monitor;              // the display's name (empty: the main one)
     Scaling scaling = Scaling::fit;   // the picture's size in the window
@@ -141,8 +140,7 @@ bool save_settings_file(const std::filesystem::path& path, const Settings& s);
 // The file's text, with its comments, for these values (what save writes).
 std::string settings_text(const Settings& s);
 const char* scaling_name(Scaling s);
-// Sets a preset's enhancements (and its name); false for an unknown one.
-bool apply_preset(Settings& s, const std::string& name);
+void set_original_display(Settings& s, bool original);
 // Where the file is.
 std::filesystem::path settings_path();
 // The game's data folder: saves, the settings file, the pipeline cache.

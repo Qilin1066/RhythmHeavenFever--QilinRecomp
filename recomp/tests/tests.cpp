@@ -2179,6 +2179,17 @@ void test_dpl2() {
 
 // ---------------------------------------------------------------- settings
 void test_settings() {
+    {
+        rt::Settings display;
+        display.internal_scale = 3;
+        display.anisotropy = 8;
+        const std::string saved = rt::settings_text(display);
+        rt::set_original_display(display, true);
+        CHECK(display.internal_scale == 1 && display.anisotropy == 1);
+        CHECK(rt::settings_text(display) == saved);
+        rt::set_original_display(display, false);
+        CHECK(display.internal_scale == 3 && display.anisotropy == 8);
+    }
     auto parse = [](const char* text, rt::Settings& s, std::string& error, unsigned& line) {
         std::istringstream in(text);
         s = rt::Settings{};
@@ -2190,7 +2201,7 @@ void test_settings() {
     // a preset, then a key overriding it; comments and blank lines
     CHECK(parse("# comment\n[display]\npreset = desktop\nanisotropy = 4  # trailing\n\n[console]\nlanguage = 2\nwidescreen = false\n",
                 s, error, line));
-    CHECK(s.preset == "desktop" && s.internal_scale == 3 && s.anisotropy == 4 && s.language == 2 && !s.widescreen);
+    CHECK(s.internal_scale == 3 && s.anisotropy == 4 && s.language == 2 && !s.widescreen);
     CHECK(parse("[display]\npreset = original\n", s, error, line) && s.internal_scale == 1 && s.anisotropy == 1);
     // a PAL Wii's languages, Dutch among them (the game reads 6), and no Japanese (0)
     CHECK(parse("[console]\nlanguage = 6\n", s, error, line) && s.language == 6);
@@ -2217,7 +2228,7 @@ void test_settings() {
     // what the menu saves reads back as the same settings (every key, set
     // away from its default)
     rt::Settings w;
-    w.preset = "desktop", w.fullscreen = true, w.monitor = "Second Display", w.scaling = rt::Scaling::integer;
+    w.fullscreen = true, w.monitor = "Second Display", w.scaling = rt::Scaling::integer;
     w.smooth = false, w.internal_scale = 5, w.anisotropy = 8, w.vsync = false, w.gpu = "Some GPU", w.rumble = false;
     w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;

@@ -196,8 +196,31 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
 }
 }  // namespace
 
-// The presets: what each sets before the file's own keys.
-bool apply_preset(Settings& s, const std::string& name) {
+void set_original_display(Settings& s, bool original) {
+    if (original == bool(s.enhanced_display)) return;
+    if (original) {
+        s.enhanced_display = std::make_shared<Settings>(s);
+        s.anisotropy = 1;
+        s.smaa = false;
+        s.fsr = false;
+        s.smooth = false;
+        s.internal_scale = 1;
+        s.texture_packs = false;
+        s.look = Settings{}.look;
+        return;
+    }
+    const auto enhanced = std::move(s.enhanced_display);
+    s.anisotropy = enhanced->anisotropy;
+    s.smaa = enhanced->smaa;
+    s.fsr = enhanced->fsr;
+    s.smooth = enhanced->smooth;
+    s.internal_scale = enhanced->internal_scale;
+    s.texture_packs = enhanced->texture_packs;
+    s.look = enhanced->look;
+}
+
+// Expand preset keys from older settings files.
+static bool read_legacy_preset(Settings& s, const std::string& name) {
     if (name == "original") {  // the console's picture: 1x, its filtering, vsync
         s.internal_scale = 1, s.anisotropy = 1, s.vsync = true, s.smaa = false, s.fsr = false;
     } else if (name == "low-end") {  // a Raspberry Pi 4-class board: the console's work, nothing more
@@ -208,13 +231,17 @@ bool apply_preset(Settings& s, const std::string& name) {
     } else {
         return false;
     }
-    s.preset = name;
     return true;
 }
 
 // The file, with its comments, for the values in `s` (the first run's
 // default file, and what the menu saves).
 std::string settings_text(const Settings& s) {
+    if (s.enhanced_display) {
+        Settings saved = s;
+        set_original_display(saved, false);
+        return settings_text(saved);
+    }
     auto b = [](bool v) { return v ? "true" : "false"; };
     // A name as the file holds it (Mario Kart's): in quotes where it has a #
     // (else a comment), opens with a quote, or begins or ends with white
@@ -237,9 +264,6 @@ std::string settings_text(const Settings& s) {
     line("# Delete this file to get the defaults back.");
     line("");
     line("[display]");
-    line("# original: the console's picture. low-end: for a Raspberry Pi 4-class board.");
-    line("# desktop: 3x internal resolution, 16x anisotropic filtering.");
-    line("preset = " + s.preset);
     line("# Borderless fullscreen at the desktop's resolution (F11 or Alt+Enter switch it).");
     line(std::string("fullscreen = ") + b(s.fullscreen));
     line("# The display, by name (empty: the main one).");
@@ -420,7 +444,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             out = static_cast<std::remove_reference_t<decltype(out)>>(v);
         };
         if (section == "display" && key == "preset") {
-            if (!apply_preset(s, value)) return bad("the presets are original, low-end and desktop");
+            if (!read_legacy_preset(s, value)) return bad("the presets are original, low-end and desktop");
         } else if (section == "display" && key == "fullscreen") {
             boolean(s.fullscreen);
         } else if (section == "display" && key == "internal_scale") {

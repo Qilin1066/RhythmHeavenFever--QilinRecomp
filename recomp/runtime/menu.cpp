@@ -695,6 +695,12 @@ void Menu::controls_page() {
 
 void Menu::display_page() {
     Settings& s = settings();
+    bool original = bool(s.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) set_original_display(s, original);
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
@@ -819,12 +825,6 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Enhancements");
-    static constexpr const char* kPresets[] = {"original", "low-end", "desktop"};
-    if (ImGui::BeginCombo("Preset", s.preset.c_str())) {
-        for (const char* p : kPresets)
-            if (ImGui::Selectable(p, s.preset == p)) apply_preset(s, p);
-        ImGui::EndCombo();
-    }
     int scale = int(s.internal_scale);
     char label[96];
     if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", gx::internal_scale());
