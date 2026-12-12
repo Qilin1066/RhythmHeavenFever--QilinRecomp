@@ -11,7 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-12
+
 ### Added
+
+- **RecompLauncher support** for desktop releases. RecompLauncher can build the game from the player’s extracted Europe/Australia Wii disc, launch it directly, expose fullscreen and volume settings, and back up saves. The macOS release also ships a ZIP for RecompLauncher. Keep the extracted disc folder for play and updates.
 
 - **An experimental Android build** (Android 13 or newer, ARM64, Vulkan 1.3), ported from Mario Kart: Double Dash!! QilinRecomp's: a Windows setup (`Set up Beat the Beat for Android.exe`, in the `android-setup-windows-x64` download) downloads the Android build tools, lifts the game from the player's own extracted disc on the PC and builds a personal APK, `BeatTheBeat-Android.apk`; the `android-arm64` kit's `build-apk.py` does the same by hand on Windows, Linux or macOS. The app copies the extracted disc in from a chosen folder, checks it is `SOMP01` revision 0, and starts the game with its saves, settings and log in the app's own files. Touch controls made for this game: large A and B buttons for a thumb each, an A+B button, the d-pad, −, HOME and +, all as the Wii Remote's buttons, which the game reads at the remote's next report (no frame's delay). A Settings button opens the settings menu, which takes taps; the start screen can switch the touch controls off for a controller. The game pauses in the background and its picture comes back on return. CI cross-builds the runtime with the NDK (warnings as errors), audits the kit and assembles a check APK with stand-in code; nothing has been played on an Android device yet. New tests: `qilin_touch_test` (the touch state the game reads), the overlay's layout and fingers on a JVM (`qilin_android_touch_layout_test`, where a JDK is installed), and the setup's backend (`tools/tests/android_builder_test.py`).
 
