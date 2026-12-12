@@ -901,10 +901,10 @@ bool run(const std::function<void()>& game) {
     rebuild_controls();
     attach_connected();
     std::fprintf(stderr,
-                 "qilin_run: settings: %s (preset %s, %ux internal resolution, %ux anisotropic filtering)\n"
+                 "qilin_run: settings: %s (%ux internal resolution, %ux anisotropic filtering)\n"
                  "qilin_run: controls as the settings file has them (the menu's Controls page sets them); "
                  "F1 or Esc: settings, F3: frame times, F11 or Alt+Enter: full screen\n",
-                 qilin::utf8_path(settings_path()).c_str(), settings().preset.c_str(), gx::internal_scale(), settings().anisotropy);
+                 qilin::utf8_path(settings_path()).c_str(), gx::internal_scale(), settings().anisotropy);
 
     apply_display_mode();  // before the game's threads: the clock's speed is set here first
     g_report_extra = gx::vblank_report;
