@@ -1,16 +1,38 @@
 // PNG and tar, the little of each a capture needs (capture.hpp).
 #include "capture.hpp"
-#include "staged_file.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <initializer_list>
+#include <string_view>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
+#endif
 
 namespace qilin::host {
 
 namespace {
+
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() && path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
 uint32_t crc32(const uint8_t* p, size_t n) {
     static const std::array<uint32_t, 256> table = [] {
         std::array<uint32_t, 256> t{};
@@ -35,19 +57,76 @@ void chunk(std::vector<uint8_t>& png, const char* type, const std::vector<uint8_
     png.insert(png.end(), data.begin(), data.end());
     put32(png, crc32(png.data() + from, png.size() - from));
 }
+
+std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::path& stage) {
+    static std::atomic<uint64_t> next{0};
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        stage = file.parent_path() /
+                (".qilin-capture-" + std::to_string(tick) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".part");
+#if defined(_WIN32)
+        auto* out = _wfopen(stage.c_str(), L"wbx");
+#else
+        auto* out = std::fopen(stage.c_str(), "wbx");
+#endif
+        if (out || errno != EEXIST) return out;
+    }
+    return nullptr;
+}
+
+bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path& destination) {
+#if defined(_WIN32)
+    return MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned dont_replace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, stage.c_str(), AT_FDCWD, destination.c_str(), dont_replace) == 0)
+        return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(stage.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+#endif
+    // Older systems can publish a new name with a hard link. The caller
+    // removes the staging name after publication.
+    return link(stage.c_str(), destination.c_str()) == 0;
+#endif
+}
+bool sync_capture(std::FILE* file) {
+    if (std::fflush(file) != 0) return false;
+#if defined(_WIN32)
+    return _commit(_fileno(file)) == 0;
+#else
+    const int fd = fileno(file);
+#if defined(__APPLE__) && defined(F_FULLFSYNC)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
+    return fsync(fd) == 0;
+#endif
+}
 }  // namespace
 
+std::string capture_archive_name() {
+    static std::atomic<uint64_t> serial{0};
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool converted = localtime_s(&local, &now) == 0;
+    const auto process = GetCurrentProcessId();
+#else
+    const bool converted = localtime_r(&now, &local) != nullptr;
+    const auto process = getpid();
+#endif
+    char date[32]{};
+    const char* stamp = converted && std::strftime(date, sizeof date, "%Y%m%d-%H%M%S", &local) ? date : "unknown";
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    return std::string("capture-") + stamp + "-" + std::to_string(process) + "-" +
+           std::to_string(tick) + "-" + std::to_string(serial.fetch_add(1, std::memory_order_relaxed));
+}
+
 std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height) {
-    constexpr uint32_t max_chunk = 0x7FFFFFFF;
-    constexpr uint32_t block_size = 65535;
-    if (!width || !height || width > max_chunk || height > max_chunk) return {};
-    const uint64_t raw_size = (uint64_t{width} * 3 + 1) * height;
-    const uint64_t z_size = raw_size + (raw_size / block_size + (raw_size % block_size != 0)) * 5 + 6;
-    if (z_size > max_chunk || uint64_t{width} * height * 4 != rgba.size()) return {};
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 || size_t{width} * height * 4 != rgba.size()) return {};
     std::vector<uint8_t> png = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};  // "\x89PNG", CR LF, ^Z, LF
-    constexpr size_t framing_bytes = 8 + 3 * 12 + 13;
-    if (z_size + framing_bytes > png.max_size()) return {};
-    png.reserve(static_cast<size_t>(z_size + framing_bytes));
     std::vector<uint8_t> header;
     put32(header, width), put32(header, height);
     header.insert(header.end(), {8, 2, 0, 0, 0});  // 8 bits a channel, RGB, deflate, the one filter set, not interlaced
@@ -55,9 +134,11 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     // Write the stored zlib blocks directly into IDAT, buffering one RGB row
     // rather than keeping both a full unfiltered image and a second zlib stream.
     const size_t stride = size_t{width} * 3 + 1;
-    constexpr size_t kAdlerBatch = 5552;
-    size_t remaining = static_cast<size_t>(raw_size), block_left = 0;
-    put32(png, static_cast<uint32_t>(z_size));
+    constexpr size_t kBlock = 65535, kAdlerBatch = 5552;
+    size_t remaining = stride * height, block_left = 0;
+    const size_t idat_size = remaining + ((remaining + kBlock - 1) / kBlock) * 5 + 6;
+    png.reserve(png.size() + idat_size + 24);  // IDAT overhead and IEND
+    put32(png, static_cast<uint32_t>(idat_size));
     const size_t idat = png.size();
     png.insert(png.end(), {'I', 'D', 'A', 'T', 0x78, 0x01});
     std::vector<uint8_t> row(stride);
@@ -68,7 +149,7 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
         for (uint32_t x = 0; x < width; ++x, out += 3, line += 4) out[0] = line[0], out[1] = line[1], out[2] = line[2];
         for (size_t i = 0; i < stride;) {
             if (!block_left) {
-                block_left = std::min<size_t>(remaining, block_size);
+                block_left = std::min(remaining, kBlock);
                 remaining -= block_left;
                 png.insert(png.end(), {uint8_t(remaining == 0), uint8_t(block_left), uint8_t(block_left >> 8),
                                        uint8_t(~block_left), uint8_t(~block_left >> 8)});
@@ -87,22 +168,26 @@ std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint
     return png;
 }
 
-TarWriter::TarWriter(const std::filesystem::path& file) : file_(file) {
-    if (file_.empty()) return;
-    out_ = qilin::rt::open_staged_output(file_, temporary_);
+TarWriter::TarWriter(const std::filesystem::path& file) {
+    if (!valid_path(file)) return;
+    std::error_code ec;
+    file_ = std::filesystem::absolute(file, ec);
+    if (ec || std::filesystem::exists(file_, ec) || ec) return;
+    out_ = open_staged_tar(file_, temporary_);
     ok_ = out_ != nullptr;
 }
 
 TarWriter::~TarWriter() {
     if (!out_) return;
-    std::fclose(out_);  // never closed: not a whole archive
-    std::error_code ec;
-    std::filesystem::remove(temporary_, ec);
+    std::fclose(out_);
+    std::error_code ignored;
+    std::filesystem::remove(temporary_, ignored);
 }
 
-bool TarWriter::write_header(const std::string& name, uint64_t size) {
-    constexpr uint64_t max_octal = (uint64_t{1} << 33) - 1;
-    if (name.empty() || name.size() > 99 || size > max_octal) return false;
+bool TarWriter::header(const std::string& name, uint64_t size) {
+    constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;  // eleven octal digits
+    constexpr std::size_t name_bytes = 100, prefix_bytes = 155;
+    if (name.empty() || name.size() > prefix_bytes + 1 + name_bytes || size > max_size) return false;
     for (const unsigned char c : name)
         if (c < 0x20 || c == 0x7f || c == '\\' || c == ':') return false;
     std::string_view components(name);
@@ -114,13 +199,21 @@ bool TarWriter::write_header(const std::string& name, uint64_t size) {
         components.remove_prefix(slash + 1);
     }
     char h[512] = {};
-    std::memcpy(h, name.data(), name.size());
+    std::string_view member(name);
+    if (member.size() > name_bytes) {
+        const auto split = member.rfind('/', prefix_bytes);
+        if (split == member.npos || member.size() - split - 1 > name_bytes) return false;
+        std::memcpy(h + 345, member.data(), split);
+        member.remove_prefix(split + 1);
+    }
+    std::memcpy(h, member.data(), member.size());
     std::snprintf(h + 100, 8, "%07o", 0644u);
     std::snprintf(h + 108, 8, "%07o", 0u);
     std::snprintf(h + 116, 8, "%07o", 0u);
     std::snprintf(h + 124, 12, "%011llo", static_cast<unsigned long long>(size));
-    const auto seconds = static_cast<uint64_t>(std::time(nullptr));
-    std::snprintf(h + 136, 12, "%011llo", static_cast<unsigned long long>(seconds <= max_octal ? seconds : 0));
+    const auto utc = std::time(nullptr);
+    const auto stamp = utc > 0 ? std::min(static_cast<uint64_t>(utc), max_size) : 0;
+    std::snprintf(h + 136, 12, "%011llo", static_cast<unsigned long long>(stamp));
     std::memset(h + 148, 0x20, 8);  // the checksum's own field counts as spaces
     h[156] = 0x30;                  // "0": a file
     std::memcpy(h + 257, "ustar", 6);
@@ -132,50 +225,52 @@ bool TarWriter::write_header(const std::string& name, uint64_t size) {
     return std::fwrite(h, 1, sizeof h, out_) == sizeof h;
 }
 
-bool TarWriter::write_padding(uint64_t size) {
+bool TarWriter::pad(uint64_t size) {
     static const char zeros[512] = {};
-    const size_t pad = static_cast<size_t>((512 - size % 512) % 512);
-    return pad == 0 || std::fwrite(zeros, 1, pad, out_) == pad;
+    const size_t bytes = static_cast<size_t>((512 - size % 512) % 512);
+    return bytes == 0 || std::fwrite(zeros, 1, bytes, out_) == bytes;
 }
 
 void TarWriter::add(const std::string& name, const void* data, size_t size) {
-    ok_ = ok_ && (!size || data) && write_header(name, size) &&
-        (size == 0 || std::fwrite(data, 1, size, out_) == size) && write_padding(size);
+    if (!out_) return;
+    ok_ = ok_ && (!size || data) && header(name, size) && (!size || std::fwrite(data, 1, size, out_) == size) && pad(size);
 }
 
 bool TarWriter::add_file(const std::string& name, const std::filesystem::path& file) {
-    if (!ok_) return false;
+    if (!valid_path(file)) return false;
+    if (!out_ || !ok_) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file, ec)) return false;
     std::ifstream in(file, std::ios::binary | std::ios::ate);
-    if (!in) return false;
-    const std::streamoff end = in.tellg();
-    if (end < 0) return false;
-    in.seekg(0);
-    if (!in) return false;
-    const auto size = static_cast<uint64_t>(end);
-    ok_ = write_header(name, size);
-    std::array<char, 65536> buffer;
-    for (uint64_t remaining = size; ok_ && remaining;) {
-        const size_t count = static_cast<size_t>(std::min<uint64_t>(remaining, buffer.size()));
-        in.read(buffer.data(), static_cast<std::streamsize>(count));
-        ok_ = in && std::fwrite(buffer.data(), 1, count, out_) == count;
-        remaining -= count;
+    const auto length = in.tellg();
+    if (length < 0 || !in.seekg(0)) return false;
+    const auto size = static_cast<uint64_t>(length);
+    if (!header(name, size)) return ok_ = false;
+    char block[65536];
+    for (uint64_t remaining = size; remaining;) {
+        const size_t bytes = static_cast<size_t>(std::min<uint64_t>(remaining, sizeof block));
+        if (!in.read(block, static_cast<std::streamsize>(bytes)) || std::fwrite(block, 1, bytes, out_) != bytes) return ok_ = false;
+        remaining -= bytes;
     }
-    ok_ = ok_ && write_padding(size);
-    return ok_;
+    return ok_ = pad(size);
 }
 
 bool TarWriter::close() {
-    if (!out_) return false;
+    if (!out_) return ok_;
     static const char zeros[1024] = {};
-    ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros && qilin::rt::sync_output(out_);
+    ok_ = ok_ && std::fwrite(zeros, 1, sizeof zeros, out_) == sizeof zeros;
+    ok_ = ok_ && sync_capture(out_);
     ok_ = std::fclose(out_) == 0 && ok_;
     out_ = nullptr;
-    std::error_code ec;
-    if (ok_) std::filesystem::rename(temporary_, file_, ec);
-    ok_ = ok_ && !ec;
-    if (!ok_) std::filesystem::remove(temporary_, ec);
+    ok_ = ok_ && publish_tar(temporary_, file_);
+    std::error_code ignored;
+    std::filesystem::remove(temporary_, ignored);
+#if !defined(_WIN32)
+    if (ok_) {
+        const int dir = open(file_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dir >= 0) { (void)fsync(dir); ::close(dir); }
+    }
+#endif
     return ok_;
 }
 
