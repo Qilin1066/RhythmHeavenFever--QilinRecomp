@@ -74,7 +74,22 @@ int main() {
     check(qilin::rt::request_save_restore(nand, selected, error), "restore request queued");
     check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
     check(read(save) == "current save", "queued restore leaves running game's save untouched");
+    fs::path neighboring_save = save;
+    neighboring_save += ".restore.tmp";
+    std::ofstream(neighboring_save, std::ios::binary) << "another save";
+    fs::path occupied_stage = save;
+    occupied_stage += ".stage0";
+    fs::create_directory(occupied_stage);
+    std::ofstream(occupied_stage / "save", std::ios::binary) << "already there";
+    fs::path occupied_file = save;
+    occupied_file += ".stage1";
+    std::ofstream(occupied_file, std::ios::binary) << "also there";
     check(qilin::rt::apply_save_restore(nand, error) && read(save) == selected_data, "restore applied before next boot");
+    fs::path owned_stage = save;
+    owned_stage += ".stage2";
+    check(read(neighboring_save) == "another save" && read(occupied_stage / "save") == "already there" &&
+              read(occupied_file) == "also there" && !fs::exists(owned_stage),
+          "restore preserves neighboring files and removes only its own stage");
     bool current_preserved = false;
     for (const auto& item : qilin::rt::save_backups(nand)) current_preserved |= read(item.file) == "current save";
     check(current_preserved, "pre-restore save can be recovered");
@@ -182,6 +197,43 @@ int main() {
         check(fs::exists(recent), "a recent one stays (it may be being written)");
         check(fs::exists(other), "a file that isn't a backup copy stays");
         check(qilin::rt::save_backups(nand).size() == before, "the backups themselves stay");
+    }
+    {
+        const fs::path request = folder / "restore-save.txt";
+        const fs::path failed = folder / "restore-save.failed.txt";
+        const std::string earlier_failure = "previous failure";
+        std::ofstream(failed, std::ios::binary) << earlier_failure;
+        fs::create_directory(request);
+        std::ofstream(request / "notes", std::ios::binary) << "keep";
+        check(!qilin::rt::apply_save_restore(nand, error) && error == "restore request is not a regular file" &&
+                  read(request / "notes") == "keep" && read(failed) == earlier_failure,
+              "a directory at the request path stays in place");
+        fs::remove(request / "notes");
+        fs::remove(request);
+        fs::remove(failed);
+
+        fs::create_directory(failed);
+        std::ofstream(request, std::ios::binary) << "invalid request";
+        check(!qilin::rt::apply_save_restore(nand, error) && fs::is_directory(failed) && read(request) == "invalid request",
+              "a blocked quarantine preserves both paths");
+        fs::remove(request);
+        fs::remove(failed);
+
+        check(qilin::rt::apply_save_restore(nand, error) && error.empty() && qilin::rt::last_restore_failure().empty(),
+              "a start with no request clears earlier restore errors");
+    }
+    {
+        const fs::path test_folder = folder / "ordering";
+        const fs::path history = test_folder / "save-backups" / "title/game";
+        const fs::path a = history / "a.history" / "00000000000000000001-000000.bak";
+        const fs::path z = history / "z.history" / a.filename();
+        fs::create_directories(a.parent_path());
+        fs::create_directories(z.parent_path());
+        std::ofstream(a, std::ios::binary) << "first";
+        std::ofstream(z, std::ios::binary) << "second";
+        const auto sorted = qilin::rt::save_backups(test_folder / "nand");
+        check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
+              "backups with matching timestamps have a stable path order");
     }
     fs::remove_all(folder);
     return failures ? 1 : 0;

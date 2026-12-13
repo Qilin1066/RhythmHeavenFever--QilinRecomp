@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #include "bot.hpp"
 #include "guest.hpp"
@@ -72,7 +73,7 @@ void load() {
 }  // namespace
 
 bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out, std::string& bad) {
-    out.clear();
+    std::vector<ScriptedPress> parsed;
     bool ok = true;
     split(script, ',', [&](std::string_view part) {
         if (!ok || part.empty()) return;
@@ -95,15 +96,19 @@ bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out
             duration = std::strtod(d, &end);
             numbers = end != d;
         }
-        if (at == std::string_view::npos || buttons == 0 || buttons == 0xFFFF || !numbers || *end || !std::isfinite(seconds) ||
+        if (at == std::string_view::npos || buttons == 0 || buttons == 0xFFFF || !numbers ||
+            end != when.data() + when.size() || !std::isfinite(seconds) ||
             !std::isfinite(duration) || !std::isfinite(seconds + duration) || seconds < 0 || duration <= 0) {
             ok = false;
             bad = part;
             return;
         }
-        out.push_back({seconds, seconds + duration, buttons});
+        parsed.push_back({seconds, seconds + duration, buttons});
     });
-    return ok;
+    if (!ok) return false;
+    out = std::move(parsed);
+    bad.clear();
+    return true;
 }
 
 bool input_source() {

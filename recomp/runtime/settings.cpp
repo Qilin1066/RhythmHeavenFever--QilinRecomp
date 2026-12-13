@@ -711,15 +711,18 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     // stop the game (Mario Kart's): the lines that read are kept, the others
     // stay at their defaults, the file as it was is kept beside it as
     // <name>.bad, and a clean file is written in its place.
-    std::error_code ec;
-    std::filesystem::copy_file(path, std::filesystem::path(path) += ".bad", std::filesystem::copy_options::overwrite_existing, ec);
+    std::filesystem::path bad = path;
+    bad += ".bad";
+    const bool backed_up = write_data_file_atomically(bad, text);
     for (const std::string& e : errors) std::fprintf(stderr, "qilin_run: settings: %s, %s: left at its default\n", name.c_str(), e.c_str());
-    const bool kept = !ec && save_settings_file(path, s);
+    const bool kept = backed_up && save_settings_file(path, s);
+    if (!kept) std::fprintf(stderr, "qilin_run: settings: could not repair %s on disk\n", name.c_str());
     std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                  kept ? " (the file as it was is kept beside it, with .bad after its name; the rest is kept)" : "");
     if (problems) {
         problems->push_back(leaf + ": " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                            " didn't read and went back to the default" + (kept ? " (the old file is " + leaf + ".bad):" : ":"));
+                            " didn't read and went back to the default" + (backed_up ? " (the old file is " + leaf + ".bad):" : ":"));
+        if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
         for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
         if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
     }

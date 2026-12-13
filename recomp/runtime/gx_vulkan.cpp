@@ -757,9 +757,10 @@ bool save_pipeline_cache() {
     const std::filesystem::path path = pipeline_cache_path();
     if (path.empty()) return true;
     size_t size = 0;
-    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return true;
+    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, nullptr) != VK_SUCCESS || size == 0) return false;
     std::vector<uint8_t> data(size);
-    if (vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data()) != VK_SUCCESS) return true;
+    const VkResult result = vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data());
+    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
     if (!write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size})) return false;
     g.pipeline_cache_dirty = false;
     return true;
