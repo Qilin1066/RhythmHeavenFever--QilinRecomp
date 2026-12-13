@@ -34,6 +34,8 @@ int main() {
     std::istream broken(&buffer);
     check(qilin::rt::nand_read(broken, bytes, 8) == -64, "host error returns NAND_RESULT_UNKNOWN");
     check(broken.bad(), "hard error is available to the caller");
+    std::iostream unavailable(&buffer);
+    check(!qilin::rt::position_for_read(unavailable), "failed position before a mixed-mode read is reported");
     // A file open both ways (NANDOpen's mode 3): a write, then a read straight after it.
     const std::filesystem::path path =
         std::filesystem::temp_directory_path() / ("qilin_nand_io_test-" + std::to_string(std::random_device{}()) + ".bin");
@@ -41,8 +43,8 @@ int main() {
         std::ofstream(path, std::ios::binary) << "abcdefgh";
         std::fstream both(path, std::ios::binary | std::ios::in | std::ios::out);
         both.write("XY", 2);
-        qilin::rt::position_for_read(both);
-        check(qilin::rt::nand_read(both, bytes, 2) == 2 && std::string(bytes, 2) == "cd", "a read after a write starts where the write ended");
+        check(qilin::rt::position_for_read(both) && qilin::rt::nand_read(both, bytes, 2) == 2 && std::string(bytes, 2) == "cd",
+              "a read after a write starts where the write ended");
         both.close();
         check(!both.fail(), "the file closes cleanly");
         std::ifstream in(path, std::ios::binary);

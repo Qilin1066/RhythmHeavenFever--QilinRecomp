@@ -32,6 +32,7 @@
 
 #include "input.hpp"
 #include "path.hpp"
+#include "staged_file.hpp"
 
 namespace qilin::rt {
 
@@ -200,6 +201,7 @@ void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
         s.enhanced_display = std::make_shared<Settings>(s);
+        if (s.scaling == Scaling::stretch) s.scaling = Scaling::fit;
         s.anisotropy = 1;
         s.smaa = false;
         s.fsr = false;
@@ -210,6 +212,7 @@ void set_original_display(Settings& s, bool original) {
         return;
     }
     const auto enhanced = std::move(s.enhanced_display);
+    s.scaling = enhanced->scaling;
     s.anisotropy = enhanced->anisotropy;
     s.smaa = enhanced->smaa;
     s.fsr = enhanced->fsr;
@@ -382,11 +385,13 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
     std::string line, section;
     for (unsigned n = 1; std::getline(in, line); ++n) {
         line_number = n;
+        if (section == "?" && !trim(line).starts_with('[')) continue;
         const auto one = [&]() -> bool {
         auto bad = [&](const std::string& what) {
             error = what;
             return false;
         };
+        if (line.find('\0') != std::string::npos) return bad("a setting contains a NUL character");
         // A file saved by an editor that begins it with a byte-order mark.
         if (n == 1 && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
         // A # starts a comment, except inside a value written in double
@@ -425,7 +430,6 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         }
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return bad("a setting is written key = value");
-        if (section == "?") return true;  // under a section that isn't one
         const std::string key = trim(line.substr(0, eq));
         bool ok = true;
         auto boolean = [&](bool& out) {
@@ -554,6 +558,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         };
         if (one()) continue;
         if (!problems) return false;
+        if (trim(line).starts_with('[')) section = "?";
         problems->push_back("line " + std::to_string(n) + ": " + error);
     }
     return true;
@@ -562,22 +567,6 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
 // Flushed to the disc before it replaces the file before it: a rename of a
 // file whose bytes are still in the system's cache can leave an empty file
 // after a power cut.
-bool sync_file(std::FILE* file) {
-    if (std::fflush(file) != 0) return false;
-#if defined(_WIN32)
-    return _commit(_fileno(file)) == 0;
-#else
-    return sync_descriptor(fileno(file));
-#endif
-}
-std::FILE* open_unique(const std::filesystem::path& path) {
-#if defined(_WIN32)
-    return _wfopen(path.c_str(), L"wbx");  // the name may be outside the ANSI code page
-#else
-    return std::fopen(path.c_str(), "wbx");
-#endif
-}
-
 std::vector<std::string> g_problems;  // what load said about the file, for the window
 bool g_unreadable = false;            // the file is there and couldn't be read: it is never written over
 
@@ -598,41 +587,37 @@ void parse_settings_keeping_going(std::istream& in, Settings& s, std::vector<std
     parse_lines(in, s, error, line, &problems);
 }
 
-bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes) {
-    if (path.empty()) return false;
+bool write_data_file_atomically(const std::filesystem::path& path, std::string_view bytes,
+                                std::error_code* error) {
+    const auto finish = [error](std::error_code ec) {
+        if (error) *error = ec;
+        return !ec;
+    };
+    if (path.empty()) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) return false;
-    static std::atomic<unsigned> serial{0};
-#if defined(_WIN32)
-    const auto pid = _getpid();
-#else
-    const auto pid = getpid();
-#endif
+    if (ec) return finish(ec);
     std::filesystem::path tmp;
-    std::FILE* out = nullptr;
-    for (int attempt = 0; attempt < 32 && !out; ++attempt) {
-        tmp = path;
-        tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
-        out = open_unique(tmp);
-        if (!out && errno != EEXIST) break;
-    }
+    std::FILE* out = open_staged_output(path, tmp);
     // Written, flushed and closed before it replaces the file: any failure
     // (a full disc, say) leaves the old file as it was.
-    if (!out) return false;
-    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && sync_file(out);
-    ok = std::fclose(out) == 0 && ok;
-    if (ok) ok = move_data_file(tmp, path, true);
-    if (!ok) std::filesystem::remove(tmp, ec);
-    return ok;
+    if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
+    errno = 0;
+    if ((!bytes.empty() && std::fwrite(bytes.data(), 1, bytes.size(), out) != bytes.size()) || !sync_output(out))
+        ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    errno = 0;
+    if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
+    if (!ec) (void)move_data_file(tmp, path, true, &ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+    }
+    return finish(ec);
 }
 
 #if !defined(_WIN32)
 bool sync_descriptor(int fd) {
-#if defined(__APPLE__) && defined(F_FULLFSYNC)
-    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
-#endif
-    return fsync(fd) == 0;
+    return sync_output_descriptor(fd);
 }
 #endif
 

@@ -25,6 +25,13 @@
 namespace qilin::rt {
 namespace fs = std::filesystem;
 namespace {
+constexpr size_t kRestoreRequestBytes = 1024;
+
+bool is_backup_entry(const fs::directory_entry& entry) {
+    std::error_code ec;
+    return entry.path().extension() == ".bak" && fs::is_regular_file(entry.symlink_status(ec));
+}
+
 std::string g_restore_failure;  // apply_save_restore's last, for the menu
 constexpr size_t kKeep = 5;
 constexpr const char* kSuffix = ".history";
@@ -122,9 +129,10 @@ bool backup_save(const fs::path& nand, const fs::path& file, std::string& error)
     long long ticks = std::max<long long>(
         0, std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        if (!is_backup_entry(*it)) continue;
         const std::string kept = qilin::utf8_path(it->path().filename());
         long long stamp = 0;
-        if (kept.size() <= 20 || !kept.ends_with(".bak")) continue;
+        if (kept.size() <= 20) continue;
         const auto read = std::from_chars(kept.data(), kept.data() + 20, stamp);
         if (read.ec == std::errc() && read.ptr == kept.data() + 20 && stamp < std::numeric_limits<long long>::max())
             ticks = std::max(ticks, stamp + 1);
@@ -154,7 +162,7 @@ bool backup_save(const fs::path& nand, const fs::path& file, std::string& error)
     // was made for (and every later one); it is tried again at the next.
     std::vector<fs::path> backups;
     for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
-        if (it->is_regular_file(ec) && it->path().extension() == ".bak") backups.push_back(it->path());
+        if (is_backup_entry(*it)) backups.push_back(it->path());
     std::sort(backups.begin(), backups.end());
     for (size_t i = 0; i + kKeep < backups.size(); ++i) fs::remove(backups[i], ec);
     error.clear(); return true;
@@ -188,8 +196,9 @@ std::vector<SaveBackup> save_backups(const fs::path& nand) {
     const fs::path root = folder / "save-backups";
     std::error_code ec;
     if (!fs::exists(root, ec)) return out;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        if (!it->is_regular_file(ec) || it->path().extension() != ".bak") continue;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+         !ec && it != end; it.increment(ec)) {
+        if (!is_backup_entry(*it)) continue;
         fs::path relative, target;
         std::string error;
         if (backup_paths(nand, it->path(), relative, target, error))
@@ -223,23 +232,16 @@ bool request_save_restore(const fs::path& nand, const fs::path& backup, std::str
     const fs::path folder = nand.parent_path();
     fs::path relative, target;
     if (!backup_paths(nand, backup, relative, target, error)) return false;
-    const fs::path temporary = folder / "restore-save.txt.tmp";
     const std::u8string line = relative.generic_u8string();
+    if (line.size() >= kRestoreRequestBytes || line.find_first_of(u8"\r\n") != line.npos)
+        return fail(error, "the backup path cannot fit on one restore request line");
     const std::string text = std::string(line.begin(), line.end()) + '\n';
     // On the disk before it is renamed in and the game restarts (as the settings and the saves are):
     // a power cut or a crash between could otherwise leave an empty request, set aside at the next
     // start as a failed one, and the chosen save never restored.
-    std::FILE* out = open_file(temporary, "wb");
-    bool written = out && std::fwrite(text.data(), 1, text.size(), out) == text.size() && sync_file(out);
-    if (out) written = std::fclose(out) == 0 && written;
-    if (!written) {
-        std::error_code ignored;
-        fs::remove(temporary, ignored);
-        return fail(error, "cannot request save restore");
-    }
     std::error_code ec;
-    rename_file(temporary, folder / "restore-save.txt", ec);
-    if (ec) return fail(error, "cannot commit restore request", ec);
+    if (!write_data_file_atomically(folder / "restore-save.txt", text, &ec))
+        return fail(error, "cannot commit restore request", ec);
     error.clear(); return true;
 }
 
@@ -256,18 +258,24 @@ bool apply_request(const fs::path& nand, std::string& error) {
         // 1024 bytes; one saved by a Windows editor may start with a UTF-8
         // byte-order mark and end with CR LF.
         std::ifstream in(request, std::ios::binary);
-        name.resize(1025);
+        if (!in) return fail(error, "cannot open the restore request");
+        name.resize(kRestoreRequestBytes + 1);
         in.read(name.data(), std::streamsize(name.size()));
         if (in.bad()) return fail(error, "cannot read the restore request");
         name.resize(static_cast<size_t>(in.gcount()));
-        if (name.size() > 1024) return fail(error, "the restore request is longer than 1024 bytes");
+        if (name.size() > kRestoreRequestBytes) return fail(error, "the restore request is longer than 1024 bytes");
     }
     if (name.starts_with("\xEF\xBB\xBF")) name.erase(0, 3);
     if (name.ends_with('\n')) name.pop_back();
     if (name.ends_with('\r')) name.pop_back();
     if (name.empty() || name.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) return fail(error, "invalid restore request");
     fs::path relative, target;
-    const fs::path backup = folder / "save-backups" / qilin::native_path(name);
+    fs::path backup;
+    try {
+        backup = folder / "save-backups" / qilin::native_path(name);
+    } catch (const std::system_error& e) {
+        return fail(error, "invalid UTF-8 in restore request", e.code());
+    }
     if (!backup_paths(nand, backup, relative, target, error)) return false;
     // Stage the selected backup before snapshotting the present save: retention
     // may remove the selected old backup when the present copy is added.
@@ -276,7 +284,12 @@ bool apply_request(const fs::path& nand, std::string& error) {
     fs::path temporary = target; temporary += ".restore.tmp";
     fs::remove(temporary, ec); ec.clear();
     if (!copy_flushed(backup, temporary, error)) return false;
-    if (fs::exists(target, ec) && !backup_save(nand, target, error)) { fs::remove(temporary, ec); return false; }
+    const bool target_exists = fs::exists(target, ec);
+    if (ec || (target_exists && !backup_save(nand, target, error))) {
+        if (ec) fail(error, "cannot inspect the current save", ec);
+        fs::remove(temporary, ec);
+        return false;
+    }
     // move_data_file waits up to a second for a save another program holds. (A loop here tried it
     // 25 times more, for a restarted copy's overlap with the old one, which this runtime doesn't
     // have: with that wait it could hold the start 26 s over a save a scanner or sync client keeps.)

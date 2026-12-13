@@ -27,6 +27,7 @@
 // Listings are one line per word: address, word, text ("8000310c 4e800020 bclr 20,lt,0").
 // Exit status is non-zero on any error; nothing fails silently.
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <filesystem>
@@ -91,7 +92,7 @@ int usage() {
 struct Args {
     std::string command, input;
     std::optional<std::string> out, json, out_dir, symbols, decomp;
-    std::optional<std::pair<uint32_t, uint32_t>> range;
+    std::optional<std::pair<uint32_t, uint64_t>> range;
     uint32_t base = 0;
     bool list = false, runtime = false;
 };
@@ -127,12 +128,14 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--runtime") a.runtime = true;
         else if (arg == "--only") {
             const uint32_t v = parse_u32(value());
-            a.range = std::pair{v, v + 1};
+            a.range.emplace(v, uint64_t{v} + 1);
         } else if (arg == "--range") {
             const std::string v = value();
             const auto dash = v.find('-');
             if (dash == std::string::npos) throw Failure{"--range needs lo-hi"};
-            a.range = std::pair{parse_u32(v.substr(0, dash)), parse_u32(v.substr(dash + 1))};
+            const uint32_t lo = parse_u32(v.substr(0, dash)), hi = parse_u32(v.substr(dash + 1));
+            if (lo >= hi) throw Failure{"--range needs a start address below its end"};
+            a.range.emplace(lo, hi);
         }
         else if (arg.starts_with("-")) throw Failure{std::format("unknown option {}", arg)};
         else if (a.input.empty()) a.input = arg;
@@ -167,9 +170,24 @@ public:
     Output& operator=(const Output&) = delete;
     std::FILE* get() const { return file_ ? file_ : stdout; }
 
+    void finish() {
+        std::FILE* out = get();
+        const bool ok = std::ferror(out) == 0;
+        const int result = file_ ? std::fclose(out) : std::fflush(out);
+        file_ = nullptr;
+        if (result != 0 || !ok) throw Failure{"cannot finish writing the listing"};
+    }
+
 private:
     std::FILE* file_ = nullptr;
 };
+
+void write_text_file(const std::filesystem::path& path, std::string_view text) {
+    std::ofstream f(path, std::ios::binary);
+    f << text;
+    f.close();
+    if (!f) throw Failure{std::format("cannot write {}", utf8_path(path))};
+}
 
 void list_words(std::FILE* out, std::span<const uint8_t> bytes, uint32_t base) {
     for (size_t i = 0; i + 4 <= bytes.size(); i += 4) {
@@ -183,8 +201,7 @@ int cmd_info(const Args& a) {
     const Dol dol = load_dol(a.input);
     const std::string json = to_json(dol);
     if (a.json) {
-        std::ofstream f(native_path(*a.json), std::ios::binary);
-        if (!(f << json)) throw Failure{std::format("cannot write {}", *a.json)};
+        write_text_file(native_path(*a.json), json);
     } else {
         std::print("{}", json);
     }
@@ -196,16 +213,41 @@ int cmd_insns(const Args& a) {
     Output out(a.out);
     for (const DolSection& s : dol.sections)
         if (s.text) list_words(out.get(), dol.image().subspan(s.address - dol.base(), s.size), s.address);
+    out.finish();
     return 0;
 }
 
 int cmd_disasm(const Args& a) {
-    std::ifstream f(native_path(a.input), std::ios::binary);
+    if (a.base % 4 != 0) throw Failure{"the disassembly base must be a multiple of 4"};
+    const auto input = native_path(a.input);
+    std::ifstream f(input, std::ios::binary);
     if (!f) throw Failure{std::format("cannot open {}", a.input)};
-    const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-    if (bytes.size() % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
+    std::error_code ec;
+    const auto measured = std::filesystem::file_size(input, ec);
+    const bool known_size = !ec;
+    constexpr uint64_t address_space = uint64_t{1} << 32;
+    if (known_size && measured % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
+    if (known_size && measured > address_space - a.base)
+        throw Failure{std::format("{}: input extends beyond the 32-bit address space", a.input)};
+    if (a.out && std::filesystem::equivalent(input, native_path(*a.out), ec))
+        throw Failure{"the disassembly input and listing must be different files"};
+
     Output out(a.out);
-    list_words(out.get(), bytes, a.base);
+    std::array<uint8_t, 16 * 1024> bytes;
+    uint64_t address = a.base;
+    do {
+        f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (f.bad() || (f.fail() && !f.eof())) throw Failure{std::format("cannot read {}", a.input)};
+        const auto count = static_cast<size_t>(f.gcount());
+        if (count % 4) throw Failure{std::format("{}: size is not a multiple of 4", a.input)};
+        if (count > address_space - address)
+            throw Failure{std::format("{}: input extends beyond the 32-bit address space", a.input)};
+        if (count) list_words(out.get(), std::span(bytes).first(count), static_cast<uint32_t>(address));
+        address += count;
+    } while (!f.eof());
+    if (known_size && address - a.base != measured)
+        throw Failure{std::format("{} changed during disassembly", a.input)};
+    out.finish();
     return 0;
 }
 
@@ -218,7 +260,13 @@ int cmd_profile(const Args& a) {
         for (uint32_t pc = s.address; pc < s.end(); pc += 4, ++words) ++counts[ppc::decode(dol.u32(pc)).op];
     }
     std::vector<std::pair<ppc::Op, uint64_t>> sorted(counts.begin(), counts.end());
-    std::ranges::sort(sorted, [](const auto& x, const auto& y) { return x.second > y.second; });
+    const auto label = [](ppc::Op op) -> std::string_view {
+        return op == ppc::Op::invalid ? "(not an instruction)" : ppc::spec(op).name;
+    };
+    std::ranges::sort(sorted, [&](const auto& x, const auto& y) {
+        if (x.second != y.second) return x.second > y.second;
+        return label(x.first) < label(y.first);
+    });
     std::println("{} words in text sections, {} distinct instructions", words,
                  sorted.size() - (counts.contains(ppc::Op::invalid) ? 1 : 0));
     uint64_t paired = 0, privileged = 0, floating = 0;
@@ -227,8 +275,7 @@ int cmd_profile(const Args& a) {
         if (s.flags & ppc::kPaired) paired += n;
         if (s.flags & ppc::kPrivileged) privileged += n;
         if (s.flags & ppc::kFloat) floating += n;
-        std::println("{:>10} {:6.3f}%  {}", n, 100.0 * double(n) / double(words),
-                     op == ppc::Op::invalid ? std::string_view("(not an instruction)") : s.name);
+        std::println("{:>10} {:6.3f}%  {}", n, 100.0 * double(n) / double(words), label(op));
     }
     std::println("floating point {}, paired single {}, privileged {}", floating, paired, privileged);
     return 0;
@@ -240,8 +287,7 @@ int cmd_cfg(const Args& a) {
     cfg.run();
     std::print("{}", cfg.summary());
     if (a.json) {
-        std::ofstream f(native_path(*a.json), std::ios::binary);
-        if (!(f << cfg.to_json())) throw Failure{std::format("cannot write {}", *a.json)};
+        write_text_file(native_path(*a.json), cfg.to_json());
     }
     return 0;
 }
@@ -273,8 +319,7 @@ int cmd_suspects(const Args& a) {
 }
 
 void write_file(const std::filesystem::path& p, const std::string& text) {
-    std::ofstream f(p, std::ios::binary);
-    if (!(f << text)) throw Failure{std::format("cannot write {}", utf8_path(p))};
+    write_text_file(p, text);
 }
 
 // Writes `text` unless the file already holds exactly that, so an unchanged
@@ -323,6 +368,12 @@ int cmd_lift(const Args& a) {
     const Dol dol = load_dol(a.input);
     Cfg cfg(dol);
     cfg.run();
+    if (a.range) {
+        const auto& functions = cfg.functions();
+        const auto first = functions.lower_bound(a.range->first);
+        if (first == functions.end() || first->first >= a.range->second)
+            throw Failure{"the selected address range contains no functions"};
+    }
     const Lifter lifter(cfg);
     const std::filesystem::path dir = native_path(*a.out_dir);
     std::filesystem::create_directories(dir);
@@ -408,6 +459,22 @@ int cmd_lift(const Args& a) {
     written += update_file(dir / "table.cpp", table);
     written += update_file(dir / "stubs.cpp", stubs);
     size_t extra = 0;
+    size_t removed = 0;
+    const auto remove_generated = [](const std::filesystem::path& path) {
+        std::error_code ec;
+        if (std::filesystem::symlink_status(path, ec).type() != std::filesystem::file_type::regular) return false;
+        std::ifstream old(path, std::ios::binary);
+        std::array<char, 256> prefix;
+        old.read(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+        const std::string_view text(prefix.data(), static_cast<size_t>(old.gcount()));
+        const auto newline = text.find('\n');
+        const auto first = text.substr(0, newline);
+        const bool generated = !old.bad() && newline != text.npos && first.starts_with("// Generated by qilin ") &&
+            first.find(" from main.dol (SHA-256 ") != first.npos && first.ends_with(").") &&
+            text.substr(newline + 1).starts_with("// Derived from the game: never commit it.\n");
+        old.close();
+        return generated && std::filesystem::remove(path);
+    };
     if (a.runtime) {
         // A name in the plan that matches nothing is a mistake (a typo, or a
         // symbol list from another build): it would silently change nothing.
@@ -429,25 +496,27 @@ int cmd_lift(const Args& a) {
     } else {
         // Left by a --runtime run into the same directory: they would define
         // functions twice.
-        std::filesystem::remove(dir / "natives.cpp");
-        std::filesystem::remove(dir / "symbols.cpp");
+        removed += remove_generated(dir / "natives.cpp");
+        removed += remove_generated(dir / "symbols.cpp");
     }
-    std::set<std::string> chunk_names;
     for (size_t i = 0; i < chunks.size(); ++i) {
         const std::string name = std::format("lifted_{:03}.cpp", i);
-        chunk_names.insert(name);
         const char* includes = native_memory_chunks.contains(i) ? "#include \"native_memory.hpp\"\n" : "";
         written += update_file(dir / name, banner + "#include <bit>\n#include \"functions.hpp\"\n" + includes +
                                                "\nnamespace qilin::gen {\n\n" + chunks[i] + "}  // namespace qilin::gen\n");
     }
-    size_t removed = 0;  // chunks left by an earlier run over more functions
+    std::vector<std::filesystem::path> obsolete;
     for (const auto& e : std::filesystem::directory_iterator(dir)) {
         const std::string name = utf8_path(e.path().filename());
-        if (name.starts_with("lifted_") && e.path().extension() == ".cpp" && !chunk_names.contains(name)) {
-            std::filesystem::remove(e.path());
-            ++removed;
-        }
+        if (!name.starts_with("lifted_") || !name.ends_with(".cpp")) continue;
+        const auto number = std::string_view(name).substr(7, name.size() - 11);
+        size_t chunk_index = 0;
+        const auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), chunk_index);
+        if (ec == std::errc{} && end == number.data() + number.size() &&
+            chunk_index >= chunks.size() && name == std::format("lifted_{:03}.cpp", chunk_index))
+            obsolete.push_back(e.path());
     }
+    for (const auto& path : obsolete) removed += remove_generated(path);
 
     std::string report = std::format("{} functions lifted, {} not lifted, {} outside the range\n", lifted, failed, skipped);
     if (a.runtime) report += std::format("{:6} replaced or dropped: native code, through the runtime's registry\n", native);
@@ -497,8 +566,7 @@ int cmd_hwaccess(const Args& a) {
     for (const auto& [region, cf] : by_region)
         std::println("{:6} accesses in {:5} functions: {}", cf.first, cf.second.size(), region);
     if (a.json) {
-        std::ofstream out(native_path(*a.json), std::ios::binary);
-        if (!(out << json)) throw Failure{std::format("cannot write {}", *a.json)};
+        write_text_file(native_path(*a.json), json);
     }
     return 0;
 }

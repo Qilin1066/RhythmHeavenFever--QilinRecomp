@@ -21,9 +21,10 @@ inline int32_t nand_read(std::istream& stream, char* bytes, uint32_t length) {
 // between them on a FILE, and Microsoft's file streams keep that rule (a
 // read there returned other bytes, and the file was cut short at the
 // write's end when closed). Position the stream where the write left it.
-inline void position_for_read(std::iostream& stream) {
+inline bool position_for_read(std::iostream& stream) {
     stream.clear();
-    stream.seekg(stream.tellp());
+    const auto position = stream.tellp();
+    return position >= 0 && static_cast<bool>(stream.seekg(position));
 }
 
 }  // namespace qilin::rt

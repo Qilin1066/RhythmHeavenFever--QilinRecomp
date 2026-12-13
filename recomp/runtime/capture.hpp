@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -13,11 +14,11 @@ namespace qilin::host {
 
 // An RGBA8 picture as a PNG (8-bit RGB; the alpha is dropped). Stored, not
 // compressed: a capture is a few frames, and the archive is what gets sent.
-std::vector<uint8_t> png_rgb(const uint8_t* rgba, uint32_t width, uint32_t height);
+// Returns an empty result if the dimensions or source buffer are invalid.
+std::vector<uint8_t> png_rgb(std::span<const uint8_t> rgba, uint32_t width, uint32_t height);
 
-// A tar archive (ustar), written file by file. Any failure makes ok() false
-// from then on, close() included, and the archive cut short is removed at
-// close() (or when it is dropped unclosed): no half capture is left to send.
+// A tar archive (ustar), written file by file. A complete archive replaces
+// the destination on close(); an unfinished capture is discarded.
 class TarWriter {
 public:
     explicit TarWriter(const std::filesystem::path& file);
@@ -33,7 +34,10 @@ public:
     bool ok() const { return ok_; }
 
 private:
+    bool write_header(const std::string& name, uint64_t size);
+    bool write_padding(uint64_t size);
     std::filesystem::path file_;
+    std::filesystem::path temporary_;
     std::FILE* out_ = nullptr;
     bool ok_ = false;
 };

@@ -69,7 +69,10 @@ int main() {
     const auto selected = backups.back().file; // oldest retained: exercises pruning during restore
     const std::string selected_data = read(selected);
     write("current save");
+    const fs::path old_temporary = folder / "restore-save.txt.tmp";
+    fs::create_directory(old_temporary);
     check(qilin::rt::request_save_restore(nand, selected, error), "restore request queued");
+    check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
     check(read(save) == "current save", "queued restore leaves running game's save untouched");
     check(qilin::rt::apply_save_restore(nand, error) && read(save) == selected_data, "restore applied before next boot");
     bool current_preserved = false;
@@ -95,6 +98,11 @@ int main() {
     check(qilin::rt::apply_save_restore(nand, error) && read(save) == second_data, "request with a byte-order mark and CR LF applied");
     { std::ofstream huge(folder / "restore-save.txt", std::ios::binary); huge << std::string(2000, 'a') << '\n'; }
     check(!qilin::rt::apply_save_restore(nand, error), "oversized request refused");
+#if defined(_WIN32)
+    { std::ofstream malformed(folder / "restore-save.txt", std::ios::binary); malformed << "\xC3\x28\n"; }
+    check(!qilin::rt::apply_save_restore(nand, error) && !fs::exists(folder / "restore-save.txt"),
+          "a restore request with an invalid UTF-8 path is set aside");
+#endif
     fs::remove(folder / "restore-save.txt");
     // A stale staging file from an interrupted operation is never offered as a backup.
     { fs::path tmp = backups.front().file; tmp += ".tmp"; std::ofstream partial(tmp); partial << "partial"; }

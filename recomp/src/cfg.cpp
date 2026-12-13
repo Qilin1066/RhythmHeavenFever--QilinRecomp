@@ -268,7 +268,7 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
     }
     if (!high_value) return false;
-    const uint32_t table = *high_value + low;
+    const uint32_t table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
     const DolSection* data = dol_.section_at(table);
     if (!data || data->text || table % 4) return false;
     // The index: slwi rB, rI, 2.
