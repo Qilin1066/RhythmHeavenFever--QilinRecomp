@@ -762,6 +762,37 @@ struct Program {
     }
 };
 
+void test_cfg_ori_table_address() {
+    Program p;
+    for (uint32_t a = 0x80003100; a < 0x80003260; a += 4)
+        p.word(a, 0x60000000);  // space the pool setup far enough to use constant-register analysis
+    p.word(0x80003100, 0x3FE08000);  // lis r31,0x8000
+    p.word(0x80003104, 0x63FF5040);  // ori r31,r31,0x5040
+    p.word(0x80003260, 0x28030001);  // cmplwi r3,1
+    p.word(0x80003264, Program::bc(0x80003264, 12, 1, 0x80003284));  // bgt default
+    p.word(0x80003268, 0x5460103A);  // slwi r0,r3,2
+    p.word(0x8000326C, 0x63E40040);  // ori r4,r31,0x0040, a bit already set in the base
+    p.word(0x80003270, 0x7C04002E);  // lwzx r0,r4,r0
+    p.word(0x80003274, 0x7C0903A6);  // mtctr r0
+    p.word(0x80003278, 0x4E800420);  // bctr
+    p.word(0x8000327C, Program::li(3, 0));
+    p.word(0x80003280, 0x4E800020);
+    p.word(0x80003284, 0x4E800020);
+    p.word(0x80003288, Program::li(3, 1));
+    p.word(0x8000328C, 0x4E800020);
+    p.word(0x80005040, 0x8000327C);
+    p.word(0x80005044, 0x80003288);
+    const auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    const auto& fs = cfg.functions();
+    const auto f = fs.find(0x80003100);
+    CHECK(f != fs.end() && f->second.jtabs.size() == 1 && f->second.jtabs[0].proven &&
+          f->second.jtabs[0].table == 0x80005040);
+}
+
 void test_cfg() {
     const Program p;
     auto dol = Dol::parse(p.bytes);
@@ -1748,6 +1779,8 @@ void test_estimates() {
     CHECK(rt::frsqrte(rt::dbl(1), 0) == inf);                                             // a denormal is a zero (NI)
     CHECK(rt::fres(0.0, 0) == inf && rt::fres(-0.0, 0) == -inf);
     CHECK(rt::fres(-inf, 0) == 0.0 && std::signbit(rt::fres(-inf, 0)));
+    CHECK(bits(rt::fres(rt::dbl(0x7FF0000000000001ull), 0)) == 0x7FF8000000000001ull);
+    CHECK(bits(rt::fres(rt::dbl(0xFFF8000080000000ull), 0)) == 0xFFF8000080000000ull);
     bool stopped = false;
     try {
         rt::frsqrte(4.0, 0x80001234u);
@@ -2110,6 +2143,7 @@ void test_input_script() {
     CHECK(p.size() == 3 && p[0].from == 5.0 && p[0].to == 5.0 + 0.1 && p[0].buttons == rt::kButtonA);
     CHECK(p.size() == 3 && p[2].buttons == (rt::kButtonA | rt::kButtonB) && p[2].to == 12.0 + 0.3);
     CHECK(rt::parse_input_script("UP@1,,HOME@2", p, bad) && p.size() == 2);
+    CHECK(!rt::parse_input_script("A@1e308:1e308", p, bad));
     for (const char* s : {"Q@1", "A@", "A@-1", "A@1:0", "A1", "A+@1", "A@1x", "A@:0.3", "A@nan", "A@1:", "A@inf"}) {
         CHECK(!rt::parse_input_script(s, p, bad));
     }
@@ -2183,11 +2217,14 @@ void test_settings() {
         rt::Settings display;
         display.internal_scale = 3;
         display.anisotropy = 8;
+        display.scaling = rt::Scaling::stretch;
         const std::string saved = rt::settings_text(display);
         rt::set_original_display(display, true);
+        CHECK(display.scaling == rt::Scaling::fit);
         CHECK(display.internal_scale == 1 && display.anisotropy == 1);
         CHECK(rt::settings_text(display) == saved);
         rt::set_original_display(display, false);
+        CHECK(display.scaling == rt::Scaling::stretch);
         CHECK(display.internal_scale == 3 && display.anisotropy == 8);
     }
     auto parse = [](const char* text, rt::Settings& s, std::string& error, unsigned& line) {
@@ -2198,6 +2235,20 @@ void test_settings() {
     rt::Settings s;
     std::string error;
     unsigned line = 0;
+    {
+        std::istringstream input("[display]\nvsync = true\n[bad\nvsync = false\n[unknown]\nextra = \"unterminated\n"
+                                 "  [display]\ninternal_scale = 3\n");
+        std::vector<std::string> errors;
+        rt::parse_settings_keeping_going(input, s, errors);
+        CHECK(s.vsync && s.internal_scale == 3 && errors.size() == 2);
+    }
+    {
+        std::string text = "[display]\ngpu = adapter";
+        text += '\0';
+        text += "suffix\n";
+        std::istringstream input(text);
+        CHECK(!rt::parse_settings(input, s, error, line) && line == 2);
+    }
     // a preset, then a key overriding it; comments and blank lines
     CHECK(parse("# comment\n[display]\npreset = desktop\nanisotropy = 4  # trailing\n\n[console]\nlanguage = 2\nwidescreen = false\n",
                 s, error, line));
@@ -2500,6 +2551,7 @@ int main(int argc, char** argv) {
     test_symbols();
     test_decoder();
     test_cfg();
+    test_cfg_ori_table_address();
     test_cfg_loop_callback();
     test_cfg_far_bound_check();
     test_lifter();

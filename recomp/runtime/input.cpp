@@ -96,7 +96,7 @@ bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out
             numbers = end != d;
         }
         if (at == std::string_view::npos || buttons == 0 || buttons == 0xFFFF || !numbers || *end || !std::isfinite(seconds) ||
-            !std::isfinite(duration) || seconds < 0 || duration <= 0) {
+            !std::isfinite(duration) || !std::isfinite(seconds + duration) || seconds < 0 || duration <= 0) {
             ok = false;
             bad = part;
             return;

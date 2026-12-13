@@ -67,16 +67,29 @@ struct Dump {
     bool checked = false;
 } g_dump;
 
-void put32le(std::FILE* f, uint32_t v) {
-    const unsigned char b[4] = {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)};
-    std::fwrite(b, 1, 4, f);
+void put32le(uint8_t* p, uint32_t v) {
+    for (unsigned i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (i * 8));
 }
-void write_wav_sizes() {
-    std::fseek(g_dump.f, 4, SEEK_SET);
-    put32le(g_dump.f, 36 + g_dump.bytes);
-    std::fseek(g_dump.f, 40, SEEK_SET);
-    put32le(g_dump.f, g_dump.bytes);
-    std::fseek(g_dump.f, 0, SEEK_END);
+bool seek_wav(int whence) {
+#if defined(_WIN32)
+    return _fseeki64(g_dump.f, 0, whence) == 0;
+#else
+    return fseeko(g_dump.f, 0, whence) == 0;
+#endif
+}
+bool write_wav_header() {
+    uint8_t header[] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
+                        16,  0,   0,   0,   1, 0, 2, 0, 0, 0x7D, 0, 0, 0, 0xF4, 1, 0,
+                        4,   0,   16,  0,   'd', 'a', 't', 'a', 0, 0, 0, 0};
+    put32le(header + 4, 36 + g_dump.bytes);
+    put32le(header + 40, g_dump.bytes);
+    return seek_wav(SEEK_SET) && std::fwrite(header, 1, sizeof header, g_dump.f) == sizeof header &&
+        std::fflush(g_dump.f) == 0 && seek_wav(SEEK_END);
+}
+void stop_wav(const char* reason) {
+    std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: %s: the dump ends here (%u bytes of sound)\n", reason, g_dump.bytes);
+    std::fclose(g_dump.f);
+    g_dump.f = nullptr;
 }
 void dump_frame(uint32_t start) {
     if (!g_dump.checked) {
@@ -93,10 +106,7 @@ void dump_frame(uint32_t start) {
             std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: can't write %s\n", qilin::utf8_path(path).c_str());
             std::_Exit(2);
         }
-        static const unsigned char header[] = {'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
-                                               16,  0,   0,   0,   1, 0, 2, 0, 0, 0x7D, 0, 0, 0, 0xF4, 1, 0,
-                                               4,   0,   16,  0,   'd', 'a', 't', 'a', 0, 0, 0, 0};
-        std::fwrite(header, 1, sizeof header, g_dump.f);  // 32000 Hz, 128000 bytes/s, 4-byte frames
+        if (!write_wav_header()) stop_wav("can't write the header");
     }
     if (!g_dump.f) return;
     unsigned char le[kFrameBytes];
@@ -107,16 +117,12 @@ void dump_frame(uint32_t start) {
     // A WAV's sizes are 32-bit: the dump ends before they would wrap (about
     // 9 hours), and at a write that fails (a full disk), said, rather than
     // leaving a file whose header no longer matches its data.
-    const bool room = g_dump.bytes <= UINT32_MAX - 36 - kFrameBytes;
-    if (!room || std::fwrite(le, 1, kFrameBytes, g_dump.f) != kFrameBytes) {
-        std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: %s: the dump ends here (%u bytes of sound)\n",
-                     room ? "can't write more" : "a WAV holds no more", g_dump.bytes);
-        std::fclose(g_dump.f);
-        g_dump.f = nullptr;
-        return;
-    }
-    g_dump.bytes += kFrameBytes;
-    write_wav_sizes();
+    const size_t room = std::min<size_t>(kFrameSamples, (UINT32_MAX - 36u - g_dump.bytes) / 4);
+    const size_t written = std::fwrite(le, 4, room, g_dump.f);
+    g_dump.bytes += static_cast<uint32_t>(written * 4);
+    if (written != room) std::clearerr(g_dump.f);
+    if (!write_wav_header()) stop_wav("can't update the WAV header");
+    else if (written != kFrameSamples) stop_wav(written != room ? "can't write more" : "a WAV holds no more");
 }
 
 // What AI plays goes to the host's audio output (host byte order).
@@ -169,7 +175,7 @@ QILIN_NATIVE(AIStartDMA) {
     // The dump's time 0 is this first DMA, not the runtime's start that
     // QILIN_INPUT counts from: said, so the two can be lined up (a press's
     // sound otherwise looks late by this much).
-    if (const char* dump = std::getenv("QILIN_AUDIO_DUMP"); dump && *dump)
+    if (!env_path("QILIN_AUDIO_DUMP").empty())
         std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: the WAV's 0 is %.4f s after the start (QILIN_INPUT's 0)\n",
                      double(ai.started - g_process_start) / double(kTimeBaseHz));
 }

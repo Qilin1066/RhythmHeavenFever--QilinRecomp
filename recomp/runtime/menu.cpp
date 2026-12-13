@@ -49,6 +49,7 @@ constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
 constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
 constexpr uint64_t kBannerMs = 6000;      // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;    // F9: this many pictures in a row
+constexpr uint64_t kCaptureIdleMs = 1000, kCaptureDeadlineMs = 3000;
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
 // records the window's frames (the renderer's thread, or the main thread's
@@ -444,31 +445,38 @@ bool Menu::busy() const {
 void Menu::request_capture() {
     if (frames_wanted_) return;
     frames_wanted_ = kCaptureFrames, frames_.clear();
-    capture_seen_frames_ = gx::frames_shown(), capture_seen_ms_ = SDL_GetTicks();
+    capture_seen_frames_ = gx::frames_shown();
+    capture_seen_ms_ = capture_started_ms_ = SDL_GetTicks();
     if (!open_) gx::capture_frames(kCaptureFrames);
 }
 
 void Menu::capture_tick() {
-    for (const gx::Picture& p : gx::take_captured())
-        if (frames_.size() < frames_wanted_) frames_.push_back(qilin::host::png_rgb(p.rgba.data(), p.width, p.height));
+    const auto append_picture = [this](const gx::Picture& p) {
+        auto png = qilin::host::png_rgb(p.rgba, p.width, p.height);
+        if (!png.empty()) frames_.push_back(std::move(png));
+    };
+    for (const gx::Picture& p : gx::take_captured()) {
+        if (frames_.size() >= frames_wanted_) break;
+        append_picture(p);
+    }
     if (frames_.size() >= frames_wanted_) {
         finish_capture();
         return;
     }
     const uint64_t now = SDL_GetTicks(), shown = gx::frames_shown();
     if (shown != capture_seen_frames_) capture_seen_frames_ = shown, capture_seen_ms_ = now;
-    // With the game parked under the menu: its picture, once. With the game
-    // showing no new frame for a second (stuck: what a report most needs),
-    // the picture as it is, with the log so far.
-    if (!open_ && now - capture_seen_ms_ <= 1000) return;
+    // Finish even when the renderer keeps presenting but some readbacks were dropped.
+    const bool stalled = now - capture_seen_ms_ >= kCaptureIdleMs;
+    const bool expired = now - capture_started_ms_ >= kCaptureDeadlineMs;
+    if (!open_ && !stalled && !expired) return;
     gx::Picture p;
-    const bool got = gx::read_shown_picture(p);
-    if (!got && !open_ && now - capture_seen_ms_ < 3000) return;  // (the renderer busy: a few more tries)
-    capture_stuck_ = !open_;
+    const bool got = frames_.empty() && gx::read_shown_picture(p);
+    if (frames_.empty() && !got && !open_ && !expired) return;
+    capture_stuck_ = !open_ && stalled;
     if (capture_stuck_)
-        std::fprintf(stderr, "qilin_run: F9: the game has shown no new frame for a second: capturing the picture as it is\n");
+        std::fprintf(stderr, "qilin_run: F9: no new frame for a second: finishing the capture\n");
     gx::capture_frames(0);  // those still on their way are dropped
-    if (got) frames_.push_back(qilin::host::png_rgb(p.rgba.data(), p.width, p.height));
+    if (got) append_picture(p);
     finish_capture();
     capture_stuck_ = false;
 }
@@ -509,7 +517,7 @@ void Menu::finish_capture() {
     info += line;
     info += "frames captured: " + std::to_string(frames_.size()) +
             (open_            ? " (the settings menu was open: the paused picture)\n"
-             : capture_stuck_ ? " (the game showed no new frame for a second after F9: stuck? the picture as it was)\n"
+             : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";
     tar.add(name + "/info.txt", info.data(), info.size());

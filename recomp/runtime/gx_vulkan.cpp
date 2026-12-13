@@ -3519,8 +3519,15 @@ bool read_shown_picture(Picture& out) {
         VkCommandBufferAllocateInfo ai = vk_struct<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
         ai.commandPool = g.cmd_pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
         VkFenceCreateInfo fi = vk_struct<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
-        if (vkAllocateCommandBuffers(g.device, &ai, &g_capture.cb) != VK_SUCCESS) return false;
-        if (vkCreateFence(g.device, &fi, nullptr, &g_capture.fence) != VK_SUCCESS) return false;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        if (vkAllocateCommandBuffers(g.device, &ai, &cb) != VK_SUCCESS) return false;
+        VkFence fence = VK_NULL_HANDLE;
+        if (vkCreateFence(g.device, &fi, nullptr, &fence) != VK_SUCCESS) {
+            vkFreeCommandBuffers(g.device, g.cmd_pool, 1, &cb);
+            return false;
+        }
+        g_capture.cb = cb;
+        g_capture.fence = fence;
     }
     const uint32_t w = g.last_w, h = g.last_h;
     Buffer buf = make_buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);

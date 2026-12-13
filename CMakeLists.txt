@@ -1,4 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/pinned_sources.cmake")
 # macOS: what players run (the runtime) is built for macOS 10.15, the oldest
 # macOS a Vulkan 1.3 MoltenVK runs on; so runtime code avoids std::format,
 # which Apple's libc++ only has from 13.3. The developer tools (qilin, the
@@ -341,16 +342,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # shaders include them, and the runtime compiles in SMAA's tables and
     # FSR's constants (gx_vulkan.cpp, fsr_constants.cpp).
     set(QILIN_POST_SOURCES "${CMAKE_BINARY_DIR}/_deps/qilin_post")
-    file(STRINGS "${QILIN_SHADER_SRC}/post/third_party.txt" post_pins REGEX "^[0-9a-f]")
-    foreach(pin IN LISTS post_pins)
-        separate_arguments(pin)
-        list(GET pin 0 pin_hash)
-        list(GET pin 1 pin_path)
-        list(GET pin 2 pin_url)
-        if(NOT EXISTS "${QILIN_POST_SOURCES}/${pin_path}")
-            file(DOWNLOAD ${pin_url} "${QILIN_POST_SOURCES}/${pin_path}" EXPECTED_HASH SHA256=${pin_hash} TLS_VERIFY ON)
-        endif()
-    endforeach()
+    qilin_fetch_pinned_sources("${QILIN_SHADER_SRC}/post/third_party.txt" "${QILIN_POST_SOURCES}")
     set(stamp "")
     foreach(shader ${QILIN_SHADERS} post/smaa.glsl post/fsr.comp)
         file(READ "${QILIN_SHADER_SRC}/${shader}" text)

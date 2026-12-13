@@ -66,6 +66,49 @@ int main() {
               fs::exists(home / "save.dat"),
           "a start empties /tmp, as a console does, and keeps the home folder's save");
 
+    using namespace qilin::rt;
+    constexpr uint32_t name = 0x80000200u, info = 0x80000300u, buffer = 0x80000400u;
+    const auto call = [&](void (*native)(Context&), uint32_t a, uint32_t b = 0, uint32_t d = 0) {
+        c.r[3] = a, c.r[4] = b, c.r[5] = d;
+        native(c);
+        return static_cast<int32_t>(c.r[3]);
+    };
+    poke_string(name, "save.dat");
+    check(call(qilin_native_NANDCreate, name) == -6 && fs::file_size(home / "save.dat") == 5,
+          "a duplicate create preserves the existing save's bytes");
+    poke_string(name, "created.dat");
+    check(call(qilin_native_NANDCreate, name) == 0 && fs::is_regular_file(home / "created.dat") &&
+              fs::file_size(home / "created.dat") == 0,
+          "exclusive create publishes an empty file");
+    poke_string(name, "subdir");
+    fs::create_directory(home / "subdir");
+    check(call(qilin_native_NANDOpen, name, info, 1) == -8, "opening a directory as a file returns INVALID");
+
+    poke_string(name, "save.dat");
+    for (uint32_t i = 0; i < 15; ++i)
+        check(call(qilin_native_NANDOpen, name, info + i * 4, 1) == 0, "open within the Wii descriptor limit");
+    check(call(qilin_native_NANDOpen, name, info + 15 * 4, 1) == -10, "the sixteenth open returns MAXFD");
+    for (uint32_t i = 0; i < 15; ++i) check(call(qilin_native_NANDClose, info + i * 4) == 0, "close a read-only descriptor");
+    check(call(qilin_native_NANDOpen, name, info, 3) == 0, "reopen after releasing the descriptors");
+    check(call(qilin_native_NANDWrite, info, 0, 0) == 0 && !g_open.at(info).written,
+          "a zero-byte write does not mark an unchanged file as written");
+    check(call(qilin_native_NANDRead, info, 0, 0) == 0, "a zero-byte read does not dereference a guest buffer");
+    poke8(buffer, 'W');
+    check(call(qilin_native_NANDWrite, info, buffer, 1) == 1 && call(qilin_native_NANDRead, info, buffer, 1) == 1 &&
+              peek8(buffer) == 'h',
+          "read after write resumes at the write position");
+    check(call(qilin_native_NANDGetLength, info, answer) == 0 && peek32(answer) == 5,
+          "length reports the file length");
+    check(call(qilin_native_NANDSeek, info, 0, 1) == 2 && call(qilin_native_NANDSeek, info, 1, 2) == -8 &&
+              call(qilin_native_NANDSeek, info, 0, 1) == 2,
+          "length and invalid seeks preserve the active position");
+    check(call(qilin_native_NANDClose, info) == 0, "close a written descriptor");
+    check(call(qilin_native_NANDClose, info) == -8 && call(qilin_native_NANDRead, info, buffer, 1) == -8 &&
+              call(qilin_native_NANDSeek, info, 0, 0) == -8 && call(qilin_native_NANDGetLength, info, answer) == -8,
+          "operations on a closed descriptor report INVALID");
+    poke_string(name, "/");
+    check(call(qilin_native_NANDDelete, name) == -8 && fs::is_directory(home), "NAND deletion protects the root directory");
+
     std::error_code ec;
     fs::remove_all(root, ec);
     return failures ? 1 : 0;

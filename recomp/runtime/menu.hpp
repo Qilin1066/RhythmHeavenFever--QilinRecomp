@@ -102,7 +102,7 @@ private:
     // The game's frames shown at the last look, and when that count last
     // moved: with no new frame for a second (the game stuck), the picture as
     // it is, once.
-    uint64_t capture_seen_frames_ = 0, capture_seen_ms_ = 0;
+    uint64_t capture_seen_frames_ = 0, capture_seen_ms_ = 0, capture_started_ms_ = 0;
     bool capture_stuck_ = false;
 };
 
