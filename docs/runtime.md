@@ -190,13 +190,13 @@ As in the other Qilin recomps (`docs/naming.md`): the window is named after the 
 - **Native calls check for interrupts on every 16th call** (or at once when one is queued): reading the clock at each was 7% of the game's CPU. **NaN, infinity and sign tests are bit tests** (`is_nan`, `is_inf`, `sign_bit` in `guest.hpp`): MSVC's `std::isnan`/`std::isinf` are calls into the C runtime (`_dclass`, 3%).
 - An estimate from the PC (2026-11-20): the game's threads take turns as on the console's single core and need about 0.18 of a desktop core, which a Pi 4's Cortex-A72 (roughly 5 to 8 times slower a core) may not keep up with at full speed. Next: drawing on its own thread (about a sixth of that time), then the hottest helpers.
 
-## The runtime's to-do list from its own lift (after v0.15.0)
+## Native SDK coverage
 
-Lifted code reaches a replaced function only through its generated stub (`fn_ADDR` calling `rt::native`), so `gen-rt` lists exactly which replaced functions the game can call: 260. Of those, 40 had no native code (each would stop when first reached); now:
+The PAL runtime lift has 255 distinct direct call and tail-call targets in replaced SDK code. All 255 have native implementations. `tools/analysis/runtime_todo.py --qilin <qilin> --dol <main.dol> --gen <runtime lift directory> --require-native` checks that every direct target has a unique native registration. Indirect targets are resolved by the runtime when called.
 
-- **Native:** NAND's asynchronous read, seek, length, safe close and private create (the synchronous work, the result through the callback as an interrupt), `NANDPrivateOpen`, `NANDDelete`; `OSPanic` (prints its file, line and format, stops); `OSReturnToMenu`, `OSReturnToDataManager`, `OSRestart`, `OSShutdownSystem` (no system to go to: the run ends, status 0); `__DVDTestAlarm` (the native DVD sets no OS alarms); `GXGetPixelFmt`; MetroTRK's `__write_file` (MSL's console text, to stderr); `WPADGetInfoAsync` (layout from the Home Button menu's reads: five 4-byte flags, battery +20, LEDs, protocol, firmware; a full battery).
-- **Lifted:** `OSAlloc.c`.
-- **Left, each stopping when reached:** display-list recording (`GXBeginDisplayList`/`GXEndDisplayList`), the system font (`OSGetFontTexture`/`OSGetFontWidth`: the console's ROM font, which the runtime doesn't have), `VIGetNextField`, the balance board (`WBC*`, `WPADControlBLC`), MotionPlus (`WPADiControlMpls`, `WPADiGetMplsCalibration`), remote pairing (`WPAD*SimpleSync*`, `WPADSaveConfig`).
+- `VIGetNextField` uses the runtime's retrace parity and accounts for an odd vertical origin swapping the two fields.
+- `OSGetFontTexture` and `OSGetFontWidth` use a bundled Western Droid Sans replacement in the console's tiled GX I4 texture format. Glyphs and metrics come from the replacement font. See [Dolphin's font sources](https://github.com/dolphin-emu/dolphin/tree/master/Sys/GC) and the [font licence](../third_party/romfont/LICENSE.txt).
+- The six `WBC*` entries match the no-board routines linked into the PAL executable. Balance Board and MotionPlus commands report an unavailable extension through the SDK's synchronous failure callbacks. MotionPlus calibration is empty on each virtual remote.
 
 `QILIN_FRAME_STATS=N` reads back every Nth frame's EFB rectangle and prints numbers only (coverage, mean colour, colour buckets), to tell drawn frames from empty ones without looking: the health screen, the title and the screen after A at the title all come out fully covered and detailed.
 
@@ -244,7 +244,7 @@ The game makes one heap of the whole MEM1 arena and one of the MEM2 arena (`memI
 ## Other native pieces
 
 - **The locked cache** (`LCEnable`, `LCDisable`, `LCQueueLength`): a 16 KB scratchpad filled by DMA. NW4R turns it on and off, but no lifted code addresses it (nothing outside the replaced libraries builds `0xE000xxxx`; only the debugger stub touches the DMA registers), so there is no DMA, and an access would stop under checked memory.
-- **SC** (`SCInit`, `SCCheckStatus`, and the settings: progressive scan, 60 Hz, aspect, language, sound mode): the settings are the runtime's, so there is nothing to load.
+- **SC** (`SCInit`, `SCCheckStatus`, and the settings for 60 Hz, aspect, language and sound mode): the settings are the runtime's, so there is nothing to load. `SCGetProgressiveMode` always returns on.
 - **Guest scratch** (`guest_alloc` in `machine.*`): 64 KB OSInit keeps back from the top of the MEM1 arena, for the runtime's own objects the game's code works on (GX's FIFO object, VI's thread queue).
 
 ## Native code so far
@@ -258,7 +258,7 @@ The game makes one heap of the whole MEM1 arena and one of the MEM2 arena (`memI
 
 ### Console settings (`recomp/runtime/console.hpp`)
 
-The game picks its video mode from the console's settings (SC) and VI: 480p when progressive scan is on and the cable allows it, otherwise interlaced by TV format and the 60 Hz setting; 4:3 when the aspect setting is 0; its language folder from the language. On a Wii these are the owner's system settings. Here they are the runtime's, until the settings file exists: 60 Hz (EuRGB60), progressive, 16:9, English. **Compare with Dolphin only with the same settings on both sides:** they decide 50 or 60 Hz.
+The runtime reports that progressive scan is enabled and supported, so the game chooses its progressive video mode. The 60 Hz (EuRGB60), widescreen and language settings default to on, 16:9 and English. An existing `progressive` setting is accepted for compatibility. Compare with Dolphin using progressive scan and the same console settings.
 
 ### To confirm: what the loader hands `OSInit`
 

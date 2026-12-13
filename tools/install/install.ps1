@@ -194,6 +194,7 @@ if ($m) { $version = $m.Matches[0].Groups[1].Value }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 $exe = Join-Path $InstallDir 'qilin_run.exe'
 Copy-Item $built $exe -Force
+Copy-Item (Join-Path $Repo 'third_party\romfont\LICENSE.txt') (Join-Path $InstallDir 'ROM-Font-LICENSE.txt') -Force
 Copy-Item (Join-Path $PSScriptRoot 'uninstall.ps1') (Join-Path $InstallDir 'uninstall.ps1') -Force
 Set-Content -Path (Join-Path $InstallDir 'Uninstall.cmd') -Encoding ASCII -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File ""%~dp0uninstall.ps1"" %*`r`npause"
 # The game is started with the disc's folder: a launcher beside it, and the shortcuts.

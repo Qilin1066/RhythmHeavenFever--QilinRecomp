@@ -189,6 +189,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/machine.cpp
     recomp/runtime/native.cpp
     recomp/runtime/os.cpp
+    recomp/runtime/os_font.cpp
     recomp/runtime/threads.cpp
     recomp/runtime/interrupts.cpp
     recomp/runtime/dvd.cpp
@@ -244,6 +245,17 @@ if(QILIN_PLAYER_KIT AND QILIN_RUNTIME_GEN_DIR)
 endif()
 if(QILIN_PLAYER_KIT AND QILIN_HEADLESS_ONLY)
     message(FATAL_ERROR "the player kit is the windowed game: leave QILIN_HEADLESS_ONLY off")
+endif()
+
+# Embed the portable replacement for the PAL console's ROM font so every
+# runtime, including the player kit, can serve glyphs without a separate file.
+if(QILIN_RUNTIME_GEN_DIR OR QILIN_PLAYER_KIT OR QILIN_LAUNCHER)
+    set(rom_font "${CMAKE_CURRENT_SOURCE_DIR}/third_party/romfont/font_western.bin")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rom_font}")
+    file(READ "${rom_font}" rom_font_hex HEX)
+    string(REGEX REPLACE "(..)" "0x\\1, " rom_font_bytes "${rom_font_hex}")
+    file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/font_western.inc" CONTENT "${rom_font_bytes}\n")
+    set_source_files_properties(recomp/runtime/os_font.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 
 # ---- The host side's libraries ----

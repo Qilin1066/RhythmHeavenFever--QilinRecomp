@@ -102,7 +102,6 @@ struct Settings {
     uint8_t language = 1;          // 0 Japanese, 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch
     bool sixty_hz = true;          // EuRGB60 (60 Hz) rather than PAL 50 Hz
     bool widescreen = true;        // 16:9 rather than 4:3
-    bool progressive = true;       // 480p
     uint8_t sound_mode = 1;        // 0 mono, 1 stereo, 2 surround
     bool sensor_bar_above = false; // the Wii Remote's sensor bar above the TV
     uint8_t dpd_sensitivity = 3;   // pointer sensitivity, 1-5

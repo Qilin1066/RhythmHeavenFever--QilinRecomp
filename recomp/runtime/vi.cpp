@@ -19,6 +19,7 @@ struct Vi {
     // width +4, EFB height +6, XFB height +8, origin and size +10..+16, XFB
     // mode +20, field rendering +24.
     uint32_t tv_mode = 0, xfb_mode = 0;
+    uint32_t field_origin_parity = 0;
     uint16_t fb_width = 0, efb_height = 0, xfb_height = 0, vi_width = 0, vi_height = 0;
     uint32_t next_fb = 0, pending_fb = 0, shown_fb = 0;
     bool black = true, flushed = false;
@@ -54,7 +55,7 @@ void retrace(Context& c) {
 }
 
 // ---- SC: the console's settings. Each returns a byte: 1 on, 0 off. ----
-QILIN_NATIVE(SCGetProgressiveMode) { c.r[3] = console().progressive ? 1 : 0; }
+QILIN_NATIVE(SCGetProgressiveMode) { c.r[3] = 1; }
 QILIN_NATIVE(SCGetEuRgb60Mode) { c.r[3] = console().eurgb60 ? 1 : 0; }
 QILIN_NATIVE(SCGetAspectRatio) { c.r[3] = console().widescreen ? 1 : 0; }  // 0 is 4:3
 QILIN_NATIVE(SCGetLanguage) { c.r[3] = console().language; }
@@ -75,6 +76,10 @@ QILIN_NATIVE(VIConfigure) {
     const uint32_t m = c.r[3];
     vi.tv_mode = peek32(m), vi.fb_width = peek16(m + 4), vi.efb_height = peek16(m + 6), vi.xfb_height = peek16(m + 8);
     vi.vi_width = peek16(m + 14), vi.vi_height = peek16(m + 16), vi.xfb_mode = peek32(m + 20);
+    // Double-strike doubles the vertical origin. An odd origin in the other
+    // modes interchanges the two framebuffer fields.
+    constexpr uint32_t kDoubleStrike = 1;
+    vi.field_origin_parity = (vi.tv_mode & 3u) == kDoubleStrike ? 0 : peek16(m + 12) & 1u;
 }
 QILIN_NATIVE(VISetNextFrameBuffer) { vi.next_fb = c.r[3]; }
 QILIN_NATIVE(VIFlush) {
@@ -112,7 +117,10 @@ QILIN_NATIVE(VIWaitForRetrace) {
 // The format the console is showing. A PAL console set to 60 Hz shows
 // EuRGB60. The game only asks whether it is NTSC (0) here.
 QILIN_NATIVE(VIGetTvFormat) { c.r[3] = console().eurgb60 ? kTvEuRgb60 : kTvPal; }
-// 1: the cable can carry progressive scan.
-QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = console().component ? 1 : 0; }
+// Each emulated retrace crosses a VI field boundary. At power-on the beam
+// is in the first field, so the next field is numbered 0 (even/bottom).
+QILIN_NATIVE(VIGetNextField) { c.r[3] = (vi.retraces & 1u) ^ vi.field_origin_parity; }
+// The host display always supports progressive output.
+QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = 1; }
 
 }  // namespace

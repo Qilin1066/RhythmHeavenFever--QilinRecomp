@@ -296,7 +296,6 @@ std::string settings_text(const Settings& s) {
     line(std::string("sixty_hz = ") + b(s.sixty_hz));
     line("# 16:9; false: 4:3.");
     line(std::string("widescreen = ") + b(s.widescreen));
-    line(std::string("progressive = ") + b(s.progressive));
     line("# 0 mono, 1 stereo, 2 surround (the game encodes Dolby Pro Logic II, for a receiver that decodes it).");
     line("sound_mode = " + std::to_string(s.sound_mode));
     line(std::string("sensor_bar_above = ") + b(s.sensor_bar_above));
@@ -464,7 +463,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         } else if (section == "console" && key == "widescreen") {
             boolean(s.widescreen);
         } else if (section == "console" && key == "progressive") {
-            boolean(s.progressive);
+            bool legacy = true;
+            boolean(legacy);  // old settings files still load; progressive scan is always enabled
         } else if (section == "console" && key == "sound_mode") {
             number(s.sound_mode, 0, 2);
         } else if (section == "console" && key == "sensor_bar_above") {

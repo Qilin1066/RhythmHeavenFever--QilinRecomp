@@ -101,7 +101,7 @@ Totals in `.text` and the code part of `.init`: **377,393 words lifted (74%)**, 
 
 ## The runtime's to-do list (v0.11.0)
 
-`qilin hwaccess` finds, in every function, the loads and stores whose address is a constant outside cached MEM1. Constant propagation over each function's GPRs follows `lis`, `addi`, `ori` and `mr` through the control flow, and a call makes every register unknown. Accesses through pointers loaded from memory aren't seen; the runtime's checked memory stops on those instead. `tools/analysis/runtime_todo.py` joins that with the call graph and the library plan above. It lists what the lifted side needs from the replaced side: the replaced functions it calls directly, its direct hardware accesses, its indirect calls, and its functions the lifter can't lift yet. Its report is derived from the game and isn't committed: run it locally (`--symbols` adds names from `port_symbols.py`'s list).
+`qilin hwaccess` finds, in every function, the loads and stores whose address is a constant outside cached MEM1. Constant propagation over each function's GPRs follows `lis`, `addi`, `ori` and `mr` through the control flow, and a call makes every register unknown. Accesses through pointers loaded from memory aren't seen; the runtime's checked memory stops on those instead. `tools/analysis/runtime_todo.py` joins the hardware accesses and call graph with the runtime lift's replacement table. Its report lists direct calls into replaced SDK code, direct hardware accesses, indirect calls, and functions the lifter cannot lift. Run it locally with `--require-native` to verify that every direct SDK target has a unique registration. `--symbols` names additional functions from the PAL symbol list.
 
 On the game:
 

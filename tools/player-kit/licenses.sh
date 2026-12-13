@@ -6,15 +6,17 @@
 #   <PACKAGE>/LICENSE.txt      this project (GPL-3.0)
 #   rhf-decomp/                third_party/rhf (CC0 1.0): kit/rhf is its
 #                              symbols.txt and splits.txt, unchanged
+#   romfont/                   Droid Sans replacement ROM font (Apache-2.0)
 #   SDL3/, Dear ImGui/, Vulkan-Headers/, volk/
 #                              what the launcher and the game's runtime are
 #                              built with (volk: the launcher only)
 project_licenses() {
     lic=$1
     to_text() { if [ "${crlf:-0}" = 1 ]; then sed 's/$/\r/' "$1"; else cat "$1"; fi; }
-    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk"
+    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/romfont" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk"
     to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
     to_text "$root/third_party/rhf/LICENSE" > "$lic/rhf-decomp/LICENSE.txt"  # CC0 1.0
+    to_text "$root/third_party/romfont/LICENSE.txt" > "$lic/romfont/LICENSE.txt"  # Apache-2.0
     {
         echo "kit/rhf/symbols.txt and kit/rhf/splits.txt are the symbols and splits of the"
         echo "Rhythm Heaven Fever decompilation (https://github.com/conhlee/rhf, commit"
@@ -30,7 +32,7 @@ project_licenses() {
     cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
     cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
     cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
-    for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md"; do
+    for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/romfont/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }
     done
     [ -n "$(ls "$lic/Vulkan-Headers")" ] || { echo "no licence text: Vulkan-Headers" >&2; exit 1; }

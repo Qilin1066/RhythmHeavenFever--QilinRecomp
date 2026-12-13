@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Changed
+
+- Progressive scan is enabled at startup. The settings menu and new settings files omit the former toggle, and existing settings files still load.
+- Paired-single scaling uses exact powers of two and a single integer conversion for stores. Non-IEEE denormal checks use the floating-point bit pattern and preserve signed zero.
+
 ## [0.19.0] - 2026-12-04
 
 Fixes carried over from the sister QilinRecomp projects after a comparison of all twelve (each entry names where it came from).

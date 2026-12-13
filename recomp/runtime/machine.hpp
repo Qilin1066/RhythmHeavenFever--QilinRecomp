@@ -15,6 +15,7 @@ namespace qilin::rt {
 
 inline constexpr uint32_t kMem1 = 0x80000000u, kMem1Bytes = 24u << 20;
 inline constexpr uint32_t kMem2 = 0x90000000u, kMem2Bytes = 64u << 20;
+inline constexpr uint32_t kMem2IosBase = 0x933E0000u;  // above the game's MEM2 arena
 
 // Reserves the guest address space and commits MEM1 and MEM2, zeroed. Sets
 // g_mem; false if the host refuses.

@@ -5,9 +5,9 @@ hardware the runtime replaces.
   runtime_todo.py --qilin build/qilin --dol main.dol --gen gen [--symbols pal_symbols.txt] [--out todo.txt]
 
 Joins `qilin cfg` (the call graph), `qilin hwaccess` (constant-address
-loads and stores outside cached MEM1) and the library plan in
-docs/code-analysis.md (each library's PAL range: lift, replace or drop), and
-lists, for the code that is lifted:
+loads and stores outside cached MEM1) and the replacement table from the
+runtime lift. Without a runtime lift it uses the library ranges in
+docs/code-analysis.md. It lists, for the code that is lifted:
 
   1. the replaced or dropped functions it calls directly: the API the
      runtime must provide, with how many lifted functions call each;
@@ -30,6 +30,26 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ROW = re.compile(r"^\| (?P<lib>[^|]+?) \| `(?P<lo>[0-9A-F]{8})`–`(?P<hi>[0-9A-F]{8})` \|.*\| (?P<plan>lift|replace|drop)[^|]*\|\s*$")
+NATIVE_ENTRY = re.compile(r'^\s*\{0x([0-9A-F]+)u, "([^"]+)", "([^"]+)"\},$', re.M)
+REGISTRATION = re.compile(r"^\s*QILIN_NATIVE(?:_CODE)?\((\w+)[,)]", re.M)
+
+
+def runtime_replacements(gen):
+    path = os.path.join(gen, "natives.cpp")
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return {int(addr, 16): (name, lib) for addr, name, lib in NATIVE_ENTRY.findall(f.read())}
+
+
+def native_registrations():
+    runtime = os.path.join(ROOT, "recomp", "runtime")
+    counts = collections.Counter()
+    for filename in os.listdir(runtime):
+        if filename.endswith(".cpp"):
+            with open(os.path.join(runtime, filename), encoding="utf-8") as f:
+                counts.update(REGISTRATION.findall(f.read()))
+    return counts
 
 
 def library_plan(path):
@@ -70,23 +90,33 @@ def main():
     ap.add_argument("--gen", required=True, help="qilin lift output, for which functions are lifted")
     ap.add_argument("--symbols", help="PAL symbol list from port_symbols.py (optional)")
     ap.add_argument("--plan", default=os.path.join(ROOT, "docs", "code-analysis.md"))
+    ap.add_argument("--require-native", action="store_true", help="fail if the runtime lift has an unbound direct SDK call")
     ap.add_argument("--out", help="write the report here instead of stdout (keep it out of git)")
     args = ap.parse_args()
 
     plan = library_plan(args.plan)
     names = symbols(args.symbols)
+    replacements = runtime_replacements(args.gen)
+    if args.require_native and not replacements:
+        ap.error("--require-native needs the natives.cpp produced by qilin lift --runtime")
     cfg = run_json(args.qilin, "cfg", args.dol)
     hw = run_json(args.qilin, "hwaccess", args.dol)
     stubs = open(os.path.join(args.gen, "stubs.cpp"), encoding="utf-8").read()
     not_lifted = {int(a, 16) for a in re.findall(r"rt::not_lifted\(0x([0-9A-F]{8})u\)", stubs)}
+    if args.require_native and not_lifted:
+        sys.exit(f"runtime_todo: coverage requires a complete runtime lift ({len(not_lifted)} missing bodies)")
 
     def where(addr):
+        if replacements is not None and addr in replacements:
+            return replacements[addr][1], "replace"
         for lo, hi, lib, p in plan:
             if lo <= addr < hi:
-                return lib, p
+                return lib, "lift" if replacements is not None else p
         return "(no library)", "lift"  # outside the table: the game's own code is lifted
 
     def name(addr):
+        if replacements is not None and addr in replacements:
+            return f"{addr:08X} {replacements[addr][0]}"
         return f"{addr:08X} {names[addr]}" if addr in names else f"{addr:08X}"
 
     funcs = {int(f["start"], 16): f for f in cfg["functions"]}
@@ -94,7 +124,7 @@ def main():
 
     api = collections.defaultdict(set)  # replaced function -> lift-side callers
     indirect = collections.Counter()    # library -> indirect calls from lift-side code
-    for a in lifted_side:
+    for a in lifted_side - not_lifted:
         f = funcs[a]
         for callee in [int(x, 16) for x in f.get("calls", []) + f.get("tails", [])]:
             if where(callee)[1] != "lift":
@@ -120,11 +150,17 @@ def main():
     for callee, callers in api.items():
         by_lib[where(callee)[0]].append((callee, callers))
     say(f"1. Replaced functions lifted code calls directly: {len(api)}, from {len(set().union(*api.values())) if api else 0} lifted functions")
+    missing = set()
+    if replacements is not None:
+        registered = native_registrations()
+        missing = {a for a in api if registered[replacements[a][0]] != 1}
+        say(f"   Native implementations registered: {len(api) - len(missing)} of {len(api)}")
     for lib in sorted(by_lib, key=lambda l: -sum(len(c) for _, c in by_lib[l])):
         entries = sorted(by_lib[lib], key=lambda e: (-len(e[1]), e[0]))
         say(f"  {lib} ({where(entries[0][0])[1]}): {len(entries)} functions")
         for callee, callers in entries:
-            say(f"    {len(callers):5} callers  {name(callee)}")
+            status = " [missing unique native registration]" if callee in missing else ""
+            say(f"    {len(callers):5} callers  {name(callee)}{status}")
     say("")
     say(f"2. Direct hardware accesses in lifted-side code ({sum(sum(v.values()) for v in hw_by_region.values())}):")
     for region in sorted(hw_by_region, key=lambda r: -sum(hw_by_region[r].values())):
@@ -152,6 +188,8 @@ def main():
               f"{sum(sum(v.values()) for v in hw_by_region.values())} hardware accesses, {len(blocked)} blocked")
     else:
         sys.stdout.write(text)
+    if args.require_native and missing:
+        sys.exit(f"runtime_todo: {len(missing)} direct SDK calls lack a unique native registration")
 
 
 if __name__ == "__main__":

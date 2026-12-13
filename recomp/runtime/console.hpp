@@ -12,8 +12,6 @@
 namespace qilin::rt {
 
 struct ConsoleSettings {
-    bool progressive = true;  // 480p, if the "cable" allows it (VIGetDTVStatus)
-    bool component = true;    // a cable that can carry 480p
     bool eurgb60 = true;      // 60 Hz on this PAL game (otherwise 50 Hz)
     bool widescreen = true;   // 16:9 (otherwise 4:3)
     // SC's language codes: 0 Japanese, 1 English, 2 German, 3 French,
@@ -31,7 +29,7 @@ inline const ConsoleSettings& console() {
     static const ConsoleSettings s = [] {
         const Settings& f = settings();
         ConsoleSettings c;
-        c.progressive = f.progressive, c.eurgb60 = f.sixty_hz, c.widescreen = f.widescreen;
+        c.eurgb60 = f.sixty_hz, c.widescreen = f.widescreen;
         c.language = f.language, c.sound_mode = f.sound_mode;
         c.sensor_bar_above = f.sensor_bar_above, c.dpd_sensitivity = f.dpd_sensitivity;
         return c;

@@ -937,6 +937,11 @@ void test_float() {
     CHECK(rt::fadds(1e-40, 0.0) == 0.0);                       // single precision: by the single format
     CHECK(rt::fadds(0x1p-120, 0x1p-120) == 0x1p-119);          // a normal single stays
     CHECK(rt::fadd(1e-300, 0.0) == 1e-300);                    // a normal double stays in double precision
+    CHECK(bits(rt::ni_d(dbl(0x800FFFFFFFFFFFFFull))) == 0x8000000000000000ull);
+    CHECK(rt::ni_d(0x1p-1022) == 0x1p-1022 && rt::ni_s(0x1p-126) == 0x1p-126);
+    CHECK(bits(rt::ni_s(dbl(bits(-0x1p-126) - 1))) == 0x8000000000000000ull);
+    CHECK(bits(rt::ni_s(-0.0)) == 0x8000000000000000ull);
+    CHECK(bits(rt::ni_s(dbl(0xFFF0000000000001ull))) == 0xFFF0000000000001ull);
     // NaNs: the first NaN operand (frA, frB, frC), quieted; else the positive default QNaN.
     const double inf = dbl(0x7FF0000000000000ull);
     CHECK(bits(rt::fsub(inf, inf)) == 0x7FF8000000000000ull);
@@ -1088,6 +1093,9 @@ void test_paired() {
     CHECK(st(1.5, 0, 5) == 0x3FC00000u);  // single: no scaling, no conversion
     CHECK(st(1e-40, 0, 0) == 0 && st(-1e-40, 0, 0) == 0);  // a denormal stores 0.0
     CHECK(st(-0.0, 0, 0) == 0x80000000u);
+    CHECK(st(0x1p32, 7, -32) == 1 && st(-0x1p-31, 7, 31) == 0xFFFF);
+    CHECK(st(0x1.fffffffffffffp1023, 5, 31) == 0xFFFF);
+    CHECK(st(-0x1.fffffffffffffp1023, 7, 31) == 0x8000);
     // Loads: I * 2^-S; W = 1 loads one value and sets ps1 to 1.0.
     mem[0] = 0xFF, mem[1] = 0x80;  // s16 -128, or u8 255 and 128
     double p0 = 0, p1 = 0;
@@ -1097,6 +1105,10 @@ void test_paired() {
     CHECK(p0 == -256.0 && p1 == 1.0);
     rt::psq_l(p0, p1, 0x1000, false, 6u << 16, 0);  // s8: -1, -128
     CHECK(p0 == -1.0 && p1 == -128.0);
+    rt::psq_l(p0, p1, 0x1000, false, 6u << 16 | 32u << 24, 0);  // scale -32
+    CHECK(p0 == -0x1p32 && p1 == -0x1p39);
+    rt::psq_l(p0, p1, 0x1000, false, 6u << 16 | 31u << 24, 0);
+    CHECK(p0 == -0x1p-31 && p1 == -0x1p-24);
     rt::psq_st(3.0, -2.0, 0x1000, false, 0x0000'0007u | 0x01u << 8, 0);  // s16, scale 1
     CHECK(mem[0] == 0x00 && mem[1] == 0x06 && mem[2] == 0xFF && mem[3] == 0xFC);
     rt::g_mem = saved;
@@ -1515,7 +1527,7 @@ void test_settings() {
     rt::Settings w;
     w.preset = "desktop", w.fullscreen = true, w.monitor = "Second Display", w.scaling = rt::Scaling::integer;
     w.smooth = false, w.internal_scale = 5, w.anisotropy = 8, w.vsync = false, w.gpu = "Some GPU", w.rumble = false;
-    w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
+    w.language = 4, w.sixty_hz = false, w.widescreen = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = false, w.variable_refresh = true;
     w.audio_volume = 35;
@@ -1534,6 +1546,8 @@ void test_settings() {
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
           s.anisotropy == 8 && s.gpu == "Some GPU" && !s.rumble && s.language == 4 && s.dpd_sensitivity == 5);
+    CHECK(parse("[console]\nprogressive = false\nsixty_hz = false\n", s, error, line) && !s.sixty_hz);
+    CHECK(!rt::settings_text(s).contains("progressive ="));
     CHECK(parse("[display]\ninternal_scale = 0\n", s, error, line) && s.internal_scale == 0);  // 0: from the screen's height
     // an input listed twice is kept once; the default layout presses A with the right shoulder
     CHECK(parse("[controls]\none = key:1, key:1, pad:X\n", s, error, line) && s.controls[rt::kCtlOne].size() == 2);

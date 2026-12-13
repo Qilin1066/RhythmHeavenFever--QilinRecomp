@@ -765,7 +765,6 @@ void Menu::game_page() {
     }
     ImGui::Checkbox("60 Hz (EuRGB60; off: PAL 50 Hz)", &s.sixty_hz);
     ImGui::Checkbox("Widescreen (16:9; off: 4:3)", &s.widescreen);
-    ImGui::Checkbox("Progressive scan", &s.progressive);
     // The game plays surround as Dolby Pro Logic II (dpl2.hpp), for a
     // receiver or TV that decodes it.
     static constexpr const char* kSound[] = {"Mono", "Stereo", "Surround (Dolby Pro Logic II)"};

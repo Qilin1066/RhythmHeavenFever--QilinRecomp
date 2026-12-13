@@ -42,7 +42,7 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 | Lifter → C++ | ✅ 8,108 of 8,171 functions; the rest is privileged code and FPSCR access in replaced libraries |
 | Differential test | ✅ 8,108 functions, 64,864 trials, 0 unexplained mismatches; clean under UBSan |
 | OS, threads, disc, saves | ✅ |
-| The SDK API the game calls | 🔨 243 of 255 replaced functions native; the other 12 stop if reached, none so far in play |
+| The SDK API the game calls directly (PAL) | ✅ 255 of 255 replaced functions have native implementations |
 | GX on Vulkan 1.3 | ✅ every screen draws correctly (checked by eye) |
 | Sound | ✅ stereo and Dolby Pro Logic II; about 7 ms of lag on Windows |
 | Input | ✅ keyboard and any SDL gamepad |
@@ -141,7 +141,7 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
 
-`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default) and `exclusive` (Windows' exclusive mode, on by default). `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`. Progressive scan is always enabled.
 
 ## Building
 

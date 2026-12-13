@@ -30,7 +30,7 @@ using namespace qilin::rt;
 // TO CONFIRM against the original game in Dolphin (the reference): dump
 // 0x80000000-0x80003400 at the entry point and set these from it.
 constexpr uint32_t kMem1ArenaLo = 0x803E94A0u, kMem1ArenaHi = 0x81730000u, kMem1Top = 0x81800000u;
-constexpr uint32_t kMem2ArenaLo = 0x90000800u, kMem2ArenaHi = 0x933E0000u;
+constexpr uint32_t kMem2ArenaLo = 0x90000800u;
 
 // The clocks the SDK's tick conversions read from low memory: the bus at
 // 243 MHz (the time base runs at a quarter of it) and the CPU at 729 MHz.
@@ -62,7 +62,7 @@ QILIN_NATIVE(OSInit) {
         set_scratch(os.mem1_hi, kMem1ArenaHi);
     }
     os.mem1_lo = kMem1ArenaLo;
-    os.mem2_lo = kMem2ArenaLo, os.mem2_hi = kMem2ArenaHi;
+    os.mem2_lo = kMem2ArenaLo, os.mem2_hi = kMem2IosBase;
     poke32(kBusClockAddr, kBusClock);
     poke32(kCpuClockAddr, kCpuClock);
     // The initialisers of the OS units that are lifted, in OSInit's order.

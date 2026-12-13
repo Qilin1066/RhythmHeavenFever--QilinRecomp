@@ -233,12 +233,9 @@ inline uint32_t g_ni_flushes = 0;  // the differential test: Unicorn ignores NI,
 #define QILIN_NI_FLUSHED() ((void)0)
 #endif
 
-// The smallest normal double and single. Not DBL_MIN/FLT_MIN: zig's macOS
-// headers lose those macros when <chrono> comes before <cfloat>. The
-// parentheses keep <windows.h>'s min macro out (the difftest harness
-// includes it first).
-inline constexpr double kMinNormalD = (std::numeric_limits<double>::min)();
-inline constexpr double kMinNormalS = (std::numeric_limits<float>::min)();
+// The smallest normal double and single, both encoded as double bits.
+inline constexpr uint64_t kMinNormalD = std::bit_cast<uint64_t>(0x1p-1022);
+inline constexpr uint64_t kMinNormalS = std::bit_cast<uint64_t>(0x1p-126);
 
 // NaN, infinity and sign tests on the bits: exact, and inline everywhere
 // (MSVC's std::isnan and std::isinf call into the C runtime, _dclass, which
@@ -247,22 +244,24 @@ inline bool is_nan(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0
 inline bool is_inf(double x) { return (bits(x) & 0x7FFFFFFFFFFFFFFFull) == 0x7FF0000000000000ull; }
 inline bool sign_bit(double x) { return (bits(x) >> 63) != 0; }
 
+inline bool denormal_bits(uint64_t raw, uint64_t min_normal) {
+    const uint64_t magnitude = raw & 0x7FFFFFFFFFFFFFFFull;
+    // Subtracting one maps zero above the range in this unsigned comparison.
+    return magnitude - 1 < min_normal - 1;
+}
+
 // Non-IEEE mode: a denormal (in the given format) becomes zero of its sign.
-inline double ni_d(double x) {
-    if (std::fabs(x) < kMinNormalD && x != 0.0) [[unlikely]] {
+inline double flush_denormal(double x, uint64_t min_normal) {
+    const uint64_t raw = bits(x);
+    if (denormal_bits(raw, min_normal)) [[unlikely]] {
         QILIN_NI_FLUSHED();
-        return std::copysign(0.0, x);
+        return dbl(raw & 0x8000000000000000ull);
     }
     return x;
 }
-inline double ni_s(double x) {
-    if (std::fabs(x) < kMinNormalS && x != 0.0) [[unlikely]] {
-        QILIN_NI_FLUSHED();
-        return std::copysign(0.0, x);
-    }
-    return x;
-}
-inline bool denormal_d(double x) { return std::fabs(x) < kMinNormalD && x != 0.0; }
+inline double ni_d(double x) { return flush_denormal(x, kMinNormalD); }
+inline double ni_s(double x) { return flush_denormal(x, kMinNormalS); }
+inline bool denormal_d(double x) { return denormal_bits(bits(x), kMinNormalD); }
 // frC of a single-precision multiply: exactly a single's 24-bit significand.
 inline bool single_significand(double x) { return (bits(x) & 0x1FFFFFFFu) == 0; }
 
@@ -441,12 +440,16 @@ inline unsigned gqr_st_type(uint32_t g) { return g & 7; }
 inline int gqr_st_scale(uint32_t g) { return static_cast<int32_t>(g << 18) >> 26; }
 inline uint32_t quant_size(unsigned type) { return type == 0 ? 4 : (type & 1) ? 2 : 1; }
 
+// GQR scales are signed six-bit values. Their powers of two (including
+// reciprocals) are normal, exact doubles with only the exponent set.
+inline double quant_scale(int scale) { return dbl(uint64_t(1023 + scale) << 52); }
+
 inline double dequantize(uint32_t ea, unsigned type, int scale) {
     switch (type) {
-    case 4: return std::ldexp(static_cast<double>(ld8(ea)), -scale);
-    case 5: return std::ldexp(static_cast<double>(ld16(ea)), -scale);
-    case 6: return std::ldexp(static_cast<double>(static_cast<int8_t>(ld8(ea))), -scale);
-    case 7: return std::ldexp(static_cast<double>(static_cast<int16_t>(ld16(ea))), -scale);
+    case 4: return ld8(ea) * quant_scale(-scale);
+    case 5: return ld16(ea) * quant_scale(-scale);
+    case 6: return static_cast<int8_t>(ld8(ea)) * quant_scale(-scale);
+    case 7: return static_cast<int16_t>(ld16(ea)) * quant_scale(-scale);
     default: return lfs(ld32(ea));
     }
 }
@@ -470,9 +473,10 @@ inline void quantize(uint32_t ea, double v, unsigned type, int scale) {
     double x;
     if (is_nan(v)) x = sign_bit(v) ? lo : hi;
     else {
-        x = std::trunc(std::ldexp(v, scale));
+        x = v * quant_scale(scale);
         x = x < lo ? lo : x > hi ? hi : x;
     }
+    // The clamp bounds are integers, so the final cast can do the truncation.
     const auto i = static_cast<uint32_t>(static_cast<int32_t>(x));
     if constexpr (Fifo) {
         if (type & 1) fifo_st16(ea, i);

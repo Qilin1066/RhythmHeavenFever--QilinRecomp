@@ -69,7 +69,7 @@ jobs:
           top="$RUNNER_TEMP/check/$PACKAGE"
           for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/rhf/symbols.txt kit/rhf/splits.txt kit/lib/libbeatthebeat_kit.a \
                    kit/lib/libbeatthebeat_libs.a kit/lib/icon.o kit/include/guest.hpp kit/include/native.hpp kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION \
-                   kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/rhf-decomp/LICENSE.txt \
+                   kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe "LICENSES/$PACKAGE/LICENSE.txt" LICENSES/rhf-decomp/LICENSE.txt LICENSES/romfont/LICENSE.txt \
                    LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/SDL3/LICENSE.txt "LICENSES/Dear ImGui/LICENSE.txt" LICENSES/volk/LICENSE.md; do
             [ -f "$top/$f" ] || { echo "missing: $f" >&2; exit 1; }
           done

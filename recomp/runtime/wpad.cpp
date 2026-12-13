@@ -126,6 +126,42 @@ QILIN_NATIVE(WPADiGetMplsStatus) {
     c.r[3] = 0;
 }
 constexpr int32_t kErrNoController = -1;
+constexpr int32_t kErrNotReady = -2;
+
+// The PAL retail executable uses WBC's no-board library. Its six entry
+// points return fixed values and leave the callers' output buffers alone.
+QILIN_NATIVE_CODE(WBCSetupCalibration, 0x38600000u, 0x4E800020u) { c.r[3] = 0; }
+QILIN_NATIVE_CODE(WBCGetCalibrationStatus, 0x38600000u, 0x4E800020u) { c.r[3] = 0; }
+QILIN_NATIVE_CODE(WBCGetBatteryLevel, 0x38600000u, 0x4E800020u) { c.r[3] = 0; }
+QILIN_NATIVE_CODE(WBCRead, 0x3860FFFFu, 0x4E800020u) { c.r[3] = uint32_t(-1); }
+QILIN_NATIVE_CODE(WBCSetZEROPoint, 0x3860FFFFu, 0x4E800020u) { c.r[3] = uint32_t(-1); }
+QILIN_NATIVE_CODE(WBCGetTGCWeight, 0x3860FFFFu, 0x4E800020u) { c.r[3] = uint32_t(-1); }
+
+// The virtual Wii Remote has no extensions. Both SDK control calls invoke
+// the callback inline for these immediate errors, then return the same error.
+void control_missing_extension(Context& c) {
+    const uint32_t ch = channel(c);
+    const uint32_t result = static_cast<uint32_t>(wpad.connected[ch] ? kErrNotReady : kErrNoController);
+    if (const uint32_t cb = c.r[5]) call_back(c, cb, ch, result);
+    c.r[3] = result;
+}
+QILIN_NATIVE(WPADControlBLC) { control_missing_extension(c); }
+QILIN_NATIVE(WPADiControlMpls) { control_missing_extension(c); }
+
+// Two 28-byte calibration records (gyro and accelerometer), both zero on
+// an uncalibrated channel. The SDK only writes when both pointers are given.
+QILIN_NATIVE(WPADiGetMplsCalibration) {
+    channel(c);
+    const uint32_t gyro = c.r[4], accel = c.r[5];
+    if (!gyro || !accel) return;
+    constexpr uint32_t kCalibrationBytes = 28;
+    require_guest_range(gyro, kCalibrationBytes, c.lr - 4, "MotionPlus gyro calibration");
+    require_guest_range(accel, kCalibrationBytes, c.lr - 4, "MotionPlus accelerometer calibration");
+    for (uint32_t offset = 0; offset < kCalibrationBytes; offset += 4) {
+        poke32(gyro + offset, 0);
+        poke32(accel + offset, 0);
+    }
+}
 
 // WPADProbe(chan, u32* type): whether a remote is there and what kind (a
 // core remote, no extension); WPAD_ERR_NO_CONTROLLER if none is.
