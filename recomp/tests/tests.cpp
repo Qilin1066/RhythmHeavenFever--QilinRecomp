@@ -351,7 +351,10 @@ struct FakeDisc {
         std::filesystem::create_directories(dir / "files");
         std::filesystem::create_directories(dir / "disc");
         write("sys/main.dol", SyntheticDol().bytes);
-        write("sys/fst.bin", std::vector<uint8_t>(16, 0));
+        std::vector<uint8_t> fst(16, 0);
+        fst[0] = 1;
+        put_be32(fst, 8, 1);
+        write("sys/fst.bin", fst);
         header("sys/boot.bin", "SOMP01", 0, "Fixture");
         header("disc/header.bin", "SOMP01", 0, "Fixture");
     }
@@ -393,7 +396,10 @@ void test_identify() {
     CHECK(known_builds().size() == 1 && known_builds()[0].disc_id == "SOMP01" && known_builds()[0].revision == 0);
 
     // Another build this port knows.
-    const Identity usa = identify(disc.dir, title, other);
+    FakeDisc american("another-build");
+    american.header("sys/boot.bin", "SOME01", 0, "Fixture Fever");
+    american.header("disc/header.bin", "SOME01", 0, "Fixture Fever");
+    const Identity usa = identify(american.dir, title, other);
     CHECK(!usa.ok && usa.code == 3 && usa.title == "Fixture Fever (USA)" && usa.id == "SOME01");
     CHECK(usa.message == "This is Fixture Fever (USA), disc SOME01 revision 0." + for_text);
 
@@ -470,6 +476,9 @@ void test_identify() {
         FakeDisc e("no-fst");
         std::filesystem::remove(e.dir / "sys" / "fst.bin");
         CHECK(identify(e.dir, "", ours).code == 2);
+        e.write("sys/fst.bin", std::vector<uint8_t>(16, 0));
+        const Identity malformed = identify(e.dir, "", ours);
+        CHECK(malformed.code == 2 && malformed.message.contains("sys/fst.bin is incomplete or malformed"));
     }
 
     // The headers' reader, and the JSON: one object, the message escaped.
@@ -2148,6 +2157,9 @@ void test_input_script() {
         CHECK(!rt::parse_input_script(s, p, bad));
     }
     CHECK(!rt::parse_input_script("A@1,Z@2", p, bad) && bad == "Z@2");
+    CHECK(p.size() == 2 && (p[0].buttons & rt::kButtonUp) != 0);
+    CHECK(!rt::parse_input_script(std::string_view("A@1\0extra", 9), p, bad) && p.size() == 2);
+    CHECK(rt::parse_input_script("", p, bad) && p.empty() && bad.empty());
 }
 
 // ---------------------------------------------------------------- Pro Logic II
