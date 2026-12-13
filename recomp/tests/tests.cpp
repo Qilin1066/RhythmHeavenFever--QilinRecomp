@@ -2153,6 +2153,10 @@ void test_input_script() {
     CHECK(p.size() == 3 && p[2].buttons == (rt::kButtonA | rt::kButtonB) && p[2].to == 12.0 + 0.3);
     CHECK(rt::parse_input_script("UP@1,,HOME@2", p, bad) && p.size() == 2);
     CHECK(!rt::parse_input_script("A@1e308:1e308", p, bad));
+    std::vector<rt::ScriptedPress> large;
+    CHECK(!rt::parse_input_script("A@1e20:0.01", large, bad) && bad == "A@1e20:0.01");
+    CHECK(!rt::parse_input_script("A@1e20", large, bad) && large.empty());
+    CHECK(rt::parse_input_script("A@1e16:4", large, bad) && large.size() == 1 && large[0].to > large[0].from);
     for (const char* s : {"Q@1", "A@", "A@-1", "A@1:0", "A1", "A+@1", "A@1x", "A@:0.3", "A@nan", "A@1:", "A@inf"}) {
         CHECK(!rt::parse_input_script(s, p, bad));
     }

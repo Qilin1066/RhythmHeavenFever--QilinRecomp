@@ -9,6 +9,7 @@
 // PLUS MINUS HOME UP DOWN LEFT RIGHT. A malformed script stops the runtime
 // at start. Runtime code: no std::format.
 #include "input.hpp"
+#include "script_timing.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -97,8 +98,7 @@ bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out
             numbers = end != d;
         }
         if (at == std::string_view::npos || buttons == 0 || buttons == 0xFFFF || !numbers ||
-            end != when.data() + when.size() || !std::isfinite(seconds) ||
-            !std::isfinite(duration) || !std::isfinite(seconds + duration) || seconds < 0 || duration <= 0) {
+            end != when.data() + when.size() || !qilin::input::valid_press_interval(seconds, duration)) {
             ok = false;
             bad = part;
             return;
