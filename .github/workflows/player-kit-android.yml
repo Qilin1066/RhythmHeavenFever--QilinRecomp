@@ -5,9 +5,8 @@ name: Experimental Android download
 # Android ARM64 (NDK r29, API 33), its link checked, the kit audited, and a
 # check APK assembled from it with synthetic code in place of the lifted
 # game's (never uploaded). Then the Windows setup download: the kit, the
-# matching qilin.exe and the setup window. On a version tag both are
-# attached to that tag's GitHub Release. No game data is used or included:
-# players build a personal APK from their own extracted disc.
+# matching qilin.exe and the setup window, for branch validation.
+# Releases link to the on-device APK preview. Players supply their own disc.
 on:
   push:
     branches: ['**']
