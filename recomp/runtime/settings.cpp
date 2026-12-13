@@ -593,12 +593,14 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
         if (error) *error = ec;
         return !ec;
     };
-    if (path.empty()) return finish(std::make_error_code(std::errc::invalid_argument));
+    if (!valid_data_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
-    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    const auto destination = std::filesystem::absolute(path, ec);
+    if (ec) return finish(ec);
+    std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec) return finish(ec);
     std::filesystem::path tmp;
-    std::FILE* out = open_staged_output(path, tmp);
+    std::FILE* out = open_staged_output(destination, tmp);
     // Written, flushed and closed before it replaces the file: any failure
     // (a full disc, say) leaves the old file as it was.
     if (!out) return finish(std::error_code(errno ? errno : EIO, std::generic_category()));
@@ -607,7 +609,7 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
         ec = std::error_code(errno ? errno : EIO, std::generic_category());
     errno = 0;
     if (std::fclose(out) != 0 && !ec) ec = std::error_code(errno ? errno : EIO, std::generic_category());
-    if (!ec) (void)move_data_file(tmp, path, true, &ec);
+    if (!ec) (void)move_data_file(tmp, destination, true, &ec);
     if (ec) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
@@ -622,6 +624,10 @@ bool sync_descriptor(int fd) {
 #endif
 
 bool move_data_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, std::error_code* error) {
+    if (!valid_data_path(from) || !valid_data_path(to)) {
+        if (error) *error = std::make_error_code(std::errc::invalid_argument);
+        return false;
+    }
     // The rename itself on the disk too, or a power cut can bring the old
     // file back after the new one was reported saved (the sister projects'
     // cache_file): written through on Windows, the folders synced elsewhere.
@@ -671,6 +677,11 @@ bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
 }
 
 Settings load_settings_file(const std::filesystem::path& path, std::vector<std::string>* problems, bool* unreadable) {
+    if (!valid_data_path(path)) {
+        if (unreadable) *unreadable = true;
+        if (problems) problems->push_back("The settings path is invalid. Defaults are used.");
+        return Settings{};
+    }
     const std::string name = qilin::utf8_path(path), leaf = qilin::utf8_path(path.filename());
     if (unreadable) *unreadable = false;
     std::string text;

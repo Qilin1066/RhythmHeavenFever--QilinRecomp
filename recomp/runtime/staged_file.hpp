@@ -16,8 +16,17 @@
 
 namespace qilin::rt {
 
+inline bool valid_data_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
 // A neighbor opened exclusively, so another writer's partial output is never reused.
 inline std::FILE* open_staged_output(const std::filesystem::path& path, std::filesystem::path& temporary) {
+    if (!valid_data_path(path)) {
+        errno = EINVAL;
+        return nullptr;
+    }
     static std::atomic<unsigned> serial{0};
 #if defined(_WIN32)
     const auto pid = _getpid();
@@ -25,8 +34,9 @@ inline std::FILE* open_staged_output(const std::filesystem::path& path, std::fil
     const auto pid = getpid();
 #endif
     for (int attempt = 0; attempt < 32; ++attempt) {
-        auto candidate = path;
-        candidate += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        auto candidate = path.parent_path() /
+                         (".qilin.tmp.write." + std::to_string(pid) + "." +
+                          std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
 #if defined(_WIN32)
         std::FILE* out = _wfopen(candidate.c_str(), L"wbx");
 #else
