@@ -547,7 +547,6 @@ private:
                 routed.check.message = prepared.message;
             } else {
                 routed = identify_input(kits, input, preferred);
-                if (prepared.unpacked && routed.game < 0) forget_unpacked(input);  // no game here builds from it
             }
             std::expected<std::string, std::string> identity = std::string();
             bool ready = false;
