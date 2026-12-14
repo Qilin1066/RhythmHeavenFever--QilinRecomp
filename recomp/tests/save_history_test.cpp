@@ -169,7 +169,12 @@ int main() {
     write("current save");
     const fs::path old_temporary = folder / "restore-save.txt.tmp";
     fs::create_directory(old_temporary);
+    const auto pending_request_path = folder / "restore-save.txt";
+    check(qilin::rt::request_save_restore(nand, backups.front().file, error), "queue a backup to supersede");
+    const auto superseded_request = read(pending_request_path);
     check(qilin::rt::request_save_restore(nand, selected, error), "restore request queued");
+    fs::rename(pending_request_path, folder / "restore-save.applying.txt");
+    std::ofstream(pending_request_path, std::ios::binary) << superseded_request;
     check(fs::is_directory(old_temporary), "queueing a restore leaves a pre-existing staging path alone");
     check(read(save) == "current save", "queued restore leaves running game's save untouched");
     fs::path neighboring_save = save;
@@ -183,6 +188,8 @@ int main() {
     occupied_file += ".stage1";
     std::ofstream(occupied_file, std::ios::binary) << "also there";
     check(qilin::rt::apply_save_restore(nand, error) && read(save) == selected_data, "restore applied before next boot");
+    check(!fs::exists(pending_request_path), "a completed restore clears the superseded request");
+    fs::remove(pending_request_path);
     fs::path owned_stage = save;
     owned_stage += ".stage2";
     check(read(neighboring_save) == "another save" && read(occupied_stage / "save") == "already there" &&

@@ -3,6 +3,8 @@
 #include "texture_packs.hpp"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <new>
 #include <bit>
 #include <cctype>
@@ -31,6 +33,32 @@ std::string name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t 
         std::snprintf(name, sizeof name, "%016llx_%s_%ux%u.png", static_cast<unsigned long long>(texture), texture_format_name(format).c_str(), width,
                       height);
     return name;
+}
+
+// For an odd extent, an output texel covers up to three input texels
+// on each axis. Weigh fractional overlaps so the last row and column count.
+void downsample_odd_level(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh) {
+    const uint64_t area = uint64_t{w} * h;
+    for (uint32_t y = 0; y < nh; ++y) {
+        const uint32_t top = y * h, bottom = top + h;
+        for (uint32_t x = 0; x < nw; ++x) {
+            const uint32_t left = x * w, right = left + w;
+            std::array<uint64_t, 4> rgba{};
+            for (uint32_t sy = top / nh; sy <= (bottom - 1) / nh; ++sy) {
+                const uint32_t height = std::min(bottom, (sy + 1) * nh) - std::max(top, sy * nh);
+                for (uint32_t sx = left / nw; sx <= (right - 1) / nw; ++sx) {
+                    const uint32_t width = std::min(right, (sx + 1) * nw) - std::max(left, sx * nw);
+                    const uint64_t weight = uint64_t{width} * height;
+                    const uint8_t* pixel = src + (size_t(sy) * w + sx) * 4;
+                    for (size_t channel = 0; channel < rgba.size(); ++channel)
+                        rgba[channel] += weight * pixel[channel];
+                }
+            }
+            uint8_t* pixel = dst + (size_t(y) * nw + x) * 4;
+            for (size_t channel = 0; channel < rgba.size(); ++channel)
+                pixel[channel] = static_cast<uint8_t>((rgba[channel] + area / 2) / area);
+        }
+    }
 }
 
 }  // namespace
@@ -94,10 +122,15 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
             std::equal(parts[1].begin(), parts[1].end(), kFormatNames[f], [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); }))
             format = f;
     if (format == 16 || (parts.size() == 4) != has_tlut(format)) return false;
+    const auto dimension = [](std::string_view text, unsigned& value) {
+        const char* end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= 1024;
+    };
     unsigned w = 0, h = 0;
-    char x = 0, extra = 0;
-    const std::string size(parts[2]);
-    if (std::sscanf(size.c_str(), "%u%c%u%c", &w, &x, &h, &extra) != 3 || x != 'x' || w == 0 || h == 0 || w > 1024 || h > 1024) return false;
+    const std::string_view size = parts[2];
+    const auto x = size.find('x');
+    if (x == size.npos || !dimension(size.substr(0, x), w) || !dimension(size.substr(x + 1), h)) return false;
     uint64_t texture = 0, palette = 0;
     if (!hex(parts[0], texture) || (parts.size() == 4 && !hex(parts[3], palette))) return false;
     canonical = name_of(texture, format, w, h, palette);
@@ -118,6 +151,13 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
         const size_t to = from + size_t{w} * h;
+        if ((w > 1 && w % 2) || (h > 1 && h % 2)) {
+            const auto* input = reinterpret_cast<const uint8_t*>(px.data() + from);
+            auto* output = reinterpret_cast<uint8_t*>(px.data() + to);
+            downsample_odd_level(input, output, w, h, nw, nh);
+            from = to;
+            continue;
+        }
         for (uint32_t y = 0; y < nh; ++y)
             for (uint32_t x = 0; x < nw; ++x) {
                 uint32_t sum[4] = {};
@@ -153,6 +193,8 @@ void TexturePacks::configure(const std::filesystem::path& load, const std::files
     if (load == asked_load_ && dump == asked_dump_) return;  // (the same as asked before: nothing to do)
     if (dump != asked_dump_) {
         const std::lock_guard jobs(m_);
+        ++dump_generation_;
+        failed_dumps_.clear();
         std::erase_if(queue_, [this](const Job& job) {
             if (!job.save) return false;
             dump_bytes_ -= job.pixels.capacity() * sizeof(uint32_t);
@@ -167,6 +209,7 @@ void TexturePacks::configure(const std::filesystem::path& load, const std::files
 void TexturePacks::reload() {
     const std::lock_guard lock(asked_m_);
     asked_ = true;
+    retry_failed_dumps_ = true;
 }
 
 bool TexturePacks::update() {
@@ -184,6 +227,11 @@ bool TexturePacks::update() {
             // Stop spending I/O and decode time on the old load generation.
             {
                 const std::lock_guard jobs(m_);
+                if (retry_failed_dumps_) {
+                    for (const auto& name : failed_dumps_) dumped_.erase(name);
+                    failed_dumps_.clear();
+                    retry_failed_dumps_ = false;
+                }
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
                 if (queue_.empty() && !busy_) idle_.notify_all();
             }
@@ -194,8 +242,9 @@ bool TexturePacks::update() {
             // and both are named in the log.)
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, ec); !ec && it != std::filesystem::recursive_directory_iterator();
-                     it.increment(ec)) {
+                const auto options = std::filesystem::directory_options::skip_permission_denied;
+                for (auto it = std::filesystem::recursive_directory_iterator(load_, options, ec);
+                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                     if (!it->is_regular_file(ec)) continue;
                     std::string name;
                     if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
@@ -261,7 +310,7 @@ void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height
         // A single large snapshot can still be written when the queue is empty.
         if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
         dumped_.insert(name);
-        queue_.push_back(Job{generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
+        queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
         dump_bytes_ += bytes;
     }
     work_.notify_one();
@@ -288,18 +337,20 @@ void TexturePacks::run() {
         std::string error;
         if (job.save) {
             // (A file already there is kept: a pack's author may have edited it in place.)
-            if (save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == NewPng::failed)
+            const bool failed = save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == NewPng::failed;
+            if (failed)
                 std::fprintf(stderr, "qilin_run: texture packs: %s can't be written: %s\n", qilin::utf8_path(job.file).c_str(), error.c_str());
             const size_t bytes = job.pixels.capacity() * sizeof(uint32_t);
             std::vector<uint32_t>().swap(job.pixels);
             const std::lock_guard lock(m_);
             dump_bytes_ -= bytes;
+            // An in-flight failure from an old folder must not reopen a dump in the new one.
+            if (failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
             continue;
         }
         auto image = std::make_unique<PackImage>();
         if (load_png(job.file, image->width, image->height, image->pixels, error)) {
-            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
-            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
+            image->levels = job.mipmapped ? std::bit_width(std::max(image->width, image->height)) : 1u;
             if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
         } else {
             // (Null: the game's own texture stays.)

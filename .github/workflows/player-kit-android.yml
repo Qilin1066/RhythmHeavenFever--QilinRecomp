@@ -1,25 +1,19 @@
-name: Experimental Android download
+name: Legacy Android kit validation
 
-# Builds the experimental Android kit (tools/player-kit/package-android.py),
-# as Mario Kart: Double Dash!! QilinRecomp's: the runtime cross-built for
-# Android ARM64 (NDK r29, API 33), its link checked, the kit audited, and a
-# check APK assembled from it with synthetic code in place of the lifted
-# game's (never uploaded). Then the Windows setup download: the kit, the
-# matching qilin.exe and the setup window, for branch validation.
-# Releases link to the on-device APK preview. Players supply their own disc.
+# Build and smoke-test the older PC-assisted Android kit on demand.
+# GitHub Actions stores the validation artifacts. Players can download
+# the on-device APK from the dedicated Android preview release.
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write   # to create the release and attach the download
+  contents: read
 
-# New runs supersede older automatic runs for the same ref. Tag and manual runs each have their own group.
+# A newer run replaces older work for the same branch or pull request.
+# Release tags and manually dispatched runs each keep their own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 env:
   PACKAGE: RhythmHeavenFever--QilinRecomp
@@ -102,26 +96,6 @@ jobs:
       # The release may already be there (another download's workflow made
       # it), or be made at the same moment: upload if it exists, else create
       # it, and once more after a pause if that lost the race.
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          attach() {
-            if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-              gh release upload "$GITHUB_REF_NAME" "$ASSET" --clobber
-              gh release view "$GITHUB_REF_NAME" --json body --jq .body > android-release-notes.txt
-              if ! grep -Fq 'Experimental Android kit' android-release-notes.txt; then
-                printf '\n\n%s\n' "$NOTES" >> android-release-notes.txt
-                gh release edit "$GITHUB_REF_NAME" --notes-file android-release-notes.txt
-              fi
-            else
-              gh release create "$GITHUB_REF_NAME" "$ASSET" --title "Beat the Beat: Rhythm Paradise QilinRecomp $VERSION" \
-                --notes "$NOTES See README.md and CHANGELOG.md for all platforms."
-            fi
-          }
-          attach || { sleep 20; attach; }
-
   windows-builder:
     needs: android
     timeout-minutes: 30
@@ -167,11 +141,3 @@ jobs:
           name: android-windows-builder
           path: ${{ env.WINDOWS_ASSET }}
           retention-days: 14
-      - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$env:GITHUB_REF_NAME" "$env:WINDOWS_ASSET" --clobber
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
