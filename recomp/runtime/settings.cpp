@@ -675,7 +675,9 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
 
 bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
     if (!s.save_allowed) return false;
-    return write_data_file_atomically(path, settings_text(s));
+    const auto text = settings_text(s);
+    if (text.size() > qilin::settings_io::max_settings_bytes) return false;
+    return write_data_file_atomically(path, text);
 }
 
 Settings load_settings_file(const std::filesystem::path& path, std::vector<std::string>* problems, bool* unreadable) {
