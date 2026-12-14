@@ -92,6 +92,7 @@ private:
     // Save recovery: the backups as last listed (save_history.hpp), and why a restore wasn't asked for.
     std::vector<SaveBackup> save_history_;
     bool history_loaded_ = false;
+    bool restore_pending_ = false;
     std::string restore_note_;
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place until banner_until_).

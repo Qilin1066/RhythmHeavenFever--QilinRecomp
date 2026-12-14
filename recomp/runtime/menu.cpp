@@ -172,6 +172,7 @@ uint32_t chosen_display() {
 }
 
 Menu::Menu(SDL_Window* window) : window_(window) {
+    restore_pending_ = save_restore_pending(nand_root().parent_path());
     gx::OverlayTarget t{};
     if (!gx::overlay_target(t)) {
         std::fprintf(stderr, "qilin_run: the window's images can't be drawn into: no settings menu\n");
@@ -905,12 +906,20 @@ void Menu::game_page() {
             ImGui::PushID(int(i));
             ImGui::TextWrapped("%s", save_history_[i].label.c_str());
             ImGui::SameLine();
-            if (ImGui::Button("Restore and quit") && request_save_restore(nand_root(), save_history_[i].file, restore_note_)) quit_ = true;
+            if (ImGui::Button("Restore and quit") && request_save_restore(nand_root(), save_history_[i].file, restore_note_)) {
+                restore_pending_ = true;
+                quit_ = true;
+            }
             ImGui::PopID();
         }
         ImGui::TreePop();
     }
-    if (!restore_note_.empty()) ImGui::TextWrapped("The restore wasn't asked for: %s", restore_note_.c_str());
+    if (restore_pending_) {
+        ImGui::TextUnformatted("A save restore is queued for the next start.");
+        if (ImGui::Button("Cancel queued restore") && cancel_save_restore(nand_root().parent_path(), restore_note_))
+            restore_pending_ = false;
+    }
+    if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
 
     ImGui::SeparatorText("If the game is stuck");
     // The game is parked while the menu is open: every guest thread is still,

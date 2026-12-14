@@ -30,6 +30,10 @@ std::vector<SaveBackup> save_backups(const std::filesystem::path& nand);
 // also removes backup copies a crash cut short (<name>.bak.tmp untouched for ten minutes).
 bool request_save_restore(const std::filesystem::path& nand, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& nand, std::string& error);
+// Pending selections live beside the save history. A restore already claimed
+// by startup is kept separately and is never removed by cancellation.
+bool save_restore_pending(const std::filesystem::path& folder);
+bool cancel_save_restore(const std::filesystem::path& folder, std::string& error);
 // The last failed restore's reason (apply_save_restore), for the settings menu; empty if none.
 const std::string& last_restore_failure();
 
