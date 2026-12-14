@@ -108,6 +108,9 @@ int main() {
             check(read(live) == "current save before refused restore" &&
                   read(selected) == prefix + "0" && qilin::rt::save_backups(root).size() == 5,
                   "a failed restore preserves the live save and all previous restore points");
+            check(qilin::rt::save_restore_pending(home), "the interrupted restore remains pending");
+            check(qilin::rt::apply_save_restore(root, error) && read(live) == prefix + "0" &&
+                  !qilin::rt::save_restore_pending(home), "unlocking the live save lets the pending restore finish");
         }
 #endif
     };
