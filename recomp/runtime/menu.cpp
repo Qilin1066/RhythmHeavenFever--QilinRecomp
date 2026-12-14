@@ -204,28 +204,31 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     ii.Device = static_cast<VkDevice>(t.device);
     ii.QueueFamily = t.queue_family;
     ii.Queue = static_cast<VkQueue>(t.queue);
-    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, t.images);
     ii.ImageCount = ii.MinImageCount;
     ii.UseDynamicRendering = true;
-    static VkFormat format;  // the backend keeps a pointer to it
-    format = static_cast<VkFormat>(t.format);
-    VkPipelineRenderingCreateInfoKHR& pr = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
-    pr = {};
-    pr.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
-    pr.colorAttachmentCount = 1, pr.pColorAttachmentFormats = &format;
+    VkFormat format = static_cast<VkFormat>(t.format);
+    if (format != VK_FORMAT_UNDEFINED) {
+        auto& rendering = ii.PipelineInfoMain.PipelineRenderingCreateInfo;
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &format;
+    }
     ii.CheckVkResultFn = check;
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
         std::fprintf(stderr, "qilin_run: the settings menu can't start (its Vulkan side)\n");
         return;
     }
-    gx::set_overlay([device = ii.Device](void* cb) {
+    gx::set_overlay([device = ii.Device, format](void* cb) mutable {
         std::lock_guard l(g_draw_lock);
         if (!g_has_draw) return;
         // Its pipeline for the window's format as it is now: a window minimised at the start had
         // none yet (no swapchain), and one made again (on another display) can have another.
-        if (const auto now = static_cast<VkFormat>(gx::overlay_format()); now != format && now != VK_FORMAT_UNDEFINED) {
+        const auto now = static_cast<VkFormat>(gx::overlay_format());
+        if (now == VK_FORMAT_UNDEFINED) return;
+        if (now != format) {
             format = now;
             reinterpret_cast<PFN_vkDeviceWaitIdle>(load("vkDeviceWaitIdle", nullptr))(device);  // (the old pipeline out of use)
             ImGui_ImplVulkan_PipelineInfo pi{};
