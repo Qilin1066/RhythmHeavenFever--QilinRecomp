@@ -65,6 +65,8 @@ public:
     // Opens it (once the game parks) or closes it, as F1 does.
     void toggle();
 
+    void finish_pending_capture();
+
 private:
     qilin::MenuShortcut menu_shortcut_;
     qilin::MenuPreviewInput preview_input_;
@@ -80,7 +82,7 @@ private:
     void save();
     void request_capture();
     void capture_tick();
-    void finish_capture();
+    void finish_capture(bool exiting = false);
 
     SDL_Window* window_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;

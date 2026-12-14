@@ -980,6 +980,7 @@ bool run(const std::function<void()>& game) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 if (menu.is_open()) save_settings();
+                menu.finish_pending_capture();
                 quit();
                 break;
             case SDL_EVENT_KEY_DOWN:
@@ -1077,7 +1078,10 @@ bool run(const std::function<void()>& game) {
             flush_log();
             std::_Exit(1);
         }
-        if (menu.quit_requested()) quit();
+        if (menu.quit_requested()) {
+            menu.finish_pending_capture();
+            quit();
+        }
 #if defined(_WIN32)
         // The exclusive device went away (unplugged, the default changed):
         // let go of it (its stream is left, the game's thread may be in it)
