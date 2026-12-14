@@ -6,18 +6,15 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.FeatureInfo;
 import android.content.pm.PackageManager;
-import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
-import android.provider.DocumentsContract.Document;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -34,6 +31,9 @@ public final class LauncherActivity extends Activity {
     // The extracted disc on this phone: <the app's external files>/disc,
     // holding sys and files as Dolphin extracted them.
     static File discFolder(Context c) {
+        return DeviceBuild.importedImage(c, importDestination(c));
+    }
+    private static File importDestination(Context c) {
         File dir = c.getExternalFilesDir(null);
         return new File(dir != null ? dir : c.getFilesDir(), "disc");
     }
@@ -132,92 +132,40 @@ public final class LauncherActivity extends Activity {
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
 
-    // ---- copying the chosen folder (the Storage Access Framework's tree) ----
-    private static final class Entry {
-        final String id, name;
-        final boolean folder;
-        Entry(String id, String name, boolean folder) { this.id = id; this.name = name; this.folder = folder; }
-    }
-    private java.util.List<Entry> children(Uri tree, String parent) throws IOException {
-        java.util.List<Entry> out = new java.util.ArrayList<>();
-        Uri uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE };
-        try (Cursor c = getContentResolver().query(uri, columns, null, null, null)) {
-            if (c == null) throw new IOException("The chosen folder can't be read.");
-            while (c.moveToNext()) {
-                String name = c.getString(1);
-                // Never a name that leads out of the copy.
-                if (name == null || name.isEmpty() || name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
-                    throw new IOException("The chosen folder holds a file with an unusable name.");
-                out.add(new Entry(c.getString(0), name, Document.MIME_TYPE_DIR.equals(c.getString(2))));
-            }
-        }
-        return out;
-    }
-    private Entry child(java.util.List<Entry> entries, String name) {
-        for (Entry e : entries) if (e.folder && e.name.equals(name)) return e;
+    private DocumentTree.Entry child(java.util.List<DocumentTree.Entry> entries, String name) {
+        for (DocumentTree.Entry entry : entries) if (entry.folder && entry.name.equals(name)) return entry;
         return null;
     }
-    private long copyTree(Uri tree, String parent, File target, long copied) throws IOException {
-        if (!target.isDirectory() && !target.mkdirs()) throw new IOException("Can't make " + target);
-        for (Entry e : children(tree, parent)) {
-            File out = new File(target, e.name);
-            if (e.folder) { copied = copyTree(tree, e.id, out, copied); continue; }
-            try (InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, e.id));
-                 OutputStream to = new FileOutputStream(out)) {
-                if (in == null) throw new IOException("Can't open " + e.name);
-                byte[] buffer = new byte[1024 * 1024]; int n;
-                while ((n = in.read(buffer)) != -1) {
-                    to.write(buffer, 0, n);
-                    long before = copied / (8 * 1024 * 1024);
-                    copied += n;
-                    if (copied / (8 * 1024 * 1024) != before) {
-                        long mb = copied / (1024 * 1024);
-                        runOnUiThread(() -> status.setText("Copying your game… " + mb + " MB"));
-                    }
-                }
-            }
-        }
-        return copied;
-    }
-    private static void delete(File f) {
-        File[] inside = f.isDirectory() ? f.listFiles() : null;
-        if (inside != null) for (File g : inside) delete(g);
-        f.delete();
-    }
-    // The extracted disc: the chosen folder if it holds sys and files, or
-    // its DATA folder if that does (Dolphin's partition folder), and the
-    // disc's ID (sys/boot.bin's first six bytes) checked once copied.
-    private void importDisc(Uri tree) throws IOException {
+
+    private void importDisc(Uri tree, File temporary) throws IOException, InterruptedException {
         String root = DocumentsContract.getTreeDocumentId(tree);
-        java.util.List<Entry> top = children(tree, root);
-        if (child(top, "sys") == null && child(top, "DATA") != null) top = children(tree, child(top, "DATA").id);
-        Entry sys = child(top, "sys"), files = child(top, "files");
+        java.util.List<DocumentTree.Entry> top = DocumentTree.children(getContentResolver(), tree, root, false);
+        if ((child(top, "sys") == null || child(top, "files") == null) && child(top, "DATA") != null)
+            top = DocumentTree.children(getContentResolver(), tree, child(top, "DATA").id, false);
+        DocumentTree.Entry sys = child(top, "sys"), files = child(top, "files");
         if (sys == null || files == null)
             throw new IOException("This folder doesn't hold sys and files. Choose the folder you extracted the disc into with Dolphin.");
-        File temporary = new File(discFolder(this).getParentFile(), "disc.importing");
-        delete(temporary);
-        try {
-            long copied = copyTree(tree, sys.id, new File(temporary, "sys"), 0);
-            copyTree(tree, files.id, new File(temporary, "files"), copied);
-            // The disc header: the game's ID at 0 (6 bytes), the disc's number at 6, its revision at 7.
-            byte[] id = new byte[8];
-            try (InputStream in = new FileInputStream(new File(temporary, "sys/boot.bin"))) {
-                if (in.read(id) != id.length) throw new IOException("sys/boot.bin is too short.");
-            } catch (java.io.FileNotFoundException e) {
-                throw new IOException("This extracted disc has no sys/boot.bin: extract the entire disc with Dolphin again.");
-            }
-            String game = new String(id, 0, 6, StandardCharsets.US_ASCII);
-            if (!game.equals("SOMP01") || id[7] != 0)
-                throw new IOException("This is " + game + " revision " + id[7] + ". The app needs the Europe/Australia disc SOMP01, revision 0.");
-            if (!new File(temporary, "sys/main.dol").isFile()) throw new IOException("This extracted disc has no sys/main.dol.");
-            delete(discFolder(this));
-            if (!temporary.renameTo(discFolder(this))) throw new IOException("The copy can't be put in place.");
-        } catch (IOException e) {
-            delete(temporary);
-            throw e;
+        java.nio.file.Files.createDirectory(temporary.toPath());
+        java.util.function.LongConsumer progress =
+            total -> runOnUiThread(() -> status.setText("Copying your game… " + (total >> 20) + " MB"));
+        long copied = DocumentTree.copy(getContentResolver(), tree, sys.id, new File(temporary, "sys"), 0, false, 8L << 20, progress);
+        DocumentTree.copy(getContentResolver(), tree, files.id, new File(temporary, "files"), copied, false, 8L << 20, progress);
+        // The disc header holds the game's ID (six bytes), disc number and revision.
+        byte[] id = new byte[8];
+        try (java.io.DataInputStream in = new java.io.DataInputStream(new FileInputStream(new File(temporary, "sys/boot.bin")))) {
+            in.readFully(id);
+        } catch (java.io.FileNotFoundException e) {
+            throw new IOException("This extracted disc has no sys/boot.bin: extract the entire disc with Dolphin again.", e);
+        } catch (java.io.EOFException e) {
+            throw new IOException("sys/boot.bin is too short.", e);
         }
+        String game = new String(id, 0, 6, StandardCharsets.US_ASCII);
+        if (!game.equals("SOMP01") || id[7] != 0)
+            throw new IOException("This is " + game + " revision " + id[7] + ". The app needs the Europe/Australia disc SOMP01, revision 0.");
+        if (!new File(temporary, "sys/main.dol").isFile()) throw new IOException("This extracted disc has no sys/main.dol.");
+        if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
     }
+
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
@@ -228,7 +176,7 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    DeviceBuild.importImage(this, () -> importDisc(uri));
+                    DeviceBuild.importImage(this, importDestination(this), "disc.importing", temporary -> importDisc(uri, temporary));
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
