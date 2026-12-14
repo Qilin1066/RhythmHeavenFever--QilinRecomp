@@ -167,15 +167,11 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
     kit.work = kit.user / "work";
     if (!claim_folder(kit)) return fail("This folder's launcher is already open.");
 
-    std::string disc(selected);
-    if (disc.empty()) {
-        const auto remembered = read_file(kit.disc_file(), 64 * 1024);
-        if (remembered) disc = *remembered;
-    }
-    if (disc.empty())
+    const auto disc = selected.empty() ? read_remembered_disc(kit) : std::optional(from_utf8(selected));
+    if (!disc || disc->empty())
         return fail("Choose your extracted disc folder in RecompLauncher setup first.");
     std::error_code ec;
-    const fs::path input = fs::absolute(from_utf8(disc), ec);
+    const fs::path input = fs::absolute(*disc, ec);
     if (ec) return fail("Couldn't resolve the disc folder: " + ec.message());
 
     const auto identity = build_identity(kit);
@@ -297,8 +293,7 @@ public:
                 const Kit& kit = kits[i];
                 Found& f = found[i];
                 f.shortcut = has_desktop_shortcut(kit);
-                if (const auto text = read_file(kit.disc_file()))
-                    if (const auto line = trim(*text); !line.empty()) f.disc = from_utf8(line);
+                f.disc = read_remembered_disc(kit);
                 // A game of several that isn't set up needs no identity yet.
                 if (kits.size() == 1 || f.disc) {
                     auto identity = build_identity(kit);
