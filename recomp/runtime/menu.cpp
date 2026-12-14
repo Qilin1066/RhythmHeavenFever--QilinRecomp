@@ -306,6 +306,9 @@ bool Menu::handle(const SDL_Event& e) {
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
         if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) return false;  // full screen: the host's
+        // Give an active editor or popup the first chance to handle Escape.
+        if (e.key.key == SDLK_ESCAPE && open_ &&
+            (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
         if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
             toggle();
             return true;
@@ -365,6 +368,7 @@ void Menu::close() {
         save();
         gx::apply_display_settings();  // the game is still parked: the renderer is ours
     }
+    if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = opening_ = peek_ = false;
     capture_ = -1;
     wait_release_ = false;
@@ -405,6 +409,7 @@ void Menu::tick() {
     if (!ok_) return;
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_ = false;
+        ImGui::GetIO().ClearEventsQueue();
         ImGui::GetIO().ClearInputKeys();
         ImGui::GetIO().ClearInputMouse();
     }
