@@ -3499,8 +3499,12 @@ void capture_frames(unsigned frames) {
     g_capture.taken.clear();
 }
 
-std::vector<Picture> take_captured() {
+std::vector<Picture> take_captured(bool stop) {
     std::lock_guard l(g_capture.m);
+    if (stop) {
+        g_capture.wanted = 0;
+        ++g_capture.generation;
+    }
     return std::exchange(g_capture.taken, {});
 }
 

@@ -508,10 +508,13 @@ void Menu::capture_tick() {
         auto png = qilin::host::png_rgb(p.rgba, p.width, p.height);
         if (!png.empty()) frames_.push_back(std::move(png));
     };
-    for (const gx::Picture& p : gx::take_captured()) {
-        if (frames_.size() >= frames_wanted_) break;
-        append_picture(p);
-    }
+    const auto append_ready = [&](const std::vector<gx::Picture>& ready) {
+        for (const gx::Picture& p : ready) {
+            if (frames_.size() >= frames_wanted_) break;
+            append_picture(p);
+        }
+    };
+    append_ready(gx::take_captured());
     if (frames_.size() >= frames_wanted_) {
         finish_capture();
         return;
@@ -528,8 +531,9 @@ void Menu::capture_tick() {
     capture_stuck_ = !open_ && stalled;
     if (capture_stuck_)
         std::fprintf(stderr, "qilin_run: F9: no new frame for a second: finishing the capture\n");
-    gx::capture_frames(0);  // those still on their way are dropped
-    if (got) append_picture(p);
+    // Stop and collect pictures completed since the first drain under the same lock.
+    append_ready(gx::take_captured(true));
+    if (got && frames_.empty()) append_picture(p);
     finish_capture();
     capture_stuck_ = false;
 }
@@ -562,7 +566,7 @@ void Menu::finish_capture() {
                   ft.average_ms, ft.low1_fps, ft.low01_fps, ft.worst_ms, unsigned(ft.frames));
     info += line;
     info += "frames captured: " + std::to_string(frames_.size()) +
-            (open_            ? " (the settings menu was open: the paused picture)\n"
+            (open_            ? " (capture ended while settings paused the game)\n"
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";

@@ -83,7 +83,8 @@ struct Picture {
 // frame, never a stall) and kept for take_captured. 0: none more, and those
 // still on their way are dropped.
 void capture_frames(unsigned frames);
-std::vector<Picture> take_captured();
+// With stop=true, collect completed pictures and invalidate in-flight readbacks atomically.
+std::vector<Picture> take_captured(bool stop = false);
 // The pictures the game has finished (its display copies), from any thread:
 // a count that stops moving is a game that shows nothing new.
 uint64_t frames_shown();
