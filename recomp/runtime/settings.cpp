@@ -1,5 +1,6 @@
 // The settings file (settings.hpp). Runtime code: no std::format.
 #include "settings.hpp"
+#include "settings_storage.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -685,19 +686,9 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     const std::string name = qilin::utf8_path(path), leaf = qilin::utf8_path(path.filename());
     if (unreadable) *unreadable = false;
     std::string text;
-    bool read = false;
-    if (std::error_code ec; std::filesystem::is_regular_file(path, ec)) {  // (a folder opens as a stream on some systems)
-        std::ifstream in(path, std::ios::binary);
-        if (in) {
-            std::stringstream buf;
-            buf << in.rdbuf();
-            text = buf.str();
-            read = !in.bad() && !buf.bad();
-        }
-    }
-    if (!read) {
-        std::error_code ec;
-        if (std::filesystem::exists(path, ec) || ec) {
+    bool missing = false;
+    if (!qilin::settings_io::read_text(path, text, missing)) {
+        if (!missing) {
             // There, and it can't be read (locked by another program, no
             // permission): the defaults for this run, and the file is left
             // alone. Before, the defaults were written over it without a word.
@@ -722,17 +713,17 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     // stop the game (Mario Kart's): the lines that read are kept, the others
     // stay at their defaults, the file as it was is kept beside it as
     // <name>.bad, and a clean file is written in its place.
-    std::filesystem::path bad = path;
-    bad += ".bad";
-    const bool backed_up = write_data_file_atomically(bad, text);
+    const auto bad = qilin::settings_io::keep_bad_copy(path, text);
+    const bool backed_up = !bad.empty();
+    if (!backed_up && unreadable) *unreadable = true;
     for (const std::string& e : errors) std::fprintf(stderr, "qilin_run: settings: %s, %s: left at its default\n", name.c_str(), e.c_str());
     const bool kept = backed_up && save_settings_file(path, s);
     if (!kept) std::fprintf(stderr, "qilin_run: settings: could not repair %s on disk\n", name.c_str());
     std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
-                 kept ? " (the file as it was is kept beside it, with .bad after its name; the rest is kept)" : "");
+                 kept ? " (the file as it was is kept beside it, the rest is kept)" : "");
     if (problems) {
         problems->push_back(leaf + ": " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                            " didn't read and went back to the default" + (backed_up ? " (the old file is " + leaf + ".bad):" : ":"));
+                            " didn't read and went back to the default" + (backed_up ? " (the old file is " + qilin::utf8_path(bad.filename()) + "):" : ":"));
         if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
         for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
         if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
