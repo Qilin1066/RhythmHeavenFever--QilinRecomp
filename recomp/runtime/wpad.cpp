@@ -4,10 +4,8 @@
 // The remote: WPAD drives KPAD through two callbacks, as KPAD's code shows:
 // the connect callback (chan, 0 connected / else disconnected) and, once
 // connected, the sampling callback for every report, in which KPAD reads
-// the latest status with WPADRead. A remote is connected on channel 0 only
-// when the runtime has an input source: for now QILIN_INPUT, a script of
-// button presses (input.hpp). Without one, every channel reports
-// WPAD_ERR_NO_CONTROLLER, a state a console is in whenever remotes are off.
+// the latest status with WPADRead. Channel 0 also accepts keyboard, touch
+// and scripted input. Other channels follow their own host gamepads.
 //
 // Nothing is made up for motion or the pointer: the pointer sees no IR
 // objects (the remote isn't aimed at the sensor bar), acceleration and its
@@ -28,7 +26,8 @@ namespace {
 
 using namespace qilin::rt;
 
-constexpr unsigned kChannels = 4;
+constexpr unsigned kChannels = host::kRemoteChannels;
+constexpr int32_t kErrNoController = -1;
 constexpr uint32_t kStateSetup = 3;  // WPADGetStatus: ready (KPADInitEx tests for it)
 // How often a remote reports. TO CONFIRM against the console: the game
 // timestamps samples, so this matters for rhythm timing.
@@ -44,7 +43,8 @@ struct Wpad {
     uint32_t alloc = 0, free = 0;  // WPADRegisterAllocator: WPAD's memory, which the native WPAD doesn't need
     bool initialised = false, by_kpad = false, motor_enabled = true;
     uint32_t connect_cb[kChannels] = {}, sampling_cb[kChannels] = {}, extension_cb[kChannels] = {};
-    bool connected[kChannels] = {};
+    bool connected[kChannels] = {}, present[kChannels] = {}, wait_for_release[kChannels] = {};
+    bool speaker_on[kChannels] = {};
     uint32_t format[kChannels] = {};
     bool dpd[kChannels] = {};
 } wpad;
@@ -54,43 +54,49 @@ void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
     call_guest(c, fn);
 }
 
-// The remote's reports, as WPAD's interrupt delivers them: the sampling
-// callback, which reads the status with WPADRead.
-void connect_again(Context& c);
-
-// A disconnected remote reconnects when a button is pressed, as on a console.
-void report(Context& c) {
-    if (!wpad.connected[0]) {
-        if (input_buttons(0)) connect_again(c);
-        return;
-    }
-    if (wpad.sampling_cb[0]) {
-        ++stats().remote_reports;
-        call_back(c, wpad.sampling_cb[0], 0, 0);
-    }
-}
-
 const char* name_of(uint32_t fn) {
     const Symbol* s = fn ? symbol_at(fn) : nullptr;
     return s ? s->name : "none";
 }
 
-// Connecting channel 0: the connect callback with WPAD_ERR_NONE, then
-// reports at the remote's rate.
-void connect(Context& c) {
-    wpad.connected[0] = true;
+void connect(Context& c, unsigned ch) {
+    wpad.connected[ch] = true;
     ++stats().remotes_connected;
-    const uint32_t cb = wpad.connect_cb[0];
-    if (cb) call_back(c, cb, 0, 0);
-    std::fprintf(stderr, "qilin_run: Wii Remote connected (connect callback %s, sampling callback %s)\n", name_of(cb),
-                 name_of(wpad.sampling_cb[0]));
-    add_periodic(kReportPeriod, report);
+    const uint32_t cb = wpad.connect_cb[ch];
+    if (cb) call_back(c, cb, ch, 0);
+    std::fprintf(stderr, "qilin_run: Wii Remote %u connected (connect callback %s, sampling callback %s)\n", ch + 1,
+                 name_of(cb), name_of(wpad.sampling_cb[ch]));
 }
 
-void connect_again(Context& c) {
-    wpad.connected[0] = true;
-    ++stats().remotes_connected;
-    if (wpad.connect_cb[0]) call_back(c, wpad.connect_cb[0], 0, 0);
+void drop_connection(unsigned ch) {
+    wpad.connected[ch] = false;
+    wpad.dpd[ch] = false;
+    wpad.speaker_on[ch] = false;
+    host::rumble(ch, false);
+}
+
+// Deliver hotplug and sampling to KPAD independently for each remote. A guest
+// disconnect leaves the source present, so only a fresh press reconnects it.
+void report(Context& c) {
+    for (unsigned ch = 0; ch < kChannels; ++ch) {
+        const bool present = ch == 0 ? input_source() : host::controller_connected(ch);
+        const bool joined = present && !wpad.present[ch];
+        wpad.present[ch] = present;
+        if (!present) {
+            wpad.wait_for_release[ch] = false;
+            if (wpad.connected[ch]) {
+                drop_connection(ch);
+                if (const uint32_t cb = wpad.connect_cb[ch]) call_back(c, cb, ch, static_cast<uint32_t>(kErrNoController));
+            }
+        } else if (!wpad.connected[ch]) {
+            const bool pressed = input_buttons(ch) != 0;
+            if (joined || (pressed && !wpad.wait_for_release[ch])) connect(c, ch);
+            if (!pressed) wpad.wait_for_release[ch] = false;
+        } else if (wpad.sampling_cb[ch]) {
+            ++stats().remote_reports;
+            call_back(c, wpad.sampling_cb[ch], ch, 0);
+        }
+    }
 }
 
 uint32_t channel(const Context& c) {
@@ -108,7 +114,10 @@ QILIN_NATIVE(WPADRegisterAllocator) { wpad.alloc = c.r[3], wpad.free = c.r[4]; }
 QILIN_NATIVE(WPADInit) {
     if (wpad.initialised) return;
     wpad.initialised = true;
-    if (input_source()) post_interrupt(connect, kConnectDelay);
+    if (input_source()) post_interrupt([](Context& ctx) {
+        report(ctx);
+        add_periodic(kReportPeriod, report);
+    }, kConnectDelay);
 }
 QILIN_NATIVE(WPADGetStatus) { c.r[3] = wpad.initialised ? kStateSetup : 0; }
 // The console's settings for the pointer: sensitivity (1-5) and whether the
@@ -125,8 +134,6 @@ QILIN_NATIVE(WPADiGetMplsStatus) {
     channel(c);
     c.r[3] = 0;
 }
-constexpr int32_t kErrNoController = -1;
-
 // WPADProbe(chan, u32* type): whether a remote is there and what kind (a
 // core remote, no extension); WPAD_ERR_NO_CONTROLLER if none is.
 QILIN_NATIVE(WPADProbe) {
@@ -178,7 +185,6 @@ QILIN_NATIVE(WPADGetAccGravityUnit) {
 // isn't played yet: the host has no remote speaker (a gap, until host audio
 // exists).
 constexpr uint32_t kSpeakerOff = 0, kSpeakerOn = 1;
-bool g_speaker_on[kChannels] = {};
 uint8_t g_speaker_volume[kChannels] = {};
 
 QILIN_NATIVE(WPADControlSpeaker) {
@@ -187,17 +193,17 @@ QILIN_NATIVE(WPADControlSpeaker) {
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;
     }
-    if (cmd == kSpeakerOn) g_speaker_on[ch] = true;
-    if (cmd == kSpeakerOff) g_speaker_on[ch] = false;
+    if (cmd == kSpeakerOn) wpad.speaker_on[ch] = true;
+    if (cmd == kSpeakerOff) wpad.speaker_on[ch] = false;
     if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, 0); }, kIoLatency);
     c.r[3] = 0;
 }
-QILIN_NATIVE(WPADIsSpeakerEnabled) { c.r[3] = g_speaker_on[channel(c)] ? 1 : 0; }
-QILIN_NATIVE(WPADCanSendStreamData) { c.r[3] = g_speaker_on[channel(c)] ? 1 : 0; }
+QILIN_NATIVE(WPADIsSpeakerEnabled) { c.r[3] = wpad.speaker_on[channel(c)] ? 1 : 0; }
+QILIN_NATIVE(WPADCanSendStreamData) { c.r[3] = wpad.speaker_on[channel(c)] ? 1 : 0; }
 // WPADSendStreamData(chan, data, length): accepted, not played (see above).
 QILIN_NATIVE(WPADSendStreamData) {
     const uint32_t ch = channel(c);
-    c.r[3] = g_speaker_on[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
+    c.r[3] = wpad.speaker_on[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
 }
 QILIN_NATIVE(WPADGetSpeakerVolume) { c.r[3] = g_speaker_volume[0]; }
 QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume[0] = static_cast<uint8_t>(c.r[3]); }
@@ -206,7 +212,7 @@ QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume[0] = static_cast<uint8_t>(
 // Home Button menu reads it (24-byte records, the battery at +20): five
 // 4-byte flags (pointer on, speaker on, attachment, low battery, nearly
 // empty), then the battery level (0-4), LEDs, protocol and firmware bytes.
-// The virtual remote has a full battery and player 1's LED. The callback
+// The virtual remote has a full battery and its player's LED. The callback
 // gets (chan, result) when the remote has answered.
 QILIN_NATIVE(WPADGetInfoAsync) {
     const uint32_t ch = channel(c), info = c.r[4], cb = c.r[5];
@@ -215,7 +221,7 @@ QILIN_NATIVE(WPADGetInfoAsync) {
         return;
     }
     poke32(info + 0, wpad.dpd[ch] ? 1 : 0);
-    poke32(info + 4, g_speaker_on[ch] ? 1 : 0);
+    poke32(info + 4, wpad.speaker_on[ch] ? 1 : 0);
     poke32(info + 8, 0), poke32(info + 12, 0), poke32(info + 16, 0);
     poke8(info + 20, 4);
     poke8(info + 21, uint8_t(1u << ch));
@@ -245,9 +251,8 @@ QILIN_NATIVE(WPADControlDpd) {
 QILIN_NATIVE(WPADDisconnect) {
     const uint32_t ch = channel(c);
     if (!wpad.connected[ch]) return;
-    wpad.connected[ch] = false;
-    wpad.dpd[ch] = false, g_speaker_on[ch] = false;
-    if (ch == 0) host::rumble(false);  // (a remote that drops its connection stops its motor)
+    drop_connection(ch);
+    wpad.wait_for_release[ch] = input_buttons(ch) != 0;
     if (const uint32_t cb = wpad.connect_cb[ch])
         post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController)); }, kIoLatency);
 }
@@ -257,11 +262,12 @@ QILIN_NATIVE(WPADDisconnect) {
 // a running motor, as WPADEnableMotor(FALSE) does.
 QILIN_NATIVE(WPADControlMotor) {
     const uint32_t ch = channel(c);
-    if (ch == 0) host::rumble(c.r[4] == 1 && wpad.motor_enabled && wpad.connected[0]);
+    host::rumble(ch, c.r[4] == 1 && wpad.motor_enabled && wpad.connected[ch]);
 }
 QILIN_NATIVE(WPADEnableMotor) {
     wpad.motor_enabled = c.r[3] & 0xFF;
-    if (!wpad.motor_enabled) host::rumble(false);
+    if (!wpad.motor_enabled)
+        for (unsigned ch = 0; ch < kChannels; ++ch) host::rumble(ch, false);
 }
 QILIN_NATIVE(WPADIsMotorEnabled) { c.r[3] = wpad.motor_enabled ? 1 : 0; }
 

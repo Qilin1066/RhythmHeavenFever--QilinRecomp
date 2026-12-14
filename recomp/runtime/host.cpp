@@ -61,9 +61,11 @@ std::atomic<double> g_display_hz{0};  // the window's display's refresh now (the
 #if defined(_WIN32)
 std::atomic<bool> g_exclusive{false};  // g_audio feeds wasapi.cpp's exclusive output, not an SDL device
 #endif
-std::vector<SDL_Gamepad*> g_pads;  // every connected gamepad: any of them plays the Wii Remote
-std::atomic<uint16_t> g_keys{0}, g_pad_buttons{0};
-std::atomic<bool> g_rumble{false};
+std::array<SDL_Gamepad*, kRemoteChannels> g_pads{};  // keep a player's slot when another pad leaves
+constexpr uint32_t kPadConnected = 1u << 16;
+std::array<std::atomic<uint32_t>, kRemoteChannels> g_pad_state{};
+std::array<std::atomic<bool>, kRemoteChannels> g_rumble{};
+std::atomic<uint16_t> g_keys{0}, g_mouse_buttons{0};
 std::atomic<bool> g_unfocused{false};  // another window has the focus (settings: mute_unfocused)
 uint32_t g_wake_event = 0;  // an SDL user event: something for the main thread to do
 
@@ -140,11 +142,6 @@ void update_keys() {
 // A controller's buttons, by an Xbox pad's names; the left stick counts as
 // the d-pad past half way, as do the triggers as buttons.
 //
-// Every gamepad SDL knows is opened and any of them plays (their buttons
-// add up), as the other recomps do it (Zelda64Recomp reads all pads,
-// UnleashedRecomp the one last touched). Taking only the first one listed
-// went wrong on computers with other game devices: a virtual pad or a wheel
-// listed first took the place and the real controller was never read.
 uint32_t pad_bits(SDL_Gamepad* pad) {
     uint32_t held = 0;
     auto button = [pad](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
@@ -170,13 +167,23 @@ uint32_t pad_bits(SDL_Gamepad* pad) {
     return held;
 }
 
-void update_pad() {
-    uint32_t bits = g_mouse_held ? uint32_t(kPadClick) : 0u;
-    for (SDL_Gamepad* pad : g_pads) bits |= pad_bits(pad);
-    g_pad_bits.store(bits, std::memory_order_relaxed);
+uint16_t remote_buttons(uint32_t bits) {
     uint16_t held = 0;
     for (uint32_t rest = bits; rest; rest &= rest - 1) held |= g_controls.pad[std::countr_zero(rest)];
-    g_pad_buttons.store(held, std::memory_order_relaxed);
+    return held;
+}
+
+void update_pad() {
+    const uint32_t mouse = g_mouse_held ? uint32_t(kPadClick) : 0u;
+    g_mouse_buttons.store(remote_buttons(mouse), std::memory_order_relaxed);
+    uint32_t all_bits = mouse;
+    for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
+        SDL_Gamepad* pad = g_pads[ch];
+        const uint32_t bits = pad ? pad_bits(pad) : 0;
+        all_bits |= bits;
+        g_pad_state[ch].store(pad ? kPadConnected | remote_buttons(bits) : 0, std::memory_order_relaxed);
+    }
+    g_pad_bits.store(all_bits, std::memory_order_relaxed);
 }
 const char* pad_type(SDL_Gamepad* pad) {
     const char* s = SDL_GetGamepadStringForType(SDL_GetGamepadType(pad));
@@ -185,23 +192,26 @@ const char* pad_type(SDL_Gamepad* pad) {
 
 void attach_pad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
-        if (SDL_GetGamepadID(pad) == id) return;  // already open
+        if (pad && SDL_GetGamepadID(pad) == id) return;  // already open
+    const auto slot = std::find(g_pads.begin(), g_pads.end(), nullptr);
+    if (slot == g_pads.end()) return;
     SDL_Gamepad* pad = SDL_OpenGamepad(id);
     if (!pad) {
         std::fprintf(stderr, "qilin_run: controller: a gamepad can't be opened (%s)\n", SDL_GetError());
         return;
     }
-    g_pads.push_back(pad);
-    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X) plays the Wii Remote\n", SDL_GetGamepadName(pad), pad_type(pad),
-                 SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
+    *slot = pad;
+    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X) plays Wii Remote %u\n", SDL_GetGamepadName(pad), pad_type(pad),
+                 SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad), unsigned(slot - g_pads.begin()) + 1);
     update_pad();
 }
 void detach_pad(SDL_JoystickID id) {
     for (auto it = g_pads.begin(); it != g_pads.end(); ++it)
-        if (SDL_GetGamepadID(*it) == id) {
+        if (*it && SDL_GetGamepadID(*it) == id) {
             std::fprintf(stderr, "qilin_run: controller: %s disconnected\n", SDL_GetGamepadName(*it));
             SDL_CloseGamepad(*it);
-            g_pads.erase(it);
+            *it = nullptr;
+            g_rumble[static_cast<size_t>(it - g_pads.begin())] = false;
             break;
         }
     update_pad();
@@ -257,11 +267,18 @@ bool g_rumbling = false, g_menu_open = false;  // the main thread's
 uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
 
 void apply_rumble() {
-    const bool on = g_rumble && settings().rumble && !g_menu_open;
+    const bool enabled = settings().rumble && !g_menu_open;
     // The motor's speed: 0xA000 at full strength (settings: rumble_strength).
-    const uint16_t level = on ? uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100) : 0;
-    for (SDL_Gamepad* pad : g_pads) SDL_RumbleGamepad(pad, level, level, on ? kRumbleMs : 0);
-    g_rumbling = on;
+    const auto strength = uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100);
+    g_rumbling = false;
+    for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
+        if (SDL_Gamepad* pad = g_pads[ch]) {
+            const bool on = enabled && g_rumble[ch];
+            const uint16_t level = on ? strength : 0;
+            SDL_RumbleGamepad(pad, level, level, on ? kRumbleMs : 0);
+            g_rumbling |= on;
+        }
+    }
     g_rumble_asked = SDL_GetTicks();
 }
 void renew_rumble() {
@@ -686,13 +703,20 @@ bool windowed() {
     return w;
 }
 
+bool controller_connected(unsigned channel) {
+    return (g_pad_state[channel].load(std::memory_order_relaxed) & kPadConnected) != 0;
+}
+
+uint16_t controller_buttons(unsigned channel) {
+    return static_cast<uint16_t>(g_pad_state[channel].load(std::memory_order_relaxed));
+}
+
 uint16_t keyboard_buttons() {
+    const uint16_t held = g_keys.load(std::memory_order_relaxed) | g_mouse_buttons.load(std::memory_order_relaxed);
 #if defined(QILIN_ANDROID)
-    // The touch controls too, as the finger lands (android_touch.hpp): the
-    // remote's report reads them here, with no frame between.
-    return g_keys.load(std::memory_order_relaxed) | g_pad_buttons.load(std::memory_order_relaxed) | android_touch::buttons();
+    return held | android_touch::buttons();
 #else
-    return g_keys.load(std::memory_order_relaxed) | g_pad_buttons.load(std::memory_order_relaxed);
+    return held;
 #endif
 }
 
@@ -819,8 +843,8 @@ void show_fatal(const char* message) {
 }
 #endif
 
-void rumble(bool on) {
-    if (g_rumble.exchange(on) == on || !g_wake_event) return;
+void rumble(unsigned channel, bool on) {
+    if (g_rumble[channel].exchange(on) == on || !g_wake_event) return;
     SDL_Event e{};
     e.type = g_wake_event;  // the main thread applies it (SDL_PushEvent is thread-safe)
     SDL_PushEvent(&e);
@@ -861,7 +885,7 @@ bool test_controllers(unsigned seconds) {
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: update_pad(); break;
         default: break;
         }
-        const uint16_t now = g_pad_buttons.load(std::memory_order_relaxed);
+        const uint16_t now = remote_buttons(pad_bits_held());
         if (now != last) {
             ++changes;
             std::fprintf(stderr, "qilin_run: the Wii Remote's buttons held:");
@@ -871,7 +895,8 @@ bool test_controllers(unsigned seconds) {
             last = now;
         }
     }
-    std::fprintf(stderr, "qilin_run: %zu gamepad(s) open, %u button change(s) seen\n", g_pads.size(), changes);
+    std::fprintf(stderr, "qilin_run: %zu gamepad(s) open, %u button change(s) seen\n",
+                 size_t(std::count_if(g_pads.begin(), g_pads.end(), [](auto* pad) { return pad != nullptr; })), changes);
     SDL_Quit();
     return true;
 }

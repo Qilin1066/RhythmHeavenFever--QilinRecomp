@@ -117,9 +117,10 @@ bool input_source() {
 }
 
 uint16_t input_buttons(unsigned channel) {
+    uint16_t held = host::windowed() && channel < host::kRemoteChannels ? host::controller_buttons(channel) : 0;
+    if (channel != 0) return held;
     load();
-    if (channel != 0) return 0;
-    uint16_t held = host::windowed() ? host::keyboard_buttons() : 0;
+    if (host::windowed()) held |= host::keyboard_buttons();
     held |= bot::buttons();
     const double now = double(time_base() - g_start) / double(kTimeBaseHz);
     for (const ScriptedPress& p : g_script.presses)

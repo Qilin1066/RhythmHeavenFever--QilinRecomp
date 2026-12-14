@@ -11,14 +11,18 @@
 
 namespace qilin::rt::host {
 
+inline constexpr unsigned kRemoteChannels = 4;
+
 #ifdef QILIN_HEADLESS_ONLY
 inline bool windowed() { return false; }
 inline uint16_t keyboard_buttons() { return 0; }
 inline void play_audio(const int16_t*, uint32_t) {}
-inline void rumble(bool) {}
+inline bool controller_connected(unsigned) { return false; }
+inline uint16_t controller_buttons(unsigned) { return 0; }
+inline void rumble(unsigned, bool) {}
 #else
 // The Wii Remote's rumble, on the controller playing it (if it can).
-void rumble(bool on);
+void rumble(unsigned channel, bool on);
 // Whether this run has a window, audio and the keyboard.
 bool windowed();
 // Opens the window, the renderer and audio on the main thread, runs `game`
@@ -42,7 +46,10 @@ void show_fatal(const char* message);
 // qilin_run --controllers: lists the game devices SDL sees and shows the
 // Wii Remote buttons the controllers make as they're pressed, for `seconds`.
 bool test_controllers(unsigned seconds);
-// The Wii Remote buttons the keyboard and the controllers hold (input.hpp's bits).
+// Physical gamepads by Wii Remote channel, using the button bits in input.hpp.
+bool controller_connected(unsigned channel);
+uint16_t controller_buttons(unsigned channel);
+// Player one's keyboard, mouse and touch input.
 uint16_t keyboard_buttons();
 // Plays stereo 16-bit frames (host byte order, left then right).
 void play_audio(const int16_t* lr, uint32_t frames);

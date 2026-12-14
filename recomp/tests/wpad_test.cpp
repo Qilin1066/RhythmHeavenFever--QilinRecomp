@@ -1,0 +1,124 @@
+// Exercise WPAD's guest API and input routing with two simulated host pads.
+#include "../runtime/wpad.cpp"
+
+#include <array>
+#include <utility>
+#include <vector>
+
+namespace {
+using namespace qilin::rt;
+
+struct Event {
+    uint32_t callback, channel, result;
+    bool operator==(const Event&) const = default;
+};
+
+std::array<bool, kChannels> plugged{}, motor{};
+std::array<uint16_t, kChannels> held{};
+std::function<void(Context&)> pending, periodic;
+std::vector<Event> events;
+int failures = 0;
+
+void check(bool ok, const char* message) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        ++failures;
+    }
+}
+
+void deliver(Context& c) {
+    auto handler = std::exchange(pending, {});
+    check(bool(handler), "an interrupt was scheduled");
+    if (handler) handler(c);
+}
+}  // namespace
+
+namespace qilin::rt {
+NativeRegistration::NativeRegistration(const char*, Fn, std::initializer_list<uint32_t>) {}
+const Symbol* symbol_at(uint32_t) { return nullptr; }
+void call_guest(Context& c, uint32_t fn) { events.push_back({fn, c.r[3], c.r[4]}); }
+Stats& stats() {
+    static Stats counters;
+    return counters;
+}
+Controls default_controls() { return {}; }
+Settings& settings() {
+    static Settings defaults{};
+    return defaults;
+}
+uint64_t time_base() { return 0; }
+
+void post_interrupt(std::function<void(Context&)> handler, uint64_t) { pending = std::move(handler); }
+void add_periodic(uint64_t, std::function<void(Context&)> handler) { periodic = std::move(handler); }
+
+namespace bot {
+bool active() { return false; }
+uint16_t buttons() { return 0; }
+}  // namespace bot
+namespace host {
+bool windowed() { return true; }
+uint16_t keyboard_buttons() { return kButtonPlus; }
+bool controller_connected(unsigned ch) { return plugged[ch]; }
+uint16_t controller_buttons(unsigned ch) { return plugged[ch] ? held[ch] : 0; }
+void rumble(unsigned ch, bool on) { motor[ch] = on; }
+}  // namespace host
+}  // namespace qilin::rt
+
+int main() {
+    constexpr uint32_t status = 4, connect_cb = 1, sample_cb = 2;
+    constexpr uint32_t absent = static_cast<uint32_t>(kErrNoController);
+    std::array<uint8_t, status + kStatusBytes> memory{};
+    g_mem = memory.data();
+    Context c{};
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        c.r[3] = ch, c.r[4] = connect_cb;
+        qilin_native_WPADSetConnectCallback(c);
+        c.r[3] = ch, c.r[4] = sample_cb;
+        qilin_native_WPADSetSamplingCallback(c);
+    }
+
+    // Both pads are connected before the game starts.
+    plugged[0] = plugged[1] = true;
+    held[0] = kButtonA;
+    held[1] = kButtonB;
+    qilin_native_WPADInit(c);
+    deliver(c);
+    check(events == std::vector<Event>{{connect_cb, 0, 0}, {connect_cb, 1, 0}}, "both Wii Remotes connect");
+    if (!periodic) return 1;
+    events.clear();
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}}, "both remotes deliver samples");
+
+    const auto read = [&](unsigned ch) {
+        c.r[3] = ch, c.r[4] = status;
+        qilin_native_WPADRead(c);
+        return peek16(status);
+    };
+    check(read(0) == (kButtonA | kButtonPlus), "player one's pad and keyboard are combined");
+    check(read(1) == kButtonB, "player two reads only their pad");
+    c.r[3] = 1, c.r[4] = 1;
+    qilin_native_WPADControlMotor(c);
+    check(!motor[0] && motor[1], "rumble is sent only to player two");
+
+    events.clear();
+    plugged[1] = false;
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, absent}}, "unplugging reports player two's disconnect");
+    check(read(1) == 0 && peek8(status + kStatusErr) == 0xff && !motor[1], "an unplugged remote has no buttons or rumble");
+    plugged[1] = true;
+    events.clear();
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}}, "hotplug reconnects player two");
+
+    c.r[3] = 1;
+    qilin_native_WPADDisconnect(c);
+    deliver(c);
+    periodic(c);
+    check(read(1) == 0 && peek8(status + kStatusErr) == 0xff, "a held button does not undo a guest disconnect");
+    held[1] = 0;
+    periodic(c);
+    held[1] = kButtonB;
+    periodic(c);
+    check(read(1) == kButtonB, "a fresh press reconnects a guest-disconnected remote");
+    return failures != 0;
+}
