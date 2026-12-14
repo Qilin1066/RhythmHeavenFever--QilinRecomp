@@ -56,6 +56,12 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
     if (!out) error = "can't write";
     return bool(out);
 }
+NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* pixels, std::string& error) {
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) return NewPng::kept;
+    return save_png(file, width, height, pixels, error) ? NewPng::written : NewPng::failed;
+}
+
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
     std::ifstream in(file, std::ios::binary);
     if (!in.read(reinterpret_cast<char*>(&width), 4).read(reinterpret_cast<char*>(&height), 4) || width == 0 || height == 0 || width > 4096 ||

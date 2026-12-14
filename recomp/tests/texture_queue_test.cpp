@@ -30,6 +30,12 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     return true;
 }
 bool save_png(const std::filesystem::path&, uint32_t, uint32_t, const uint32_t*, std::string&) { return true; }
+NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* pixels, std::string& error) {
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) return NewPng::kept;
+    return save_png(file, width, height, pixels, error) ? NewPng::written : NewPng::failed;
+}
+
 }
 
 std::string queue_test_name(unsigned i) {

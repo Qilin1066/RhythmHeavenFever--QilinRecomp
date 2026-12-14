@@ -64,6 +64,8 @@ void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
 // rows top to bottom, each pixel's bytes red, green, blue, alpha. False, with
 // the reason in `error`, if it can't be read or written.
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error);
+enum class NewPng { written, kept, failed };
+NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error);
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error);
 
 class TexturePacks {

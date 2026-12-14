@@ -253,8 +253,7 @@ void TexturePacks::run() {
         std::string error;
         if (job.save) {
             // (A file already there is kept: a pack's author may have edited it in place.)
-            std::error_code ec;
-            if (!std::filesystem::exists(job.file, ec) && !save_png(job.file, job.width, job.height, job.pixels.data(), error))
+            if (save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == NewPng::failed)
                 std::fprintf(stderr, "qilin_run: texture packs: %s can't be written: %s\n", qilin::utf8_path(job.file).c_str(), error.c_str());
             continue;
         }
