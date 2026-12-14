@@ -22,6 +22,8 @@
 // draw data, which the renderer's thread does. Runtime code: no std::format.
 #pragma once
 
+#include "menu_shortcut.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -63,6 +65,7 @@ public:
     void toggle();
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
     void close();
     void draw_menu();
     void controls_page();
@@ -70,6 +73,7 @@ private:
     void game_page();
     void build_hint();
     void build_frame_times();
+    bool capture_ready();
     void bind(int control, unsigned kind, uint32_t pad, const std::string& key);
     void save();
     void request_capture();

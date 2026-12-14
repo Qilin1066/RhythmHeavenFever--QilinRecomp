@@ -266,13 +266,32 @@ void Menu::save() {
 
 bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
+    const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
+                            e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
+    if (lost_focus) menu_shortcut_.clear();
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
+        menu_shortcut_.remove(e.gdevice.which);
+
+    bool pad_shortcut = false;
+    if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+        (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+        pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
+                                             e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
+                                             !peek_ && capture_ < 0 && !wait_release_);
+    }
+    if (capture_ >= 0 && lost_focus) {
+        capture_ = -1;
+        wait_release_ = true;
+        note_ = "Binding cancelled: the window lost focus.";
+    }
     // Looking at the picture: any key or button brings the menu back.
     if (peek_ && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)) {
-        peek_ = false;
+        if (e.type != SDL_EVENT_KEY_DOWN || !e.key.repeat) peek_ = false;
         return true;
     }
     // Setting a control: the key pressed (controller buttons and clicks are read in tick).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
+        if (!capture_ready()) return true;
         if (!e.key.repeat) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
@@ -305,10 +324,7 @@ bool Menu::handle(const SDL_Event& e) {
         if (capture_ >= 0) break;
         // Back and Start together (alone they're the remote's - and +);
         // with the menu open, Start alone closes it too.
-        SDL_Gamepad* pad = SDL_GetGamepadFromID(e.gbutton.which);
-        const bool back = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK);
-        const bool start = pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START);
-        if ((back && start) || (open_ && e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
+        if (pad_shortcut) {
             toggle();
             return true;
         }
@@ -362,16 +378,22 @@ void Menu::close() {
 
 // An input pressed while setting `control`: it presses that control now,
 // and is taken from any other it pressed.
+bool Menu::capture_ready() {
+    if (SDL_GetTicks() < capture_until_) return true;
+    capture_ = -1;
+    wait_release_ = true;
+    note_ = "Nothing was pressed: unchanged.";
+    return false;
+}
+
 void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key) {
     Binding b;
     b.kind = Binding::Kind(kind), b.pad = pad, b.key = key;
     Controls& all = settings().controls;
     note_.clear();
     for (unsigned c = 0; c < kControlCount; ++c) {
-        const auto it = std::find(all[c].begin(), all[c].end(), b);
-        if (it == all[c].end()) continue;
+        if (!std::erase(all[c], b)) continue;
         if (int(c) != control) note_ = input_label(b) + " moved here from " + control_label(Control(c)) + ".";
-        all[c].erase(it);
     }
     all[control].push_back(b);
     host::controls_changed();
@@ -386,7 +408,7 @@ void Menu::tick() {
         ImGui::GetIO().ClearInputKeys();
         ImGui::GetIO().ClearInputMouse();
     }
-    if (open_ && capture_ >= 0) {
+    if (open_ && capture_ >= 0 && capture_ready()) {
         // A controller's button or a click pressed since it began sets the control.
         const uint32_t held = host::pad_bits_held();
         const uint32_t fresh = held & ~capture_held_;
@@ -395,9 +417,6 @@ void Menu::tick() {
             const uint32_t bit = lowest_bit(fresh);
             if (bit == kPadClick) bind(capture_, Binding::kMouse, 0, {});
             else bind(capture_, Binding::kPad, bit, {});
-        } else if (SDL_GetTicks() >= capture_until_) {
-            capture_ = -1, wait_release_ = true;
-            note_ = "Nothing was pressed: unchanged.";
         }
     }
     // The mouse and the pad's navigation come back once the press that set a control is let go.
