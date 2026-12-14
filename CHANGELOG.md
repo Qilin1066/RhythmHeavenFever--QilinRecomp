@@ -11,6 +11,34 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.21.3] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Fix a compiler error in the desktop launcher build
+- Keep Nintendo save restores verifiable and retryable
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Keep Nintendo save restores from replaying after a committed replacement
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Preserve pending F9 reports on exit and track accepted presents
+- Finish F9 reports with the readable frames collected
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Fix Vulkan settings menu initialization and format recovery
+- Cancel queued texture dumps when their destination changes
+- Make texture pack scans resilient and select duplicates consistently
+- Preserve PNGs through failed replacement and report blocked texture dumps
+- Preserve captures when optional logs or output paths are unusable
+- Cancel queued Nintendo restores and clean interrupted staging
+- Preserve queued and active restore points during save rotation
+- Resume claimed save restores without losing newer selections
+- Protect save snapshots from staging and publishing collisions
+- Keep update backups private and preserve files if rollback fails
+- Make update verification cancellable and retain unpack errors
+
 ## [0.21.2] - 2026-12-14
 
 ### Fixed
