@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <new>
 #include <string>
 
@@ -37,23 +38,41 @@ size_t SDLCALL write_png(void* context, const void* data, size_t size, SDL_IOSta
 
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return error = "an empty or too large picture", false;
-    SDL_Surface* s = SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(rgba),
-                                           static_cast<int>(width * 4));
+    if (!rgba) return error = "missing picture pixels", false;
+    const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> s(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(rgba),
+                                           static_cast<int>(width * 4)), SDL_DestroySurface);
     if (!s) return error = SDL_GetError(), false;
-    const bool ok = SDL_SavePNG(s, qilin::utf8_path(file).c_str());
-    if (!ok) error = SDL_GetError();
-    SDL_DestroySurface(s);
+    error.clear();
+    const bool ok = qilin::host::replace_capture(file, [&](std::FILE* staged) {
+        SDL_IOStreamInterface writer;
+        SDL_INIT_INTERFACE(&writer);
+        writer.write = write_png;
+        PngOutput output{staged};
+        auto* stream = SDL_OpenIO(&writer, &output);
+        const bool encoded = stream && SDL_SavePNG_IO(s.get(), stream, true) && output.complete;
+        if (!encoded) error = SDL_GetError();
+        return encoded;
+    });
+    if (!ok && error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return ok;
 }
 
 
 NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
-    const auto exists = [&] {
+    const auto existing = [&]() -> std::optional<NewPng> {
         std::error_code ec;
-        return std::filesystem::exists(std::filesystem::symlink_status(file, ec));
+        const auto status = std::filesystem::symlink_status(file, ec);
+        if (status.type() == std::filesystem::file_type::not_found) return std::nullopt;
+        if (std::filesystem::is_regular_file(status) ||
+            (std::filesystem::is_symlink(status) && std::filesystem::is_regular_file(file, ec))) {
+            error.clear();
+            return NewPng::kept;
+        }
+        error = "PNG destination is not a regular file: " + qilin::utf8_path(file);
+        return NewPng::failed;
     };
     error.clear();
-    if (exists()) return NewPng::kept;
+    if (const auto result = existing()) return *result;
     if (!width || !height || width > 16384 || height > 16384) {
         error = "an empty or too large picture";
         return NewPng::failed;
@@ -80,7 +99,7 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
         return encoded;
     });
     if (saved) return NewPng::written;
-    if (exists()) { error.clear(); return NewPng::kept; }
+    if (const auto result = existing()) return *result;
     if (error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return NewPng::failed;
 }
