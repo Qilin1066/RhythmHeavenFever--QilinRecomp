@@ -186,9 +186,13 @@ bool TexturePacks::update() {
                     if (!it->is_regular_file(ec)) continue;
                     std::string name;
                     if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh)
-                        std::fprintf(stderr, "qilin_run: texture packs: two files for one texture: %s and %s (the first is used; remove one)\n",
-                                     qilin::utf8_path(at->second).c_str(), qilin::utf8_path(it->path()).c_str());
+                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
+                        auto ignored = it->path();
+                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
+                            std::swap(at->second, ignored);
+                        std::fprintf(stderr, "qilin_run: texture packs: using %s; ignoring duplicate %s\n",
+                                       qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
+                    }
                 }
                 if (ec)
                     std::fprintf(stderr, "qilin_run: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
