@@ -52,6 +52,19 @@ struct Disc {
     std::map<uint32_t, uint32_t> by_offset;  // a file's disc offset -> its entry (non-empty files)
 } disc;
 
+constexpr uintmax_t kMaxFstSize = (24ull + 64ull) << 20;  // Wii MEM1 and MEM2 combined.
+
+// Disc names become host path components. Reject names interpreted as paths or devices.
+bool fst_host_name(std::string_view name) {
+    if (name.empty() || name == "." || name == ".." || name.back() == '.' || name.back() == ' ') return false;
+    for (unsigned char c : name)
+        if (c < 0x20 || c == 0x7f || std::string_view("/\\:*?\"<>|").find(char(c)) != std::string_view::npos) return false;
+    std::string stem(name.substr(0, name.find('.')));
+    for (char& c : stem) if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$") return false;
+    return !(stem.size() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem[3] >= '1' && stem[3] <= '9');
+}
+
 uint32_t be32(const std::vector<uint8_t>& b, size_t o) {
     return uint32_t(b[o]) << 24 | uint32_t(b[o + 1]) << 16 | uint32_t(b[o + 2]) << 8 | b[o + 3];
 }
@@ -469,13 +482,23 @@ QILIN_NATIVE(DVDCancelAllAsync) {
 }  // namespace
 
 bool open_disc(const std::filesystem::path& root) {
-    std::ifstream f(root / "sys" / "fst.bin", std::ios::binary);
+    std::ifstream f(root / "sys" / "fst.bin", std::ios::binary | std::ios::ate);
     if (!f) {
         std::fprintf(stderr, "qilin_run: %s has no sys/fst.bin: not an extracted disc\n", qilin::utf8_path(root).c_str());
         return false;
     }
-    const std::vector<uint8_t> b{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
-    if (b.size() < 12 || (be32(b, 0) >> 24) != 1) {
+    const auto file_size = f.tellg();
+    if (file_size < 12 || static_cast<uintmax_t>(file_size) > kMaxFstSize) {
+        std::fprintf(stderr, "qilin_run: sys/fst.bin has an invalid size\n");
+        return false;
+    }
+    std::vector<uint8_t> b(static_cast<size_t>(file_size));
+    if (!f.seekg(0) || !f.read(reinterpret_cast<char*>(b.data()), file_size) ||
+        f.peek() != std::char_traits<char>::eof() || f.bad()) {
+        std::fprintf(stderr, "qilin_run: cannot read a complete sys/fst.bin\n");
+        return false;
+    }
+    if (b[0] != 1 || be32(b, 4) != 0) {
         std::fprintf(stderr, "qilin_run: sys/fst.bin doesn't start with the root directory\n");
         return false;
     }
@@ -485,43 +508,59 @@ bool open_disc(const std::filesystem::path& root) {
         std::fprintf(stderr, "qilin_run: sys/fst.bin is malformed (%u entries)\n", count);
         return false;
     }
-    disc.entries.assign(count, Entry{});
-    disc.entries[0] = Entry{true, "", "", 0, 0, 0, count};
+    Disc pending;
+    pending.entries.resize(count);
+    pending.entries[0] = Entry{true, "", "", 0, 0, 0, count};
     // Directories end where their `next` says; a stack of the open ones
     // gives each entry its path.
     std::vector<uint32_t> open{0};
     for (uint32_t i = 1; i < count; ++i) {
-        while (open.size() > 1 && i >= disc.entries[open.back()].next) open.pop_back();
+        while (open.size() > 1 && i >= pending.entries[open.back()].next) open.pop_back();
         const uint32_t w0 = be32(b, i * 12u), w1 = be32(b, i * 12u + 4), w2 = be32(b, i * 12u + 8);
-        Entry& e = disc.entries[i];
-        e.dir = (w0 >> 24) == 1;
+        Entry& e = pending.entries[i];
+        if (b[i * 12u] > 1) {
+            std::fprintf(stderr, "qilin_run: sys/fst.bin: entry %u has an unknown type\n", i);
+            return false;
+        }
+        e.dir = b[i * 12u] == 1;
         const size_t name = strings + (w0 & 0xFFFFFF);
         if (name >= b.size()) {
             std::fprintf(stderr, "qilin_run: sys/fst.bin: entry %u's name is outside the file\n", i);
             return false;
         }
-        for (size_t k = name; k < b.size() && b[k]; ++k) e.name += static_cast<char>(b[k]);
-        const std::string& parent_path = disc.entries[open.back()].path;
+        const auto first = b.begin() + static_cast<std::ptrdiff_t>(name);
+        const auto end = std::find(first, b.end(), uint8_t{0});
+        if (end == b.end()) {
+            std::fprintf(stderr, "qilin_run: sys/fst.bin: entry %u has an unterminated name\n", i);
+            return false;
+        }
+        e.name.assign(first, end);
+        if (!fst_host_name(e.name)) {
+            std::fprintf(stderr, "qilin_run: sys/fst.bin: entry %u has an invalid name\n", i);
+            return false;
+        }
+        const std::string& parent_path = pending.entries[open.back()].path;
         e.path = parent_path.empty() ? e.name : parent_path + "/" + e.name;
         if (e.dir) {
             e.parent = w1, e.next = w2;
-            if (w2 <= i || w2 > count) {
-                std::fprintf(stderr, "qilin_run: sys/fst.bin: directory %u ends at %u\n", i, w2);
+            if (w1 != open.back() || w2 <= i || w2 > pending.entries[open.back()].next || open.size() >= 128) {
+                std::fprintf(stderr, "qilin_run: sys/fst.bin: directory %u has an invalid hierarchy (end %u)\n", i, w2);
                 return false;
             }
             open.push_back(i);
         } else {
             e.disc_offset = w1, e.size = w2;
-            if (e.size && !disc.by_offset.emplace(e.disc_offset, i).second) {
+            if (e.size && !pending.by_offset.emplace(e.disc_offset, i).second) {
                 std::fprintf(stderr, "qilin_run: sys/fst.bin: files %u and %u start at the same place\n",
-                             disc.by_offset[e.disc_offset], i);
+                             pending.by_offset[e.disc_offset], i);
                 return false;
             }
         }
     }
-    disc.root = root;
-    disc.fst_size = static_cast<uint32_t>(b.size());
-    disc.open = true;
+    pending.root = root;
+    pending.fst_size = static_cast<uint32_t>(b.size());
+    pending.open = true;
+    disc = std::move(pending);
     return true;
 }
 

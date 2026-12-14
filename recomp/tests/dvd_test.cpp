@@ -72,6 +72,44 @@ int main() {
     { std::ofstream(root / "files" / "b.dat", std::ios::binary) << "BBBBBBBB"; }
     check(qilin::rt::open_disc(root), "the disc opens");
 
+    // Invalid tables must not replace the mounted disc, and another valid
+    // table must not inherit its predecessor's offset index.
+    const auto write_table = [&](const std::vector<uint8_t>& bytes) {
+        std::ofstream(root / "sys" / "fst.bin", std::ios::binary | std::ios::trunc)
+            .write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    auto invalid = fst;
+    invalid[12] = 2;
+    write_table(invalid);
+    check(!qilin::rt::open_disc(root) && qilin::rt::disc_fst_size() == fst.size(), "a failed mount preserves the previous disc");
+    qilin::rt::disc = {};
+    check(!qilin::rt::open_disc(root), "unknown entry types are rejected");
+    qilin::rt::disc = {};
+    invalid = fst;
+    invalid.pop_back();
+    write_table(invalid);
+    check(!qilin::rt::open_disc(root), "unterminated names are rejected");
+    qilin::rt::disc = {};
+    invalid = fst;
+    put32(invalid, 4, 1);
+    write_table(invalid);
+    check(!qilin::rt::open_disc(root), "the root must name itself as parent");
+    qilin::rt::disc = {};
+    invalid = fst;
+    put32(invalid, 12, 0x01000000);
+    put32(invalid, 16, 1);
+    put32(invalid, 20, 2);
+    write_table(invalid);
+    check(!qilin::rt::open_disc(root), "directory parent indices must match the enclosing directory");
+    write_table(fst);
+    qilin::rt::disc = {};
+    check(qilin::rt::open_disc(root), "a valid mount can follow invalid tables");
+    check(qilin::rt::open_disc(root), "a second valid mount rebuilds its offset index");
+    std::error_code resize_error;
+    fs::resize_file(root / "sys" / "fst.bin", (88ull << 20) + 1, resize_error);
+    check(!resize_error && !qilin::rt::open_disc(root), "an oversized file table is rejected before parsing");
+    write_table(fst);
+
     std::vector<uint8_t> memory(0x2000, 0xEE);
     qilin::rt::g_mem = memory.data() - 0x80000000u;
     constexpr uint32_t fi = 0x80000100u, buffer = 0x80001000u;
