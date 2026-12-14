@@ -234,8 +234,9 @@ bool TexturePacks::update() {
             // and both are named in the log.)
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, ec); !ec && it != std::filesystem::recursive_directory_iterator();
-                     it.increment(ec)) {
+                const auto options = std::filesystem::directory_options::skip_permission_denied;
+                for (auto it = std::filesystem::recursive_directory_iterator(load_, options, ec);
+                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
                     if (!it->is_regular_file(ec)) continue;
                     std::string name;
                     if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
