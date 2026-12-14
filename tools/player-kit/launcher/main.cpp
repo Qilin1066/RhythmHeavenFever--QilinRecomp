@@ -142,11 +142,22 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
 
 // RecompLauncher runs these modes without initializing SDL video or opening our
 // launcher. The remembered input stays where the player extracted it.
-int recomplauncher_main(bool prepare, std::string_view selected) {
+int recomplauncher_main(bool prepare, int argc, char** argv) {
     const auto fail = [](const std::string& reason) {
         std::fprintf(stderr, "%s\n", reason.c_str());
         return 1;
     };
+    std::string_view selected;
+    constexpr std::string_view disc_arg = "--disc=";
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (!arg.starts_with(disc_arg))
+            return fail("Unknown RecompLauncher argument: " + std::string(arg));
+        if (!selected.empty()) return fail("Specify --disc only once.");
+        selected = arg.substr(disc_arg.size());
+        if (selected.empty()) return fail("Expected --disc=<extracted disc folder>.");
+    }
+
     const char* data = SDL_getenv("RECOMPLAUNCHER_DATA");
     if (!data || !*data || !from_utf8(data).is_absolute())
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
@@ -1369,12 +1380,8 @@ void App::draw_row(std::size_t index) {
 int main(int argc, char** argv) {
     if (argc > 1) {
         const std::string_view mode = argv[1];
-        if (mode == "--recomplauncher-prepare" || mode == "--recomplauncher-play") {
-            constexpr std::string_view disc_arg = "--disc=";
-            const std::string_view arg = argc > 2 ? argv[2] : "";
-            return recomplauncher_main(mode == "--recomplauncher-prepare", arg.starts_with(disc_arg) ? arg.substr(disc_arg.size())
-                                                                                                   : std::string_view());
-        }
+        if (mode == "--recomplauncher-prepare" || mode == "--recomplauncher-play")
+            return recomplauncher_main(mode == "--recomplauncher-prepare", argc, argv);
     }
 
     // `--game <name>`: a game's own shortcut, in a download of several.
