@@ -228,7 +228,7 @@ public final class LauncherActivity extends Activity {
         new Thread(() -> {
             try {
                 if (request == IMPORT) {
-                    importDisc(uri);
+                    DeviceBuild.importImage(this, () -> importDisc(uri));
                 } else if (request == EXPORT_LOG) {
                     try (InputStream in = new FileInputStream(logFile());
                          OutputStream out = getContentResolver().openOutputStream(uri)) {
