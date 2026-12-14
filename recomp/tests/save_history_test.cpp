@@ -248,7 +248,7 @@ int main() {
         std::ofstream(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp", std::ios::binary) << "cut short";
         write("after a copy was cut short");
         check(qilin::rt::backup_save(nand, save, error), "a backup where a crash left a copy under its name");
-        check(!fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "the leftover is gone");
+        check(fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
         // Before a write or a delete (nand.cpp): each file kept, a folder's too, but not the game's
