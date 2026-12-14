@@ -169,11 +169,11 @@ int recomplauncher_main(bool prepare, std::string_view selected) {
 
     const auto identity = build_identity(kit);
     if (!identity) return fail(identity.error());
-    const bool current = up_to_date(kit, *identity);
     if (!prepare) {
-        if (!current) return fail("Run RecompLauncher setup to build this version of the game.");
         if (!fs::is_directory(input, ec))
             return fail("The extracted disc folder has moved. Choose it again in RecompLauncher setup.");
+        if (!up_to_date(kit, *identity, input))
+            return fail("Run RecompLauncher setup to build this version of the game from this input.");
         auto command = game_command(kit, input);
         if (!command) return fail(command.error());
 #if defined(__APPLE__)
@@ -193,6 +193,7 @@ int recomplauncher_main(bool prepare, std::string_view selected) {
         return 1;
     }
 
+    const bool current = up_to_date(kit, *identity, input);
     if (!current) {
         BuildOptions options;
         options.check_input = false;  // checked above so the launcher can reopen the input picker
