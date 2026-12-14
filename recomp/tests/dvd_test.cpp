@@ -114,19 +114,30 @@ int main() {
     qilin::rt::g_mem = memory.data() - 0x80000000u;
     constexpr uint32_t fi = 0x80000100u, buffer = 0x80001000u;
     qilin::rt::Context c;
+    qilin::rt::poke32(fi + qilin::rt::kCbTransferred, 123);
     c.r[3] = 1, c.r[4] = fi;  // a.dat
     qilin::rt::qilin_native_DVDFastOpen(c);
     check(c.r[3] == 1, "a.dat opens");
+    check(qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 0, "opening a file clears the previous byte count");
     // 32 bytes from a.dat (the drive's unit): its five, the gap's three (zeros), b.dat's eight, then nothing.
     c.r[3] = fi, c.r[4] = buffer, c.r[5] = 32, c.r[6] = 0, c.r[7] = 2;
     qilin::rt::qilin_native_DVDReadPrio(c);
     const std::string want = std::string("AAAAA") + std::string(3, '\0') + "BBBBBBBB" + std::string(16, '\0');
     check(c.r[3] == 32, "the read reports its length");
+    check(qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 32, "a synchronous read records the transferred bytes");
     check(std::memcmp(memory.data() + 0x1000, want.data(), 32) == 0, "a read past a file's end gets what follows it on the disc");
     // From inside the tail only.
     c.r[3] = fi, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 8, c.r[7] = 2;
     qilin::rt::qilin_native_DVDReadPrio(c);
     check(std::memcmp(memory.data() + 0x1000, "BBBBBBBB", 8) == 0, "a read starting past the end");
+    qilin::rt::poke32(fi + qilin::rt::kCbTransferred, 8);
+    c.r[3] = fi, c.r[4] = 0, c.r[5] = 8, c.r[6] = 0;
+    qilin::rt::qilin_native_DVDReadPrio(c);
+    check(c.r[3] == 0xFFFFFFFFu && qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 0,
+          "a failed synchronous read clears the previous byte count");
+    c.r[3] = 0xFFFFFFD0u, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0;
+    qilin::rt::qilin_native_DVDReadPrio(c);
+    check(c.r[3] == 0xFFFFFFFFu, "a wrapped command block is rejected");
 
     // DVDCancelAsync of a block with nothing pending: the callback (0, block) before the call returns, interrupts off.
     namespace rt = qilin::rt;
@@ -148,8 +159,10 @@ int main() {
     const auto read_async = [&](uint32_t block, uint32_t entry, uint32_t callback) {
         c.r[3] = entry, c.r[4] = block;
         qilin::rt::qilin_native_DVDFastOpen(c);
+        rt::poke32(block + rt::kCbTransferred, 123);
         c.r[3] = block, c.r[4] = buffer, c.r[5] = 4, c.r[6] = 0, c.r[7] = callback, c.r[8] = 2;
         qilin::rt::qilin_native_DVDReadAsyncPrio(c);
+        check(rt::peek32(block + rt::kCbTransferred) == 0, "an asynchronous read starts with zero transferred bytes");
     };
     const auto cancel_async = [&](uint32_t block, uint32_t callback) {
         c.r[3] = block, c.r[4] = callback;

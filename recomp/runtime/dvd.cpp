@@ -137,6 +137,7 @@ bool fast_open(int32_t entry, uint32_t fi) {
     if (tracing()) std::fprintf(stderr, "[dvd %.3f] open %s (%u bytes) -> %08X\n", double(time_base()) / kTimeBaseHz, e.path.c_str(), e.size, fi);
     poke32(fi + kStart, e.disc_offset);
     poke32(fi + kLength, e.size);
+    poke32(fi + kCbTransferred, 0);
     poke32(fi + kCallback, 0);
     poke32(fi + kCbState, kStateEnd);
     ++stats().files_opened;
@@ -427,7 +428,14 @@ QILIN_NATIVE(DVDClose) {
 // DVDReadPrio(fileInfo, addr, length, offset, prio): the bytes read, or a
 // negative result.
 QILIN_NATIVE(DVDReadPrio) {
-    c.r[3] = read(c.r[3], c.r[4], c.r[5], c.r[6]) ? c.r[5] : static_cast<uint32_t>(kResultFatal);
+    const uint32_t fi = c.r[3], length = c.r[5];
+    if (!guest_range_ok(fi, kStart + sizeof(uint32_t))) {
+        c.r[3] = static_cast<uint32_t>(kResultFatal);
+        return;
+    }
+    const bool ok = read(fi, c.r[4], length, c.r[6]);
+    poke32(fi + kCbTransferred, ok ? length : 0);
+    c.r[3] = ok ? length : static_cast<uint32_t>(kResultFatal);
 }
 
 // DVDReadAsyncPrio(fileInfo, addr, length, offset, callback, prio): TRUE;
@@ -436,6 +444,7 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
     const uint32_t fi = c.r[3], callback = c.r[7];
     const bool ok = read(fi, c.r[4], c.r[5], c.r[6]);
     poke32(fi + kCallback, callback);
+    poke32(fi + kCbTransferred, 0);
     poke32(fi + kCbState, kStateBusy);
     complete(fi, ok ? static_cast<int32_t>(c.r[5]) : kResultFatal, callback, c.r[5]);
     c.r[3] = 1;
