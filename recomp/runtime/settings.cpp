@@ -674,6 +674,7 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
 }
 
 bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
+    if (!s.save_allowed) return false;
     return write_data_file_atomically(path, settings_text(s));
 }
 
@@ -681,7 +682,9 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     if (!valid_data_path(path)) {
         if (unreadable) *unreadable = true;
         if (problems) problems->push_back("The settings path is invalid. Defaults are used.");
-        return Settings{};
+        Settings defaults;
+        defaults.save_allowed = false;
+        return defaults;
     }
     const std::string name = qilin::utf8_path(path), leaf = qilin::utf8_path(path.filename());
     if (unreadable) *unreadable = false;
@@ -696,7 +699,9 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
                          name.c_str());
             if (unreadable) *unreadable = true;
             if (problems) problems->push_back(leaf + " can't be read: the defaults are used, and changes aren't saved.");
-            return Settings{};
+            Settings defaults;
+            defaults.save_allowed = false;
+            return defaults;
         }
         // The first start: the default file. A folder that can't be written
         // (read-only, full) doesn't stop the game: the defaults, said so.
@@ -717,7 +722,8 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     const bool backed_up = !bad.empty();
     if (!backed_up && unreadable) *unreadable = true;
     for (const std::string& e : errors) std::fprintf(stderr, "qilin_run: settings: %s, %s: left at its default\n", name.c_str(), e.c_str());
-    const bool kept = backed_up && save_settings_file(path, s);
+    s.save_allowed = backed_up;
+    const bool kept = save_settings_file(path, s);
     if (!kept) std::fprintf(stderr, "qilin_run: settings: could not repair %s on disk\n", name.c_str());
     std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                  kept ? " (the file as it was is kept beside it, the rest is kept)" : "");

@@ -116,6 +116,10 @@ struct Settings {
     uint8_t sound_mode = 1;        // 0 mono, 1 stereo, 2 surround
     bool sensor_bar_above = false; // the Wii Remote's sensor bar above the TV
     uint8_t dpd_sensitivity = 3;   // pointer sensitivity, 1-5
+
+    // Session state, never written to the INI. A failed recovery must not
+    // let a later menu save or autosave discard the original file.
+    bool save_allowed = true;
 };
 
 // The settings, read once (the first call reads the file, or writes the
