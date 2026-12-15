@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.21.4] - 2026-12-15
+
+- Use the open Western replacement font for system glyph widths and textures.
+- Report missing or duplicate native SDK registrations in the runtime coverage tool.
+- Fix compiler warnings in the capture and Windows launcher tests.
+
 ## [0.21.3] - 2026-12-14
 
 - Fix Windows launchers reporting a complete player kit as incomplete
