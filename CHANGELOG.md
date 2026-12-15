@@ -11,7 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-## [0.21.4] - 2026-12-15
+## [0.21.5] - 2026-12-15
 
 - Use the open Western replacement font for system glyph widths and textures.
 - Report missing or duplicate native SDK registrations in the runtime coverage tool.
