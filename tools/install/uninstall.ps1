@@ -43,7 +43,7 @@ if ($RemoveData) {
 # The folder this script is in: remove what the installer put there, then
 # the folder itself from outside it (a script can't delete its own folder
 # while it runs in it).
-foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'Uninstall.cmd') {
+foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'Uninstall.cmd', 'ROM-Font-LICENSE.txt') {
     Remove-Item (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
 Set-Location $env:TEMP

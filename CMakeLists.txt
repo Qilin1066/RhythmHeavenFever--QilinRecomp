@@ -202,6 +202,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/machine.cpp
     recomp/runtime/native.cpp
     recomp/runtime/os.cpp
+    recomp/runtime/os_font.cpp
     recomp/runtime/threads.cpp
     recomp/runtime/interrupts.cpp
     recomp/runtime/dvd.cpp
@@ -266,6 +267,14 @@ endif()
 if(QILIN_PLAYER_KIT AND QILIN_HEADLESS_ONLY)
     message(FATAL_ERROR "the player kit is the windowed game: leave QILIN_HEADLESS_ONLY off")
 endif()
+
+# Embed the open Western replacement font in the runtime and font test.
+set(rom_font "${CMAKE_CURRENT_SOURCE_DIR}/third_party/romfont/font_western.bin")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rom_font}")
+file(READ "${rom_font}" rom_font_hex HEX)
+string(REGEX REPLACE "(..)" "0x\\1, " rom_font_bytes "${rom_font_hex}")
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/font_western.inc" CONTENT "${rom_font_bytes}\n")
+set_source_files_properties(recomp/runtime/os_font.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 
 # ---- The host side's libraries ----
 # Third-party code is fetched at configure time, pinned by hash, and never
@@ -706,6 +715,12 @@ add_executable(qilin_wpad_test recomp/tests/wpad_test.cpp recomp/runtime/input.c
 target_link_libraries(qilin_wpad_test PRIVATE qilin_runtime qilin_warnings)
 qilin_tool(qilin_wpad_test)
 add_test(NAME qilin_wpad_test COMMAND qilin_wpad_test)
+# OS font metrics and texture materialization on synthetic guest memory.
+add_executable(qilin_os_font_test recomp/tests/os_font_test.cpp recomp/runtime/coherence.cpp)
+target_include_directories(qilin_os_font_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(qilin_os_font_test PRIVATE qilin_runtime qilin_warnings)
+qilin_tool(qilin_os_font_test)
+add_test(NAME qilin_os_font_test COMMAND qilin_os_font_test)
 # GX display lists (gx_fifo.cpp) called from synthetic guest memory.
 add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
     recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)

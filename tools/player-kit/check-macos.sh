@@ -38,7 +38,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/libbeatthebeat_kit.a" "$kit/lib/libbeatthebeat_libs.a" \
          "$kit/include/guest.hpp" "$kit/include/native.hpp" "$kit/rhf/symbols.txt" "$kit/rhf/splits.txt" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$contents/Resources/LICENSES/$PACKAGE/LICENSE.txt" "$contents/Resources/LICENSES/SDL3/LICENSE.txt" \
-         "$contents/Resources/LICENSES/rhf-decomp/LICENSE.txt" \
+         "$contents/Resources/LICENSES/rhf-decomp/LICENSE.txt" "$contents/Resources/LICENSES/romfont/LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/LICENSE.txt" "$contents/Resources/LICENSES/MoltenVK/SPIRV-Cross-LICENSE.txt" \
          "$contents/Resources/LICENSES/MoltenVK/cereal-LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/lib/lib${game}_ios_libs.a" "$ios_kit/include/guest.hpp" "$ios_kit/include/native.hpp" \

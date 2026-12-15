@@ -24,7 +24,7 @@ with zipfile.ZipFile(a.kit) as z:
                 'app/src/main/java/io/github/qilin1066/beatthebeat/TouchLayout.java',
                 'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'VERSION',
                 'README.txt', 'android_setup.py', 'dependencies.json', 'LICENSE.txt',
-                'LICENSES/rhf-decomp/LICENSE.txt', 'LICENSES/SDL3/LICENSE.txt']
+                'LICENSES/rhf-decomp/LICENSE.txt', 'LICENSES/romfont/LICENSE.txt', 'LICENSES/SDL3/LICENSE.txt']
     for n in required:
         assert len(z.read(top + n)) > 0, n
     for n in names:

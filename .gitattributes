@@ -6,3 +6,4 @@
 *.cmd text eol=crlf
 *.sh text eol=lf
 *.ico binary
+third_party/romfont/font_western.bin binary
