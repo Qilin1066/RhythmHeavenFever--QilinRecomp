@@ -2,6 +2,7 @@
 // Broadway decoder, function discovery and the lifter on a synthetic
 // program, and the runtime helpers lifted code calls. No game files required (runs in CI).
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -2416,6 +2417,26 @@ void test_settings() {
     const rt::Settings defaults;
     CHECK(std::find(defaults.controls[rt::kCtlA].begin(), defaults.controls[rt::kCtlA].end(),
                     rt::Binding{rt::Binding::kPad, rt::kPadRB, {}}) != defaults.controls[rt::kCtlA].end());
+    {  // the face buttons (south, east, west, north) press pad:A B X Y by their letters, else by position (#7)
+        using L = rt::FaceLabel;
+        const std::array<uint32_t, 4> position = {rt::kPadA, rt::kPadB, rt::kPadX, rt::kPadY};
+        CHECK(rt::face_buttons({L::a, L::b, L::x, L::y}) == position);                                  // Xbox: the same
+        CHECK(rt::face_buttons({L::b, L::a, L::y, L::x}) ==                                             // Switch: A east
+              (std::array<uint32_t, 4>{rt::kPadB, rt::kPadA, rt::kPadY, rt::kPadX}));
+        CHECK(rt::face_buttons({L::a, L::x, L::b, L::y}) ==                                             // GameCube: X east
+              (std::array<uint32_t, 4>{rt::kPadA, rt::kPadX, rt::kPadB, rt::kPadY}));
+        CHECK(rt::face_buttons({L::other, L::other, L::other, L::other}) == position);                  // PlayStation
+        CHECK(rt::face_buttons({L::unknown, L::unknown, L::unknown, L::unknown}) == position);
+        CHECK(rt::face_buttons({L::a, L::a, L::x, L::y}) == position);  // a letter twice: by position
+        CHECK(rt::face_buttons({L::b, L::a, L::unknown, L::unknown}) == position);
+        // so the defaults press the Wii Remote's A with a Switch pad's A (east), and B with its B (south)
+        const std::array<uint32_t, 4> sw = rt::face_buttons({L::b, L::a, L::y, L::x});
+        auto presses = [&defaults](rt::Control c, uint32_t bit) {
+            return std::find(defaults.controls[c].begin(), defaults.controls[c].end(), rt::Binding{rt::Binding::kPad, bit, {}}) !=
+                   defaults.controls[c].end();
+        };
+        CHECK(presses(rt::kCtlA, sw[1]) && presses(rt::kCtlB, sw[0]) && !presses(rt::kCtlA, sw[0]) && !presses(rt::kCtlB, sw[1]));
+    }
     // the default file is the defaults
     CHECK(parse(rt::settings_text(rt::Settings{}).c_str(), s, error, line) && rt::settings_text(s) == rt::settings_text(rt::Settings{}));
     CHECK(!parse("[display]\nscaling = zoom\n", s, error, line) && line == 2);

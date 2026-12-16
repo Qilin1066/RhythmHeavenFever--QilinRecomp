@@ -106,6 +106,24 @@ const char* pad_button_name(uint32_t bit) {
     return nullptr;
 }
 
+std::array<uint32_t, 4> face_buttons(const std::array<FaceLabel, 4>& labels) {
+    constexpr std::array<uint32_t, 4> by_position = {kPadA, kPadB, kPadX, kPadY};
+    std::array<uint32_t, 4> by_label{};
+    uint32_t seen = 0;
+    for (size_t i = 0; i < labels.size(); ++i) {
+        switch (labels[i]) {
+        case FaceLabel::a: by_label[i] = kPadA; break;
+        case FaceLabel::b: by_label[i] = kPadB; break;
+        case FaceLabel::x: by_label[i] = kPadX; break;
+        case FaceLabel::y: by_label[i] = kPadY; break;
+        default: return by_position;  // shapes, or not known
+        }
+        seen |= by_label[i];
+    }
+    // each letter once (a mapping that names one twice is by position)
+    return seen == (kPadA | kPadB | kPadX | kPadY) ? by_label : by_position;
+}
+
 bool key_reserved(const std::string& name) {
     const std::string l = lower(name);
     return l == "escape" || l == "f1" || l == "f3" || l == "f9" || l == "f11";
@@ -345,7 +363,8 @@ std::string settings_text(const Settings& s) {
     line("keyboard_remote = " + std::to_string(s.keyboard_remote));
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
-    line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
+    line("# names; A B X Y are the buttons so labelled on a Nintendo pad, a PlayStation pad's by position),");
+    line("# key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program. The settings menu sets these by pressing them.");
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string list;

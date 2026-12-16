@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Fix A and B swapped on Nintendo controllers (Switch Pro Controller, Joy-Cons; X and Y too, and a GameCube controller's B and X): `pad:A`, `pad:B`, `pad:X` and `pad:Y` are now the buttons labelled so, not an Xbox pad's positions. Xbox and PlayStation pads are unchanged. A Nintendo controller's bindings changed by hand to swap them back need setting again (the Controls page's Back to the defaults) (#7).
+- Fix a controller's buttons, sticks and triggers (and a click) doing nothing when pressed to set a control in the settings menu: the menu took their events before they were read (#7).
+
 ## [0.21.5] - 2026-12-15
 
 - Use the open Western replacement font for system glyph widths and textures.

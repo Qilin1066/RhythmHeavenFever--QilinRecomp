@@ -71,6 +71,7 @@ std::atomic<bool> g_exclusive{false};  // g_audio feeds wasapi.cpp's exclusive o
 struct OpenPad {
     SDL_Gamepad* pad;
     uint32_t idle;  // pad_bits held since it opened, not yet released
+    std::array<uint32_t, 4> faces;  // the PadButton bits of its south, east, west and north buttons (face_layout)
 };
 std::vector<OpenPad> g_open;
 std::array<SDL_Gamepad*, kRemoteChannels> g_pads{};  // by channel: keep a player's slot when another pad leaves
@@ -151,10 +152,29 @@ void update_keys() {
     g_keys.store(held, std::memory_order_relaxed);
 }
 
-// A controller's buttons, by an Xbox pad's names; the left stick counts as
-// the d-pad past half way, as do the triggers as buttons.
-//
-uint32_t pad_bits(SDL_Gamepad* pad) {
+// Where a controller's A, B, X and Y are (settings.hpp's face_buttons): SDL3's
+// buttons are by position, so a Switch Pro Controller's A (east) was pad:B,
+// pressing the Wii Remote's B. By the letters SDL reads off the pad instead;
+// a PlayStation pad's shapes stay by position. Again when SDL remaps it.
+std::array<uint32_t, 4> face_layout(SDL_Gamepad* pad) {
+    auto label = [pad](SDL_GamepadButton b) {
+        switch (SDL_GetGamepadButtonLabel(pad, b)) {
+        case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::a;
+        case SDL_GAMEPAD_BUTTON_LABEL_B: return FaceLabel::b;
+        case SDL_GAMEPAD_BUTTON_LABEL_X: return FaceLabel::x;
+        case SDL_GAMEPAD_BUTTON_LABEL_Y: return FaceLabel::y;
+        case SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN: return FaceLabel::unknown;
+        default: return FaceLabel::other;
+        }
+    };
+    return face_buttons({label(SDL_GAMEPAD_BUTTON_SOUTH), label(SDL_GAMEPAD_BUTTON_EAST), label(SDL_GAMEPAD_BUTTON_WEST),
+                         label(SDL_GAMEPAD_BUTTON_NORTH)});
+}
+
+// A controller's buttons, by an Xbox pad's names (the face buttons as
+// face_layout has them); the left stick counts as the d-pad past half way,
+// as do the triggers as buttons.
+uint32_t pad_bits(SDL_Gamepad* pad, const std::array<uint32_t, 4>& faces) {
     uint32_t held = 0;
     auto button = [pad](SDL_GamepadButton b) { return SDL_GetGamepadButton(pad, b); };
     auto axis = [pad](SDL_GamepadAxis a) { return int(SDL_GetGamepadAxis(pad, a)); };
@@ -163,10 +183,10 @@ uint32_t pad_bits(SDL_Gamepad* pad) {
     if (button(SDL_GAMEPAD_BUTTON_DPAD_DOWN) || y > 16000) held |= kPadDown;
     if (button(SDL_GAMEPAD_BUTTON_DPAD_LEFT) || x < -16000) held |= kPadLeft;
     if (button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || x > 16000) held |= kPadRight;
-    if (button(SDL_GAMEPAD_BUTTON_SOUTH)) held |= kPadA;
-    if (button(SDL_GAMEPAD_BUTTON_EAST)) held |= kPadB;
-    if (button(SDL_GAMEPAD_BUTTON_WEST)) held |= kPadX;
-    if (button(SDL_GAMEPAD_BUTTON_NORTH)) held |= kPadY;
+    if (button(SDL_GAMEPAD_BUTTON_SOUTH)) held |= faces[0];
+    if (button(SDL_GAMEPAD_BUTTON_EAST)) held |= faces[1];
+    if (button(SDL_GAMEPAD_BUTTON_WEST)) held |= faces[2];
+    if (button(SDL_GAMEPAD_BUTTON_NORTH)) held |= faces[3];
     if (button(SDL_GAMEPAD_BUTTON_START)) held |= kPadStart;
     if (button(SDL_GAMEPAD_BUTTON_BACK)) held |= kPadBack;
     if (button(SDL_GAMEPAD_BUTTON_GUIDE)) held |= kPadGuide;
@@ -199,8 +219,8 @@ void update_pad() {
         g_pads[keyboard] = nullptr;
     }
     std::array<uint32_t, kRemoteChannels> by_channel{};
-    for (auto& [pad, idle] : g_open) {
-        const uint32_t bits = pad_bits(pad);
+    for (auto& [pad, idle, faces] : g_open) {
+        const uint32_t bits = pad_bits(pad, faces);
         all_bits |= bits;
         idle &= bits;
         auto slot = std::find(g_pads.begin(), g_pads.end(), pad);
@@ -221,6 +241,37 @@ void update_pad() {
         g_pad_state[ch].store(g_pads[ch] ? kPadConnected | remote_buttons(by_channel[ch]) : 0, std::memory_order_relaxed);
     g_pad_bits.store(all_bits, std::memory_order_relaxed);
 }
+// While the menu is up it takes the controllers' and the mouse's events (the
+// game is paused and doesn't see them), but what is held is still followed
+// here: setting a control in the menu reads the press from pad_bits_held, as
+// does letting go after one was set. Before, nothing updated it while the
+// menu was up, so a controller's button (or a click) never set a control.
+// The game's own state (g_pad_state) and the channels are left alone: they
+// are read again as the menu closes.
+void update_held() {
+    uint32_t all_bits = g_mouse_held ? uint32_t(kPadClick) : 0u;
+    for (const OpenPad& open : g_open) all_bits |= pad_bits(open.pad, open.faces);
+    g_pad_bits.store(all_bits, std::memory_order_relaxed);
+}
+void follow_held(const SDL_Event& e) {
+    switch (e.type) {
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION: update_held(); break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (e.button.button == SDL_BUTTON_LEFT) {
+            g_mouse_held = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            update_held();
+        }
+        break;
+    default: break;
+    }
+}
+void remap_pad(SDL_JoystickID id) {
+    for (OpenPad& open : g_open)
+        if (SDL_GetGamepadID(open.pad) == id) open.faces = face_layout(open.pad);
+}
 const char* pad_type(SDL_Gamepad* pad) {
     const char* s = SDL_GetGamepadStringForType(SDL_GetGamepadType(pad));
     return s ? s : "unknown";
@@ -234,9 +285,11 @@ void attach_pad(SDL_JoystickID id) {
         std::fprintf(stderr, "qilin_run: controller: a gamepad can't be opened (%s)\n", SDL_GetError());
         return;
     }
-    g_open.push_back({pad, pad_bits(pad)});
-    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X) connected: its first press takes a Wii Remote\n",
-                 SDL_GetGamepadName(pad), pad_type(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
+    const std::array<uint32_t, 4> faces = face_layout(pad);
+    g_open.push_back({pad, pad_bits(pad, faces), faces});
+    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X, face buttons %s) connected: its first press takes a Wii Remote\n",
+                 SDL_GetGamepadName(pad), pad_type(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad),
+                 faces == std::array<uint32_t, 4>{kPadA, kPadB, kPadX, kPadY} ? "by position" : "by label");
     update_pad();
 }
 void detach_pad(SDL_JoystickID id) {
@@ -916,6 +969,7 @@ bool test_controllers(unsigned seconds) {
         switch (e.type) {
         case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
         case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;
+        case SDL_EVENT_GAMEPAD_REMAPPED: remap_pad(e.gdevice.which); break;
         case SDL_EVENT_JOYSTICK_ADDED: note_joystick(e.jdevice.which); break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
         case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -1035,6 +1089,7 @@ bool run(const std::function<void()>& game) {
                 std::_Exit(1);
             }
             if (taken) {
+                if (menu.is_open()) follow_held(e);  // a control being set reads it (update_held)
                 got = SDL_PollEvent(&e);
                 continue;
             }
@@ -1088,6 +1143,7 @@ bool run(const std::function<void()>& game) {
             case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
             case SDL_EVENT_JOYSTICK_ADDED: note_joystick(e.jdevice.which); break;
             case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;
+            case SDL_EVENT_GAMEPAD_REMAPPED: remap_pad(e.gdevice.which); break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_BUTTON_UP:
             case SDL_EVENT_GAMEPAD_AXIS_MOTION: update_pad(); break;

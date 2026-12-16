@@ -38,8 +38,9 @@ const char* control_label(Control c);  // as the menu shows it: "A"
 uint16_t control_button(Control c);    // the Wii Remote's button bit (input.hpp)
 
 // A controller's buttons, by an Xbox pad's names (any SDL gamepad maps onto
-// them). The left stick counts as the d-pad past half way, the triggers past
-// half way. The mouse's left button rides along for binding.
+// them; the face buttons by label where they have letters: face_buttons).
+// The left stick counts as the d-pad past half way, the triggers past half
+// way. The mouse's left button rides along for binding.
 enum PadButton : uint32_t {
     kPadUp = 1u << 0, kPadDown = 1u << 1, kPadLeft = 1u << 2, kPadRight = 1u << 3,
     kPadA = 1u << 4, kPadB = 1u << 5, kPadX = 1u << 6, kPadY = 1u << 7,
@@ -49,6 +50,19 @@ enum PadButton : uint32_t {
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
 };
+
+// The letter printed on a face button, as SDL reads it off the controller
+// (SDL_GetGamepadButtonLabel); `other` is a PlayStation pad's shapes.
+enum class FaceLabel : uint8_t { unknown, a, b, x, y, other };
+// The PadButton bits the four face buttons press, given their labels, both
+// in SDL's order: south, east, west, north. A pad with A, B, X and Y printed
+// on it presses pad:A with the button labelled A wherever it sits: the
+// Switch Pro Controller and Joy-Cons have A on the east (SDL3's buttons are
+// by position, so their A pressed pad:B and the Wii Remote's B), the
+// GameCube controller X on the east. Any other pad (PlayStation's shapes, or
+// labels SDL doesn't know) presses by position, as an Xbox pad's: south A,
+// east B, west X, north Y. An Xbox pad is the same either way.
+std::array<uint32_t, 4> face_buttons(const std::array<FaceLabel, 4>& labels);
 
 // One input that presses a control: a controller's button, a key (by SDL's
 // scancode name, so the same place on any layout: "Space", "Right Shift"),

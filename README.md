@@ -122,13 +122,13 @@ build-rt/qilin_run --controllers        # lists the controllers SDL sees and sho
 
 **F11** or **Alt+Enter** switches fullscreen. **F1** or **Esc** (a controller: Back and Start together) opens the settings menu. **F3** shows frame times, the display's refresh and the sound's lag. **F9** captures the next pictures for a bug report, with the log and the settings, in one `.tar` in `captures` in the data folder (below): send it with the report.
 
-The Wii Remote is held upright. The menu's Controls page rebinds a button by pressing the new input; bindings are kept in `[controls]` of the settings file.
+The Wii Remote is held upright. The menu's Controls page rebinds a button by pressing the new input; bindings are kept in `[controls]` of the settings file. A controller's `pad:A`, `pad:B`, `pad:X` and `pad:Y` are the buttons printed with those letters, so a Switch Pro Controller's A is the Wii Remote's A as an Xbox pad's is; a PlayStation pad's go by position (✕ A, ○ B, □ X, △ Y).
 
 | Wii Remote | Controller (any SDL knows) | Keyboard |
 |---|---|---|
-| A | south face button (Xbox A, PlayStation ✕), right shoulder | A, Right Shift, Right arrow or Space |
-| B (the trigger) | east face button, left shoulder, right trigger | B, Left Shift or Left arrow |
-| 1, 2 | west, north face buttons | 1, 2 |
+| A | the button labelled A (on an Xbox, Switch or GameCube pad; PlayStation ✕), right shoulder | A, Right Shift, Right arrow or Space |
+| B (the trigger) | the button labelled B (PlayStation ○), left shoulder, right trigger | B, Left Shift or Left arrow |
+| 1, 2 | the buttons labelled X, Y (PlayStation □, △) | 1, 2 |
 | +, − | Start, Back | Enter, Backspace or Tab |
 | Home | Guide | H |
 | D-pad | d-pad or left stick | I, J, K, L, or the Up and Down arrows |
