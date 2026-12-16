@@ -11,8 +11,18 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.21.6] - 2026-12-16
+
 - Fix A and B swapped on Nintendo controllers (Switch Pro Controller, Joy-Cons; X and Y too, and a GameCube controller's B and X): `pad:A`, `pad:B`, `pad:X` and `pad:Y` are now the buttons labelled so, not an Xbox pad's positions. Xbox and PlayStation pads are unchanged. A Nintendo controller's bindings changed by hand to swap them back need setting again (the Controls page's Back to the defaults) (#7).
 - Fix a controller's buttons, sticks and triggers (and a click) doing nothing when pressed to set a control in the settings menu: the menu took their events before they were read (#7).
+- The settings menu now takes controller and keyboard input every time it is opened, not only the first time.
+- Fix Shrimp Shuffle stopping on layouts with an unused indirect texture stage (#6).
+- Add Dual Play with one controller (#4): `keyboard_remote = 2` lets the keyboard and mouse play Wii Remote 2 while the controllers take Wii Remote 1, 3 and 4 (each controller takes a Wii Remote with its first press). Switching the keyboard to Wii Remote 2 while a controller holds it no longer leaves both on the same remote, and the launcher now passes the save folder and the disc to the game.
+- Keep saves and logs where they belong: a relative `XDG_DATA_HOME` no longer puts saves and settings under the folder the game was started from, the previous run's log (possibly a crash report) is kept when it can't be renamed to `qilin_run.old.log`, and cancelling a restore prepared at startup cleans up after itself.
+- Fix the game's speed steering on displays above about 166 Hz.
+- Decode fonts, masks and shadows (I4, I8, IA4 and IA8 textures) faster.
+- Explain what is wrong with the game files: an unsupported `main.dol` names the build that is supported, a folder without `sys/main.dol` is explained, and an incomplete disc extraction is reported clearly (a missing file told apart from a drive that stopped answering).
+- The build's version and platform are now the first line of every log and crash report.
 
 ## [0.21.5] - 2026-12-15
 
