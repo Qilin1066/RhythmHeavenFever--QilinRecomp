@@ -61,7 +61,19 @@ std::atomic<double> g_display_hz{0};  // the window's display's refresh now (the
 #if defined(_WIN32)
 std::atomic<bool> g_exclusive{false};  // g_audio feeds wasapi.cpp's exclusive output, not an SDL device
 #endif
-std::array<SDL_Gamepad*, kRemoteChannels> g_pads{};  // keep a player's slot when another pad leaves
+// Every gamepad SDL knows is opened (main thread). A pad plays a Wii Remote
+// from its first press, on the lowest free channel, and keeps that channel
+// until it is unplugged: taking pads in the order SDL lists them went wrong
+// on computers with other game devices (a virtual pad or a wheel listed first
+// took player one's place and the real controller was never read). What a
+// pad holds as it opens (a wheel's pedal or a drifting stick at rest) is no
+// press until it has been let go.
+struct OpenPad {
+    SDL_Gamepad* pad;
+    uint32_t idle;  // pad_bits held since it opened, not yet released
+};
+std::vector<OpenPad> g_open;
+std::array<SDL_Gamepad*, kRemoteChannels> g_pads{};  // by channel: keep a player's slot when another pad leaves
 constexpr uint32_t kPadConnected = 1u << 16;
 std::array<std::atomic<uint32_t>, kRemoteChannels> g_pad_state{};
 std::array<std::atomic<bool>, kRemoteChannels> g_rumble{};
@@ -177,12 +189,36 @@ void update_pad() {
     const uint32_t mouse = g_mouse_held ? uint32_t(kPadClick) : 0u;
     g_mouse_buttons.store(remote_buttons(mouse), std::memory_order_relaxed);
     uint32_t all_bits = mouse;
-    for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
-        SDL_Gamepad* pad = g_pads[ch];
-        const uint32_t bits = pad ? pad_bits(pad) : 0;
-        all_bits |= bits;
-        g_pad_state[ch].store(pad ? kPadConnected | remote_buttons(bits) : 0, std::memory_order_relaxed);
+    // The keyboard moved to Wii Remote 2 (the menu's Dual Play, chosen while
+    // a controller plays it): that controller lets it go and its next press
+    // takes another, as one connected afterwards would. Kept, both played
+    // Wii Remote 2 together and nothing played the other player's.
+    if (const unsigned keyboard = keyboard_channel(); keyboard != 0 && g_pads[keyboard]) {
+        std::fprintf(stderr, "qilin_run: controller: %s gives Wii Remote %u to the keyboard: its next press takes another\n",
+                     SDL_GetGamepadName(g_pads[keyboard]), keyboard + 1);
+        g_pads[keyboard] = nullptr;
     }
+    std::array<uint32_t, kRemoteChannels> by_channel{};
+    for (auto& [pad, idle] : g_open) {
+        const uint32_t bits = pad_bits(pad);
+        all_bits |= bits;
+        idle &= bits;
+        auto slot = std::find(g_pads.begin(), g_pads.end(), pad);
+        if (slot == g_pads.end() && (bits & ~idle)) {  // its first press: the lowest free channel, if any is
+            // (Wii Remote 1 is shared with the keyboard; Wii Remote 2, when the keyboard plays it, isn't.)
+            const unsigned keyboard = keyboard_channel();
+            slot = g_pads.begin();
+            while (slot != g_pads.end() && (*slot || (keyboard != 0 && unsigned(slot - g_pads.begin()) == keyboard))) ++slot;
+            if (slot != g_pads.end()) {
+                *slot = pad;
+                std::fprintf(stderr, "qilin_run: controller: %s plays Wii Remote %u\n", SDL_GetGamepadName(pad),
+                             unsigned(slot - g_pads.begin()) + 1);
+            }
+        }
+        if (slot != g_pads.end()) by_channel[size_t(slot - g_pads.begin())] = bits;
+    }
+    for (unsigned ch = 0; ch < g_pads.size(); ++ch)
+        g_pad_state[ch].store(g_pads[ch] ? kPadConnected | remote_buttons(by_channel[ch]) : 0, std::memory_order_relaxed);
     g_pad_bits.store(all_bits, std::memory_order_relaxed);
 }
 const char* pad_type(SDL_Gamepad* pad) {
@@ -191,27 +227,28 @@ const char* pad_type(SDL_Gamepad* pad) {
 }
 
 void attach_pad(SDL_JoystickID id) {
-    for (SDL_Gamepad* pad : g_pads)
-        if (pad && SDL_GetGamepadID(pad) == id) return;  // already open
-    const auto slot = std::find(g_pads.begin(), g_pads.end(), nullptr);
-    if (slot == g_pads.end()) return;
+    for (const OpenPad& known : g_open)
+        if (SDL_GetGamepadID(known.pad) == id) return;  // already open
     SDL_Gamepad* pad = SDL_OpenGamepad(id);
     if (!pad) {
         std::fprintf(stderr, "qilin_run: controller: a gamepad can't be opened (%s)\n", SDL_GetError());
         return;
     }
-    *slot = pad;
-    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X) plays Wii Remote %u\n", SDL_GetGamepadName(pad), pad_type(pad),
-                 SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad), unsigned(slot - g_pads.begin()) + 1);
+    g_open.push_back({pad, pad_bits(pad)});
+    std::fprintf(stderr, "qilin_run: controller: %s (%s, %04X:%04X) connected: its first press takes a Wii Remote\n",
+                 SDL_GetGamepadName(pad), pad_type(pad), SDL_GetGamepadVendor(pad), SDL_GetGamepadProduct(pad));
     update_pad();
 }
 void detach_pad(SDL_JoystickID id) {
-    for (auto it = g_pads.begin(); it != g_pads.end(); ++it)
-        if (*it && SDL_GetGamepadID(*it) == id) {
-            std::fprintf(stderr, "qilin_run: controller: %s disconnected\n", SDL_GetGamepadName(*it));
-            SDL_CloseGamepad(*it);
-            *it = nullptr;
-            g_rumble[static_cast<size_t>(it - g_pads.begin())] = false;
+    for (auto it = g_open.begin(); it != g_open.end(); ++it)
+        if (SDL_GetGamepadID(it->pad) == id) {
+            std::fprintf(stderr, "qilin_run: controller: %s disconnected\n", SDL_GetGamepadName(it->pad));
+            if (const auto slot = std::find(g_pads.begin(), g_pads.end(), it->pad); slot != g_pads.end()) {
+                *slot = nullptr;
+                g_rumble[static_cast<size_t>(slot - g_pads.begin())] = false;
+            }
+            SDL_CloseGamepad(it->pad);
+            g_open.erase(it);
             break;
         }
     update_pad();
@@ -896,7 +933,7 @@ bool test_controllers(unsigned seconds) {
         }
     }
     std::fprintf(stderr, "qilin_run: %zu gamepad(s) open, %u button change(s) seen\n",
-                 size_t(std::count_if(g_pads.begin(), g_pads.end(), [](auto* pad) { return pad != nullptr; })), changes);
+                 g_open.size(), changes);
     SDL_Quit();
     return true;
 }

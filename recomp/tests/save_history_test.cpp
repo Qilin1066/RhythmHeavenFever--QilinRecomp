@@ -342,6 +342,21 @@ int main() {
         check(sorted.size() == 2 && sorted[0].file == z && sorted[1].file == a,
               "backups with matching timestamps have a stable path order");
     }
+    {
+        // A restore startup prepared but couldn't finish (the save held open), cancelled from the
+        // menu, with the flash in a folder not named "nand" (QILIN_NAND): its stage in the save's
+        // folder goes with it (it was looked for under <parent>/nand, and left behind).
+        const fs::path home = folder / "cancel-stage", flash = home / "flash";
+        const fs::path stage = flash / "title/game/.qilin-restore-1-2";
+        fs::create_directories(stage);
+        std::ofstream(stage / "save", std::ios::binary) << "staged";
+        std::ofstream(stage / "expected", std::ios::binary) << "staged";
+        std::ofstream(home / "restore-save.applying.txt", std::ios::binary)
+            << "title/game/shared.dat.history/00000000000000000001-000000.bak\nprepared .qilin-restore-1-2 0 image\n";
+        check(qilin::rt::save_restore_pending(home), "a restore startup prepared is pending");
+        check(qilin::rt::cancel_save_restore(flash, error) && !qilin::rt::save_restore_pending(home) && !fs::exists(stage),
+              "cancelling it removes its stage, the flash's folder not named nand");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

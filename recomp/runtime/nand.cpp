@@ -198,18 +198,23 @@ QILIN_NATIVE(NANDOpen) {
     c.r[3] = static_cast<uint32_t>(open_at(host_path(c, guest_string(c, c.r[3])), c.r[4], c.r[5]));
 }
 
-OpenFile* open_file(const Context& c) {
+// The file a call names. One the runtime hasn't open (never opened, closed
+// already, or an open that failed) stops: on a console the call goes to IOS
+// with whatever descriptor the stale NANDFileInfo still holds (one now
+// closed, or another file's), and what IOS answers to that isn't pinned
+// down; the game only uses file infos its own opens filled.
+OpenFile& open_file(const Context& c) {
     const auto it = g_open.find(c.r[3]);
-    return it == g_open.end() ? nullptr : &it->second;
+    if (it == g_open.end()) {
+        std::fprintf(stderr, "qilin_run: NAND: file info %08X isn't open\n", c.r[3]);
+        throw Stop{Stop::Unsupported, c.lr - 4, c.r[3]};
+    }
+    return it->second;
 }
 
 // NANDRead / NANDWrite(fileInfo, buffer, length): the bytes moved, or an error.
 QILIN_NATIVE(NANDRead) {
-    OpenFile* f = open_file(c);
-    if (!f) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    OpenFile* const f = &open_file(c);
     if (!(f->mode & kModeRead)) {
         c.r[3] = static_cast<uint32_t>(kAccess);
         return;
@@ -230,11 +235,7 @@ QILIN_NATIVE(NANDRead) {
     c.r[3] = static_cast<uint32_t>(result);
 }
 QILIN_NATIVE(NANDWrite) {
-    OpenFile* f = open_file(c);
-    if (!f) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    OpenFile* const f = &open_file(c);
     if (!(f->mode & kModeWrite)) {
         c.r[3] = static_cast<uint32_t>(kAccess);
         return;
@@ -285,10 +286,10 @@ std::optional<FileBounds> file_bounds(std::fstream& file) {
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
 // the end; the new position.
 QILIN_NATIVE(NANDSeek) {
-    OpenFile* f = open_file(c);
+    OpenFile* const f = &open_file(c);
     const auto offset = static_cast<int32_t>(c.r[4]);
     const uint32_t whence = c.r[5];
-    if (!f || whence > 2) {
+    if (whence > 2) {
         c.r[3] = static_cast<uint32_t>(kInvalid);
         return;
     }
@@ -304,6 +305,8 @@ QILIN_NATIVE(NANDSeek) {
     }
     const int64_t base = whence == 0 ? 0 : whence == 1 ? bounds->position : bounds->length;
     if (base > int64_t{std::numeric_limits<int32_t>::max()} - offset || base + offset < 0 || base + offset > bounds->length) {
+        std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes: refused, as the console does\n",
+                     static_cast<long long>(base) + offset, static_cast<long long>(bounds->length));
         c.r[3] = static_cast<uint32_t>(kInvalid);
         return;
     }
@@ -318,11 +321,7 @@ QILIN_NATIVE(NANDSeek) {
 }
 // NANDGetLength(fileInfo, u32* length)
 QILIN_NATIVE(NANDGetLength) {
-    OpenFile* f = open_file(c);
-    if (!f) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    OpenFile* const f = &open_file(c);
     const auto bounds = file_bounds(f->stream);
     if (!bounds || uint64_t(bounds->length) > std::numeric_limits<uint32_t>::max()) {
         c.r[3] = static_cast<uint32_t>(kAccess);
@@ -332,11 +331,7 @@ QILIN_NATIVE(NANDGetLength) {
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 QILIN_NATIVE(NANDClose) {
-    OpenFile* f = open_file(c);
-    if (!f) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    OpenFile* const f = &open_file(c);
     f->stream.flush();
     bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();

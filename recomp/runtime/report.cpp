@@ -49,6 +49,14 @@ thread_local const char* t_role = nullptr;
 #if defined(_WIN32)
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+    // A C++ throw under GCC's or LLVM's runtime on Windows (MinGW, zig) is an SEH exception
+    // whose code is 0x20474343 ("GCC" with bit 29: thrown, unwinding or forced unwinding in
+    // the top byte). One that reaches this filter has no catch: the unwinder expects the
+    // filter to continue it (mingw-w64's start-up filter, which this one replaces, does),
+    // then returns, and the C++ runtime calls std::terminate, which reports it with its
+    // message (on_terminate). Microsoft's runtime throws 0xE06D7363 and calls terminate itself.
+    if ((r.ExceptionCode & 0x20FFFFFFu) == 0x20474343u && !(r.ExceptionFlags & EXCEPTION_NONCONTINUABLE))
+        return EXCEPTION_CONTINUE_EXECUTION;
     const char* kind = r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION        ? "an access violation"
                        : r.ExceptionCode == EXCEPTION_STACK_OVERFLOW        ? "a stack overflow"
                        : r.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION   ? "an illegal instruction"

@@ -2,6 +2,7 @@
 // (the runtime's to-do list, tools/analysis/runtime_todo.py), added as
 // bring-up reaches each one. Runtime code: no std::format.
 #include <cstdio>
+#include <string>
 #include <vector>
 
 #include "coherence.hpp"
@@ -169,13 +170,18 @@ QILIN_NATIVE(InitializeUART) { c.r[3] = 0; }
 QILIN_NATIVE(WriteUARTN) {
     const uint32_t buf = c.r[3], n = c.r[4];
     require_guest_range(buf, n, c.lr - 4, "WriteUARTN's text");
+    // Gathered, then written at once: stderr is unbuffered (the log, machine.cpp), so a character
+    // at a time was a write to the file for each, and another thread's line could land inside.
     static bool line_start = true;
+    std::string text;
+    text.reserve(size_t{n} + 16);
     for (uint32_t i = 0; i < n; ++i) {
         const char ch = static_cast<char>(peek8(buf + i));
-        if (line_start) std::fputs("[game] ", stderr);
-        std::fputc(ch, stderr);
+        if (line_start) text += "[game] ";
+        text += ch;
         line_start = ch == '\n';
     }
+    std::fwrite(text.data(), 1, text.size(), stderr);
     c.r[3] = 0;
 }
 
@@ -186,7 +192,7 @@ QILIN_NATIVE(__write_file) {
     require_guest_range(c.r[5], 4, c.lr - 4, "__write_file's count");
     const uint32_t buf = c.r[4], n = peek32(c.r[5]);
     require_guest_range(buf, n, c.lr - 4, "__write_file's text");
-    for (uint32_t i = 0; i < n; ++i) std::fputc(static_cast<char>(peek8(buf + i)), stderr);
+    std::fwrite(g_mem + buf, 1, n, stderr);  // (in guest memory, checked above; at once, as WriteUARTN's)
     c.r[3] = 0;
 }
 

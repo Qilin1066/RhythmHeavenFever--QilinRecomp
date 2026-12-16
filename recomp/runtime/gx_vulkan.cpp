@@ -10,7 +10,8 @@
 // SMAA and AMD FSR 1 (settings: smaa, fsr) on the way, if asked.
 //
 // Not supported yet, each stopping with a message when a draw needs it:
-// indirect texturing, bump-map texture coordinates, specular lighting, NBT
+// indirect texturing's 5-, 4- and 3-bit formats and bump alpha (its 8-bit
+// offsets are drawn), bump-map texture coordinates, specular lighting, NBT
 // normals, logic ops other than copy, Z textures, depth or YUV copies to
 // textures, a scissor box offset. Values GX doesn't define stop too. APPROX
 // (marked where they are): the TEV's rounding and konst fractions, CMPR's
@@ -47,6 +48,7 @@
 #include <functional>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -206,12 +208,17 @@ struct DrawBlock {
     uint32_t misc[4];  // alpha refs, destination alpha, fog colour
     float fog_abc[4];
     float depth_range[4];
-    uint32_t tcscale[8][4];
+    uint32_t tcscale[8][4];  // [n][1], [n][2]: manual scales; [n][0], [n][3]: indirect_draw's sizes
+    int32_t indmtx[3][4];    // the indirect matrices, packed (pack_draw)
 };
 // The fragment shader's specialisation constants (shaders/gx.frag): the
-// TEV configuration, constant ids 0-68.
+// TEV configuration, constant ids 0-86.
 constexpr unsigned kSpecStages = 0, kSpecStage0 = 1, kSpecSwaps = 65, kSpecAlphaCompare = 66, kSpecFog = 67,
-                   kSpecFlags = 68, kSpecCount = 69;
+                   kSpecFlags = 68, kSpecIndOrder = 69, kSpecIndScale = 70, kSpecStageInd0 = 71, kSpecCount = 87;
+// FLAGS' bits (bit 8 + n: coordinate n scaled by hand).
+constexpr uint32_t kFlagDestAlpha = 1u, kFlagIndirect = 2u;
+// A TEV stage's indirect word (gx.frag's S0I...): bits pack_draw and indirect_draw read back.
+constexpr uint32_t kIndAddPrev = 1u << 19, kIndLookup = 1u << 21, kIndHasCoord = 1u << 25, kIndActive = 1u << 31;
 struct Spec {
     std::array<uint32_t, kSpecCount> v{};
 };
@@ -2030,6 +2037,101 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
 }
 
 // ---- a draw's configuration and uniform block ----
+// GXSetIndTexMtx's matrix as GX holds it: each element in 11 bits with 10 of fraction, the
+// float's 1024 times truncated and wrapped (the SDK's conversion: 1.0 becomes -1.0; the
+// PowerPC's fctiwz saturates out of range and gives 0x80000000 for a NaN, so both wrap to 0).
+// The scale exponent: the SDK writes it biased by 17 in 6 bits, of which the hardware reads
+// the low 5 (bits 22-23 of the first two registers, bit 22 of the third: the other Qilin
+// recomps' BP decoders, recorder.cpp's "Indirect matrices"), pack_indirect below.
+int32_t indirect_element(float v) {
+    const float x = v * 1024.0f;
+    const int32_t i = !(x == x) || x <= -2147483648.0f ? std::numeric_limits<int32_t>::min()
+                      : x >= 2147483648.0f            ? std::numeric_limits<int32_t>::max()
+                                                      : static_cast<int32_t>(x);
+    return ((i & 0x7FF) ^ 0x400) - 0x400;
+}
+
+// A TEV stage's indirect word (gx.frag's S0I...), its indirect stage's order and scale and its
+// matrix into the configuration and block. What isn't pinned down stops: the 5-, 4- and 3-bit
+// formats (which texel bits give the offset and which the bump alpha) and bump alpha.
+uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
+    const TevStage& t = s.tev[i];
+    const auto stop = [&](const char* what, uint32_t value) {
+        std::fprintf(stderr, "qilin_run: GX: stage %u indirect: stage %u format %u bias %u mtx %u wrap %u/%u add %u alpha %u\n", i,
+                     t.ind_stage, t.ind_format, t.ind_bias, t.ind_mtx, t.ind_wrap_s, t.ind_wrap_t, t.ind_add_prev, t.ind_alpha);
+        unsupported(what, value);
+    };
+    if (t.ind_alpha) stop("indirect bump alpha", t.ind_alpha);
+    if (t.ind_stage > 3) stop("an indirect stage", t.ind_stage);
+    if (t.ind_format != 0) stop("an indirect format other than 8 bits", t.ind_format);
+    if (t.ind_bias > 7) stop("an indirect bias", t.ind_bias);
+    if (t.ind_mtx > 11 || (t.ind_mtx != 0 && (t.ind_mtx & 3) == 0)) stop("an indirect matrix", t.ind_mtx);
+    if (t.ind_wrap_s > 6 || t.ind_wrap_t > 6) stop("an indirect wrap", t.ind_wrap_s > 6 ? t.ind_wrap_s : t.ind_wrap_t);
+    if (t.coord >= 8) stop("an indirect stage without a texture coordinate", t.coord);
+    k.v[kSpecFlags] |= kFlagIndirect;
+    uint32_t w = uint32_t(t.ind_stage) | uint32_t(t.ind_format) << 2 | uint32_t(t.ind_bias) << 4 | uint32_t(t.ind_mtx) << 9 |
+                 uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | uint32_t(t.ind_add_prev) << 19 |
+                 uint32_t(t.ind_utc_lod) << 20 | kIndActive;
+    if (t.ind_mtx != 0) {  // an offset: the indirect stage's texel through the matrix
+        if (t.ind_stage >= s.num_ind_stages) stop("a TEV stage reading an indirect stage that is off", t.ind_stage);
+        const State::IndStage& n = s.ind[t.ind_stage];
+        if (n.coord >= 8 || n.map >= 8) stop("an indirect stage's coordinate or map", n.coord >= 8 ? n.coord : n.map);
+        if (n.scale_s > 8 || n.scale_t > 8) stop("an indirect texture coordinate scale", n.scale_s > 8 ? n.scale_s : n.scale_t);
+        const unsigned shift = 8u * t.ind_stage;
+        k.v[kSpecIndOrder] |= (uint32_t(n.map) | uint32_t(n.coord) << 3) << shift;
+        k.v[kSpecIndScale] |= (uint32_t(n.scale_s) | uint32_t(n.scale_t) << 4) << shift;
+        const State::IndMtx& m = s.ind_mtx[(t.ind_mtx & 3) - 1];
+        int32_t* out = b.indmtx[(t.ind_mtx & 3) - 1];
+        const auto pair = [&](float lo, float hi) {
+            return static_cast<int32_t>((uint32_t(indirect_element(lo)) & 0xFFFFu) | uint32_t(indirect_element(hi)) << 16);
+        };
+        out[0] = pair(m.m[0], m.m[1]), out[1] = pair(m.m[2], m.m[3]), out[2] = pair(m.m[4], m.m[5]);
+        out[3] = ((m.scale_exp + 17) & 31) - 17;  // the 5 bits the hardware reads (indirect_element)
+        w |= kIndLookup;
+    }
+    return w;
+}
+
+// What a configuration with indirect stages takes from the textures, which pack_draw doesn't see:
+// each coordinate's scale into texels, as GX's setup unit has it (the SDK sets it from the size of
+// the map each indirect stage, then each TEV stage, reads with it, or the game's own scale), and
+// each map's size; and the indirect stages' textures, bound. A coordinate that isn't generated, or
+// whose scale comes from a map with nothing loaded, stops.
+void indirect_draw(const State& s, const Spec& k, DrawBlock& b, VkImageView (&views)[8], VkSampler (&samps)[8]) {
+    const auto size_of = [&](unsigned map) { return s.tex[map].loaded ? s.tex[map].width | uint32_t(s.tex[map].height) << 16 : 0u; };
+    uint32_t scale[8] = {};
+    for (unsigned i = 0; i < s.num_ind_stages && i < 4; ++i)
+        if (s.ind[i].coord < 8 && s.ind[i].map < 8) scale[s.ind[i].coord] = size_of(s.ind[i].map);
+    for (unsigned i = 0; i < s.num_tev_stages; ++i)
+        if (s.tev[i].coord < 8 && s.tev[i].map != 0xFF) scale[s.tev[i].coord] = size_of(s.tev[i].map & 7);
+    for (unsigned c = 0; c < 8; ++c) {
+        if (s.tex_scale_manual[c]) scale[c] = s.tex_scale_s[c] | uint32_t(s.tex_scale_t[c]) << 16;
+        b.tcscale[c][0] = scale[c], b.tcscale[c][3] = size_of(c);
+    }
+    const auto needs = [&](unsigned coord, unsigned stage) {
+        if (coord >= s.num_texgens) unsupported("an indirect stage's texture coordinate that isn't generated", stage);
+        if (!(scale[coord] & 0xFFFFu) || !(scale[coord] >> 16)) unsupported("an indirect stage's coordinate scaled by a map with nothing loaded", stage);
+    };
+    for (unsigned i = 0; i < s.num_tev_stages; ++i) {
+        const uint32_t w = k.v[kSpecStageInd0 + i];
+        if (!(w & kIndActive)) continue;
+        needs((w >> 22) & 7, i);
+        if ((w & kIndAddPrev)) needs((k.v[kSpecStageInd0 + i - 1] >> 22) & 7, i - 1);
+        const TevStage& t = s.tev[i];
+        if (t.map != 0xFF && !t.tex_disabled && !size_of(t.map & 7)) unsupported("a TEV stage reading a texture map with nothing loaded", t.map);
+        if (!(w & kIndLookup)) continue;
+        const uint32_t order = k.v[kSpecIndOrder] >> (8u * (w & 3u));
+        const unsigned map = order & 7, coord = (order >> 3) & 7;
+        needs(coord, i);
+        const TexMap& tm = s.tex[map];
+        if (!tm.loaded) unsupported("an indirect stage reading a texture map with nothing loaded", map);
+        begin_frame();
+        const Image& im = texture(s, tm);
+        views[map] = im.view;
+        samps[map] = sampler(tm.mode0, tm.mode1, im.levels);
+    }
+}
+
 // The TEV configuration goes to the specialisation constants (shaders/
 // gx.frag: a pipeline each, its selectors folded away); what changes from
 // draw to draw goes to the uniform block.
@@ -2047,7 +2149,7 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     k.v[kSpecAlphaCompare] = uint32_t(s.alpha_comp0 & 7) | uint32_t(s.alpha_comp1 & 7) << 3 | uint32_t(s.alpha_op & 3) << 6;
     b.misc[0] = uint32_t(s.alpha_ref0) | uint32_t(s.alpha_ref1) << 8;
     // APPROX: destination alpha only where blending doesn't read the source's.
-    if (s.dst_alpha_enable && s.blend_type != 1) k.v[kSpecFlags] |= 1u, b.misc[1] = s.dst_alpha;
+    if (s.dst_alpha_enable && s.blend_type != 1) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
     // Fog (GXSetFog's start, end, near and far): with the depth zs from 0
     // at near to 1 at far, the distance into the fog (eye distance - start) /
     // (end - start) is A / (B - zs) - C in perspective (A = far * near /
@@ -2076,14 +2178,11 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         }
     for (unsigned i = 0; i < s.num_tev_stages; ++i) {
         const TevStage& t = s.tev[i];
-        // Indirect texturing changes a stage's coordinates only through a
-        // matrix, a wrap or adding the previous stage's; with none of them
-        // (GX_ITM_OFF, GX_ITW_OFF, no add) the format and bias do nothing.
-        if (t.ind_mtx || t.ind_wrap_s || t.ind_wrap_t || t.ind_add_prev) {
-            std::fprintf(stderr, "qilin_run: GX: stage %u indirect: stage %u format %u bias %u mtx %u wrap %u/%u add %u\n", i,
-                         t.ind_stage, t.ind_format, t.ind_bias, t.ind_mtx, t.ind_wrap_s, t.ind_wrap_t, t.ind_add_prev);
-            unsupported("an indirect texture stage", i);
-        }
+        // Indirect texturing changes a stage's coordinate only through a matrix, a wrap or adding
+        // the stage before's, and gives bump alpha; with none of them (GX_ITM_OFF, GX_ITW_OFF, no
+        // add, GX_ITBA_OFF: GXSetTevDirect) the stage is direct, whatever its other settings.
+        if (t.ind_mtx || t.ind_wrap_s || t.ind_wrap_t || t.ind_add_prev || t.ind_alpha)
+            k.v[kSpecStageInd0 + i] = pack_indirect(s, i, b, k);
         // Values the shader would misread are stopped here: GXTevKColorSel
         // 0-7 and 12-31, GXTevKAlphaSel 0-7 and 16-31, ops 0-1 and 8-15, the
         // raster channels COLOR0A0, COLOR1A1, COLOR_ZERO and COLOR_NULL.
@@ -2108,6 +2207,15 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         w[2] = (textured ? (t.map & 7u) : 255u) | (textured ? (t.coord & 7u) : 0u) << 8 | uint32_t(t.channel) << 16;
         w[3] = uint32_t(t.kcolor_sel) | uint32_t(t.kalpha_sel) << 8 | uint32_t(t.ras_swap & 3) << 16 | uint32_t(t.tex_swap & 3) << 18;
     }
+    // With indirect stages, every stage's coordinate (a next stage may add to it); without, none,
+    // so the key of a direct configuration doesn't depend on coordinates no stage samples.
+    if (k.v[kSpecFlags] & kFlagIndirect)
+        for (unsigned i = 0; i < s.num_tev_stages; ++i) {
+            const TevStage& t = s.tev[i];
+            if (t.coord < 8) k.v[kSpecStageInd0 + i] |= uint32_t(t.coord) << 22 | kIndHasCoord;
+            if ((k.v[kSpecStageInd0 + i] & kIndAddPrev) && (i == 0 || !(k.v[kSpecStageInd0 + i - 1] & kIndHasCoord)))
+                unsupported("an indirect stage adding to a stage without a texture coordinate", i);
+        }
 }
 // ---- the draw state, translated once for a run of draws alike ----
 // pack_draw's and pipeline_key's results, kept with the bytes of the state
@@ -2273,7 +2381,9 @@ void Renderer::draw(const State& s, const Draw& d) {
     stats().vertices += d.count;
     const uint8_t prim = d.primitive;
     const bool lines = prim == kLines || prim == kLineStrip, points = prim == kPoints;
-    if (s.num_ind_stages != 0) unsupported("indirect texture stages", s.num_ind_stages);
+    // Indirect stages (s.num_ind_stages) change nothing drawn unless a TEV
+    // stage uses their offsets (pack_indirect, indirect_draw): set up but
+    // unused, they are left alone (Shrimp Shuffle's layouts stopped here, #6).
     if (s.ztex_op != 0) unsupported("a Z texture", s.ztex_op);
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
     if (s.scissor_offset[0] != 0 || s.scissor_offset[1] != 0) unsupported("a scissor box offset", s.scissor_offset[0]);
@@ -2376,6 +2486,10 @@ void Renderer::draw(const State& s, const Draw& d) {
             scaled.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width);
             scaled.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
         }
+    }
+    if (translated.key.spec.v[kSpecFlags] & kFlagIndirect) {
+        if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
+        indirect_draw(s, translated.key.spec, scaled, views, samps);
     }
     const DrawBlock& block = *blockp;
 
@@ -3056,7 +3170,10 @@ void steer_to_vblank() {
     // The target from the spread so far; the error wrapped into half a
     // refresh either way, so a frame just past a vblank reads as late, not as
     // a whole refresh early.
-    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), 3.0e6, p / 2);
+    // (Above 166 Hz half a refresh is under the 3 ms floor: half a refresh
+    // then. std::clamp with its floor above its ceiling is undefined, and a
+    // 240 Hz display locks, each frame shown four times.)
+    g_vbl.target = std::clamp(1e6 + 4.0 * std::sqrt(g_vbl.var), std::min(3.0e6, p / 2), p / 2);
     double e = slack - g_vbl.target;
     if (e > p / 2) e -= p;
     if (e < -p / 2) e += p;

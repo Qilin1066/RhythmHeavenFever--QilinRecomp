@@ -140,92 +140,158 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
     return {"", 0.0f};
 }
 
-// RecompLauncher runs these modes without initializing SDL video or opening our
-// launcher. The remembered input stays where the player extracted it.
+// RecompLauncher invokes these modes with a managed data folder and no GUI.
 int recomplauncher_main(bool prepare, int argc, char** argv) {
-    const auto fail = [](const std::string& reason) {
-        std::fprintf(stderr, "%s\n", reason.c_str());
+    const auto fail = [](const std::string& message) {
+        std::fprintf(stderr, "%s\n", message.c_str());
         return 1;
     };
-    std::string_view selected;
-    constexpr std::string_view disc_arg = "--disc=";
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
-        if (!arg.starts_with(disc_arg))
-            return fail("Unknown RecompLauncher argument: " + std::string(arg));
-        if (!selected.empty()) return fail("Specify --disc only once.");
-        selected = arg.substr(disc_arg.size());
-        if (selected.empty()) return fail("Expected --disc=<extracted disc folder>.");
-    }
-
     const char* data = SDL_getenv("RECOMPLAUNCHER_DATA");
     if (!data || !*data || !from_utf8(data).is_absolute())
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
-    auto loaded = load_kit(own_path(), from_utf8(data));
+
+    auto loaded = load_kits(own_path(), plain_path(from_utf8(data)));
     if (!loaded) return fail(loaded.error());
-    Kit& kit = *loaded;
-    kit.work = kit.user / "work";
-    if (!claim_folder(kit)) return fail("This folder's launcher is already open.");
+    auto& kits = *loaded;
+    const bool several = kits.size() > 1;
 
-    const auto disc = selected.empty() ? read_remembered_disc(kit) : std::optional(from_utf8(selected));
-    if (!disc || disc->empty())
-        return fail("Choose your extracted disc folder in RecompLauncher setup first.");
-    std::error_code ec;
-    const fs::path input = fs::absolute(*disc, ec);
-    if (ec) return fail("Couldn't resolve the disc folder: " + ec.message());
-
-    const auto identity = build_identity(kit);
-    if (!identity) return fail(identity.error());
-    if (!prepare) {
-        if (!fs::is_directory(input, ec))
-            return fail("The extracted disc folder has moved. Choose it again in RecompLauncher setup.");
-        if (!up_to_date(kit, *identity, input))
-            return fail("Run RecompLauncher setup to build this version of the game from this input.");
-        auto command = game_command(kit, input);
-        if (!command) return fail(command.error());
-#if defined(__APPLE__)
-        command->environment = apple_game_environment(kit);
-#endif
-        command->environment.emplace_back("BEATTHEBEAT_SAVE_DIR", show(kit.user));
-        const auto result = run(*command);
-        if (!result) return fail("The game didn't start: " + result.error());
-        return static_cast<int>(*result);
-    }
-
-    std::puts("progress 0 Checking the extracted Wii disc");
-    std::fflush(stdout);
-    const InputCheck check = check_input(kit, input);
-    if (!check.ok) {
-        std::printf("wrong-input game %s\n", check.message.c_str());
-        return 1;
-    }
-
-    const bool current = up_to_date(kit, *identity, input);
-    if (!current) {
-        BuildOptions options;
-        options.check_input = false;  // checked above so the launcher can reopen the input picker
-#if defined(__APPLE__)
-        const auto apple = check_apple_tools(kit);
-        if (apple.result != AppleToolsCheck::Result::Ready) return fail(apple.message);
-        options.game_environment = apple_game_environment(kit);
-#endif
-        options.game_environment.emplace_back("BEATTHEBEAT_SAVE_DIR", show(kit.user));
-        BuildProgress progress;
-        const std::atomic<bool> cancel{false};
-        auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
-        std::pair<std::string, float> last;
-        while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
-            const auto status = build_progress(kit, progress);
-            if (status == last || status.second >= 1.0f) continue;
-            last = status;
-            std::printf("progress %.3f %s\n", static_cast<double>(status.second), status.first.c_str());
-            std::fflush(stdout);
+    std::string_view wanted;
+    std::string_view save_env_option;
+    std::vector<std::pair<std::string_view, std::string_view>> picks;
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg.starts_with("--game=")) {
+            if (!wanted.empty()) return fail("Specify --game only once.");
+            wanted = arg.substr(7);
+            if (wanted.empty()) return fail("Expected --game=<game id>.");
+            continue;
         }
-        if (const auto result = build.get(); !result) return fail(result.error());
+        if (arg.starts_with("--save-env=")) {
+            if (!save_env_option.empty()) return fail("Specify --save-env only once.");
+            const auto name = arg.substr(11);
+            if (!name.ends_with("_SAVE_DIR") || name.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string_view::npos)
+                return fail("Invalid save folder environment variable.");
+            save_env_option = name;
+            continue;
+        }
+        if (!arg.starts_with("--disc=")) {
+            // recomplauncher.json says what the frontend passes; a frontend may add
+            // something of its own (macOS's -psn_ process number, a newer frontend's
+            // option), which must not stop the game. A misspelling of one of ours does.
+            for (const std::string_view ours : {"--disc", "--game", "--save", "--recomplauncher"})
+                if (arg.starts_with(ours)) return fail("Unknown RecompLauncher argument: " + std::string(arg));
+            std::fprintf(stderr, "Ignoring an argument this launcher doesn't use: %s\n", std::string(arg).c_str());
+            continue;
+        }
+        arg.remove_prefix(7);
+        const auto split = arg.find(':');
+        if (split == std::string_view::npos || split == 0 || split + 1 == arg.size())
+            return fail("Expected --disc=<input id>:<path>.");
+        auto id = arg.substr(0, split);
+        if (!several && id == kits.front().game) id = "game";
+        if ((several || id != "game") &&
+            std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == id; }))
+            return fail("This release has no game for input " + std::string(id) + ".");
+        if (std::any_of(picks.begin(), picks.end(), [&](const auto& pick) { return pick.first == id; }))
+            return fail("Specify only one disc for input " + std::string(id) + ".");
+        picks.emplace_back(id, arg.substr(split + 1));
     }
 
-    if (const auto saved = write_file(kit.disc_file(), show(input)); !saved) return fail(saved.error());
-    std::puts(current ? "progress 1 Already built" : "progress 1 Ready to play");
+    if (!wanted.empty()) {
+        if (std::none_of(kits.begin(), kits.end(), [&](const Kit& kit) { return kit.game == wanted; }))
+            return fail("This release has no game named " + std::string(wanted) + ".");
+        if (!picks.empty() && std::none_of(picks.begin(), picks.end(), [&](const auto& pick) {
+                return pick.first == (several ? wanted : "game");
+            }))
+            return fail("No disc argument was supplied for the selected game " + std::string(wanted) + ".");
+    } else if (!prepare && several) {
+        return fail("Choose a game in RecompLauncher.");
+    }
+
+    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    const std::string save_env = save_env_option.empty() ? "QILIN_SAVE_DIR" : std::string(save_env_option);
+    bool finished = false;
+    bool built_game = false;
+    for (Kit& kit : kits) {
+        if (!wanted.empty() && wanted != kit.game) continue;
+        kit.work = kit.user / "work";
+        const std::string_view input_id = several ? std::string_view(kit.game) : "game";
+        const auto pick = std::find_if(picks.begin(), picks.end(), [&](const auto& item) { return item.first == input_id; });
+        if (!picks.empty() && pick == picks.end()) continue;
+
+        const auto disc = pick == picks.end() ? read_remembered_disc(kit) : std::optional(plain_path(from_utf8(pick->second)));
+        if (!disc || disc->empty()) continue;
+        std::error_code ec;
+        fs::path input = fs::absolute(*disc, ec);
+        if (ec) return fail("Couldn't resolve the game input: " + ec.message());
+
+        const auto identity = build_identity(kit);
+        if (!identity) return fail(identity.error());
+        if (!prepare) {
+            if (!fs::exists(input, ec))
+                return fail("Your game input has moved. Choose it again in RecompLauncher setup.");
+            if (!up_to_date(kit, *identity, input))
+                return fail("Run RecompLauncher setup to build this version of the game from this input.");
+            auto command = game_command(kit, input);
+            if (!command) return fail(command.error());
+#if defined(__APPLE__)
+            command->environment = apple_game_environment(kit);
+#endif
+            std::erase_if(command->environment, [&](const auto& item) { return item.first == save_env; });
+            command->environment.emplace_back(save_env, show(kit.user));
+            const auto result = run(*command);
+            if (!result) return fail("The game didn't start: " + result.error());
+            return static_cast<int>(*result);
+        }
+
+        std::printf("progress 0 Checking %s\n", kit.title.c_str());
+        std::fflush(stdout);
+        const Prepared prepared = prepare_input(kit, input);
+        if (!prepared.ok || prepared.input.empty()) {
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), prepared.message.c_str());
+            return 1;
+        }
+        input = prepared.input;
+        const auto check = check_input(kit, input);
+        if (!check.ok) {
+            std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), check.message.c_str());
+            return 1;
+        }
+
+        // A different copy can be a different supported region or revision.
+        // Rebuild when the input changes even if the kit itself is unchanged.
+        const std::string input_path = show(input);
+        const bool rebuild = !up_to_date(kit, *identity, input);
+        if (rebuild) {
+            BuildOptions options;
+            options.check_input = false;  // checked above, with the launcher's input error protocol
+#if defined(__APPLE__)
+            const auto apple = check_apple_tools(kit);
+            if (apple.result != AppleToolsCheck::Result::Ready) return fail(apple.message);
+            options.game_environment = apple_game_environment(kit);
+#endif
+            options.game_environment.emplace_back(save_env, show(kit.user));
+            BuildProgress progress;
+            const std::atomic<bool> cancel{false};
+            auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
+            std::pair<std::string, float> last;
+            while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
+                const auto status = build_progress(kit, progress);
+                if (status == last || status.second >= 1.0f) continue;
+                last = status;
+                std::printf("progress %.3f %s\n", static_cast<double>(status.second), status.first.c_str());
+                std::fflush(stdout);
+            }
+            if (const auto result = build.get(); !result) return fail(result.error());
+        }
+
+        if (const auto saved = write_file(kit.disc_file(), input_path); !saved) return fail(saved.error());
+        built_game |= rebuild;
+        finished = true;
+    }
+
+    if (!finished) return fail("Choose your game input in RecompLauncher setup first.");
+    std::puts(built_game ? "progress 1 Ready to play" : "progress 1 Already built");
     return 0;
 }
 

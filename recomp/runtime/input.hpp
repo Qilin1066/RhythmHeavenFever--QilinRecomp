@@ -27,5 +27,8 @@ bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out
 bool input_source();
 // The buttons held now on a channel.
 uint16_t input_buttons(unsigned channel);
+// The channel the keyboard, mouse and touch play when there is a window: 0, or 1 for Dual Play
+// with one controller ([controls] keyboard_remote = 2). Scripted and bot input stay on 0.
+unsigned keyboard_channel();
 
 }  // namespace qilin::rt

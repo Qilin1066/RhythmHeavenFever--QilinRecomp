@@ -396,7 +396,7 @@ inline double frsqrte(double b, [[maybe_unused]] uint32_t pc) {
 #endif
 }
 inline double fres(double b, [[maybe_unused]] uint32_t pc) {  // single precision
-    if (is_nan(b)) return quiet(b);  // the estimate preserves the full NaN payload
+    if (is_nan(b)) return single_nan(quiet(b));  // a single-precision result, as fmuls and frsp give
     const double x = ni_s(b);
     if (x == 0.0) return std::copysign(HUGE_VAL, x);
     if (is_inf(x)) return std::copysign(0.0, x);

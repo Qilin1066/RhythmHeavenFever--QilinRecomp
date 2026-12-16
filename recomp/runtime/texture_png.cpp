@@ -34,25 +34,33 @@ size_t SDLCALL write_png(void* context, const void* data, size_t size, SDL_IOSta
     return written;
 }
 
+// The picture's pixels as SDL sees them (not copied), and its PNG written to a staged file: one
+// of each for save_png and save_new_png.
+using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
+Surface wrap_pixels(uint32_t width, uint32_t height, const uint32_t* rgba) {
+    return Surface(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(rgba),
+                                         static_cast<int>(width * 4)), SDL_DestroySurface);
+}
+bool encode_png(SDL_Surface* surface, std::FILE* staged, std::string& error) {
+    SDL_IOStreamInterface writer;
+    SDL_INIT_INTERFACE(&writer);
+    writer.write = write_png;
+    PngOutput output{staged};
+    auto* stream = SDL_OpenIO(&writer, &output);
+    const bool encoded = stream && SDL_SavePNG_IO(surface, stream, true) && output.complete;
+    if (!encoded) error = SDL_GetError();
+    return encoded;
+}
+
 }  // namespace
 
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return error = "an empty or too large picture", false;
     if (!rgba) return error = "missing picture pixels", false;
-    const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> s(SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32, const_cast<uint32_t*>(rgba),
-                                           static_cast<int>(width * 4)), SDL_DestroySurface);
+    const Surface s = wrap_pixels(width, height, rgba);
     if (!s) return error = SDL_GetError(), false;
     error.clear();
-    const bool ok = qilin::host::replace_capture(file, [&](std::FILE* staged) {
-        SDL_IOStreamInterface writer;
-        SDL_INIT_INTERFACE(&writer);
-        writer.write = write_png;
-        PngOutput output{staged};
-        auto* stream = SDL_OpenIO(&writer, &output);
-        const bool encoded = stream && SDL_SavePNG_IO(s.get(), stream, true) && output.complete;
-        if (!encoded) error = SDL_GetError();
-        return encoded;
-    });
+    const bool ok = qilin::host::replace_capture(file, [&](std::FILE* staged) { return encode_png(s.get(), staged, error); });
     if (!ok && error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return ok;
 }
@@ -81,23 +89,12 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
         error = "missing picture pixels";
         return NewPng::failed;
     }
-    const std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> surface(
-        SDL_CreateSurfaceFrom(static_cast<int>(width), static_cast<int>(height), SDL_PIXELFORMAT_RGBA32,
-                              const_cast<uint32_t*>(rgba), static_cast<int>(width * 4)), SDL_DestroySurface);
+    const Surface surface = wrap_pixels(width, height, rgba);
     if (!surface) {
         error = SDL_GetError();
         return NewPng::failed;
     }
-    const bool saved = qilin::host::write_new_capture(file, [&](std::FILE* staged) {
-        SDL_IOStreamInterface writer;
-        SDL_INIT_INTERFACE(&writer);
-        writer.write = write_png;
-        PngOutput output{staged};
-        auto* stream = SDL_OpenIO(&writer, &output);
-        const bool encoded = stream && SDL_SavePNG_IO(surface.get(), stream, true) && output.complete;
-        if (!encoded) error = SDL_GetError();
-        return encoded;
-    });
+    const bool saved = qilin::host::write_new_capture(file, [&](std::FILE* staged) { return encode_png(surface.get(), staged, error); });
     if (saved) return NewPng::written;
     if (const auto result = existing()) return *result;
     if (error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
@@ -125,7 +122,6 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
     if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
-    using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
     if (!loaded) return error = SDL_GetError(), false;
     if (loaded->w != static_cast<int>(w) || loaded->h != static_cast<int>(h))

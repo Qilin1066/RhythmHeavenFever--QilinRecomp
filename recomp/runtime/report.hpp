@@ -9,6 +9,28 @@
 // Runtime code: no std::format.
 #pragma once
 
+// The platform the runtime is built for, as g_build names it: "<OS> <arch>"
+// (the same words in every QilinRecomp's log).
+#if defined(QILIN_ANDROID) || defined(__ANDROID__)
+#define QILIN_BUILD_OS "Android"
+#elif defined(QILIN_IOS)
+#define QILIN_BUILD_OS "iOS"
+#elif defined(_WIN32)
+#define QILIN_BUILD_OS "Windows"
+#elif defined(__APPLE__)
+#define QILIN_BUILD_OS "macOS"
+#else
+#define QILIN_BUILD_OS "Linux"
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define QILIN_BUILD_ARCH "ARM64"
+#elif defined(__x86_64__) || defined(_M_X64)
+#define QILIN_BUILD_ARCH "x86-64"
+#else
+#define QILIN_BUILD_ARCH "?"
+#endif
+#define QILIN_BUILD_PLATFORM QILIN_BUILD_OS " " QILIN_BUILD_ARCH
+
 namespace qilin::rt {
 
 // Report crashes the program didn't catch, then end it (exit status 70).
@@ -36,8 +58,9 @@ inline void (*g_crash_details)() = nullptr;
 // takes them even past its cap (machine.cpp's log_last_words, set when the
 // log is the file). Async-signal-safe; null where there is no such log.
 inline void (*g_last_words)() = nullptr;
-// The game and its version (run.cpp: "Beat the Beat: Rhythm Paradise QilinRecomp 0.19.2"), named
-// in a crash's and a stop's report: one sent on its own says which build it came from.
+// The game, its version and the platform (run.cpp: "Beat the Beat: Rhythm Paradise QilinRecomp
+// 0.21.5 (Windows x86-64)"), the log's first line and named in a crash's and a stop's report: one
+// sent on its own says which build it came from.
 inline const char* g_build = nullptr;
 
 }  // namespace qilin::rt

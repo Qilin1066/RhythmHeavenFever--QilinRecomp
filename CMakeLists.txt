@@ -584,7 +584,18 @@ if(TARGET qilin_imgui AND NOT QILIN_RUNTIME_GEN_DIR)
     if(MINGW)
         # Windows 10's API (SetProcessInformation and the like): MinGW's
         # headers default to an older Windows, MSVC's SDK to the newest.
-        target_compile_definitions(beatthebeat_runtime PRIVATE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+        # zig c++ already defines _WIN32_WINNT as Windows 10; defining it
+        # again is a -Wmacro-redefined error under QILIN_WERROR.
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0A00
+#error older Windows
+#endif
+int main() { return 0; }" QILIN_WIN32_WINNT_IS_WIN10)
+        if(NOT QILIN_WIN32_WINNT_IS_WIN10)
+            target_compile_definitions(beatthebeat_runtime PRIVATE _WIN32_WINNT=0x0A00)
+        endif()
+        target_compile_definitions(beatthebeat_runtime PRIVATE WINVER=0x0A00)
     endif()
     if(QILIN_BUILD_SHADERS)
         add_dependencies(beatthebeat_runtime qilin_shaders)
@@ -756,6 +767,8 @@ set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120 FIXTURES
 # The run before's log kept as qilin_run.old.log while another program holds it for a moment.
 add_test(NAME qilin_crash_report_test_old_log COMMAND qilin_crash_report_test old-log)
 set_tests_properties(qilin_crash_report_test_old_log PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED qilin_log_cap)
+add_test(NAME qilin_crash_report_test_old_log_stuck COMMAND qilin_crash_report_test old-log-stuck)
+set_tests_properties(qilin_crash_report_test_old_log_stuck PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED qilin_log_cap)
 # Their folders (the 80 MiB log's) removed after them, however they ended (it can't itself: the log is open until it exits).
 add_test(NAME qilin_crash_report_test_log_cleanup COMMAND qilin_crash_report_test log-cleanup)
 set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLEANUP qilin_log_cap)
@@ -772,7 +785,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher settings lock move move-held)
+foreach(mode game launcher settings lock move move-held xdg-relative)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.

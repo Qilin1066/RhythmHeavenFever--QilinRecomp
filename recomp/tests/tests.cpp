@@ -1794,7 +1794,7 @@ void test_estimates() {
     CHECK(rt::frsqrte(rt::dbl(1), 0) == inf);                                             // a denormal is a zero (NI)
     CHECK(rt::fres(0.0, 0) == inf && rt::fres(-0.0, 0) == -inf);
     CHECK(rt::fres(-inf, 0) == 0.0 && std::signbit(rt::fres(-inf, 0)));
-    CHECK(bits(rt::fres(rt::dbl(0x7FF0000000000001ull), 0)) == 0x7FF8000000000001ull);
+    CHECK(bits(rt::fres(rt::dbl(0x7FF0000000000001ull), 0)) == 0x7FF8000000000000ull);  // quietened, rounded to single
     CHECK(bits(rt::fres(rt::dbl(0xFFF8000080000000ull), 0)) == 0xFFF8000080000000ull);
     bool stopped = false;
     try {
@@ -2101,7 +2101,7 @@ void test_textures() {
     rt::g_mem = saved;
 }
 
-// decode_texture's faster paths (whole RGB565 and RGB5A3 tiles, C4 and C8 through a TLUT made
+// decode_texture's faster paths (I4, I8, IA4 and IA8 without the per-texel switch, whole RGB565 and RGB5A3 tiles, C4 and C8 through a TLUT made
 // once, CMPR's blocks a row at a time) against the texel-at-a-time decoder, byte for byte: random
 // texels, every format and TLUT format, sizes of whole tiles and of part ones, source and output
 // unaligned, and TLUTs short of the format's indices (both stop at the same texel).
@@ -2148,6 +2148,51 @@ void test_texture_paths() {
     }
     CHECK(compared > 200);
     rt::g_mem = saved;
+}
+
+// ---------------------------------------------------------------- time base
+// The game's clock (timebase.cpp) as the display and vblank locks steer its speed: it carries on
+// from where it was at each change and never goes back (past the ring of rates' 256 entries
+// too), runs at the speed set, converts spans at it (host_ns_for_ticks), and a pause skipped
+// (skip_time_base: the settings menu's) comes off it.
+void test_time_base() {
+    using Clock = std::chrono::steady_clock;
+    const auto ticks = [](Clock::duration d) {
+        return double(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()) * double(rt::kTimeBaseHz) / double(rt::kNsPerSecond);
+    };
+    CHECK(rt::time_base_speed() == 1.0);
+    CHECK(rt::host_ns_for_ticks(rt::kTimeBaseHz) == rt::kNsPerSecond);
+    uint64_t last = rt::time_base_unpaused();
+    bool forward = true;
+    for (unsigned i = 0; i < 600; ++i) {
+        rt::set_time_base_speed(i % 2 ? 1.0 : i % 4 ? 0.5 : 1.75);
+        const uint64_t now = rt::time_base_unpaused();
+        forward = forward && now >= last;
+        last = now;
+    }
+    CHECK(forward);
+    rt::set_time_base_speed(2.0);
+    CHECK(rt::time_base_speed() == 2.0);
+    CHECK(rt::host_ns_for_ticks(rt::kTimeBaseHz) == rt::kNsPerSecond / 2);
+    const auto a0 = Clock::now();
+    const uint64_t t0 = rt::time_base_unpaused();
+    const auto b0 = Clock::now();
+    CHECK(t0 >= last);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto a1 = Clock::now();
+    const uint64_t t1 = rt::time_base_unpaused();
+    const auto b1 = Clock::now();
+    // (Bracketed by the host's clock read before and after each: a tick or two of rounding.)
+    const double ran = double(t1 - t0);
+    CHECK(ran >= 2.0 * ticks(a1 - b0) - 2.0 && ran <= 2.0 * ticks(b1 - a0) + 2.0);
+    rt::set_time_base_speed(1.0);
+    CHECK(rt::time_base_speed() == 1.0 && rt::time_base_unpaused() >= t1);
+#ifndef QILIN_DETERMINISTIC_TIME
+    const uint64_t skip = rt::kTimeBaseHz / 1000;
+    rt::skip_time_base(skip);
+    const uint64_t game_clock = rt::time_base(), host_clock = rt::time_base_unpaused();
+    CHECK(host_clock - game_clock >= skip);
+#endif
 }
 
 // ---------------------------------------------------------------- input script
@@ -2295,7 +2340,8 @@ void test_settings() {
                          BadFile{"[controls]\none = key:1,, key:2\n", 2}, BadFile{"[display]\nlook = vhs\n", 2},
                          BadFile{"[display]\nscanlines = 101\n", 2}, BadFile{"[display]\ninternal_scale = 9\n", 2},
                          BadFile{"[display]\nsharpness = 101\n", 2}, BadFile{"[display]\nfsr = on\n", 2},
-                         BadFile{"[controls]\nrumble_strength = 101\n", 2}, BadFile{"[audio]\nmute_unfocused = 1\n", 2}}) {
+                         BadFile{"[controls]\nrumble_strength = 101\n", 2}, BadFile{"[controls]\nkeyboard_remote = 0\n", 2},
+                         BadFile{"[controls]\nkeyboard_remote = 3\n", 2}, BadFile{"[audio]\nmute_unfocused = 1\n", 2}}) {
         CHECK(!parse(b.text, s, error, line) && line == b.line && !error.empty());
     }
     // what the menu saves reads back as the same settings (every key, set
@@ -2310,6 +2356,7 @@ void test_settings() {
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40;
+    w.keyboard_remote = 2;
     for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
@@ -2342,6 +2389,7 @@ void test_settings() {
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
     CHECK(s.smaa && s.fsr && s.sharpness == 35 && s.mute_unfocused && s.sound_device == "Speakers #2 (USB)" && s.rumble_strength == 40);
+    CHECK(s.keyboard_remote == 2 && rt::Settings{}.keyboard_remote == 1);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
           s.anisotropy == 8 && s.gpu == "Some GPU" && !s.rumble && s.language == 4 && s.dpd_sensitivity == 5);
@@ -2583,6 +2631,7 @@ int main(int argc, char** argv) {
     test_float();
     test_paired();
     test_hwaccess();
+    test_time_base();  // last: it moves the game's clock back by a skipped pause
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);
         return 1;

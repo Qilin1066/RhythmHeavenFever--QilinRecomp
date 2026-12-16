@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <string>
+#include <system_error>
 #include <thread>
 
 #include "bot.hpp"
@@ -71,6 +73,33 @@ constexpr uint32_t kStackTop = 0x803E7488u, kSmallData2 = 0x8032A680u, kSmallDat
 constexpr uint32_t kHid2 = 920, kHid2Lsqe = 0x80000000u, kHid2Pse = 0x20000000u;
 // __start's return addresses, so the game sees the link register it would.
 constexpr uint32_t kAfterOSInit = 0x80004170u, kAfterInitUser = 0x800041A8u, kAfterMain = 0x800041B4u;
+
+// The build: the game, its version and the platform (report.hpp's g_build).
+constexpr const char* kBuild = "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION " (" QILIN_BUILD_PLATFORM ")";
+
+// The build, first in the log and named again in a crash's or a stop's
+// report (which may be sent on its own, or be all that is left of a log past
+// its 64 MiB). Once a start: iOS's main logs it before ios.cpp's messages,
+// then qilin_run's start-up finds it done.
+void log_build() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    rt::g_build = kBuild;
+    std::fprintf(stderr, "qilin_run: %s\n", kBuild);
+}
+
+// What to give qilin_run instead of a folder without sys/main.dol, as `qilin identify` tells the
+// launcher (recomp/src/identify.cpp): the folder above the disc's sys folder, the DATA partition
+// inside Dolphin's extraction, or a whole extraction.
+std::string folder_advice(const std::filesystem::path& folder) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(folder / "main.dol", ec) && std::filesystem::is_regular_file(folder / "boot.bin", ec))
+        return "this is the disc's sys folder: give the folder above it, the one holding sys and files";
+    if (std::filesystem::is_regular_file(folder / "DATA" / "sys" / "main.dol", ec))
+        return "this folder holds the disc's partitions: give the DATA folder inside it";
+    return "give the folder the whole disc was extracted into (Dolphin: Extract Entire Disc), the one holding sys and files";
+}
 
 // Once guest threads exist on host threads, the process ends without
 // running static destructors under them.
@@ -138,6 +167,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--controllers") == 0) return rt::host::test_controllers(20) ? 0 : 2;
 #endif
     if (argc != 2) {
+        std::fprintf(stderr, "qilin_run: %s\n", kBuild);
         std::fprintf(stderr, "usage: qilin_run <extracted disc folder | main.dol>\n"
                              "       qilin_run --controllers   (lists the controllers and shows their buttons as pressed)\n");
         return 2;
@@ -155,17 +185,15 @@ int main(int argc, char** argv) {
     if (!scripted && !rt::lock_data_folder(3000)) {
         const std::string text = "Beat the Beat is already running with the data folder " + utf8_path(rt::game_data_dir()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
+        std::fprintf(stderr, "qilin_run: %s\n", kBuild);
         std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Beat the Beat", text.c_str(), nullptr);
         return 4;
     }
 #endif
-    if (const std::string log = rt::log_to_file(); !log.empty())
-        std::fprintf(stderr, "qilin_run: the log of this run: %s\n", log.c_str());
-    // The build, first in the log and named again in a crash's or a stop's report (which may be
-    // sent on its own, or be all that is left of a log past its 64 MiB).
-    rt::g_build = "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION;
-    std::fprintf(stderr, "qilin_run: %s\n", rt::g_build);
+    const std::string log = rt::log_to_file();
+    log_build();
+    if (!log.empty()) std::fprintf(stderr, "qilin_run: the log of this run: %s\n", log.c_str());
     // From here a fault or an exception nothing caught leaves a report in the
     // log (the guest's registers and call stack with it) instead of nothing,
     // and on the console too.
@@ -183,12 +211,18 @@ int main(int argc, char** argv) {
     const auto dol = Dol::load(dol_path);
     if (!dol) {
         std::fprintf(stderr, "qilin_run: %s: %s\n", utf8_path(dol_path).c_str(), dol.error().c_str());
+        if (std::error_code ec; folder && !std::filesystem::exists(dol_path, ec))
+            std::fprintf(stderr, "qilin_run: %s has no sys/main.dol: %s\n", utf8_path(arg).c_str(), folder_advice(arg).c_str());
         return 2;
     }
     if (folder && !rt::open_disc(arg)) return 2;
     const KnownBuild* build = known_build(dol->sha256);
     if (!build) {
         std::fprintf(stderr, "qilin_run: %s is not the supported build (SHA-256 %s)\n", argv[1], dol->sha256.c_str());
+        // What is: another region, revision or a modified main.dol won't run (its code is another's).
+        for (const KnownBuild& b : known_builds())
+            std::fprintf(stderr, "qilin_run: this port plays %.*s: disc %.*s, revision %u, extracted unmodified\n", int(b.title.size()),
+                         b.title.data(), int(b.disc_id.size()), b.disc_id.data(), b.revision);
         return 2;
     }
     rt::init_nand(build->disc_id);
@@ -321,6 +355,7 @@ int on_big_stack(void* p) {
 int main(int, char**) {
     rt::ios::start();
     rt::log_to_file();  // from here on (the data folder's qilin_run.log)
+    log_build();
     if (rt::ios::self_test()) rt::ios::diagnose_ends();
     const std::filesystem::path data = rt::ios::find_game_data();
     if (data.empty()) {

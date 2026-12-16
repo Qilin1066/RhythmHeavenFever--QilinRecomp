@@ -4,8 +4,10 @@
 // The remote: WPAD drives KPAD through two callbacks, as KPAD's code shows:
 // the connect callback (chan, 0 connected / else disconnected) and, once
 // connected, the sampling callback for every report, in which KPAD reads
-// the latest status with WPADRead. Channel 0 also accepts keyboard, touch
-// and scripted input. Other channels follow their own host gamepads.
+// the latest status with WPADRead. Channel 0 also accepts scripted input,
+// and the keyboard and touch unless they play channel 1 (keyboard_channel:
+// Dual Play with one controller). Other channels follow their own host
+// gamepads.
 //
 // Nothing is made up for motion or the pointer: the pointer sees no IR
 // objects (the remote isn't aimed at the sensor bar), acceleration and its
@@ -79,7 +81,8 @@ void drop_connection(unsigned ch) {
 // disconnect leaves the source present, so only a fresh press reconnects it.
 void report(Context& c) {
     for (unsigned ch = 0; ch < kChannels; ++ch) {
-        const bool present = ch == 0 ? input_source() : host::controller_connected(ch);
+        const bool present = ch == 0 ? input_source()
+                                     : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
         const bool joined = present && !wpad.present[ch];
         wpad.present[ch] = present;
         if (!present) {

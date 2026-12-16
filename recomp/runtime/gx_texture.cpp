@@ -186,6 +186,56 @@ void decode_rgb16(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
         }
 }
 
+// I4, I8, IA4 and IA8 (fonts, masks, shadows and the like): each texel from its byte (or half or
+// two) directly, without the texel-at-a-time decoder's format switch, guest reads and edge tests
+// on every texel. Whole tile rows of I8 sixteen texels at a time with SSE2.
+template <uint32_t Format>
+void decode_intensity(const uint8_t* src, uint32_t w, uint32_t h, uint8_t* out) {
+    constexpr unsigned kTileWidth = Format == kTexIA8 ? 4 : 8, kTileHeight = Format == kTexI4 ? 8 : 4;
+    const size_t pitch = size_t(w) * 4;
+    for (uint32_t y0 = 0; y0 < h; y0 += kTileHeight) {
+        const unsigned rows = std::min(h - y0, kTileHeight);
+        for (uint32_t x0 = 0; x0 < w; x0 += kTileWidth, src += 32) {
+            const unsigned columns = std::min(w - x0, kTileWidth);
+#if defined(__x86_64__) || defined(_M_X64)
+            if constexpr (Format == kTexI8) {
+                if (columns == 8 && rows == 4) {  // the tile's 32 texels: each byte four times
+                    for (unsigned y = 0; y < 4; y += 2) {
+                        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + y * 8));
+                        const __m128i lo = _mm_unpacklo_epi8(v, v), hi = _mm_unpackhi_epi8(v, v);
+                        uint8_t* row0 = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
+                        uint8_t* row1 = row0 + pitch;
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(row0), _mm_unpacklo_epi16(lo, lo));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(row0 + 16), _mm_unpackhi_epi16(lo, lo));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(row1), _mm_unpacklo_epi16(hi, hi));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(row1 + 16), _mm_unpackhi_epi16(hi, hi));
+                    }
+                    continue;
+                }
+            }
+#endif
+            for (unsigned y = 0; y < rows; ++y) {
+                uint8_t* dst = out + (size_t(y0) + y) * pitch + size_t(x0) * 4;
+                for (unsigned x = 0; x < columns; ++x, dst += 4) {
+                    const unsigned i = y * kTileWidth + x;  // texel within the tile
+                    if constexpr (Format == kTexI4) {
+                        const uint8_t v = x4((src[i / 2] >> ((i & 1) ? 0 : 4)) & 15);
+                        put(dst, v, v, v, v);
+                    } else if constexpr (Format == kTexI8) {
+                        const uint8_t v = src[i];
+                        put(dst, v, v, v, v);
+                    } else if constexpr (Format == kTexIA4) {
+                        const uint8_t v = x4(src[i] & 15u);
+                        put(dst, v, v, v, x4(src[i] >> 4));
+                    } else {  // IA8: alpha first, then intensity
+                        put(dst, src[2 * i + 1], src[2 * i + 1], src[2 * i + 1], src[2 * i]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // C4 and C8 through a TLUT of a format GX defines: its colours made once, then a 4-byte copy a
 // texel. False, with the output unfinished, for an index past the TLUT's entries, so that the
 // per-texel path stops there as it would have.
@@ -350,6 +400,18 @@ void decode_texture(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, cons
     const uint8_t* const src = g_mem + addr;
     const bool palette_ready = tlut && tlut->loaded && tlut->format <= 2;
     switch (format) {
+    case kTexI4:
+        if (whole()) return decode_intensity<kTexI4>(src, w, h, out);
+        break;
+    case kTexI8:
+        if (whole()) return decode_intensity<kTexI8>(src, w, h, out);
+        break;
+    case kTexIA4:
+        if (whole()) return decode_intensity<kTexIA4>(src, w, h, out);
+        break;
+    case kTexIA8:
+        if (whole()) return decode_intensity<kTexIA8>(src, w, h, out);
+        break;
     case kTexRgb565:
         if (whole()) return decode_rgb16<false>(src, w, h, out);
         break;

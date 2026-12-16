@@ -1,6 +1,7 @@
 #include "machine.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -203,16 +204,19 @@ void watch_log_size(int console) {
     }).detach();
 }
 
-// The log file, written from the start (truncated). -1 if it can't be.
-int open_log(const std::filesystem::path& path) {
+// The log file, written from the start (truncated), or after the run
+// before's (`append`: that log couldn't be kept as qilin_run.old.log). -1 if
+// it can't be.
+int open_log(const std::filesystem::path& path, bool append) {
 #if defined(_WIN32)
     int fd = -1;
     // Text mode, as the file has always been (CR LF lines, for Notepad).
-    if (_wsopen_s(&fd, path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_TEXT | _O_NOINHERIT, _SH_DENYNO, _S_IREAD | _S_IWRITE) != 0)
+    if (_wsopen_s(&fd, path.c_str(), _O_WRONLY | _O_CREAT | (append ? _O_APPEND : _O_TRUNC) | _O_TEXT | _O_NOINHERIT, _SH_DENYNO,
+                  _S_IREAD | _S_IWRITE) != 0)
         return -1;
     return fd;
 #else
-    return open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    return open(path.c_str(), O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC) | O_CLOEXEC, 0644);
 #endif
 }
 }  // namespace
@@ -236,14 +240,22 @@ std::string log_to_file() {
         // that is held (a virus scanner or the indexer reading it as the last
         // run ended; move_data_file): a plain rename failed then, and the open
         // below emptied the only copy.
-        move_data_file(path, dir / "qilin_run.old.log", true);
+        // One held for longer (a log viewer or a scanner that doesn't share
+        // its removal) is added to instead: emptied, the run before's log, a
+        // crash's report in it perhaps, was lost. (Not one past half the cap:
+        // added to, this run's lines would soon, or at once, go only to the
+        // console, and runs that kept failing to move it would pile up.)
+        std::error_code exists_error;
+        const bool append = !move_data_file(path, dir / "qilin_run.old.log", true) && std::filesystem::exists(path, exists_error) &&
+                            std::filesystem::file_size(path, exists_error) < std::uintmax_t(kLogMost / 2) && !exists_error;
 #if defined(_WIN32)
         const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
         if (!h || h == INVALID_HANDLE_VALUE || GetFileType(h) == FILE_TYPE_UNKNOWN) {
             // Started from a shortcut or Explorer there is no console: stderr
             // goes nowhere, and becomes the file.
-            if (!_wfreopen(path.c_str(), L"w", stderr)) return {};
+            if (!_wfreopen(path.c_str(), append ? L"a" : L"w", stderr)) return {};
             std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
+            if (append) std::fputs("qilin_run: the run before's log couldn't be kept as qilin_run.old.log (held by another program): it is above\n", stderr);
             watch_log_size(-1);
             return qilin::utf8_path(path);
         }
@@ -252,7 +264,7 @@ std::string log_to_file() {
         // closes stderr all the same, and every later message would be
         // written to a closed stream (Billy Hatcher's fix). The file is
         // opened first, then put under stderr's descriptor.
-        const int fd = open_log(path);
+        const int fd = open_log(path, append);
         if (fd < 0) {
             std::fprintf(stderr, "qilin_run: the log %s can't be written: only here\n", qilin::utf8_path(path).c_str());
             return {};
@@ -268,6 +280,7 @@ std::string log_to_file() {
             return console >= 0 && _wsopen_s(&r, path.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT, _SH_DENYNO, 0) == 0 ? r : -1;
         }();
         if (console >= 0) _setmode(console, _O_BINARY);  // the file's CR LF as they are
+        if (append && read_fd >= 0) _lseeki64(read_fd, 0, SEEK_END);  // the console has had the run before's
         // (With no way to copy it to the console, stderr stays the console.)
         const bool moved = (console < 0 || read_fd >= 0) && _dup2(fd, 2) == 0;
         _close(fd);
@@ -281,6 +294,7 @@ std::string log_to_file() {
         const int console = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
 #endif
         const int read_fd = console >= 0 ? open(path.c_str(), O_RDONLY | O_CLOEXEC) : -1;
+        if (append && read_fd >= 0) lseek(read_fd, 0, SEEK_END);  // the terminal has had the run before's
         // (With no way to copy it to the terminal, stderr stays the terminal.)
         const bool moved = (console < 0 || read_fd >= 0) && dup2(fd, STDERR_FILENO) >= 0;
         close(fd);
@@ -292,6 +306,7 @@ std::string log_to_file() {
         }
         std::setvbuf(stderr, nullptr, _IONBF, 0);  // every line reaches the file, a hang or a crash included
         watch_log_size(console);
+        if (append) std::fputs("qilin_run: the run before's log couldn't be kept as qilin_run.old.log (held by another program): it is above\n", stderr);
         if (console >= 0 && read_fd >= 0) {
             g_console = console, g_log_read = read_fd;
             std::atexit(flush_log);  // a return from main; the program's own ends call flush_log

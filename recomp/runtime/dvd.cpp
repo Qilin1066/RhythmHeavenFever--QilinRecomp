@@ -209,8 +209,14 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
         ok = once();
     }
     if (!ok) {
-        std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u): the folder was removed, or the drive it is on stopped answering\n",
-                     e.path.c_str(), n, offset);
+        // A file the disc's table lists but the folder doesn't hold (an extraction cut short, or
+        // files deleted from it) is told apart from a drive that stopped answering.
+        if (std::error_code missing; !std::filesystem::exists(host, missing) && std::filesystem::is_directory(disc.root / "files", missing))
+            std::fprintf(stderr, "qilin_run: cannot read %s: it is missing from %s: the disc's extraction is incomplete, extract the whole disc again "
+                                 "(Dolphin: Extract Entire Disc)\n", e.path.c_str(), qilin::utf8_path(disc.root / "files").c_str());
+        else
+            std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u): the folder was removed, or the drive it is on stopped answering\n",
+                         e.path.c_str(), n, offset);
         return false;
     }
     stats().bytes_read += n;
@@ -494,6 +500,13 @@ bool open_disc(const std::filesystem::path& root) {
     std::ifstream f(root / "sys" / "fst.bin", std::ios::binary | std::ios::ate);
     if (!f) {
         std::fprintf(stderr, "qilin_run: %s has no sys/fst.bin: not an extracted disc\n", qilin::utf8_path(root).c_str());
+        return false;
+    }
+    // Every file the game reads is under files/: without it the game would stop at its first read,
+    // later and with less to go on.
+    if (std::error_code ec; !std::filesystem::is_directory(root / "files", ec)) {
+        std::fprintf(stderr, "qilin_run: %s has no files folder: the disc's extraction is incomplete, extract the whole disc again "
+                             "(Dolphin: Extract Entire Disc)\n", qilin::utf8_path(root).c_str());
         return false;
     }
     const auto file_size = f.tellg();

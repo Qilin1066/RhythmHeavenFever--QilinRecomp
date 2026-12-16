@@ -133,11 +133,11 @@ The Wii Remote is held upright. The menu's Controls page rebinds a button by pre
 | Home | Guide | H |
 | D-pad | d-pad or left stick | I, J, K, L, or the Up and Down arrows |
 
-Every connected controller plays the remote, and rumble reaches them.
+A controller takes the lowest free Wii Remote at its first press and keeps it until it is unplugged, so a second controller plays Wii Remote 2 (Dual Play); rumble reaches each remote's controller. The keyboard and mouse play Wii Remote 1 with the first controller, or Wii Remote 2 with `keyboard_remote = 2` (the Controls page: Dual Play with the keyboard and one controller, which then takes Wii Remote 1).
 
 ### Saves and settings
 
-The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`), or the folder `BEATTHEBEAT_SAVE_DIR` names (else `QILIN_SAVE_DIR`, the launcher's name for it; any folder name, made if missing): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, copied to the console where there is one; the run before's is `qilin_run.old.log`; up to 64 MiB, after which only a stop or a crash is added to it), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
+The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`), or the folder `BEATTHEBEAT_SAVE_DIR` names (else `QILIN_SAVE_DIR`, the launcher's name for it; any folder name, made if missing): saves in `nand/` (or `QILIN_NAND`), the shader cache `pipelines.bin`, the log **`qilin_run.log`** (every run, its first line the build, `Beat the Beat: Rhythm Paradise QilinRecomp <version> (<OS> <arch>)`, which a crash's or a stop's report names again; copied to the console where there is one; the run before's is `qilin_run.old.log`; up to 64 MiB, after which only a stop or a crash is added to it), and the settings file **`beatthebeat.ini`**, written with comments on the first run (`QILIN_SETTINGS=<file>` uses another). A line that doesn't read (a mistake, a setting from another version) is said in the log and at the bottom of the window for the first seconds, and goes back to its default; the rest is kept, and the file as it was stays beside it as `beatthebeat.ini.bad`.
 
 The five latest previous copies of each save are kept in `save-backups/` in the data folder, taken before the game writes or deletes it. To go back to one, open the settings menu (F1), Game, Save recovery, and choose **Restore and quit**: the copy is put back the next time the game starts, and the save it replaces is kept first.
 
@@ -154,7 +154,7 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 | `smaa` | `true`: SMAA anti-aliasing |
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 
-`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ## Building
 

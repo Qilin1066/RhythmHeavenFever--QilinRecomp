@@ -271,7 +271,7 @@ inline bool copy_serves(uint32_t copy_bytes, uint32_t copy_w, uint32_t copy_h, u
 // The first level as RGBA8 (r, g, b, a bytes, w * h * 4); colour-indexed
 // formats through `tlut`. An unknown format stops.
 void decode_texture(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, const Tlut* tlut, uint8_t* out);
-// The same without decode_texture's faster paths for RGB565, RGB5A3, C4, C8 and CMPR: a texel at a
+// The same without decode_texture's faster paths for I4, I8, IA4, IA8, RGB565, RGB5A3, C4, C8 and CMPR: a texel at a
 // time (RGBA8 four at a time), as decode_texture was before them. Their reference, which they must
 // match byte for byte (tests).
 void decode_texture_reference(uint32_t format, uint32_t addr, uint32_t w, uint32_t h, const Tlut* tlut, uint8_t* out);

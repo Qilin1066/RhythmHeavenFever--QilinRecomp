@@ -25,6 +25,7 @@
 #include "native.hpp"
 #include "path.hpp"
 #include "pause.hpp"
+#include "report.hpp"
 #include "save_history.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
@@ -567,7 +568,7 @@ void Menu::finish_capture(bool exiting) {
     // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
     if (const std::string log_path = log_to_file(); !log_path.empty())
         tar.add_file(name + "/qilin_run.log", qilin::native_path(log_path));
-    std::string info = std::string("Beat the Beat: Rhythm Paradise QilinRecomp ") + QILIN_VERSION + "\n";
+    std::string info = std::string(g_build ? g_build : "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION) + "\n";  // (run.cpp's)
     info += "graphics device: " + gx::gpu_in_use() + "\n";
     info += "internal resolution: " + std::to_string(gx::internal_scale()) + "x\n";
     const gx::FrameTimeSummary ft = gx::frame_time_summary();
@@ -688,9 +689,18 @@ void Menu::controls_page() {
 #endif
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s", name ? name : "A controller");  // each one plays the Wii Remote
+        ImGui::BulletText("%s", name ? name : "A controller");  // each takes a Wii Remote at its first press
     }
     SDL_free(ids);
+    // Dual Play with the keyboard and one controller: the keyboard on Wii Remote 2 (settings.hpp's
+    // keyboard_remote; controllers pressed afterwards take Wii Remote 1, 3 and 4).
+    int keyboard = int(s.keyboard_remote);
+    ImGui::TextUnformatted("The keyboard and mouse play");
+    ImGui::SameLine();
+    ImGui::RadioButton("Wii Remote 1", &keyboard, 1);
+    ImGui::SameLine();
+    ImGui::RadioButton("Wii Remote 2 (Dual Play with one controller)", &keyboard, 2);
+    s.keyboard_remote = uint32_t(keyboard);
     ImGui::Checkbox("Rumble", &s.rumble);
     if (s.rumble) {
         int strength = int(s.rumble_strength);
@@ -984,7 +994,7 @@ void Menu::game_page() {
     }
     if (restore_pending_) {
         ImGui::TextUnformatted("A save restore is queued for the next start.");
-        if (ImGui::Button("Cancel queued restore") && cancel_save_restore(nand_root().parent_path(), restore_note_))
+        if (ImGui::Button("Cancel queued restore") && cancel_save_restore(nand_root(), restore_note_))
             restore_pending_ = false;
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());

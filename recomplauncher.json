@@ -28,7 +28,8 @@
       "Beat the Beat.app"
     ],
     "args": [
-      "--recomplauncher-play"
+      "--recomplauncher-play",
+      "--save-env=BEATTHEBEAT_SAVE_DIR"
     ]
   },
   "prepare": {
@@ -39,7 +40,8 @@
     ],
     "args": [
       "--recomplauncher-prepare",
-      "--disc={input:game}"
+      "--save-env=BEATTHEBEAT_SAVE_DIR",
+      "--disc=game:{input:game}"
     ],
     "label": "Build Beat the Beat from your extracted Wii disc",
     "done": [

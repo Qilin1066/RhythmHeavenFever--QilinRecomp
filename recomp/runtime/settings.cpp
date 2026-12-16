@@ -52,7 +52,11 @@ std::filesystem::path user_data_base() {
 #else
     // (Android: the app sets BEATTHEBEAT_SAVE_DIR to a folder in its own
     // private files before the game starts, GameActivity.java: game_data_dir.)
-    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p) return p;
+    // A relative XDG_DATA_HOME is invalid and ignored, as the XDG Base
+    // Directory specification says: taken as it was, the saves and settings
+    // went into a folder under wherever the game was started from, a
+    // different one from each place.
+    if (const char* p = std::getenv("XDG_DATA_HOME"); p && *p == '/') return p;
     if (const char* p = std::getenv("HOME"); p && *p) return std::filesystem::path(p) / ".local" / "share";
 #endif
     return {};
@@ -336,6 +340,9 @@ std::string settings_text(const Settings& s) {
     line(std::string("rumble = ") + b(s.rumble));
     line("# How strongly, 0 to 100.");
     line("rumble_strength = " + std::to_string(s.rumble_strength));
+    line("# The Wii Remote the keyboard and mouse play: 1 (shared with the first controller pressed), or 2");
+    line("# (Dual Play with one controller: the controllers take Wii Remote 1, then 3 and 4).");
+    line("keyboard_remote = " + std::to_string(s.keyboard_remote));
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
     line("# names), key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
@@ -494,6 +501,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.rumble);
         } else if (section == "controls" && key == "rumble_strength") {
             number(s.rumble_strength, 0, 100);
+        } else if (section == "controls" && key == "keyboard_remote") {
+            number(s.keyboard_remote, 1, 2);
         } else if (section == "controls" && control_of(key) < kControlCount) {
             // A comma-separated list; empty: nothing presses it. Built
             // aside: a list with a mistake in it leaves the control as it was.

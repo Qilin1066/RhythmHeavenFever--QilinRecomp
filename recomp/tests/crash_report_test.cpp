@@ -5,7 +5,9 @@
 // "log": the log's 64 MiB cap (machine.cpp), with a crash's report still
 // written to the file past it. "old-log": the run before's log kept as
 // qilin_run.old.log while another program holds it for a moment.
-// "log-cleanup", after both (CTest's fixture, run however they ended): their
+// "old-log-stuck": one that can't be kept (qilin_run.old.log can't be
+// replaced) is added to, not emptied.
+// "log-cleanup", after them (CTest's fixture, run however they ended): their
 // folders and the 80 MiB file removed, which they can't do themselves (the
 // log stays open until the process ends).
 #include <chrono>
@@ -93,6 +95,36 @@ int old_log() {
     return logged && kept == before ? 0 : 1;
 }
 
+std::filesystem::path stuck_log_folder() { return std::filesystem::temp_directory_path() / "qilin_stuck_log_test"; }
+
+// The run before's log can't become qilin_run.old.log (a folder of that name here; a program
+// holding it past the second's wait does the same): this run's log goes after it. (Before, the
+// open emptied it: the only copy of a crash's report, perhaps.)
+int stuck_log() {
+    namespace fs = std::filesystem;
+    const fs::path folder = stuck_log_folder();
+    std::error_code ec;
+    fs::remove_all(folder, ec);
+    fs::create_directories(folder / "qilin_run.old.log", ec);
+    std::ofstream(folder / "qilin_run.old.log" / "in the way", std::ios::binary) << "a file";
+    const std::string before = "the run before's log\n";
+    std::ofstream(folder / "qilin_run.log", std::ios::binary) << before;
+#if defined(_WIN32)
+    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
+    _putenv_s("QILIN_LOG", "");
+#else
+    setenv("BEATTHEBEAT_SAVE_DIR", folder.c_str(), 1);
+    unsetenv("QILIN_LOG");
+#endif
+    const bool logged = !qilin::rt::log_to_file().empty();
+    std::fputs("this run's line\n", stderr);
+    std::ifstream in(folder / "qilin_run.log", std::ios::binary);
+    const std::string log((std::istreambuf_iterator<char>(in)), {});
+    const bool kept = log.starts_with(before) && log.find("this run's line") != std::string::npos;
+    std::printf("%s the log is the file\n%s the run before's is still in it, this run's after\n", logged ? "ok" : "FAIL", kept ? "ok" : "FAIL");
+    return logged && kept ? 0 : 1;
+}
+
 // 80 MiB of lines, then a crash's report: the file stops near 64 MiB with
 // the notice, and has the report after it.
 int log_cap() {
@@ -141,13 +173,14 @@ int log_cap() {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log|old-log|log-cleanup\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log|old-log|old-log-stuck|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
     if (std::strcmp(argv[1], "old-log") == 0) return old_log();
+    if (std::strcmp(argv[1], "old-log-stuck") == 0) return stuck_log();
     if (std::strcmp(argv[1], "log-cleanup") == 0) {
-        for (const std::filesystem::path& folder : {log_cap_folder(), old_log_folder()}) {
+        for (const std::filesystem::path& folder : {log_cap_folder(), old_log_folder(), stuck_log_folder()}) {
             std::error_code ec;
             std::filesystem::remove_all(folder, ec);
             if (ec || std::filesystem::exists(folder, ec)) {

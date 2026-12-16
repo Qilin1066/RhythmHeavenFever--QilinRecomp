@@ -104,6 +104,9 @@ struct Settings {
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
     uint32_t rumble_strength = 100;  // 0-100
+    // The Wii Remote the keyboard and mouse play: 1 (with the first controller pressed, merged), or 2
+    // (Dual Play with one controller: the controllers then take Wii Remote 1, 3 and 4).
+    uint32_t keyboard_remote = 1;
     Controls controls = default_controls();  // each control's inputs
     // [console]: what the game reads as the Wii's own settings
     // SC's codes: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch: a PAL Wii's choices (the

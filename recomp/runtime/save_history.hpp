@@ -31,10 +31,12 @@ std::vector<SaveBackup> save_backups(const std::filesystem::path& nand);
 // Cancel any unfinished restore before choosing another backup.
 bool request_save_restore(const std::filesystem::path& nand, const std::filesystem::path& backup, std::string& error);
 bool apply_save_restore(const std::filesystem::path& nand, std::string& error);
-// Pending selections live beside the save history. A restore already claimed
-// by startup is kept separately and is never removed by cancellation.
+// Pending selections live beside the save history (`folder`: the flash's
+// folder's parent). A restore already claimed by startup is kept separately
+// and is never removed by cancellation. cancel_save_restore takes the flash's
+// folder, as the calls above do, and removes a prepared restore's stage in it.
 bool save_restore_pending(const std::filesystem::path& folder);
-bool cancel_save_restore(const std::filesystem::path& folder, std::string& error);
+bool cancel_save_restore(const std::filesystem::path& nand, std::string& error);
 // The last failed restore's reason (apply_save_restore), for the settings menu; empty if none.
 const std::string& last_restore_failure();
 

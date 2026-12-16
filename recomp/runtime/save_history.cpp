@@ -698,7 +698,11 @@ bool save_restore_pending(const fs::path& folder) {
            fs::is_regular_file(fs::symlink_status(folder / "restore-save.applying.txt", ec));
 }
 
-bool cancel_save_restore(const fs::path& folder, std::string& error) {
+bool cancel_save_restore(const fs::path& nand, std::string& error) {
+    // The requests are beside the flash's folder; a prepared restore's stage
+    // is in the save's own folder, under the flash's folder as it is named
+    // (QILIN_NAND can name one that isn't "nand": the stage was left behind).
+    const fs::path folder = nand.parent_path();
     std::error_code ec;
     for (const char* filename : {"restore-save.txt", "restore-save.applying.txt"}) {
         const auto request = folder / filename;
@@ -712,7 +716,7 @@ bool cancel_save_restore(const fs::path& folder, std::string& error) {
             RestorePreparation preparation;
             std::string inspection;
             if (read_restore_backup(folder, request, backup, inspection, &preparation) && !preparation.stage.empty() &&
-                backup_paths(folder / "nand", backup, relative, target, inspection, false))
+                backup_paths(nand, backup, relative, target, inspection, false))
                 stage = target.parent_path() / preparation.stage;
         }
         fs::remove(request, ec);

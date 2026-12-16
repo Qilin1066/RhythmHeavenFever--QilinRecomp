@@ -11,6 +11,8 @@
 //   move-held that move refused (a file in the old folder held open): the run
 //             stays in the old place, and nothing in the new one stops the
 //             next start's move (Windows: elsewhere an open file doesn't stop it)
+//   xdg-relative  a relative XDG_DATA_HOME is ignored (Linux and other XDG
+//             systems): ~/.local/share, not a folder under the working one
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -109,8 +111,20 @@ int main(int argc, char** argv) {
             std::puts("(an open file stops a folder's move on Windows only: nothing to check here)");
 #endif
         }
+    } else if (mode == "xdg-relative") {
+#if defined(_WIN32) || defined(__APPLE__)
+        std::puts("(XDG_DATA_HOME is read on Linux and the other XDG systems only: nothing to check here)");
+#else
+        if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", {}) || !set_env("HOME", chosen) ||
+            !set_env("XDG_DATA_HOME", "relative/share"))
+            return 2;
+        check(qilin::rt::user_data_base() == chosen / ".local" / "share", "a relative XDG_DATA_HOME is ignored: ~/.local/share");
+        check(qilin::rt::game_data_dir() == chosen / ".local" / "share" / "qilin" / "beatthebeat", "the data folder is under it");
+        if (!set_env("XDG_DATA_HOME", base / "absolute")) return 2;
+        check(qilin::rt::user_data_base() == base / "absolute", "an absolute one is used");
+#endif
     } else {
-        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held\n");
+        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held | xdg-relative\n");
         return 2;
     }
     std::filesystem::remove_all(base, ec);

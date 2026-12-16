@@ -120,5 +120,17 @@ int main() {
     held[1] = kButtonB;
     periodic(c);
     check(read(1) == kButtonB, "a fresh press reconnects a guest-disconnected remote");
+
+    // [controls] keyboard_remote = 2: the keyboard plays Wii Remote 2 (Dual Play with one
+    // controller), which stays connected with no pad there.
+    settings().keyboard_remote = 2;
+    plugged[1] = false;
+    held[1] = 0;
+    events.clear();
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}}, "the keyboard keeps Wii Remote 2 connected");
+    check(read(0) == kButtonA && read(1) == kButtonPlus, "the keyboard plays Wii Remote 2 alone, the pad Wii Remote 1");
+    settings().keyboard_remote = 1;
+    check(read(0) == (kButtonA | kButtonPlus) && read(1) == 0, "back on Wii Remote 1");
     return failures != 0;
 }

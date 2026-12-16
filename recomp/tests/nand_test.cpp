@@ -103,9 +103,20 @@ int main() {
               call(qilin_native_NANDSeek, info, 0, 1) == 2,
           "length and invalid seeks preserve the active position");
     check(call(qilin_native_NANDClose, info) == 0, "close a written descriptor");
-    check(call(qilin_native_NANDClose, info) == -8 && call(qilin_native_NANDRead, info, buffer, 1) == -8 &&
-              call(qilin_native_NANDSeek, info, 0, 0) == -8 && call(qilin_native_NANDGetLength, info, answer) == -8,
-          "operations on a closed descriptor report INVALID");
+    // A file info that isn't open: what IOS answers depends on the stale descriptor it holds, so
+    // the runtime stops there (Stop::Unsupported) rather than guess.
+    const auto stops = [&](void (*native)(Context&), uint32_t a, uint32_t b = 0, uint32_t d = 0) {
+        try {
+            call(native, a, b, d);
+        } catch (const Stop& stop) {
+            return stop.kind == Stop::Unsupported && stop.value == a;
+        }
+        return false;
+    };
+    check(stops(qilin_native_NANDClose, info) && stops(qilin_native_NANDRead, info, buffer, 1) &&
+              stops(qilin_native_NANDWrite, info, buffer, 1) && stops(qilin_native_NANDSeek, info, 0, 0) &&
+              stops(qilin_native_NANDGetLength, info, answer),
+          "operations on a closed file info stop");
     poke_string(name, "/");
     check(call(qilin_native_NANDDelete, name) == -8 && fs::is_directory(home), "NAND deletion protects the root directory");
 

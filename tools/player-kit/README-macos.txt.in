@@ -120,8 +120,11 @@ A Wii Remote held upright, buttons only (no motion controls).
   Guide                    H                            HOME
   d-pad, left stick        I J K L, Up and Down arrows  the d-pad
 
-On the title screen, press A and B together. Every connected controller
-plays, and rumble reaches them.
+On the title screen, press A and B together. A controller takes the next
+free Wii Remote at its first press, so a second controller is player 2 in
+Dual Play; rumble reaches each one. The keyboard and mouse play Wii Remote
+1, or Wii Remote 2 (Dual Play with the keyboard and one controller: the
+settings menu's Controls page).
 
 F1 or Esc (a controller: Back and Start together): the settings menu (the
 game pauses), with the controls (set by pressing them), the picture (size,

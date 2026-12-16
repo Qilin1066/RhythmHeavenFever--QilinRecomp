@@ -19,6 +19,7 @@
 #include "bot.hpp"
 #include "guest.hpp"
 #include "host.hpp"
+#include "settings.hpp"
 
 namespace qilin::rt {
 
@@ -116,11 +117,13 @@ bool input_source() {
     return g_script.present || host::windowed() || bot::active();
 }
 
+unsigned keyboard_channel() { return settings().keyboard_remote == 2 ? 1u : 0u; }
+
 uint16_t input_buttons(unsigned channel) {
     uint16_t held = host::windowed() && channel < host::kRemoteChannels ? host::controller_buttons(channel) : 0;
+    if (host::windowed() && channel == keyboard_channel()) held |= host::keyboard_buttons();
     if (channel != 0) return held;
     load();
-    if (host::windowed()) held |= host::keyboard_buttons();
     held |= bot::buttons();
     const double now = double(time_base() - g_start) / double(kTimeBaseHz);
     for (const ScriptedPress& p : g_script.presses)

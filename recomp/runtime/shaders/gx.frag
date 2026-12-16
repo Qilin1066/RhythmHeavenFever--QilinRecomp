@@ -7,6 +7,15 @@
 // konst colours, reference values, fog parameters) is the uniform block.
 // Integer arithmetic on GX's own ranges: 8-bit inputs, 11-bit signed
 // registers. APPROX: the TEV's rounding, and the konst fractions.
+//
+// Indirect texturing (a stage's coordinate offset by an indirect texture's
+// texel through a matrix, wrapped, or added to the stage before's): in the
+// setup unit's fixed point, texels times 128, as GX computes it. A
+// coordinate's scale into texels and each map's size are in the uniform
+// block (gx_vulkan.cpp's indirect_draw); the indirect stages' orders and
+// scales and each TEV stage's indirect settings are constants (S0I...).
+// APPROX: not compared with a console; the texel's alpha, blue and green
+// give the S, T and U offsets.
 #version 450
 
 layout(location = 0) in vec4 v_col0;
@@ -56,7 +65,25 @@ layout(constant_id = 63) const uint S15O = 0u; layout(constant_id = 64) const ui
 layout(constant_id = 65) const uint SWAPS = 0u;     // table t, channel c: 2 bits at t * 8 + c * 2
 layout(constant_id = 66) const uint ACOMPARE = 0u;  // comp0 | comp1 << 3 | op << 6
 layout(constant_id = 67) const uint FOG_TYPE = 0u;  // GXFogType (0 none)
-layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 8 + n manual scaling of coordinate n
+layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 8 + n manual scaling of coordinate n
+// Indirect stage n (GXSetIndTexOrder, GXSetIndTexCoordScale): 8 bits at n * 8,
+// map | coord << 3 in IND_ORDER, the s shift | t shift << 4 in IND_SCALE.
+layout(constant_id = 69) const uint IND_ORDER = 0u;
+layout(constant_id = 70) const uint IND_SCALE = 0u;
+// Per TEV stage (GXSetTevIndirect, 0 for a direct stage): indirect stage |
+// format << 2 | bias << 4 | matrix << 9 (GXIndTexMtxID) | wrap s << 13 |
+// wrap t << 16 | add the stage before's << 19 | LOD from the unmodified
+// coordinate << 20 | a texel looked up << 21 | coordinate << 22 | it has
+// one << 25 | an indirect stage << 31. With FLAGS bit 1, a direct stage
+// still gives its coordinate (bits 22-25) for a next stage that adds to it.
+layout(constant_id = 71) const uint S0I = 0u;  layout(constant_id = 72) const uint S1I = 0u;
+layout(constant_id = 73) const uint S2I = 0u;  layout(constant_id = 74) const uint S3I = 0u;
+layout(constant_id = 75) const uint S4I = 0u;  layout(constant_id = 76) const uint S5I = 0u;
+layout(constant_id = 77) const uint S6I = 0u;  layout(constant_id = 78) const uint S7I = 0u;
+layout(constant_id = 79) const uint S8I = 0u;  layout(constant_id = 80) const uint S9I = 0u;
+layout(constant_id = 81) const uint S10I = 0u; layout(constant_id = 82) const uint S11I = 0u;
+layout(constant_id = 83) const uint S12I = 0u; layout(constant_id = 84) const uint S13I = 0u;
+layout(constant_id = 85) const uint S14I = 0u; layout(constant_id = 86) const uint S15I = 0u;
 
 // ---- what changes from draw to draw ----
 layout(set = 0, binding = 0, std140) uniform Draw {
@@ -65,7 +92,9 @@ layout(set = 0, binding = 0, std140) uniform Draw {
     uvec4 misc;        // x alpha refs (ref0 | ref1 << 8); y destination alpha; z fog colour (r | g << 8 | b << 16)
     vec4 fog_abc;      // A, B, C (gx_vulkan.cpp's pack_draw)
     vec4 depth_range;  // the viewport's near and far
-    uvec4 tcscale[8];  // per texture coordinate: y s scale, z t scale (manual scaling)
+    uvec4 tcscale[8];  // per texture coordinate n: y s scale, z t scale (manual scaling); with indirect stages
+                       // also x coordinate n's scale into texels, w map n's size (each s | t << 16)
+    ivec4 indmtx[3];   // the indirect matrices: 16-bit fields m00 m01 | m02 m10 | m11 m12, then the scale exponent
 };
 layout(set = 0, binding = 1) uniform sampler2D u_tex[8];
 
@@ -93,6 +122,42 @@ vec2 map_size(uint map) {
     default: return vec2(textureSize(u_tex[7], 0));
     }
 }
+
+vec4 sample_map_grad(uint map, vec2 uv, vec2 dx, vec2 dy) {
+    switch (map) {
+    case 0u: return textureGrad(u_tex[0], uv, dx, dy);
+    case 1u: return textureGrad(u_tex[1], uv, dx, dy);
+    case 2u: return textureGrad(u_tex[2], uv, dx, dy);
+    case 3u: return textureGrad(u_tex[3], uv, dx, dy);
+    case 4u: return textureGrad(u_tex[4], uv, dx, dy);
+    case 5u: return textureGrad(u_tex[5], uv, dx, dy);
+    case 6u: return textureGrad(u_tex[6], uv, dx, dy);
+    default: return textureGrad(u_tex[7], uv, dx, dy);
+    }
+}
+
+vec2 coord_uv(uint coord) {
+    vec3 tc = v_tex[coord];
+    return tc.z != 0.0 ? tc.xy / tc.z : tc.xy;
+}
+// ---- indirect texturing, in texels times 128 ----
+vec2 halves(uint v) { return vec2(float(v & 0xFFFFu), float(v >> 16)); }
+vec2 fixed_coord(uint coord) { return coord_uv(coord) * halves(tcscale[coord].x) * 128.0; }
+vec2 map_texels(uint map) { return halves(tcscale[map].w) * 128.0; }
+// Indirect stage n's texel: the S, T and U offsets from its alpha, blue and green.
+ivec3 ind_texel(uint n) {
+    uint order = IND_ORDER >> (n * 8u), scale = IND_SCALE >> (n * 8u);
+    uint map = order & 7u, coord = (order >> 3) & 7u;
+    ivec2 at = ivec2(fixed_coord(coord)) >> ivec2(int(scale & 15u), int((scale >> 4) & 15u));
+    return ivec4(round(sample_map(map, vec2(at) / map_texels(map)) * 255.0)).abg;
+}
+// GXIndTexWrap: off, 256, 128, 64, 32 or 16 texels, or 0.
+int ind_wrap(int c, uint mode) {
+    if (mode == 0u) return c;
+    if (mode == 6u) return 0;
+    return c & ((32768 >> (mode - 1u)) - 1);
+}
+ivec2 tevcoord = ivec2(0);  // the last stage's coordinate (an indirect stage may add to it)
 
 ivec4 swizzle(ivec4 c, uint table) {
     uint t = SWAPS >> (table * 8u);
@@ -170,16 +235,46 @@ void set_out_a(uint reg, int a) {
 
 // One TEV stage, its configuration as arguments (constants after
 // specialisation and inlining).
-void stage(uint CW, uint AW, uint OW, uint KW) {
+void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     uint map = OW & 255u, coord = (OW >> 8) & 255u, chan = (OW >> 16) & 255u;
     tex = ivec4(0);
-    if (map != 255u) {
-        vec3 tc = v_tex[coord];
-        vec2 uv = tc.z != 0.0 ? tc.xy / tc.z : tc.xy;
+    if ((IW >> 31) != 0u) {
+        // An indirect stage: its coordinate, offset, wrapped, perhaps added to the stage before's.
+        vec2 unmodified = fixed_coord((IW >> 22) & 7u);
+        ivec2 uv = ivec2(unmodified), offset = ivec2(0);
+        if (((IW >> 21) & 1u) != 0u) {
+            ivec3 st = ind_texel(IW & 3u);
+            // 8-bit offsets (the format pack_draw lets through), each biased by -128 if asked
+            st -= ivec3(uvec3((IW >> 4) & 7u) >> uvec3(0u, 1u, 2u) & 1u) * 128;
+            uint mtx = (IW >> 9) & 15u;
+            ivec4 m = indmtx[(mtx & 3u) - 1u];
+            if ((mtx >> 2) == 0u) {  // a matrix's 10 fraction bits, 3 of them dropped here
+                ivec3 r0 = ivec3(bitfieldExtract(m.x, 0, 16), bitfieldExtract(m.x, 16, 16), bitfieldExtract(m.y, 0, 16));
+                ivec3 r1 = ivec3(bitfieldExtract(m.y, 16, 16), bitfieldExtract(m.z, 0, 16), bitfieldExtract(m.z, 16, 16));
+                offset = ivec2(r0.x * st.x + r0.y * st.y + r0.z * st.z, r1.x * st.x + r1.y * st.y + r1.z * st.z) >> 3;
+            } else {  // GX_ITM_S0-2, GX_ITM_T0-2: the coordinate itself times the S or T offset
+                offset = (uv * ((mtx >> 2) == 1u ? st.xx : st.yy)) >> 8;
+            }
+            offset = m.w >= 0 ? offset << min(m.w, 31) : offset >> min(-m.w, 31);
+        }
+        ivec2 wrapped = ivec2(ind_wrap(uv.x, (IW >> 13) & 7u), ind_wrap(uv.y, (IW >> 16) & 7u));
+        tevcoord = (((IW >> 19) & 1u) != 0u ? tevcoord : ivec2(0)) + wrapped + offset;
+        tevcoord = (tevcoord << 8) >> 8;  // 24 bits
+        if (map != 255u) {
+            vec2 texels = map_texels(map), at = vec2(tevcoord) / texels;
+            vec4 t = ((IW >> 20) & 1u) != 0u ? sample_map_grad(map, at, dFdx(unmodified) / texels, dFdy(unmodified) / texels)
+                                             : sample_map(map, at);
+            tex = swizzle(ivec4(round(t * 255.0)), (KW >> 18) & 3u);
+        }
+    } else if (map != 255u) {
+        if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
+        vec2 uv = coord_uv(coord);
         // GX scales coordinates by the texture's size, or by the game's own
         // scale (GXSetTexCoordScaleManually).
         if (((FLAGS >> (8u + coord)) & 1u) != 0u) uv = uv * vec2(tcscale[coord].yz) / map_size(map);
         tex = swizzle(ivec4(round(sample_map(map, uv) * 255.0)), (KW >> 18) & 3u);
+    } else if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) {
+        tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
     }
     vec4 rc = chan == 4u ? v_col0 : chan == 5u ? v_col1 : vec4(0.0);
     ras = swizzle(ivec4(round(clamp(rc, 0.0, 255.0))), (KW >> 16) & 3u);
@@ -243,22 +338,22 @@ bool alpha_test(uint comp, int a, int ref) {
 
 void main() {
     for (int i = 0; i < 4; ++i) r[i] = regs[i];
-    if (NUM_STAGES > 0u) stage(S0C, S0A, S0O, S0K);
-    if (NUM_STAGES > 1u) stage(S1C, S1A, S1O, S1K);
-    if (NUM_STAGES > 2u) stage(S2C, S2A, S2O, S2K);
-    if (NUM_STAGES > 3u) stage(S3C, S3A, S3O, S3K);
-    if (NUM_STAGES > 4u) stage(S4C, S4A, S4O, S4K);
-    if (NUM_STAGES > 5u) stage(S5C, S5A, S5O, S5K);
-    if (NUM_STAGES > 6u) stage(S6C, S6A, S6O, S6K);
-    if (NUM_STAGES > 7u) stage(S7C, S7A, S7O, S7K);
-    if (NUM_STAGES > 8u) stage(S8C, S8A, S8O, S8K);
-    if (NUM_STAGES > 9u) stage(S9C, S9A, S9O, S9K);
-    if (NUM_STAGES > 10u) stage(S10C, S10A, S10O, S10K);
-    if (NUM_STAGES > 11u) stage(S11C, S11A, S11O, S11K);
-    if (NUM_STAGES > 12u) stage(S12C, S12A, S12O, S12K);
-    if (NUM_STAGES > 13u) stage(S13C, S13A, S13O, S13K);
-    if (NUM_STAGES > 14u) stage(S14C, S14A, S14O, S14K);
-    if (NUM_STAGES > 15u) stage(S15C, S15A, S15O, S15K);
+    if (NUM_STAGES > 0u) stage(S0C, S0A, S0O, S0K, S0I);
+    if (NUM_STAGES > 1u) stage(S1C, S1A, S1O, S1K, S1I);
+    if (NUM_STAGES > 2u) stage(S2C, S2A, S2O, S2K, S2I);
+    if (NUM_STAGES > 3u) stage(S3C, S3A, S3O, S3K, S3I);
+    if (NUM_STAGES > 4u) stage(S4C, S4A, S4O, S4K, S4I);
+    if (NUM_STAGES > 5u) stage(S5C, S5A, S5O, S5K, S5I);
+    if (NUM_STAGES > 6u) stage(S6C, S6A, S6O, S6K, S6I);
+    if (NUM_STAGES > 7u) stage(S7C, S7A, S7O, S7K, S7I);
+    if (NUM_STAGES > 8u) stage(S8C, S8A, S8O, S8K, S8I);
+    if (NUM_STAGES > 9u) stage(S9C, S9A, S9O, S9K, S9I);
+    if (NUM_STAGES > 10u) stage(S10C, S10A, S10O, S10K, S10I);
+    if (NUM_STAGES > 11u) stage(S11C, S11A, S11O, S11K, S11I);
+    if (NUM_STAGES > 12u) stage(S12C, S12A, S12O, S12K, S12I);
+    if (NUM_STAGES > 13u) stage(S13C, S13A, S13O, S13K, S13I);
+    if (NUM_STAGES > 14u) stage(S14C, S14A, S14O, S14K, S14I);
+    if (NUM_STAGES > 15u) stage(S15C, S15A, S15O, S15K, S15I);
     ivec4 res = clamp(r[0], 0, 255);
 
     uint comp0 = ACOMPARE & 7u, comp1 = (ACOMPARE >> 3) & 7u, aop = (ACOMPARE >> 6) & 3u;

@@ -109,6 +109,12 @@ int main() {
     fs::resize_file(root / "sys" / "fst.bin", (88ull << 20) + 1, resize_error);
     check(!resize_error && !qilin::rt::open_disc(root), "an oversized file table is rejected before parsing");
     write_table(fst);
+    // An extraction without files/ (cut short) is turned away at the start, not at the first read.
+    std::error_code rename_error;
+    fs::rename(root / "files", root / "files-gone", rename_error);
+    check(!rename_error && !qilin::rt::open_disc(root) && qilin::rt::disc_fst_size() == fst.size(), "a disc without its files folder is rejected");
+    fs::rename(root / "files-gone", root / "files", rename_error);
+    check(!rename_error && qilin::rt::open_disc(root), "the disc opens again with its files folder back");
 
     std::vector<uint8_t> memory(0x2000, 0xEE);
     qilin::rt::g_mem = memory.data() - 0x80000000u;
@@ -237,6 +243,18 @@ int main() {
     check(rt::g_calls == std::vector<Called>{{read2, 0xFFFFFFFDu, fi2, false}, {read1, 0xFFFFFFFDu, fi, false}, {read3, 4, fi3, false}} &&
               rt::g_slots.empty() && rt::peek32(fi3 + rt::kCbState) == rt::kStateEnd,
           "and it completes once, its earlier completions finding nothing");
+
+    // A file the table lists but the folder lacks (an extraction cut short): the read fails at
+    // once (no retries, which are for a drive that stopped answering) and reports -1.
+    fs::remove(root / "files" / "b.dat", ec);
+    constexpr uint32_t fi4 = 0x80000400u;
+    c.r[3] = 2, c.r[4] = fi4;  // b.dat
+    qilin::rt::qilin_native_DVDFastOpen(c);
+    const auto asked = std::chrono::steady_clock::now();
+    c.r[3] = fi4, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 2;
+    qilin::rt::qilin_native_DVDReadPrio(c);
+    check(c.r[3] == 0xFFFFFFFFu && std::chrono::steady_clock::now() - asked < std::chrono::seconds(1),
+          "a read of a file missing from the extraction fails at once");
 
     fs::remove_all(root, ec);
     return failures ? 1 : 0;
