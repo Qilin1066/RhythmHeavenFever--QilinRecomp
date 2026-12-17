@@ -1,24 +1,54 @@
 {
   "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
   "format": 1,
-  "name": "Beat the Beat: Rhythm Paradise",
+  "name": "Rhythm Heaven Fever",
   "repo": "Qilin1066/RhythmHeavenFever--QilinRecomp",
   "inputs": [
     {
       "id": "game",
       "role": "game",
-      "label": "Extracted Wii disc (SOMP01, revision 0)",
-      "help": "In Dolphin, extract the Europe/Australia disc and select the folder containing sys and files. Keep that folder for play and updates.",
+      "label": "Rhythm Heaven Fever (SOME01, North America) or Beat the Beat: Rhythm Paradise (SOMP01, Europe/Australia), revision 0",
+      "help": "Your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files). Read on this computer, nothing uploaded: .rvz and .wia by this setup itself, the others by Dolphin's disc tool, which setup downloads once from dolphin-emu.org. Keep it for updates.",
       "formats": [
         {
           "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "wbfs",
+            "rvz",
+            "wia",
+            "gcz",
+            "ciso"
+          ],
+          "requires": [
+            "dolphin"
+          ]
         }
       ],
       "check": {
         "ids": [
+          "SOME01",
           "SOMP01"
         ]
       }
+    },
+    {
+      "id": "dolphin",
+      "label": "Dolphin (optional: only if this computer is offline)",
+      "help": "Not needed: setup reads .rvz and .wia images itself, and downloads Dolphin's disc tool (once, from dolphin-emu.org) for the others. Pick an installed Dolphin here (Dolphin.exe, Dolphin.app or the folder holding it) only if setup can't download it, or on Linux, where Dolphin has no download to fetch.",
+      "role": "other",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file"
+        },
+        {
+          "type": "folder"
+        }
+      ]
     }
   ],
   "start": {
@@ -41,9 +71,10 @@
     "args": [
       "--recomplauncher-prepare",
       "--save-env=BEATTHEBEAT_SAVE_DIR",
-      "--disc=game:{input:game}"
+      "--disc=game:{input:game}",
+      "--dolphin={input:dolphin}"
     ],
-    "label": "Build Beat the Beat from your extracted Wii disc",
+    "label": "Build Rhythm Heaven Fever from your Wii disc",
     "done": [
       "{data}/work/built-with.txt",
       "{data}/launcher-disc.txt"

@@ -6,18 +6,12 @@
 #include <iterator>
 
 #include "path.hpp"
+#include "sha1.hpp"
 #include "sha256.hpp"
 
 namespace qilin {
 
 namespace {
-
-constexpr KnownBuild kKnownBuilds[] = {
-    // Europe/Australia, disc revision 0. Hash recorded in the 0.1 phase;
-    // docs/dol-analysis.md has what was checked.
-    {"2e0368359106a2eef773c70ef083e89aafe1e49603eefc7f16b9ed414cd098fe", "SOMP01", 0,
-     "Beat the Beat: Rhythm Paradise (Europe, Australia)"},
-};
 
 constexpr size_t kHeaderSize = 0x100;
 constexpr unsigned kTextSlots = 7, kDataSlots = 11;
@@ -34,14 +28,6 @@ std::unexpected<std::string> fail(std::string message) { return std::unexpected(
 }  // namespace
 
 std::string DolSection::name() const { return (text ? "text" : "data") + std::to_string(index); }
-
-std::span<const KnownBuild> known_builds() { return kKnownBuilds; }
-
-const KnownBuild* known_build(std::string_view sha256_hex) {
-    for (const KnownBuild& b : kKnownBuilds)
-        if (b.sha256 == sha256_hex) return &b;
-    return nullptr;
-}
 
 std::expected<Dol, std::string> Dol::load(const std::filesystem::path& path) {
     const auto native = path.u8string();
@@ -113,6 +99,7 @@ std::expected<Dol, std::string> Dol::parse(std::span<const uint8_t> file) {
         std::copy_n(file.begin() + s.offset, s.size, dol.image_.begin() + (s.address - lo));
 
     dol.sha256 = sha256_hex(file);
+    dol.sha1 = sha1_hex(file);
     return dol;
 }
 

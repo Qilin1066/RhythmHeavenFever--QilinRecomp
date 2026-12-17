@@ -2,6 +2,7 @@
 // native: what lifted code calls of them, added as bring-up reaches each.
 // Presentation itself comes with GX on Vulkan. Runtime code: no std::format.
 #include "console.hpp"
+#include "gx.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
@@ -11,7 +12,7 @@ namespace {
 using namespace qilin::rt;
 
 // VI's TV formats (VIGetTvFormat).
-constexpr uint32_t kTvPal = 1, kTvEuRgb60 = 5;
+constexpr uint32_t kTvNtsc = 0, kTvPal = 1, kTvEuRgb60 = 5;
 
 struct Vi {
     bool initialised = false;
@@ -27,9 +28,9 @@ struct Vi {
     uint32_t queue = 0;  // an OSThreadQueue in guest memory: VIWaitForRetrace sleeps on it
 } vi;
 
-// The field rate: NTSC timing at 60 Hz (EuRGB60 included), PAL at 50 Hz.
+// The field rate: NTSC timing at 60 Hz (an NTSC console, or EuRGB60), PAL at 50 Hz.
 uint64_t retrace_period() {
-    return console().eurgb60 ? kTimeBaseHz * 1001 / 60000 : kTimeBaseHz / 50;
+    return console().sixty_hz() ? kTimeBaseHz * 1001 / 60000 : kTimeBaseHz / 50;
 }
 
 // The retrace, as the SDK's VI interrupt runs it: the pre-retrace callback,
@@ -77,9 +78,14 @@ QILIN_NATIVE(VIConfigure) {
     vi.vi_width = peek16(m + 14), vi.vi_height = peek16(m + 16), vi.xfb_mode = peek32(m + 20);
 }
 QILIN_NATIVE(VISetNextFrameBuffer) { vi.next_fb = c.r[3]; }
+// The frame goes to the window here, not at GXCopyDisp: a game may copy to
+// the XFB it is filling several times in a frame (Shrimp Shuffle does, to
+// clear the EFB around a texture it draws), and the console shows none of
+// those copies until VI is told to scan that XFB (#9).
 QILIN_NATIVE(VIFlush) {
     vi.pending_fb = vi.next_fb;
     vi.flushed = true;
+    gx::sink().show_display();
 }
 QILIN_NATIVE(VISetBlack) { vi.black = c.r[3] & 0xFF; }
 QILIN_NATIVE(VISetPreRetraceCallback) {
@@ -109,9 +115,10 @@ QILIN_NATIVE(VIWaitForRetrace) {
     set_interrupts_enabled(level);
     if (level) deliver_due(c);
 }
-// The format the console is showing. A PAL console set to 60 Hz shows
-// EuRGB60. The game only asks whether it is NTSC (0) here.
-QILIN_NATIVE(VIGetTvFormat) { c.r[3] = console().eurgb60 ? kTvEuRgb60 : kTvPal; }
+// The format the console is showing: NTSC on an NTSC console (the build's
+// region, builds.hpp); a PAL console set to 60 Hz shows EuRGB60. The game
+// only asks whether it is NTSC (0) here.
+QILIN_NATIVE(VIGetTvFormat) { c.r[3] = console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal; }
 // 1: the cable can carry progressive scan.
 QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = console().component ? 1 : 0; }
 

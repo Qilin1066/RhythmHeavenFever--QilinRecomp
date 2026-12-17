@@ -76,7 +76,8 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Beat the Beat",
-            "Game: your own Beat the Beat: Rhythm Paradise, the Europe/Australia disc SOMP01, revision 0, extracted with Dolphin "
+            "Game: your own Rhythm Heaven Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise (the "
+            + "Europe/Australia disc SOMP01), revision 0, extracted with Dolphin "
             + "(right-click the game, Properties, Filesystem, right-click the disc, Extract Entire Disc). Copy that folder to this "
             + "phone and choose it here: the one holding sys and files, or the folder above it holding DATA.\n\n"
             + "Touch: tap A (right) and B (left) in time with the music, with a thumb each. Where the game wants both at once, press "
@@ -145,23 +146,35 @@ public final class LauncherActivity extends Activity {
         DocumentTree.Entry sys = child(top, "sys"), files = child(top, "files");
         if (sys == null || files == null)
             throw new IOException("This folder doesn't hold sys and files. Choose the folder you extracted the disc into with Dolphin.");
+        // The disc header holds the game's ID (six bytes), disc number and revision: read where it is,
+        // before the copy, so another game or revision is said at once, not after copying gigabytes.
+        DocumentTree.Entry boot = null;
+        for (DocumentTree.Entry entry : DocumentTree.children(getContentResolver(), tree, sys.id, false))
+            if (!entry.folder && entry.name.equals("boot.bin")) boot = entry;
+        if (boot == null) throw new IOException("This extracted disc has no sys/boot.bin: extract the entire disc with Dolphin again.");
+        byte[] id = new byte[8];
+        try (InputStream header = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, boot.id))) {
+            if (header == null) throw new IOException("sys/boot.bin can't be read.");
+            new java.io.DataInputStream(header).readFully(id);
+        } catch (java.io.EOFException e) {
+            throw new IOException("sys/boot.bin is too short.", e);
+        }
+        String game = new String(id, 0, 6, StandardCharsets.US_ASCII);
+        // Either release, revision 0: the build on the phone checks its main.dol (qilin identify).
+        if (!(game.equals("SOME01") || game.equals("SOMP01")) || id[7] != 0)
+            throw new IOException("This is " + game + " revision " + id[7] + ". The app needs the North American disc SOME01 "
+                + "(Rhythm Heaven Fever) or the Europe/Australia disc SOMP01 (Beat the Beat: Rhythm Paradise), revision 0.");
+        // Room for the copy, said before it starts rather than as a full phone partway through.
+        long need = DocumentTree.size(getContentResolver(), tree, sys.id) + DocumentTree.size(getContentResolver(), tree, files.id);
+        long free = temporary.getParentFile() != null ? temporary.getParentFile().getUsableSpace() : 0;
+        if (free > 0 && need > free)
+            throw new IOException("Copying the game needs " + ((need >> 20) + 1) + " MB free on this phone, and " + (free >> 20)
+                + " MB are. Free some space and choose the folder again.");
         java.nio.file.Files.createDirectory(temporary.toPath());
         java.util.function.LongConsumer progress =
             total -> runOnUiThread(() -> status.setText("Copying your game… " + (total >> 20) + " MB"));
         long copied = DocumentTree.copy(getContentResolver(), tree, sys.id, new File(temporary, "sys"), 0, false, 8L << 20, progress);
         DocumentTree.copy(getContentResolver(), tree, files.id, new File(temporary, "files"), copied, false, 8L << 20, progress);
-        // The disc header holds the game's ID (six bytes), disc number and revision.
-        byte[] id = new byte[8];
-        try (java.io.DataInputStream in = new java.io.DataInputStream(new FileInputStream(new File(temporary, "sys/boot.bin")))) {
-            in.readFully(id);
-        } catch (java.io.FileNotFoundException e) {
-            throw new IOException("This extracted disc has no sys/boot.bin: extract the entire disc with Dolphin again.", e);
-        } catch (java.io.EOFException e) {
-            throw new IOException("sys/boot.bin is too short.", e);
-        }
-        String game = new String(id, 0, 6, StandardCharsets.US_ASCII);
-        if (!game.equals("SOMP01") || id[7] != 0)
-            throw new IOException("This is " + game + " revision " + id[7] + ". The app needs the Europe/Australia disc SOMP01, revision 0.");
         if (!new File(temporary, "sys/main.dol").isFile()) throw new IOException("This extracted disc has no sys/main.dol.");
         if (DeviceBuild.installed(this)) DeviceBuild.checkDisc(this, temporary);
     }

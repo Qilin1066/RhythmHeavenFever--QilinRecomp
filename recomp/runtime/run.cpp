@@ -21,7 +21,9 @@
 #include <thread>
 
 #include "bot.hpp"
+#include "builds.hpp"
 #include "command_line.hpp"
+#include "console.hpp"
 #include "dol.hpp"
 #include "dvd.hpp"
 #include "host.hpp"
@@ -63,16 +65,14 @@ using namespace qilin;
 
 namespace {
 
-// What __start has done by the time it calls OSInit, in the supported build
-// (docs/dol-analysis.md): __init_registers' stack pointer and small-data
-// bases, the 8-byte terminating stack frame, and __init_hardware's
-// paired-single set-up (HID2's LSQE and PSE bits; the GQRs cleared).
-// __init_data has nothing to do: its ROM copy table maps each section onto
-// itself and the loader leaves BSS zeroed.
-constexpr uint32_t kStackTop = 0x803E7488u, kSmallData2 = 0x8032A680u, kSmallData = 0x80328500u;
+// What __start has done by the time it calls OSInit (docs/dol-analysis.md):
+// __init_registers' stack pointer and small-data bases (the build's,
+// builds.hpp's Startup), the 8-byte terminating stack frame, and
+// __init_hardware's paired-single set-up (HID2's LSQE and PSE bits; the GQRs
+// cleared). __init_data has nothing to do: its ROM copy table maps each
+// section onto itself and the loader leaves BSS zeroed. __start's return
+// addresses are the build's too, so the game sees the link register it would.
 constexpr uint32_t kHid2 = 920, kHid2Lsqe = 0x80000000u, kHid2Pse = 0x20000000u;
-// __start's return addresses, so the game sees the link register it would.
-constexpr uint32_t kAfterOSInit = 0x80004170u, kAfterInitUser = 0x800041A8u, kAfterMain = 0x800041B4u;
 
 // The build: the game, its version and the platform (report.hpp's g_build).
 constexpr const char* kBuild = "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION " (" QILIN_BUILD_PLATFORM ")";
@@ -216,16 +216,28 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (folder && !rt::open_disc(arg)) return 2;
-    const KnownBuild* build = known_build(dol->sha256);
+    // The build's description (builds.hpp), chosen by main.dol: a pinned
+    // build by its SHA-256, an unchecked one by the SHA-1 its decomp records.
+    const Build* build = build_for(*dol);
     if (!build) {
-        std::fprintf(stderr, "qilin_run: %s is not the supported build (SHA-256 %s)\n", argv[1], dol->sha256.c_str());
-        // What is: another region, revision or a modified main.dol won't run (its code is another's).
+        std::fprintf(stderr, "qilin_run: %s is not a build this port knows (SHA-256 %s)\n", argv[1], dol->sha256.c_str());
+        // What is: another revision or a modified main.dol won't run (its code is another's).
         for (const KnownBuild& b : known_builds())
             std::fprintf(stderr, "qilin_run: this port plays %.*s: disc %.*s, revision %u, extracted unmodified\n", int(b.title.size()),
                          b.title.data(), int(b.disc_id.size()), b.disc_id.data(), b.revision);
         return 2;
     }
-    rt::init_nand(build->disc_id);
+    if (!build->checked())
+        std::fprintf(stderr,
+                     "qilin_run: %.*s (%.*s) is unchecked (%.*s; main.dol SHA-256 %s): anything its description gets wrong "
+                     "stops with a message\n",
+                     int(build->title.size()), build->title.data(), int(build->disc_id.size()), build->disc_id.data(),
+                     int(build->source.size()), build->source.data(), dol->sha256.c_str());
+    set_running_build(*build);
+    rt::g_console_region = {build->video == Video::Ntsc, build->default_language, build->languages};
+    // One save for every region: the flash's title folder is the build's
+    // save_game_code's (nand.cpp), whichever disc's ID the game sees.
+    rt::init_nand(build->disc_id, build->save_game_code);
     // A save chosen in the settings menu's Save recovery goes back before the
     // game opens a file (save_history.hpp). One that can't is said here and
     // in the menu, and the game plays the save it has.
@@ -251,13 +263,26 @@ int main(int argc, char** argv) {
 #endif
     std::fprintf(stderr, "qilin_run: %zu of %zu replaced functions have native code\n", rt::natives_bound(),
                  rt::g_native_count);
+    if (!build->checked()) {
+        // What its own code can confirm of an unchecked build's description, before
+        // anything runs on it (the lift checked the same; this catches a mixed-up build).
+        const std::string problems = verify_build(*build, *dol,
+                                                  {rt::require_function("OSInit"), rt::require_function("__init_user"),
+                                                   rt::require_function("main")});
+        if (!problems.empty()) {
+            std::fprintf(stderr, "qilin_run: stopped: %.*s's description doesn't match this main.dol:\n%s",
+                         int(build->disc_id.size()), build->disc_id.data(), problems.c_str());
+            return 2;
+        }
+    }
 
+    const Startup& start = build->startup;
     rt::Context c;
-    c.r[1] = kStackTop - 8;
+    c.r[1] = start.stack_top - 8;
     rt::poke32(c.r[1], 0xFFFFFFFFu);
     rt::poke32(c.r[1] + 4, 0xFFFFFFFFu);
-    c.r[2] = kSmallData2;
-    c.r[13] = kSmallData;
+    c.r[2] = start.sda2_base;
+    c.r[13] = start.sda_base;
     c.spr[kHid2] = kHid2Lsqe | kHid2Pse;
     // With a window, the game runs on a thread of its own and the main thread
     // keeps the window (host.hpp). The boot thread's context is adopted by
@@ -282,16 +307,17 @@ void run_game(rt::Context& c) {
     rt::set_thread_context(&c);
     if (!rt::init_threads(c)) end(2);
     start_time_limit();
+    const Startup& start = running_build()->startup;
     try {
-        call_from(c, rt::require_function("OSInit"), kAfterOSInit);
+        call_from(c, rt::require_function("OSInit"), start.after_os_init);
         rt::adopt_boot_thread(&c);
-        call_from(c, rt::require_function("__init_user"), kAfterInitUser);
+        call_from(c, rt::require_function("__init_user"), start.after_init_user);
         c.r[3] = 0;  // argc, argv: none (the disc's bi2 passes no arguments)
         c.r[4] = 0;
-        call_from(c, rt::require_function("main"), kAfterMain);
+        call_from(c, rt::require_function("main"), start.after_main);
         // __start branches to exit without linking: it returns nowhere.
-        c.lr = kAfterMain;
-        rt::call(c, rt::require_function("exit"), kAfterMain);
+        c.lr = start.after_main;
+        rt::call(c, rt::require_function("exit"), start.after_main);
         std::fprintf(stderr, "qilin_run: stopped: exit returned\n");
         end(1);
     } catch (const rt::Stop& s) {

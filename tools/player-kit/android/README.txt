@@ -3,8 +3,9 @@ Beat the Beat for Android - setup guide
 
 START HERE: ON YOUR WINDOWS PC
 Requires a 64-bit Intel/AMD Windows PC, an internet connection, several GB
-of free storage, and your own copy of Beat the Beat: Rhythm Paradise, the
-Europe/Australia disc SOMP01, revision 0, extracted into a folder with
+of free storage, and your own copy of the game, revision 0: Rhythm Heaven
+Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise
+(the Europe/Australia disc SOMP01), extracted into a folder with
 Dolphin (right-click the game, Properties, Filesystem, right-click the disc,
 Extract Entire Disc). A .wbfs, .iso or .rvz isn't read as it is.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.

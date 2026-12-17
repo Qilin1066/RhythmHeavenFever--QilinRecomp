@@ -52,6 +52,23 @@ final class DocumentTree {
         return entries;
     }
 
+    // The bytes of every file under `parent` (as the provider gives their sizes; one it doesn't counts 0).
+    static long size(ContentResolver resolver, Uri tree, String parent) throws IOException {
+        long total = 0;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
+        List<String> folders = new ArrayList<>();
+        try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
+            if (cursor == null) throw new IOException("Cannot read the chosen folder.");
+            while (cursor.moveToNext()) {
+                if (Document.MIME_TYPE_DIR.equals(cursor.getString(1))) folders.add(cursor.getString(0));
+                else if (!cursor.isNull(2)) total += Math.max(0, cursor.getLong(2));
+            }
+        }
+        for (String folder : folders) total += size(resolver, tree, folder);
+        return total;
+    }
+
     static long copy(ContentResolver resolver, Uri tree, String parent, File target, long copied, boolean ignoreHidden,
                      long interval, LongConsumer progress) throws IOException {
         return copy(resolver, tree, parent, target, copied, ignoreHidden, interval, progress, new HashSet<>(), new byte[1024 * 1024]);

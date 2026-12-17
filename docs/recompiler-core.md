@@ -26,7 +26,7 @@ It parses the header's 7 text and 11 data slots, BSS and entry point, and builds
 - code that isn't word-aligned;
 - an entry point that isn't an instruction in a text section.
 
-The SHA-256 of the whole file identifies the build; `known_build()` lists the one this port supports. The SHA-256 is our own (FIPS 180-4), tested against the standard vectors and the padding edges.
+The SHA-256 of the whole file identifies the build; `known_build()` lists the one this port has pinned, and `build_for()` (`builds.hpp`) chooses each known build's description, the unchecked USA build's by the SHA-1 its decomp records (`runtime.md`, "Builds and regions"). The SHA-256 is our own (FIPS 180-4), tested against the standard vectors and the padding edges.
 
 ### Decoder (`recomp/src/decoder.*`)
 Our own, table-driven. One row per base instruction (**222**: the 750CL's integer, floating-point, load/store, branch, condition-register, system, cache and synchronisation instructions, and the paired singles), with its opcode, extended opcode, operand fields in objdump's order, and flags (record/overflow/link/absolute bits, branch, load, store, float, paired, privileged, cache, sync) for the analysis passes and the lifter. The decode tables are built once: one slot per primary opcode, and for the five primary opcodes with extended opcodes (4, 19, 31, 59, 63) a slot per value of the 10-bit extended-opcode field (bits 21–30), filled from the rows (10-bit, 9-bit XO, 6-bit and 5-bit A-form extended opcodes). Bit numbers in these docs are IBM's, from 0 at the most significant. Building the tables fails if two rows claim the same encoding.

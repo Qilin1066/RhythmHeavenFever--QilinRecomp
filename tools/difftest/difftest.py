@@ -48,8 +48,10 @@ import paired  # noqa: E402
 MEM1, MEM1_SIZE = 0x80000000, 24 << 20
 MAGIC = 0x80003000          # the return address the caller gives: zero memory below the image
 STUB = 0x80002F00           # sets XER with mtxer (see Original.run), then branches to the function
-STACK_TOP = 0x803E7400      # __init_registers sets r1 to 0x803E7488
-R2, R13 = 0x8032A680, 0x80328500  # small-data bases, from __init_registers
+# The stack's top and the small-data bases are the build's own: what its __init_registers sets
+# (init_registers, below; the PAL build's r1 0x803E7488 gives a STACK_TOP of 0x803E7400, r2
+# 0x8032A680, r13 0x80328500, as recomp/src/builds.cpp describes it). Set by init_worker.
+STACK_TOP = R2 = R13 = None
 HEAP, HEAP_SIZE = 0x81000000, 0x10000
 STACK_FILL = 0x4000
 XER_MASK = 0xE000007F
@@ -74,6 +76,24 @@ def load_dol(path):
             if i < 7:
                 text.append((addr, addr + size))
     return bytes(image), text
+
+
+def init_registers(image, text):
+    """(STACK_TOP, r2, r13) from __init_registers' lis/ori pairs in the first text section (.init):
+    the trials' stack sits just below the build's own stack top, r2 and r13 are the build's."""
+    lo, hi = min(text)
+    found = {}
+    for a in range(lo, hi - 4, 4):
+        lis, ori = struct.unpack(">II", image[a - MEM1:a - MEM1 + 8])
+        d = lis >> 21 & 31
+        if (lis >> 26 == 15 and lis >> 16 & 31 == 0 and ori >> 26 == 24 and ori >> 21 & 31 == d and ori >> 16 & 31 == d
+                and d in (1, 2, 13) and d not in found):
+            found[d] = (lis & 0xFFFF) << 16 | (ori & 0xFFFF)
+    missing = [f"r{d}" for d in (1, 2, 13) if d not in found]
+    if missing:
+        raise SystemExit(f"difftest: no lis/ori pair sets {', '.join(missing)} in the first text section "
+                         f"({lo:08X}-{hi:08X}): is this a CodeWarrior main.dol?")
+    return found[1] & ~0xFF, found[2], found[13]
 
 
 def functions(gen):
@@ -509,7 +529,9 @@ _worker = {}
 
 
 def init_worker(harness, dol, not_lifted, trials, seed):
+    global STACK_TOP, R2, R13
     image, text = load_dol(dol)
+    STACK_TOP, R2, R13 = init_registers(image, text)
     _worker.update(original=Original(image, text, not_lifted), lifted=Lifted(harness, dol), image=image,
                    trials=trials, seed=seed)
 

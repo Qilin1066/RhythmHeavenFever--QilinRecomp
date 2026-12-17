@@ -5,7 +5,7 @@
 The requirements and scope are the same as GBTGhoulies--QilinRecomp's (Grabbed by the Ghoulies). Where the Wii differs from the Xbox, this document says how the same rule applies.
 
 ## Targets
-- **Game:** *Beat the Beat: Rhythm Paradise*, Europe/Australia, disc `SOMP01`, revision 0, recognised by the SHA-256 of `main.dol`. Other regions are other binaries and out of scope for now.
+- **Game:** *Beat the Beat: Rhythm Paradise*, Europe/Australia, disc `SOMP01`, revision 0, recognised by the SHA-256 of `main.dol`. Other regions are other binaries: the USA release (`SOME01`) has an unchecked description from the decomp (`runtime.md`, "Builds and regions"), waiting for a disc to check it on.
 - **Platforms:** 64-bit Windows, Linux and macOS (Intel and Apple Silicon), on x86-64 or ARM64, with Vulkan. See *Hardware scope* below.
 - **Language:** **C++23** throughout (recompiler, generated code and runtime). Minimum compilers: GCC 14, Clang 19, Xcode 16, Visual Studio 2022 17.10.
 - **Graphics API:** **Vulkan 1.3, and only Vulkan.** We require the 1.3 core API, and only the optional features and limits that Mesa's v3dv driver on a Pi 4 provides, so one render path works everywhere (MoltenVK on macOS). See *Vulkan baseline* below.

@@ -63,7 +63,11 @@ bool display_vblank(uint64_t& vblank_ns, uint64_t& period_ns);
 // Guest memory for the runtime's own objects that the game's code works on
 // (GX's FIFO object, VI's thread queue): a block OSInit keeps back from the
 // top of the MEM1 arena. Zeroed; never freed. Stops when it runs out.
+// With a disc it is the disc's file table's place above the arena (whatever
+// its size, at least kMinScratchBytes: 136 bytes are used); without one,
+// kScratchBytes below OSInit's default end.
 inline constexpr uint32_t kScratchBytes = 64u << 10;
+inline constexpr uint32_t kMinScratchBytes = 1024u;
 void set_scratch(uint32_t lo, uint32_t hi);
 uint32_t guest_alloc(uint32_t bytes, uint32_t align);
 

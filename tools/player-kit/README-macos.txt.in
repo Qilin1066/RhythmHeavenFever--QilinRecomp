@@ -1,25 +1,39 @@
 @TITLE@ QilinRecomp for macOS (Apple silicon and Intel)
 ==============================================================
 
-@FULL_TITLE@ (@STUDIO@; Rhythm Heaven Fever in North America),
+@FULL_TITLE@ (@STUDIO@; Beat the Beat: Rhythm Paradise in Europe and Australia),
 recompiled to run natively: the game's own program translated into C++ and
 compiled for your Mac, drawn with Vulkan (through MoltenVK, which comes
 with the app).
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-extracted into a folder with Dolphin. Other regions and revisions (Rhythm
-Heaven Fever, Minna no Rhythm Tengoku) are other programs and aren't
-supported.
+No game data is included. You need your own copy of the game: @RELEASE@, as
+a disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso) or extracted into a
+folder. Only these releases work: other regions and revisions (such as Minna
+no Rhythm Tengoku, the Japanese release) are other programs, with no build
+of this project. Both releases keep their save in the same place, so a save
+carries over from one to the other. The North American release plays as an
+American Wii does: always 60 Hz, in English, French or Spanish. Nothing
+needs installing, and nothing is uploaded ("Your disc" below).
 
 
-Your game folder
-----------------
-In Dolphin, right-click the game in the list, choose Properties, open the
-Filesystem tab, right-click the disc at the top and choose Extract Entire
-Disc, and pick an empty folder. The folder you need is the one holding
-"sys" and "files": if Dolphin made a DATA folder inside the one you picked,
-it is that DATA folder. A .wbfs, .iso or .rvz file can't be read as it is:
-extract it first.
+Your disc
+---------
+A disc image is simplest: choose it, and the launcher unpacks it (a minute
+or two, once) into its data folder (or, that drive too full, a "QilinRecomp
+discs" folder beside the image). An .rvz or .wia image is read by this
+download itself. For a .wbfs, .iso, .gcz or .ciso, which hold the encrypted
+disc, it uses Dolphin's disc tool: Dolphin 2609, downloaded once from
+dolphin-emu.org into the qilin/tools folder beside your saves, checked
+against its SHA-256 and shared by every QilinRecomp game. Dolphin is free
+software under the GNU GPL (source: https://github.com/dolphin-emu/dolphin)
+and no part of this download, which decrypts nothing itself. Offline, a
+Dolphin installed here is used instead.
+
+Or extract the disc yourself: in Dolphin, right-click the game in the list,
+choose Properties, open the Filesystem tab, right-click the disc at the top
+and choose Extract Entire Disc, and pick an empty folder. The folder you
+need is the one holding "sys" and "files": if Dolphin made a DATA folder
+inside the one you picked, it is that DATA folder.
 
 
 Playing
@@ -41,8 +55,9 @@ Playing
    have it yet, the app says so: click "Install Apple's command line
    tools", follow Apple's installer (a few minutes), then click "Check
    again".
-4. Click "Choose your extracted disc" and pick the folder above, or drag it
-   onto the window. It tells you straight away if it is the wrong game,
+4. Click "Choose your disc" and pick your disc image (or "Choose an
+   extracted disc's folder" for a folder), or drag either onto the
+   window. It tells you straight away if it is the wrong game,
    another region or another revision, or if part of the disc is missing.
 5. Wait for the first build: a few minutes. Your game files never leave
    your Mac.
@@ -76,7 +91,7 @@ Playing on an iPad
 ------------------
 Once the game is built for your Mac, "Play on iPad" builds it for an iPad
 (or iPhone, iOS 16 or newer) too, from the same compiled game, and installs
-it there with a copy of your extracted disc. It needs Xcode (the full one,
+it there with a copy of your unpacked disc. It needs Xcode (the full one,
 free from the App Store), your Apple ID added in Xcode (Settings, Accounts:
 a free one works) and the iPad connected and trusted, with Developer Mode on
 (Settings, Privacy & Security); the app says what's missing. With a free
@@ -110,12 +125,15 @@ Controls
 A Wii Remote held upright, buttons only (no motion controls).
 
   Controller               Keyboard                     Wii Remote
-  south button (Xbox A),   A, Right Shift, Right        A
-  right shoulder           arrow, Space
-  east button (Xbox B),    B, Left Shift, Left arrow    B (the trigger)
+  the button labelled A    A, Right Shift, Right        A
+  (PlayStation: cross),    arrow, Space
+  right shoulder
+  the button labelled B    B, Left Shift, Left arrow    B (the trigger)
+  (PlayStation: circle),
   left shoulder, right
   trigger
-  west, north buttons      1, 2                         1, 2
+  X, Y (PlayStation:       1, 2                         1, 2
+  square, triangle)
   Start, Back              Return; Delete or Tab        +; -
   Guide                    H                            HOME
   d-pad, left stick        I J K L, Up and Down arrows  the d-pad
@@ -144,7 +162,7 @@ What's in the app
 -----------------
 Right-click @TITLE@.app, Show Package Contents:
 
-Contents/MacOS/Play @TITLE@     chooses your extracted disc, builds the
+Contents/MacOS/Play @TITLE@     chooses your disc, builds the
                                   game (once) and starts it
 Contents/Resources/kit/qilin      the recompiler: turns the disc's @BOOT@
                                   into C++

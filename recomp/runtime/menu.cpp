@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "capture.hpp"
+#include "console.hpp"
 #include "gx_vulkan.hpp"
 #include "host.hpp"
 #include "machine.hpp"
@@ -954,14 +955,20 @@ void Menu::display_page() {
 void Menu::game_page() {
     Settings& s = settings();
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
-    // A PAL Wii's languages (the disc has English, German, French, Spanish and Italian)
+    // The languages a Wii of the game's region offers (console.hpp): a PAL
+    // Wii's six (the PAL disc has English, German, French, Spanish and
+    // Italian), an American Wii's English, French and Spanish.
+    const ConsoleRegion& region = g_console_region;
     int lang = std::clamp(int(s.language), int(Settings::kLanguageLeast), int(Settings::kLanguageMost));
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
         for (int i = Settings::kLanguageLeast; i <= Settings::kLanguageMost; ++i)
-            if (ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
+            if ((region.languages >> i & 1u) && ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
         ImGui::EndCombo();
     }
-    ImGui::Checkbox("60 Hz (EuRGB60; off: PAL 50 Hz)", &s.sixty_hz);
+    if (region.ntsc)
+        ImGui::TextDisabled("60 Hz: this release is for NTSC consoles.");
+    else
+        ImGui::Checkbox("60 Hz (EuRGB60; off: PAL 50 Hz)", &s.sixty_hz);
     ImGui::Checkbox("Widescreen (16:9; off: 4:3)", &s.widescreen);
     ImGui::Checkbox("Progressive scan", &s.progressive);
     // The game plays surround as Dolby Pro Logic II (dpl2.hpp), for a

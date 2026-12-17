@@ -106,9 +106,55 @@ function(qilin_tool target)
 endfunction()
 
 # ---- The DOL loader: runtime code too (no std::format) ----
-add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/sha256.cpp)
+# builds.cpp: each known build's description (builds.hpp), which the tools and the runtime read.
+add_library(qilin_dol STATIC recomp/src/dol.cpp recomp/src/builds.cpp recomp/src/sha256.cpp recomp/src/sha1.cpp)
 target_include_directories(qilin_dol PUBLIC recomp/src recomp/runtime)  # recomp/runtime: path.hpp, command_line.hpp
 target_link_libraries(qilin_dol PRIVATE qilin_warnings)
+
+# ---- Compressed disc images (compressed_disc.hpp): GCZ, WIA and RVZ, read in place ----
+# The decompressors come from libchdr (BSD-3-Clause) v0.3.0, fetched and
+# pinned as in Toy Commander, of which only the libraries it bundles are built:
+# the LZMA SDK's decoder (public domain; LZMA, and LZMA2's chunks on top of
+# it), miniz (Unlicense; zlib, for GCZ) and zstd's decompressor (taken under
+# its BSD licence; RVZ). Its own CMake project is added by hand (SOURCE_SUBDIR
+# points nowhere) so its test programs stay out of the build; its CHD library
+# is never built (nothing links it). Runtime code: no std::format.
+include(FetchContent)
+FetchContent_Declare(libchdr
+    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
+    SOURCE_SUBDIR no-cmake)
+FetchContent_MakeAvailable(libchdr)
+set(qilin_saved_shared ${BUILD_SHARED_LIBS})
+set(BUILD_SHARED_LIBS OFF)
+set(WITH_SYSTEM_ZLIB OFF CACHE BOOL "" FORCE)
+set(WITH_SYSTEM_ZSTD OFF CACHE BOOL "" FORCE)
+set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on any target
+add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
+set(BUILD_SHARED_LIBS ${qilin_saved_shared})
+set(QILIN_DECOMPRESSORS chdr-lzma miniz zstd)
+foreach(library IN LISTS QILIN_DECOMPRESSORS)
+    set_target_properties(${library} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    if(MSVC)
+        target_compile_options(${library} PRIVATE /W0)  # third-party code: its warnings aren't ours
+    else()
+        target_compile_options(${library} PRIVATE -w)
+    endif()
+endforeach()
+add_library(qilin_compressed STATIC recomp/src/compressed_disc.cpp)
+target_include_directories(qilin_compressed PUBLIC recomp/src)
+target_include_directories(qilin_compressed SYSTEM PRIVATE ${libchdr_SOURCE_DIR}/deps/lzma-25.01/include
+                           ${libchdr_SOURCE_DIR}/deps/miniz-3.1.1 ${libchdr_SOURCE_DIR}/deps/zstd-1.5.7)
+target_link_libraries(qilin_compressed PRIVATE ${QILIN_DECOMPRESSORS} qilin_warnings)
+set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# zstd's licence text, which libchdr's copy of its code doesn't carry: for the
+# downloads' LICENSES folder (libchdr's LICENSE.txt, the LZMA SDK's LICENSE and
+# miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
+set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
+if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
+    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
+         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+endif()
 
 # ---- Recompiler core ----
 add_library(qilin_core STATIC
@@ -119,10 +165,11 @@ add_library(qilin_core STATIC
     recomp/src/hwaccess.cpp
     recomp/src/libraries.cpp
     recomp/src/identify.cpp
+    recomp/src/extract.cpp
     recomp/src/symbols.cpp
 )
 target_include_directories(qilin_core PUBLIC recomp/src)
-target_link_libraries(qilin_core PUBLIC qilin_dol PRIVATE qilin_warnings)
+target_link_libraries(qilin_core PUBLIC qilin_dol qilin_compressed PRIVATE qilin_warnings)
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
@@ -715,6 +762,13 @@ if(WIN32)
 endif()
 qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
+# The builds' descriptions (builds.hpp): choosing one by main.dol, the PAL build's values, and the
+# USA build's table against the decomp's own files.
+add_executable(qilin_build_test recomp/tests/build_test.cpp)
+target_link_libraries(qilin_build_test PRIVATE qilin_core qilin_warnings)
+target_compile_definitions(qilin_build_test PRIVATE QILIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+qilin_tool(qilin_build_test)
+add_test(NAME qilin_build_test COMMAND qilin_build_test)
 # The disc's reads (dvd.cpp) on a synthetic extracted disc.
 add_executable(qilin_dvd_test recomp/tests/dvd_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
     recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
@@ -734,7 +788,7 @@ qilin_tool(qilin_os_font_test)
 add_test(NAME qilin_os_font_test COMMAND qilin_os_font_test)
 # GX display lists (gx_fifo.cpp) called from synthetic guest memory.
 add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
-    recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
+    recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp)
 target_link_libraries(qilin_gx_fifo_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_gx_fifo_test)
 add_test(NAME qilin_gx_fifo_test COMMAND qilin_gx_fifo_test)

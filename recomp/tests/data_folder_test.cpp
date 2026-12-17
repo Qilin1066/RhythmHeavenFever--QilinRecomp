@@ -81,6 +81,9 @@ int main(int argc, char** argv) {
         check(!qilin::rt::lock_data_folder(0), "a second taker is refused while it's held");
         check(!qilin::rt::lock_data_folder(200), "and still refused after waiting");
         qilin::rt::unlock_data_folder();
+#if defined(_WIN32)
+        check(!std::filesystem::exists(chosen / "beatthebeat.lock", ec), "let go, beatthebeat.lock is gone (none left behind after a run)");
+#endif
         check(qilin::rt::lock_data_folder(0), "once let go, it can be taken again");
         qilin::rt::unlock_data_folder();
     } else if (mode == "move" || mode == "move-held") {

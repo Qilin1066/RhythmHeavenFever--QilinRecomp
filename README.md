@@ -2,11 +2,29 @@
 
 **Plays on Windows, macOS, Linux and iPad / iPhone (iOS)**, with an experimental Android build. The Mac download installs it on your iPad or iPhone.
 
-A static recompilation of **Beat the Beat: Rhythm Paradise** (Nintendo, Wii, 2012; *Rhythm Heaven Fever* in North America) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Rhythm Heaven Fever** (Nintendo, Wii, 2012; *Beat the Beat: Rhythm Paradise* in Europe and Australia) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64, and for the iPad through the Mac download. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (the download needs macOS 14.5 or later, for the Xcode 16 command line tools that build the game).
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the Europe/Australia release, disc `SOMP01`, revision 0. The tools read `main.dol` and the disc files from a path you give them.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the North American release (*Rhythm Heaven Fever*, disc `SOME01`) or the Europe/Australia one (*Beat the Beat: Rhythm Paradise*, disc `SOMP01`), revision 0. The tools read `main.dol` and the disc files from a path you give them.
 >
 > This is an independent project, not affiliated with or endorsed by Nintendo. *Rhythm Paradise*, *Rhythm Heaven* and Wii are Nintendo's trademarks.
+
+## Your disc
+
+**Two releases work: the North American disc and the Europe/Australia one.** Each is its own program (the same game, linked differently), and both are played and checked here. The Japanese release (*Minna no Rhythm Tengoku*, `SOMJ01`) and any other region or revision are other programs, with no build of this project.
+
+| Game | Release | Disc ID | Revision | `main.dol` SHA-256 |
+|---|---|---|---|---|
+| Rhythm Heaven Fever | North America (USA) | `SOME01` | 0 | `e6ebeb5c894369f65dbe24cef3081d1ecb8653d611dcf258673fad649e2367ff` |
+| Beat the Beat: Rhythm Paradise | Europe, Australia | `SOMP01` | 0 | `2e0368359106a2eef773c70ef083e89aafe1e49603eefc7f16b9ed414cd098fe` |
+
+Only these releases work: another region or revision is refused at once, with what it is.
+
+- **One save for both:** both releases keep their save in the same place (`nand/title/00010000/534f4d50/data` in the data folder, below), so a save carries over from one to the other: the North American release reads a save the Europe/Australia one made, files, Flow and medals included.
+- **The North American release plays as an American Wii does:** always 60 Hz (the settings menu's 60 Hz switch is the Europe/Australia release's alone), and in English, French or Spanish, an American Wii's languages (a language it doesn't offer, set for the other release, reads as English).
+- **File types:** a disc image (`.rvz`, `.wia`, `.wbfs`, `.iso`, `.gcz` or `.ciso`), or the folder you extracted the disc into with Dolphin (the one holding `sys` and `files`). Nothing to install, and nothing is uploaded.
+- **How they are read:** `.rvz` and `.wia` images keep the game's data unencrypted, and this download reads them itself; for the encrypted ones (`.wbfs`, `.iso`, `.gcz`, `.ciso`), which this project never decrypts, the launcher downloads Dolphin's disc tool once (Dolphin 2609 from dolphin-emu.org, checked against its SHA-256 and kept in `qilin/tools` in your data folder for every QilinRecomp game) and runs it in the background, Dolphin being free software under the [GPL, version 2 or later](https://github.com/dolphin-emu/dolphin/blob/master/COPYING) ([source](https://github.com/dolphin-emu/dolphin)) and no part of this download. On Linux, which has no Dolphin download to fetch, those four need an installed Dolphin (Flatpak or your distribution's package), or convert the image to `.rvz` once (Dolphin: right-click the game, Convert File).
+- **From your own console:** dump your disc with your Wii as in [Dolphin's guide to ripping games](https://dolphin-emu.org/docs/guides/ripping-games/) (Dolphin's Properties, Info tab, shows the disc's ID and revision).
+- **Checking a dump:** the launcher checks it when you choose it, and so can you, in the download folder: `kit\qilin.exe identify <image or folder> --json --build "Rhythm Heaven Fever"` (`kit/qilin` on Linux and macOS). An image is checked by its disc header (ID and revision), the unpacked disc by `sys/main.dol`'s SHA-256 (above). The right disc says, for example, `This is Rhythm Heaven Fever (USA), disc SOME01 revision 0: the right disc.`; anything else says what it is and what is needed, for example `This is the game's release for Japan (SOMJ01), revision 0, an RVZ image. There is no build of this project for it. This download is for Rhythm Heaven Fever (USA), disc SOME01 revision 0 or Beat the Beat: Rhythm Paradise (Europe, Australia), disc SOMP01 revision 0.`
 
 ## Features
 
@@ -39,7 +57,7 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 
 | Part | State |
 |---|---|
-| DOL loader | ✅ the PAL build recognised by SHA-256 |
+| DOL loader | ✅ the North American and Europe/Australia builds recognised by SHA-256 |
 | Broadway decoder | ✅ all 222 instructions; 0 unexplained disagreements with GNU binutils over ~38 million swept words and all 512,944 of the game's |
 | Function discovery and control flow | ✅ 8,171 functions, all 157 jump tables proven; 102 words still unknown to `qilin coverage` (data, `docs/dol-analysis.md`) |
 | Names and libraries | ✅ 8,043 of the decomp's 8,103 functions matched; 74% of the code lifted (`docs/code-analysis.md`) |
@@ -59,11 +77,11 @@ Finished: it plays with sound, saves, the keyboard or a gamepad, and a settings 
 
 ## Playing
 
-[RecompLauncher](https://recomplauncher.com/) can also set up and launch the desktop releases. In its setup, choose the extracted Europe/Australia disc folder containing `sys` and `files`. Keep that folder for play and updates. RecompLauncher manages its own copy of the settings and saves, and can back up the saves from its managed install. On macOS, install Apple's Command Line Tools before setup (`xcode-select --install`).
+[RecompLauncher](https://recomplauncher.com/) can also set up and launch the desktop releases. In its setup, choose your disc image (North American or Europe/Australia), or the folder you extracted it into (the one containing `sys` and `files`). Keep the image or folder for play and updates. RecompLauncher manages its own copy of the settings and saves, and can back up the saves from its managed install. On macOS, install Apple's Command Line Tools before setup (`xcode-select --install`).
 
 A built game can't be shared: it is compiled from the game's own code. So the downloads carry everything else, and the first start builds the game on your computer from your own disc.
 
-1. Extract your disc to a folder with Dolphin: right-click the game, Properties, Filesystem, right-click the disc, Extract Entire Disc. It must be the Europe/Australia release, disc `SOMP01`, revision 0. A `.wbfs`, `.iso` or `.rvz` isn't read as it is.
+1. Have your disc ready: the North American release (disc `SOME01`) or the Europe/Australia one (`SOMP01`), revision 0, as a disc image (`.rvz`, `.wia`, `.wbfs`, `.iso`, `.gcz` or `.ciso`: nothing to install, "Your disc" above says how each is read), or extracted to a folder with Dolphin (right-click the game, Properties, Filesystem, right-click the disc, Extract Entire Disc). The Android setup takes the extracted folder.
 2. From the [Releases page](https://github.com/Qilin1066/RhythmHeavenFever--QilinRecomp/releases), download the file for your computer:
 
    | Computer | Download |
@@ -89,10 +107,10 @@ The download holds the recompiler (`qilin`), the prebuilt runtime, a C++ compile
 
 ### Windows (installer, from the source)
 
-1. Extract your disc to a folder (Dolphin: right-click the game, Properties, Filesystem, right-click "Disc", Extract Entire Disc). It must be the PAL release, `SOMP01`.
+1. Extract your disc to a folder (Dolphin: right-click the game, Properties, Filesystem, right-click "Disc", Extract Entire Disc). It must be the North American release, `SOME01`, or the Europe/Australia one, `SOMP01` (revision 0).
 2. Double-click **`install.cmd`** and choose that folder.
 
-It checks for CMake 3.25, Visual Studio 2022 17.10's C++ tools and Python 3.9 (naming the `winget` command for any that is missing), checks the disc, and builds the game (several minutes, about 6 GB free). It installs for you alone, without administrator rights, under `%LOCALAPPDATA%\Programs`, with shortcuts and an entry in "Installed apps" that uninstalls it. Leave the disc folder where it is: the game reads it.
+It checks for CMake 3.25 and Visual Studio 2022 17.10's C++ tools (naming the `winget` command for any that is missing), checks the disc, and builds the game (several minutes, about 6 GB free). It installs for you alone, without administrator rights, under `%LOCALAPPDATA%\Programs`, with shortcuts and an entry in "Installed apps" that uninstalls it. Leave the disc folder where it is: the game reads it.
 
 | Option (`install.cmd -Option`) | Effect |
 |---|---|

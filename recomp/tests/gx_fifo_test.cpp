@@ -1,9 +1,12 @@
 // GXCallDisplayList (gx_fifo.cpp) on lists in synthetic guest memory: no game, no renderer
 // (the headless sink is replaced by one that notes the draws it is given).
 #include "../runtime/gx_fifo.cpp"
+// VIFlush (vi.cpp): the frame is shown there, not at GXCopyDisp (#9).
+#include "../runtime/vi.cpp"
 
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 // What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
@@ -31,6 +34,15 @@ struct Counting : gx::Sink {
     void draw(const gx::State&, const gx::Draw& d) override { ++draws, last_count = d.count; }
     void copy_display(const gx::State&, uint32_t, bool) override {}
     void copy_texture(const gx::State&, uint32_t, bool) override {}
+};
+
+// What the renderer is asked: display copies and shows, in order.
+struct Presenting : gx::Sink {
+    std::string log;
+    void draw(const gx::State&, const gx::Draw&) override {}
+    void copy_display(const gx::State&, uint32_t, bool) override { log += 'c'; }
+    void show_display() override { log += 's'; }
+    void copy_texture(const gx::State&, uint32_t, bool) override { log += 't'; }
 };
 
 // Calls the list; true if it stopped.
@@ -67,6 +79,27 @@ int main() {
     // The same with one byte of its count in the list.
     list[31] = 0x00, list[29] = 0x98;
     check(call_list(kList, 31) && sink.draws == 0, "a draw command with half its count in the list stops");
+
+    // Shrimp Shuffle's frame (CDynTex::update, then CGraphicManager's end of
+    // frame): a display copy, the texture's copy, another display copy, the
+    // frame's display copy, then VISetNextFrameBuffer and VIFlush. The flush
+    // asks the renderer to show the picture, once, after every copy (#9);
+    // the copies themselves show nothing (gx_vulkan.cpp's copy_display).
+    {
+        Presenting presenting;
+        gx::set_sink(&presenting);
+        const gx::State st{};
+        qilin::rt::Context vc;
+        presenting.copy_display(st, 0x81000000u, true);
+        presenting.copy_texture(st, 0x81200000u, true);
+        presenting.copy_display(st, 0x81000000u, true);
+        presenting.copy_display(st, 0x81000000u, true);
+        vc.r[3] = 0x81000000u;
+        qilin_native_VISetNextFrameBuffer(vc);
+        qilin_native_VIFlush(vc);
+        check(presenting.log == "ctccs" && vi.pending_fb == 0x81000000u && vi.flushed, "VIFlush shows the frame once, after its copies");
+        gx::set_sink(&sink);
+    }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

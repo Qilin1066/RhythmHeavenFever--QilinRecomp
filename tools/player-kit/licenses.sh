@@ -12,10 +12,13 @@
 #                              built with (volk: the launcher only)
 #   SMAA/, FidelityFX-FSR/     the picture's SMAA and AMD FSR 1 passes (MIT),
 #                              compiled into the runtime
+#   libchdr/                   compiled into kit/qilin: the decompressors that
+#                              read .rvz and .wia images (libchdr's, the LZMA
+#                              SDK's, miniz's and zstd's licences)
 project_licenses() {
     lic=$1
     to_text() { if [ "${crlf:-0}" = 1 ]; then sed 's/$/\r/' "$1"; else cat "$1"; fi; }
-    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/romfont" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR"
+    mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/romfont" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" "$lic/libchdr"
     to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
     to_text "$root/third_party/rhf/LICENSE" > "$lic/rhf-decomp/LICENSE.txt"  # CC0 1.0
     to_text "$root/third_party/romfont/LICENSE.txt" > "$lic/romfont/LICENSE.txt"  # Apache-2.0
@@ -36,8 +39,17 @@ project_licenses() {
     cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
     cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"  # (recomp/runtime/shaders/post/third_party.txt)
     cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
+    # libchdr's bundled decompressors (RVZ and WIA images, qilin extract: recomp/src/compressed_disc.cpp):
+    # libchdr's licence, the LZMA SDK's, miniz's (from miniz.c) and zstd's (downloaded by CMake: libchdr lacks it).
+    chdr=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_LIBCHDR:PATH=//p' "$build/CMakeCache.txt")
+    [ -n "$chdr" ] || chdr="$build/_deps/libchdr-src"
+    cp "$chdr/LICENSE.txt" "$lic/libchdr/LICENSE.txt"
+    cp "$chdr"/deps/lzma-*/LICENSE "$lic/libchdr/LZMA-LICENSE.txt"
+    sed -n '/This is free and unencumbered/,/unlicense.org/p' "$chdr"/deps/miniz-*/miniz.c > "$lic/libchdr/miniz-LICENSE.txt"
+    cp "$build/_deps/zstd-LICENSE.txt" "$lic/libchdr/zstd-LICENSE.txt"
     for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/romfont/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
-             "$lic/SMAA/LICENSE.txt" "$lic/FidelityFX-FSR/license.txt"; do
+             "$lic/SMAA/LICENSE.txt" "$lic/FidelityFX-FSR/license.txt" \
+             "$lic/libchdr/LICENSE.txt" "$lic/libchdr/LZMA-LICENSE.txt" "$lic/libchdr/miniz-LICENSE.txt" "$lic/libchdr/zstd-LICENSE.txt"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }
     done
     [ -n "$(ls "$lic/Vulkan-Headers")" ] || { echo "no licence text: Vulkan-Headers" >&2; exit 1; }

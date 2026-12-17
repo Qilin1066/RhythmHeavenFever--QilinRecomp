@@ -408,7 +408,7 @@ void set_scratch(uint32_t lo, uint32_t hi) { g_scratch_next = lo, g_scratch_end 
 uint32_t guest_alloc(uint32_t bytes, uint32_t align) {
     const uint32_t at = (g_scratch_next + align - 1) & ~(align - 1);
     if (!g_scratch_end || at + bytes > g_scratch_end) {
-        std::fprintf(stderr, "qilin_run: the runtime's guest scratch (%u bytes) is used up\n", kScratchBytes);
+        std::fprintf(stderr, "qilin_run: the runtime's guest scratch (up to %08X) is used up\n", static_cast<unsigned>(g_scratch_end));
         throw Stop{Stop::Unsupported, 0, bytes};
     }
     g_scratch_next = at + bytes;

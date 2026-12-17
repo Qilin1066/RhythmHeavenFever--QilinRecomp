@@ -296,14 +296,14 @@ def validate_disc(disc, tools):
     if not tool.is_file():
         raise RuntimeError("Extract the whole Android setup ZIP, then open Set up Beat the Beat for Android.exe from that folder.")
     result = subprocess.run([str(tool), "identify", str(disc_folder(disc)), "--json", "--build",
-                             "Beat the Beat: Rhythm Paradise (Europe, Australia)"],
+                             "Rhythm Heaven Fever"],
                             capture_output=True, text=True, encoding="utf-8", creationflags=hidden(), timeout=60)
     try:
         identified = json.loads(result.stdout)
     except ValueError:
         raise RuntimeError("The folder could not be read. Choose the folder you extracted the disc into with Dolphin.") from None
     if result.returncode or not identified.get("ok"):
-        raise RuntimeError(identified.get("message", "Choose the extracted Europe/Australia disc, SOMP01 revision 0."))
+        raise RuntimeError(identified.get("message", "Choose the extracted disc: SOME01 or SOMP01, revision 0."))
 
 
 def install_apk(root, apk):

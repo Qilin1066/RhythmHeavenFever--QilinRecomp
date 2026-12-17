@@ -1,6 +1,10 @@
 // revolution/nand (the console's flash), native: the game's save data in a
 // host folder, laid out as the flash's own paths
-// (<root>/title/00010000/534f4d50/data/...). The root is QILIN_NAND, or the
+// (<root>/title/00010000/534f4d50/data/...). Every region's release keeps its
+// save in that one folder, the PAL release's (builds.hpp's save_game_code):
+// the USA release's title folder (534f4d45) is the same folder on the host,
+// so a save carries over, while the game still sees its own title's paths.
+// The root is QILIN_NAND, or the
 // platform's per-user data folder (qilin/beatthebeat/nand): never the
 // repository, since saves are the game's data. Functions are added as
 // bring-up reaches them, each checked against how its callers use the
@@ -76,6 +80,10 @@ std::map<uint32_t, OpenFile> g_open;
 struct Nand {
     std::string home;  // the title's data directory, as the game sees it
     std::filesystem::path root;
+    // The game's title folder ("/title/00010000/534f4d45") and the one on the
+    // host that holds it ("/title/00010000/534f4d50"): the same unless the
+    // save is shared with another region's release.
+    std::string title, save_title;
 } nand;
 
 std::filesystem::path default_root() {
@@ -104,7 +112,11 @@ std::string guest_string(const Context& c, uint32_t addr) { return guest_cstring
 // would read as a separator or a drive ('\\', ':').
 std::filesystem::path host_path(const Context& c, const std::string& path) {
     if (nand.root.empty()) no_root(c);
-    const std::string full = path.starts_with("/") ? path : nand.home + "/" + path;
+    std::string full = path.starts_with("/") ? path : nand.home + "/" + path;
+    // The game's own title folder is the shared save's (init_nand).
+    if (nand.title != nand.save_title && full.starts_with(nand.title) &&
+        (full.size() == nand.title.size() || full[nand.title.size()] == '/'))
+        full = nand.save_title + full.substr(nand.title.size());
     std::filesystem::path p = nand.root;
     size_t i = 1;
     while (i <= full.size()) {
@@ -468,12 +480,21 @@ QILIN_NATIVE(NANDGetType) {
 
 const std::filesystem::path& nand_root() { return nand.root; }
 
-void init_nand(std::string_view disc_id) {
+void init_nand(std::string_view disc_id, std::string_view save_game_code) {
     // The title ID's low half is the game code's four characters, in hex.
-    char code[9] = {};
-    for (size_t i = 0; i < 4 && i < disc_id.size(); ++i)
-        std::snprintf(code + 2 * i, 3, "%02x", static_cast<unsigned char>(disc_id[i]));
-    nand.home = std::string("/title/00010000/") + code + "/data";
+    const auto title_code = [](std::string_view id) {
+        std::string hex;
+        for (size_t i = 0; i < 4 && i < id.size(); ++i) {
+            char two[3];
+            std::snprintf(two, sizeof two, "%02x", static_cast<unsigned char>(id[i]));
+            hex += two;
+        }
+        return hex;
+    };
+    const std::string own = title_code(disc_id), code = title_code(save_game_code.empty() ? disc_id : save_game_code);
+    nand.title = "/title/00010000/" + own;
+    nand.save_title = "/title/00010000/" + code;
+    nand.home = nand.title + "/data";
     nand.root = default_root();
     // A console has the title's data directory and /tmp before the game
     // runs (the system makes them); so does the host folder.

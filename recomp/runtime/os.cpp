@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "builds.hpp"
 #include "coherence.hpp"
 #include "dvd.hpp"
 #include "interrupts.hpp"
@@ -18,6 +19,7 @@ using namespace qilin::rt;
 // ---- What the loader hands OSInit ----
 // OSInit takes the arenas from low memory, which IOS and the apploader fill
 // in before the game starts; nothing in the DOL says what they put there.
+// MEM1's (below) are the build's (builds.hpp's Startup).
 //  - MEM1's arena starts where OSInit puts it when low memory gives no start
 //    (0x8000310C = 0): the end of the debugger stack that follows the main
 //    stack, rounded up to 32 bytes.
@@ -30,7 +32,7 @@ using namespace qilin::rt;
 //    heap at the top of MEM2.
 // TO CONFIRM against the original game in Dolphin (the reference): dump
 // 0x80000000-0x80003400 at the entry point and set these from it.
-constexpr uint32_t kMem1ArenaLo = 0x803E94A0u, kMem1ArenaHi = 0x81730000u, kMem1Top = 0x81800000u;
+constexpr uint32_t kMem1Top = 0x81800000u;
 constexpr uint32_t kMem2ArenaLo = 0x90000800u, kMem2ArenaHi = kMem2IosBase;
 
 // The clocks the SDK's tick conversions read from low memory: the bus at
@@ -50,12 +52,19 @@ struct Os {
 QILIN_NATIVE(OSInit) {
     if (os.initialised) return;  // as the original: a second call does nothing
     os.initialised = true;
+    const qilin::Startup& start = qilin::running_build()->startup;  // (run.cpp chose it before the game started)
+    const uint32_t kMem1ArenaLo = start.mem1_arena_lo, kMem1ArenaHi = start.mem1_arena_hi;
     // MEM1's arena ends where a console's apploader puts the disc's file
     // table: at the top of MEM1, rounded down to 32 bytes. The runtime's
     // guest scratch lives in that table's place (the game doesn't read the
     // table there: DVD is native), so the game's heap is the console's size.
+    // The scratch holds a few hundred bytes, so any disc's table has room for
+    // it: the USA disc's is 15,200 bytes (one language), the Europe/Australia
+    // one's over 64 KB. Requiring 64 KB took OSInit's default end for the USA
+    // disc, leaving its heap 800 KB short of a console's, and its first file
+    // load failed ("Can't Alloc Heap").
     // Without a disc, OSInit's own default end, with the scratch below it.
-    if (const uint32_t fst = disc_fst_size(); fst && fst >= kScratchBytes) {
+    if (const uint32_t fst = disc_fst_size(); fst >= kMinScratchBytes) {
         os.mem1_hi = (kMem1Top - fst) & ~31u;
         set_scratch(os.mem1_hi, kMem1Top);
     } else {

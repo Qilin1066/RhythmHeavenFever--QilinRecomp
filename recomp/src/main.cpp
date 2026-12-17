@@ -9,10 +9,12 @@
 //   qilin cfg     <main.dol> [--json out.json]   function discovery + control flow, summary
 //   qilin coverage <main.dol> [--list]           word accounting of the text: code / padding / unknown
 //   qilin suspects <main.dol>                    functions with problems, for review
-//   qilin lift    <main.dol> --out <dir> [--range lo-hi] [--only addr] [--runtime --symbols <list>]
+//   qilin lift    <main.dol> --out <dir> [--range lo-hi] [--only addr] [--runtime --symbols <list> [--build <disc id>]]
 //                                                lift to C++ (generated code: never commit it);
 //                                                --runtime: for qilin_run, where replaced libraries
-//                                                call native code (the difftest lifts everything)
+//                                                call native code (the difftest lifts everything),
+//                                                by the plan of main.dol's build (builds.hpp), or
+//                                                of the build --build names (a developer's override)
 //   qilin hwaccess <main.dol> [--json out.json]  loads and stores at constant addresses outside
 //                                                cached MEM1 (hardware, GX FIFO, MEM2...), per function
 //   qilin symbols <main.dol> --decomp <dir> -o <list>
@@ -23,6 +25,10 @@
 //                                                what the folder is, for the players' launcher: one
 //                                                JSON object on stdout (identify.hpp); exit 0 the
 //                                                supported build, 3 another, 2 unreadable
+//   qilin extract <image> --out <folder>         a disc image (RVZ, WIA; a GameCube disc as ISO or GCZ too)
+//                                                unpacked in Dolphin's layout (extract.hpp): exit 0
+//                                                extracted, 4 an encrypted Wii image (ISO, WBFS, CISO,
+//                                                GCZ: Dolphin's disc tool unpacks it), 2 any other failure
 //
 // Listings are one line per word: address, word, text ("8000310c 4e800020 bclr 20,lt,0").
 // Exit status is non-zero on any error; nothing fails silently.
@@ -51,6 +57,7 @@
 #include "decoder.hpp"
 #include "dol.hpp"
 #include "hwaccess.hpp"
+#include "extract.hpp"
 #include "identify.hpp"
 #include "libraries.hpp"
 #include "lifter.hpp"
@@ -81,17 +88,18 @@ int usage() {
                "  qilin cfg     <main.dol> [--json out.json]\n"
                "  qilin coverage <main.dol> [--list]\n"
                "  qilin suspects <main.dol>\n"
-               "  qilin lift    <main.dol> --out <dir> [--range lo-hi] [--only addr] [--runtime --symbols <list>]\n"
+               "  qilin lift    <main.dol> --out <dir> [--range lo-hi] [--only addr] [--runtime --symbols <list> [--build <disc id>]]\n"
                "  qilin hwaccess <main.dol> [--json out.json]\n"
                "  qilin symbols <main.dol> --decomp <dir> -o <list>\n"
                "  qilin identify <extracted disc folder> --json [--build <title>]\n"
+               "  qilin extract <image> --out <folder>\n"
                "  qilin --version\n");
     return 2;
 }
 
 struct Args {
     std::string command, input;
-    std::optional<std::string> out, json, out_dir, symbols, decomp;
+    std::optional<std::string> out, json, out_dir, symbols, decomp, build;
     std::optional<std::pair<uint32_t, uint64_t>> range;
     uint32_t base = 0;
     bool list = false, runtime = false;
@@ -126,6 +134,7 @@ Args parse_args(std::span<char*> argv) {
         else if (arg == "--symbols") a.symbols = value();
         else if (arg == "--decomp") a.decomp = value();
         else if (arg == "--runtime") a.runtime = true;
+        else if (arg == "--build") a.build = value();
         else if (arg == "--only") {
             const uint32_t v = parse_u32(value());
             a.range.emplace(v, uint64_t{v} + 1);
@@ -342,20 +351,10 @@ bool update_file(const std::filesystem::path& p, const std::string& text) {
 // recompile.
 constexpr size_t kChunkFunctions = 256;
 
-const char* native_memory_helper(const Dol& dol, const Function& f) {
-    // PAL RVL SDK functions whose instructions match the shared Wii runtime paths.
-    static constexpr struct {
-        uint32_t address, size;
-        std::string_view digest;
-        const char* helper;
-    } routines[] = {
-        {0x800043C4u, 0x29C, "4b0937a77677e415129d2bd25a0e7f39d5b343260cdb65575a3044fac5bf9281", "try_native_memcpy"},
-        {0x80004660u, 0xB4, "5c05dd3ef66ec373c547f7d833fbd49a94758ee85bb65eea3509074be3e9c792", "try_native_fill_mem"},
-        {0x80104EF0u, 0x1C, "f58f7c8d679971405aab2dad8962c759a9df2175d01e58db592f9ae361e706db", "try_native_strlen"},
-        {0x80109290u, 0x4C, "ab681fe16038d8d49dd2cb6d793333d30bdf07835454dd43af45f03296fe3bcd", "try_native_memcmp"},
-        {0x8010BE10u, 0x40, "24e8c9534c8f394b64dc4a77d2b554b37dffe12239c2edb866851283eac57039", "try_native_strncmp"},
-    };
-    for (const auto& routine : routines) {
+// The build's SDK routines whose instructions match the shared Wii runtime
+// paths (builds.hpp): at the build's address, and only with the recorded bytes.
+const char* native_memory_helper(const Build& build, const Dol& dol, const Function& f) {
+    for (const MemoryRoutine& routine : build.memory_routines) {
         if (f.start == routine.address && f.end - f.start == routine.size &&
             sha256_hex(dol.image().subspan(f.start - dol.base(), routine.size)) == routine.digest)
             return routine.helper;
@@ -363,9 +362,32 @@ const char* native_memory_helper(const Dol& dol, const Function& f) {
     return nullptr;
 }
 
+// The build whose plan `lift --runtime` follows: --build's, else main.dol's
+// own (builds.hpp). An unchecked build's description is checked against
+// its code first (verify_build), once the names say where __start's calls go.
+const Build& runtime_build(const Args& a, const Dol& dol) {
+    if (a.build) {
+        const Build* named = build_named(*a.build);
+        if (!named) throw Failure{std::format("--build {}: no such build (builds.cpp knows {})", *a.build, [] {
+            std::string ids;
+            for (const Build& b : builds()) ids += (ids.empty() ? "" : ", ") + std::string(b.disc_id);
+            return ids;
+        }())};
+        return *named;
+    }
+    const Build* build = build_for(dol);
+    if (!build)
+        throw Failure{std::format("{} is no build this port knows (SHA-256 {}, SHA-1 {}): lift --runtime follows a "
+                                  "build's plan (builds.cpp); --build <disc id> names one",
+                                  a.input, dol.sha256, dol.sha1)};
+    return *build;
+}
+
 int cmd_lift(const Args& a) {
     if (!a.out_dir) throw Failure{"lift needs --out <dir>"};
+    if (a.build && !a.runtime) throw Failure{"--build is for lift --runtime"};
     const Dol dol = load_dol(a.input);
+    const Build* build = a.runtime ? &runtime_build(a, dol) : nullptr;
     Cfg cfg(dol);
     cfg.run();
     if (a.range) {
@@ -396,6 +418,24 @@ int cmd_lift(const Args& a) {
             throw Failure{e.what()};
         }
     }
+    if (build && !build->checked()) {
+        // Unchecked: the description is the decomp's, never confirmed on this
+        // main.dol. What its code can confirm is checked before anything is
+        // written; a disagreement stops here, with what disagrees.
+        const auto address_of = [&](std::string_view name) {
+            uint32_t found = 0;
+            size_t count = 0;
+            for (const auto& [addr, info] : names)
+                if (info.name == name) found = addr, ++count;
+            return count == 1 ? found : 0u;  // none, or more than one: no address
+        };
+        std::string problems = verify_build(*build, dol, {address_of("OSInit"), address_of("__init_user"), address_of("main")});
+        if (problems.ends_with('\n')) problems.pop_back();
+        if (!problems.empty())
+            throw Failure{std::format("{} ({}) is unchecked, and its description doesn't match this main.dol:\n{}", build->title,
+                                      build->disc_id, problems)};
+        std::println("{} ({}): unchecked ({}); start-up checked against its code", build->title, build->disc_id, build->source);
+    }
     std::string natives = banner + "#include \"functions.hpp\"\n#include \"native.hpp\"\n\nnamespace qilin::gen {\n";
     std::string native_table = "}  // namespace qilin::gen\n\nnamespace qilin::rt {\nextern const NativeEntry g_natives[] = {\n";
     std::string symbols = banner + "#include \"native.hpp\"\n\nnamespace qilin::rt {\nextern const Symbol g_symbols[] = {\n";
@@ -422,19 +462,20 @@ int cmd_lift(const Args& a) {
             const std::string unit = named != names.end() ? named->second.unit : "";
             seen_names.insert(name);
             seen_units.insert(unit);
-            const auto plan = runtime_plan(start, name, unit);
-            if (!plan) throw Failure{std::format("function {:08X} is in no library of the plan (libraries.cpp)", start)};
+            const auto plan = runtime_plan(*build, start, name, unit);
+            if (!plan)
+                throw Failure{std::format("function {:08X} is in no library of {}'s plan (builds.cpp)", start, build->disc_id)};
             symbols += std::format("    {{0x{:08X}u, {}}},\n", start, quoted(name));
             if (*plan != Plan::Lift) {
                 natives += std::format("void {}(rt::Context& c) {{ rt::native(c, {}); }}\n", fn_name(start), native++);
                 native_table += std::format("    {{0x{:08X}u, {}, {}}},\n", start, quoted(name),
-                                            quoted(library_at(start)->name));
+                                            quoted(library_at(*build, start)->name));
                 continue;
             }
         }
         const bool wanted = !a.range || (start >= a.range->first && start < a.range->second);
         LiftResult r;
-        const char* memory = a.runtime && wanted ? native_memory_helper(dol, f) : nullptr;
+        const char* memory = a.runtime && wanted ? native_memory_helper(*build, dol, f) : nullptr;
         if (wanted) r = lifter.lift(f, memory);
         if (r.ok) {
             chunks.back() += r.code + "\n";
@@ -622,6 +663,36 @@ int cmd_identify(int argc, char** argv) {
     return id.code;
 }
 
+// The launcher's contract (extract.hpp): exit 0 extracted, 4 needs Dolphin, 2 anything else;
+// one line on standard output when it worked, on standard error when it didn't.
+int cmd_extract(int argc, char** argv) {
+    std::optional<std::string> image, out;
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view a = argv[i];
+        if ((a == "--out" || a == "-o") && i + 1 < argc) {
+            out = argv[++i];
+        } else if (!a.starts_with("-") && !image) {
+            image = std::string(a);
+        } else {
+            std::println(stderr, "qilin extract: unexpected argument {}", a);
+            return 2;
+        }
+    }
+    if (!image || !out) {
+        std::println(stderr, "usage: qilin extract <image> --out <folder>");
+        return 2;
+    }
+    Extracted result;
+    try {
+        result = extract_image(native_path(*image), native_path(*out));
+    } catch (const std::exception& e) {
+        result = Extracted{2, std::format("The recompiler failed: {}.", e.what())};
+    }
+    std::println(result.code == 0 ? stdout : stderr, "{}", result.message);
+    std::fflush(stdout);
+    return result.code;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -630,6 +701,7 @@ int main(int argc, char** argv) {
     argc = command_line.count();
     argv = command_line.values();
     if (argc >= 2 && std::string_view(argv[1]) == "identify") return cmd_identify(argc, argv);
+    if (argc >= 2 && std::string_view(argv[1]) == "extract") return cmd_extract(argc, argv);
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::println("qilin " QILIN_VERSION);
         return 0;

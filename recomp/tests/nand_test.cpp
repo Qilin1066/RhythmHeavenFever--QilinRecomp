@@ -120,6 +120,32 @@ int main() {
     poke_string(name, "/");
     check(call(qilin_native_NANDDelete, name) == -8 && fs::is_directory(home), "NAND deletion protects the root directory");
 
+    // One save for every region (builds.hpp's save_game_code): the USA release (SOME) sees its own
+    // title's paths, and they are the PAL release's (SOMP) folder on the host.
+    qilin::rt::init_nand("SOME01", "SOMP");
+    const auto guest_text = [&](uint32_t addr, size_t most) {  // up to a NUL or `most` bytes
+        std::string s;
+        for (uint8_t ch; s.size() < most && (ch = peek8(addr)) != 0; ++addr) s += char(ch);
+        return s;
+    };
+    c.r[3] = buffer;
+    qilin_native_NANDGetHomeDir(c);
+    check(guest_text(buffer, 64) == "/title/00010000/534f4d45/data", "the USA release's home is its own title's, as the game sees it");
+    poke_string(name, "usa.dat");
+    check(call(qilin_native_NANDCreate, name) == 0 && fs::is_regular_file(home / "usa.dat") &&
+              !fs::exists(flash / "title" / "00010000" / "534f4d45"),
+          "a relative path lands in the shared (PAL) title folder");
+    poke_string(name, "/title/00010000/534f4d45/data/save.dat");
+    check(call(qilin_native_NANDOpen, name, info, 1) == 0 && call(qilin_native_NANDRead, info, buffer, 5) == 5 &&
+              guest_text(buffer + 1, 4) == "hole" && call(qilin_native_NANDClose, info) == 0,
+          "the PAL release's save reads through the USA title's absolute path");
+    poke_string(name, "/title/00010000/534f4d45x/data/save.dat");
+    check(call(qilin_native_NANDOpen, name, info, 1) == -12, "only the whole title folder is shared, not a name that begins like it");
+    qilin::rt::init_nand("SOMP01");
+    c.r[3] = buffer;
+    qilin_native_NANDGetHomeDir(c);
+    check(guest_text(buffer, 64) == "/title/00010000/534f4d50/data", "the PAL release's home is unchanged");
+
     std::error_code ec;
     fs::remove_all(root, ec);
     return failures ? 1 : 0;

@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 
-BUILD_TITLE = "Beat the Beat: Rhythm Paradise (Europe, Australia)"
+BUILD_TITLE = "Rhythm Heaven Fever"  # identify.cpp's downloads' name: either release
 APK_NAME = "BeatTheBeat-Android.apk"
 
 
@@ -76,7 +76,7 @@ def remove_generated(folder, work):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("disc", type=Path, help="your extracted SOMP01 revision 0 disc: the folder holding sys and files")
+    p.add_argument("disc", type=Path, help="your extracted SOME01 or SOMP01 revision 0 disc: the folder holding sys and files")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download (qilin)")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (default 2)")

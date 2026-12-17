@@ -6,25 +6,38 @@ Raspberry Pi: this needs the 64-bit Raspberry Pi OS. On the 32-bit one,
 the file isn't found). In a terminal, "getconf LONG_BIT" says 64 on a
 64-bit system.
 
-@FULL_TITLE@ (@STUDIO@; Rhythm Heaven Fever in North America),
+@FULL_TITLE@ (@STUDIO@; Beat the Beat: Rhythm Paradise in Europe and Australia),
 recompiled to run natively: the game's own program translated into C++ and
 compiled for your computer, drawn with Vulkan.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-extracted into a folder with Dolphin. Other regions and revisions (Rhythm
-Heaven Fever, Minna no Rhythm Tengoku) are other programs and aren't
-supported.
+No game data is included. You need your own copy of the game: @RELEASE@, as
+a disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso) or extracted into a
+folder. Only these releases work: other regions and revisions (such as Minna
+no Rhythm Tengoku, the Japanese release) are other programs, with no build
+of this project. Both releases keep their save in the same place, so a save
+carries over from one to the other. The North American release plays as an
+American Wii does: always 60 Hz, in English, French or Spanish. Nothing
+needs installing, and nothing is uploaded ("Your disc" below).
 
 
-Your game folder
-----------------
-In Dolphin, right-click the game in the list, choose Properties, open the
-Filesystem tab, right-click the disc at the top and choose Extract Entire
-Disc, and pick an empty folder. The folder you need is the one holding
-"sys" and "files": if Dolphin made a DATA folder inside the one you picked,
-it is that DATA folder. (Wiimms ISO Tools' "wit extract" makes the same
-folder.) A .wbfs, .iso or .rvz file can't be read as it is: extract it
-first.
+Your disc
+---------
+A disc image is simplest: choose it, and the launcher unpacks it (a minute
+or two, once) into its data folder (or, that drive too full, a "QilinRecomp
+discs" folder beside the image). An .rvz or .wia image is read by this
+download itself. For a .wbfs, .iso, .gcz or .ciso, which hold the encrypted
+disc, it needs a Dolphin installed here (Flatpak, or your distribution's
+package), whose disc tool reads it: Dolphin has no Linux download the
+launcher could fetch. Or convert the image to .rvz once, in Dolphin on any
+computer (right-click the game, Convert File). This download decrypts
+nothing itself.
+
+Or extract the disc yourself: in Dolphin, right-click the game in the list,
+choose Properties, open the Filesystem tab, right-click the disc at the top
+and choose Extract Entire Disc, and pick an empty folder. The folder you
+need is the one holding "sys" and "files": if Dolphin made a DATA folder
+inside the one you picked, it is that DATA folder. (Wiimms ISO Tools' "wit
+extract" makes the same folder.)
 
 
 Playing
@@ -34,8 +47,9 @@ Playing
    "tar xzf @PACKAGE@-*.tar.gz". Building the game needs about 2 GB free.
 2. Open the @PACKAGE@ folder and double-click "Play @TITLE@" (if your file
    manager asks, choose Execute or Run). From a terminal: ./"Play @TITLE@"
-3. Click "Choose your extracted disc" and pick the folder above, or drag it
-   onto the window. (Where the desktop has no folder chooser, type or paste
+3. Click "Choose your disc" and pick your disc image (or "Choose an
+   extracted disc's folder" for a folder), or drag either onto the
+   window. (Where the desktop has no folder chooser, type or paste
    the folder's path.) It tells you straight away if it is the wrong game,
    another region or another revision, or if part of the disc is missing.
 4. Wait for the first build: a few minutes on a desktop PC. Your game
@@ -76,9 +90,9 @@ Raspberry Pi
   much longer than on a desktop PC, and longer still on a 2 GB Pi, which
   compiles fewer files at a time. Leave it running. Later builds take
   compiled files from the cache.
-- In the settings menu, use the "low-end" or "original" preset (both draw
-  the console's own 640x528 picture), keep vsync on, and play full screen
-  (F11).
+- In the settings menu, keep the internal resolution at 1x (the console's
+  own 640x528 picture) with SMAA and FSR upscaling off, keep vsync on, and
+  play full screen (F11).
 - "Add to the applications menu" (once the game is built) puts @TITLE@ in
   the Raspberry Pi menu, under Games.
 
@@ -88,12 +102,15 @@ Controls
 A Wii Remote held upright, buttons only (no motion controls).
 
   Controller               Keyboard                     Wii Remote
-  south button (Xbox A),   A, Right Shift, Right        A
-  right shoulder           arrow, Space
-  east button (Xbox B),    B, Left Shift, Left arrow    B (the trigger)
+  the button labelled A    A, Right Shift, Right        A
+  (PlayStation: cross),    arrow, Space
+  right shoulder
+  the button labelled B    B, Left Shift, Left arrow    B (the trigger)
+  (PlayStation: circle),
   left shoulder, right
   trigger
-  west, north buttons      1, 2                         1, 2
+  X, Y (PlayStation:       1, 2                         1, 2
+  square, triangle)
   Start, Back              Enter; Backspace or Tab      +; -
   Guide                    H                            HOME
   d-pad, left stick        I J K L, Up and Down arrows  the d-pad
@@ -119,7 +136,7 @@ folder you chose and the build's cache of compiled files (build-cache).
 
 What's in here
 --------------
-Play @TITLE@      chooses your extracted disc, builds the game (once) and starts it
+Play @TITLE@      chooses your disc, builds the game (once) and starts it
 kit/qilin           the recompiler: turns the disc's @BOOT@ into C++
 kit/rhf             the Rhythm Heaven Fever decompilation's function names,
                     which the recompiler matches to your disc's code

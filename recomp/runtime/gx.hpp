@@ -241,6 +241,9 @@ public:
     virtual void draw(const State& s, const Draw& d) = 0;
     // GXCopyDisp: the embedded frame buffer to the external one at `xfb`.
     virtual void copy_display(const State& s, uint32_t xfb, bool clear) = 0;
+    // VIFlush: the display copies made since the last one go on screen (the
+    // last of them is the picture). Nothing to show for a headless sink.
+    virtual void show_display() {}
     // GXCopyTex: the embedded frame buffer to a texture at `dest`.
     virtual void copy_texture(const State& s, uint32_t dest, bool clear) = 0;
 };

@@ -5,8 +5,9 @@
 // a few thousand vertices a frame. The GPU gets clip-space vertices with
 // their two colours and eight texture coordinates; one fragment shader
 // interprets the TEV stages (shaders/gx.frag). The embedded frame buffer
-// (EFB) is an offscreen 640x528 image; a display copy blits its source
-// rectangle to the window, keeping the console's aspect, and presents;
+// (EFB) is an offscreen 640x528 image; a display copy keeps its source
+// rectangle, which VIFlush blits to the window, keeping the console's
+// aspect, and presents;
 // SMAA and AMD FSR 1 (settings: smaa, fsr) on the way, if asked.
 //
 // Not supported yet, each stopping with a message when a draw needs it:
@@ -331,6 +332,11 @@ struct Vk {
     // game's frames can show it under the menu; its size in pixels.
     Image last_frame;
     uint32_t last_w = 0, last_h = 0;
+    // A display copy made since the last present (the game's side), and its
+    // size: VIFlush shows it (show_display). A copy alone shows nothing, as
+    // on the console, where the XFB is seen only once VI is told to scan it.
+    bool display_pending = false;
+    uint32_t pending_w = 0, pending_h = 0;
     // What the menu draws over the picture (gx_vulkan.hpp's set_overlay).
     std::function<void(VkCommandBuffer)> overlay;
     std::mutex overlay_lock;
@@ -595,7 +601,32 @@ bool make_swapchain() {
     g.swap_drawable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
     si.imageArrayLayers = 1;
     si.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | (g.swap_drawable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
-    si.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, si.preTransform = caps.currentTransform;
+    si.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    // Android's compositor turns the picture to the screen (an identity
+    // pre-transform): the game doesn't draw it rotated, and with the
+    // surface's own currentTransform (a phone's 90 degrees in landscape)
+    // it was shown sideways and stretched. The desktops' is identity.
+    si.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+                                                                                       : caps.currentTransform;
+    // A pre-transform other than the surface's own makes Android answer every acquire and
+    // present with VK_SUBOPTIMAL_KHR: it is what is wanted, so that answer asks for no
+    // rebuild (each one waits for the GPU: three hitches after every rotation or resume).
+    if (si.preTransform != caps.currentTransform) g.suboptimal_rebuilds = 3;
+    // Android gives a turned surface's size as the screen's own (a phone's
+    // portrait) way round: drawn unturned, the images are the window's way
+    // round (landscape), or the compositor squeezes a portrait picture into
+    // the landscape window. Which way the window is decides, so a system that
+    // already gives it turned is left as it is.
+    constexpr VkSurfaceTransformFlagsKHR kTurned = VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR |
+                                                   VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_90_BIT_KHR |
+                                                   VK_SURFACE_TRANSFORM_HORIZONTAL_MIRROR_ROTATE_270_BIT_KHR;
+    if (si.preTransform == VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR && (caps.currentTransform & kTurned)) {
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(g.window, &w, &h);
+        if (w > 0 && h > 0 && (w > h) != (extent.width > extent.height) && extent.height <= caps.maxImageExtent.width &&
+            extent.width <= caps.maxImageExtent.height)
+            std::swap(extent.width, extent.height), si.imageExtent = extent;
+    }
     si.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, si.presentMode = mode, si.clipped = VK_TRUE;
     // Opaque where the surface offers it (nearly everywhere); else the first
     // mode it does offer, as Ghoulies' renderer picks: asking for one that
@@ -1148,7 +1179,7 @@ struct Capture {
 } g_capture;
 std::atomic<uint64_t> g_frames_shown{0};
 
-// At a display copy: whether F9 wants this picture (then it's read back with the frame).
+// At a present (VIFlush): whether F9 wants this picture (then it's read back with the frame).
 bool capture_this_frame(Frame& f, uint32_t rw, uint32_t rh) {
     std::lock_guard l(g_capture.m);
     if (!g_capture.wanted) return false;
@@ -2288,6 +2319,7 @@ class Renderer final : public Sink {
 public:
     void draw(const State& s, const Draw& d) override;
     void copy_display(const State& s, uint32_t xfb, bool clear) override;
+    void show_display() override;
     void copy_texture(const State& s, uint32_t dest, bool clear) override;
 } g_renderer;
 
@@ -3200,25 +3232,53 @@ void steer_to_vblank() {
         set_time_base_speed(base * (1.0 + g_vbl.delta));
 }
 
-// GXCopyDisp: the frame. The EFB's source rectangle becomes the picture
-// shown (kept in last_frame), the EFB is cleared there if asked, and the
-// frame goes to the window. Then the game parks here if the menu asked.
+// GXCopyDisp: the EFB's source rectangle becomes the picture to show (kept
+// in last_frame) and the EFB is cleared there if asked. It goes to the
+// window only at VIFlush (show_display), as on the console, where a copy to
+// an XFB is seen only once VI is told to scan that XFB: a game may copy
+// several times in a frame. Rhythm Heaven Fever's CDynTex::update (Shrimp
+// Shuffle) copies twice around drawing a texture, only to clear the EFB;
+// shown, those copies made the picture flicker black, and at 180 frames a
+// second with vsync off (#9).
 void Renderer::copy_display(const State& s, uint32_t, bool clear) {
+    const Timed timed(Section::Present);
+    ++stats().display_copies;
+    if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
+        uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight)
+        unsupported("a display copy from outside the EFB", s.disp_src[0]);
+    begin_frame();
+    end_rendering();
+    const unsigned slot = g.frame;
+    const uint32_t rw = s.disp_src[2] * g.scale, rh = s.disp_src[3] * g.scale;
+    VkImageCopy region{};
+    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.srcOffset = {int32_t(s.disp_src[0] * g.scale), int32_t(s.disp_src[1] * g.scale), 0};
+    region.extent = {rw, rh, 1};
+    record([slot, region, rw, rh] {
+        r_end_rendering();
+        VkCommandBuffer cb = g.frames[slot].cb;
+        transition(cb, g.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        vkCmdCopyImage(cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &region);
+        g.last_w = rw, g.last_h = rh;
+        g_last_frame_unsubmitted = true;
+    });
+    g.display_pending = true, g.pending_w = rw, g.pending_h = rh;
+    if (clear) clear_efb(s, s.disp_src);
+}
+
+// VIFlush: the frame. The last display copy goes to the window (nothing new
+// to show without one since the last present). Then the game parks here if
+// the menu asked.
+void Renderer::show_display() {
+    if (!g.display_pending) return;
     {
         const Timed timed(Section::Present);
-        ++stats().display_copies;
-        if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
-            uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight)
-            unsupported("a display copy from outside the EFB", s.disp_src[0]);
-        begin_frame();
-        end_rendering();
+        g.display_pending = false;
         Frame& f = cur();
         const unsigned slot = g.frame;
-        const uint32_t rw = s.disp_src[2] * g.scale, rh = s.disp_src[3] * g.scale;
-        VkImageCopy region{};
-        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.srcOffset = {int32_t(s.disp_src[0] * g.scale), int32_t(s.disp_src[1] * g.scale), 0};
-        region.extent = {rw, rh, 1};
+        const uint32_t rw = g.pending_w, rh = g.pending_h;
         // QILIN_FRAME_STATS / QILIN_FRAME_DUMP: the picture read back with
         // the frame, looked at when its fence is next waited on (sample_frame).
         const bool sampled = sample_every() && g.frame_number % sample_every() == 0;
@@ -3226,25 +3286,16 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         const bool readback = sampled || captured || bot::active();  // the lockstep bot sees every frame
         if (sampled) f.sampled = true, f.sample_w = rw, f.sample_h = rh, f.sample_number = g.frame_number;
         g_frames_shown.fetch_add(1, std::memory_order_relaxed);
-        record([slot, region, rw, rh, readback] {
-            r_end_rendering();
-            Frame& rf = g.frames[slot];
-            VkCommandBuffer cb = rf.cb;
-            transition(cb, g.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-            transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-            vkCmdCopyImage(cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.last_frame.img,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            g.last_w = rw, g.last_h = rh;
-            g_last_frame_unsubmitted = true;
-            if (readback) {
+        if (readback)
+            record([slot, rw, rh] {
+                r_end_rendering();
+                Frame& rf = g.frames[slot];
+                transition(rf.cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
                 VkBufferImageCopy back{};
                 back.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                back.imageOffset = region.srcOffset;
                 back.imageExtent = {rw, rh, 1};
-                vkCmdCopyImageToBuffer(cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rf.readback.buf, 1, &back);
-            }
-        });
-        if (clear) clear_efb(s, s.disp_src);
+                vkCmdCopyImageToBuffer(rf.cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rf.readback.buf, 1, &back);
+            });
         flush_batch();
         record([slot] {
             r_end_rendering();

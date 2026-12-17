@@ -4,8 +4,8 @@
 # shared either (it is compiled from the game's own code). So the installer
 # builds it here, from your own disc:
 #
-#   1. checks the tools (CMake, Visual Studio's C++ compiler, Python);
-#   2. takes the folder of your extracted disc (PAL, SOMP01) and checks it;
+#   1. checks the tools (CMake, Visual Studio's C++ compiler);
+#   2. takes the folder of your extracted disc (SOME01 or SOMP01) and checks it;
 #   3. recompiles the game's code and builds the game (several minutes);
 #   4. puts it in its own folder, with shortcuts and an uninstaller.
 #
@@ -39,9 +39,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $GameName = 'Beat the Beat: Rhythm Paradise'
 $ShortcutName = 'Beat the Beat - Rhythm Paradise'   # a file name: no colon
-$DolSha256 = '2e0368359106a2eef773c70ef083e89aafe1e49603eefc7f16b9ed414cd098fe'   # PAL SOMP01 rev 0
+# main.dol's SHA-256 of each supported release, revision 0 (recomp/src/builds.cpp)
+$DolSha256 = @{
+    'e6ebeb5c894369f65dbe24cef3081d1ecb8653d611dcf258673fad649e2367ff' = 'North America, SOME01'
+    '2e0368359106a2eef773c70ef083e89aafe1e49603eefc7f16b9ed414cd098fe' = 'Europe/Australia, SOMP01'
+}
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BeatTheBeat-QilinRecomp'
-$Repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $Work = Join-Path $Repo 'build-install'
 $Log = Join-Path $Work 'install.log'
 
@@ -59,29 +63,29 @@ function Step([string]$text) { Write-Host ''; Write-Host "== $text" -ForegroundC
 function Fail([string]$text) {
     Write-Host ''
     Write-Host "The installation stopped: $text" -ForegroundColor Red
-    if (Test-Path $Log) { Write-Host "The full log is $Log" }
+    if (Test-Path -LiteralPath $Log) { Write-Host "The full log is $Log" }
     exit 1
 }
 
 # Runs a program, its output into the log; stops with the log's end if it fails.
 function Run([string]$what, [string]$exe, [string[]]$arguments) {
-    Add-Content -Path $Log -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
+    Add-Content -LiteralPath $Log -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
     # Start-Process, not the call operator: Windows PowerShell 5.1 turns a
     # native program's error output into errors of its own.
     $out = Join-Path $Work 'step.out.txt'; $err = Join-Path $Work 'step.err.txt'
     $quoted = $arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
     $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    Get-Content $out, $err -ErrorAction SilentlyContinue | Add-Content -Path $Log
+    Get-Content -LiteralPath $out, $err -ErrorAction SilentlyContinue | Add-Content -LiteralPath $Log
     if ($p.ExitCode -ne 0) {
         Write-Host ''
-        Get-Content $Log -Tail 30 | ForEach-Object { Write-Host "    $_" }
+        Get-Content -LiteralPath $Log -Tail 30 | ForEach-Object { Write-Host "    $_" }
         Fail "$what failed (exit code $($p.ExitCode))."
     }
 }
 
 function Find-Built([string]$dir, [string]$name) {
     foreach ($candidate in @((Join-Path $dir "Release\$name"), (Join-Path $dir $name))) {
-        if (Test-Path $candidate) { return $candidate }
+        if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
     Fail "$name wasn't found in $dir after building."
 }
@@ -110,21 +114,13 @@ if ($vs) {
     if ($vsVersion -lt [version]'17.10') { $missing += "$vsHelp  (this one is $vs)" } else { Say "  Visual Studio C++ $vs" }
 } else { $missing += $vsHelp }
 
-$python = Get-Command python -ErrorAction SilentlyContinue
-$pythonOk = $false
-if ($python) {
-    $pv = (& python --version 2>&1) -replace '[^\d.]', ''
-    if ($pv -and [version]$pv -ge [version]'3.9') { $pythonOk = $true; Say "  Python $pv" }
-}
-if (-not $pythonOk) { $missing += 'Python 3.9 or newer:  winget install Python.Python.3.12' }
-
 if ($missing.Count) {
     Write-Host ''
     Write-Host 'These are needed first (each line ends with a command that installs it):' -ForegroundColor Yellow
     $missing | ForEach-Object { Write-Host "  - $_" }
     Fail 'install them, open a new window and run this again.'
 }
-$drive = (Get-Item $Repo).PSDrive
+$drive = (Get-Item -LiteralPath $Repo).PSDrive
 if ($drive.Free -lt 6GB) { Fail ("the build needs about 6 GB free on drive {0}: (it has {1:N1} GB)." -f $drive.Name, ($drive.Free / 1GB)) }
 
 # ---- 2. the disc ----
@@ -135,7 +131,7 @@ if (-not $Disc) {
     try {
         Add-Type -AssemblyName System.Windows.Forms
         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
-        $dialog.Description = 'The folder of your extracted Beat the Beat: Rhythm Paradise disc (it holds "sys" and "files")'
+        $dialog.Description = 'The folder of your extracted Rhythm Heaven Fever or Beat the Beat: Rhythm Paradise disc (it holds "sys" and "files")'
         $dialog.ShowNewFolderButton = $false
         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $Disc = $dialog.SelectedPath }
     } catch { }
@@ -143,28 +139,28 @@ if (-not $Disc) {
     if (-not $Disc) { Fail 'no disc folder was given.' }
 }
 $Disc = $Disc.Trim('"')
-if (Test-Path $Disc -PathType Leaf) {
+if (Test-Path -LiteralPath $Disc -PathType Leaf) {
     Fail "$Disc is a file. The game is read from an extracted disc folder: a .wbfs, .iso or .rvz must be extracted first (Dolphin: Extract Entire Disc)."
 }
-if (-not (Test-Path $Disc -PathType Container)) { Fail "$Disc isn't a folder." }
-$Disc = (Resolve-Path $Disc).Path
+if (-not (Test-Path -LiteralPath $Disc -PathType Container)) { Fail "$Disc isn't a folder." }
+$Disc = (Resolve-Path -LiteralPath $Disc).Path
 # Chosen one level too deep ("sys" or "files", or a partition folder above)?
 foreach ($candidate in @($Disc, (Split-Path $Disc -Parent), (Join-Path $Disc 'DATA'))) {
-    if ($candidate -and (Test-Path (Join-Path $candidate 'sys\main.dol')) -and (Test-Path (Join-Path $candidate 'files'))) { $Disc = $candidate; break }
+    if ($candidate -and (Test-Path -LiteralPath (Join-Path $candidate 'sys\main.dol')) -and (Test-Path -LiteralPath (Join-Path $candidate 'files'))) { $Disc = $candidate; break }
 }
 $Dol = Join-Path $Disc 'sys\main.dol'
-if (-not (Test-Path $Dol)) { Fail "$Disc has no sys\main.dol: it isn't an extracted Wii disc (it should hold ""sys"" and ""files"")." }
-if (-not (Test-Path (Join-Path $Disc 'files'))) { Fail "$Disc has no ""files"" folder: the whole disc must be extracted, not only its system files." }
+if (-not (Test-Path -LiteralPath $Dol)) { Fail "$Disc has no sys\main.dol: it isn't an extracted Wii disc (it should hold ""sys"" and ""files"")." }
+if (-not (Test-Path -LiteralPath (Join-Path $Disc 'files'))) { Fail "$Disc has no ""files"" folder: the whole disc must be extracted, not only its system files." }
 $hash = (Get-Sha256 $Dol).ToLower()
-if ($hash -ne $DolSha256) {
-    Fail "this isn't the supported disc. It must be the European (PAL) Beat the Beat: Rhythm Paradise, SOMP01 revision 0; other regions and revisions aren't supported yet. (main.dol's SHA-256 is $hash.)"
+if (-not $DolSha256.ContainsKey($hash)) {
+    Fail "this isn't a supported disc. It must be Rhythm Heaven Fever (North America, SOME01) or Beat the Beat: Rhythm Paradise (Europe/Australia, SOMP01), revision 0; other regions and revisions aren't supported. (main.dol's SHA-256 is $hash.)"
 }
 Say "  $Disc"
-Say '  The disc is the supported one (PAL, SOMP01).'
+Say "  The disc is a supported one ($($DolSha256[$hash]))."
 
 # ---- 3. the build ----
-New-Item -ItemType Directory -Force $Work | Out-Null
-Set-Content -Path $Log -Value "$GameName installation, $(Get-Date -Format s)"
+New-Item -ItemType Directory -Force -Path $Work | Out-Null
+Set-Content -LiteralPath $Log -Value "$GameName installation, $(Get-Date -Format s)"
 $parallel = @('--parallel'); if ($Jobs -gt 0) { $parallel = @('--parallel', "$Jobs") }
 $tools = Join-Path $Work 'tools'; $game = Join-Path $Work 'game'; $gen = Join-Path $Work 'gen-rt'; $symbols = Join-Path $Work 'pal_symbols.txt'
 
@@ -174,7 +170,9 @@ Run 'Building the recompiler' 'cmake' (@('--build', $tools, '--config', 'Release
 $qilin = Find-Built $tools 'qilin.exe'
 
 Step "Reading the game's code (2 of 4)"
-Run 'Naming the functions' 'python' @((Join-Path $Repo 'tools\analysis\port_symbols.py'), '--qilin', $qilin, '--dol', $Dol, '--symbols-out', $symbols)
+# (qilin's own port of the decomp's names, as the downloads use: port_symbols.py writes the same
+# list, but needed Python installed for it.)
+Run 'Naming the functions' $qilin @('symbols', $Dol, '--decomp', (Join-Path $Repo 'third_party\rhf\SOME01'), '-o', $symbols)
 Run "Recompiling the game's code to C++" $qilin @('lift', $Dol, '--out', $gen, '--runtime', '--symbols', $symbols)
 
 Step 'Building the game (3 of 4): this is the long step, several minutes'
@@ -189,17 +187,20 @@ $built = Find-Built $game 'qilin_run.exe'
 # ---- 4. the installation ----
 Step 'Installing (4 of 4)'
 $version = '0'
-$m = Select-String -Path (Join-Path $Repo 'CMakeLists.txt') -Pattern 'project\([^)]*VERSION\s+([\d.]+)' | Select-Object -First 1
+$m = Select-String -LiteralPath (Join-Path $Repo 'CMakeLists.txt') -Pattern 'project\([^)]*VERSION\s+([\d.]+)' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 $exe = Join-Path $InstallDir 'qilin_run.exe'
-Copy-Item $built $exe -Force
-Copy-Item (Join-Path $Repo 'third_party/romfont/LICENSE.txt') (Join-Path $InstallDir 'ROM-Font-LICENSE.txt') -Force
-Copy-Item (Join-Path $PSScriptRoot 'uninstall.ps1') (Join-Path $InstallDir 'uninstall.ps1') -Force
-Set-Content -Path (Join-Path $InstallDir 'Uninstall.cmd') -Encoding ASCII -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File ""%~dp0uninstall.ps1"" %*`r`npause"
+Copy-Item -LiteralPath $built -Destination $exe -Force
+Copy-Item -LiteralPath (Join-Path $Repo 'third_party/romfont/LICENSE.txt') -Destination (Join-Path $InstallDir 'ROM-Font-LICENSE.txt') -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall.ps1') -Destination (Join-Path $InstallDir 'uninstall.ps1') -Force
+Set-Content -LiteralPath (Join-Path $InstallDir 'Uninstall.cmd') -Encoding ASCII -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File ""%~dp0uninstall.ps1"" %*`r`npause"
 # The game is started with the disc's folder: a launcher beside it, and the shortcuts.
-Set-Content -Path (Join-Path $InstallDir 'Play.cmd') -Encoding ASCII -Value "@echo off`r`nstart """" ""%~dp0qilin_run.exe"" ""$Disc"""
-Set-Content -Path (Join-Path $InstallDir 'install-info.txt') -Value @(
+# A % in the folder's name is doubled (a batch file reads %...% as a variable), and the file is
+# UTF-8 read as such (chcp 65001): written as ASCII, a name with an accent became '?' there.
+$play = "@echo off`r`nchcp 65001 >nul`r`nstart """" ""%~dp0qilin_run.exe"" ""$($Disc -replace '%', '%%')""`r`n"
+[System.IO.File]::WriteAllText((Join-Path $InstallDir 'Play.cmd'), $play, (New-Object System.Text.UTF8Encoding $false))
+Set-Content -LiteralPath (Join-Path $InstallDir 'install-info.txt') -Value @(
     "$GameName (Qilin recompilation) $version",
     "Installed $(Get-Date -Format 'yyyy-MM-dd HH:mm') from $Repo",
     "Disc folder: $Disc",
@@ -222,7 +223,7 @@ if (-not $NoShortcuts -and -not $Portable) {
         $made += $link
     }
 }
-Set-Content -Path (Join-Path $InstallDir 'shortcuts.txt') -Value $made
+Set-Content -LiteralPath (Join-Path $InstallDir 'shortcuts.txt') -Value $made
 
 # "Installed apps" in Windows' settings (for this user; no administrator needed).
 if (-not $Portable) {
@@ -234,13 +235,13 @@ if (-not $Portable) {
     Set-ItemProperty $UninstallKey -Name UninstallString -Value ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $InstallDir 'uninstall.ps1') + '"')
     Set-ItemProperty $UninstallKey -Name NoModify -Value 1 -Type DWord
     Set-ItemProperty $UninstallKey -Name NoRepair -Value 1 -Type DWord
-    Set-ItemProperty $UninstallKey -Name EstimatedSize -Value ([int]((Get-Item $exe).Length / 1KB)) -Type DWord
+    Set-ItemProperty $UninstallKey -Name EstimatedSize -Value ([int]((Get-Item -LiteralPath $exe).Length / 1KB)) -Type DWord
 }
 
 if (-not $KeepBuild) {
     # The build folder is several GB and only needed to build again.
-    Remove-Item -Recurse -Force $tools, $game, $gen -ErrorAction SilentlyContinue
-    Remove-Item $symbols, (Join-Path $Work 'step.out.txt'), (Join-Path $Work 'step.err.txt') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tools, $game, $gen -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $symbols, (Join-Path $Work 'step.out.txt'), (Join-Path $Work 'step.err.txt') -ErrorAction SilentlyContinue
 }
 
 Write-Host ''

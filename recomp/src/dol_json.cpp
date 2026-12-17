@@ -2,6 +2,7 @@
 #include <format>
 #include <string>
 
+#include "builds.hpp"
 #include "dol.hpp"
 
 namespace qilin {
@@ -13,6 +14,9 @@ std::string to_json(const Dol& dol) {
     if (build)
         j += std::format("  \"build\": {{\"disc_id\": \"{}\", \"revision\": {}, \"title\": \"{}\"}},\n",
                          build->disc_id, build->revision, build->title);
+    else if (const Build* unchecked = build_for(dol))  // described, not pinned (builds.hpp)
+        j += std::format("  \"build\": {{\"disc_id\": \"{}\", \"revision\": {}, \"title\": \"{}\", \"checked\": false}},\n",
+                         unchecked->disc_id, unchecked->revision, unchecked->title);
     else
         j += "  \"build\": null,\n";
     j += std::format("  \"file_size\": {},\n", dol.file_size);

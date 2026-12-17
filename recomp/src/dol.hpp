@@ -42,12 +42,18 @@ struct DolSection {
     std::string name() const;  // "text1", "data4": the header slot
 };
 
-// Executables this port supports, recognised by the SHA-256 of main.dol.
+// Executables this port supports and has pinned, recognised by the SHA-256
+// of main.dol (builds.cpp: each comes from a build's description, where the
+// unchecked builds are too).
 struct KnownBuild {
     std::string_view sha256;
     std::string_view disc_id;
     unsigned revision;
     std::string_view title;
+    // The downloads' name that takes it (game.txt's `build`, which the
+    // launcher gives `qilin identify --build`): one name for every release,
+    // so one download builds from either disc. Empty: its title alone.
+    std::string_view download = {};
 };
 const KnownBuild* known_build(std::string_view sha256_hex);
 std::span<const KnownBuild> known_builds();
@@ -64,6 +70,7 @@ public:
     uint32_t entry = 0;
     uint32_t file_size = 0;
     std::string sha256;  // of the whole file, lower-case hex
+    std::string sha1;    // likewise: what the decomp records of a build (builds.hpp)
 
     // Flat guest image: image()[a - base()].
     uint32_t base() const { return base_; }

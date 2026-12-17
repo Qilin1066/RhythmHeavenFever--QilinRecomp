@@ -42,8 +42,10 @@ struct DiscHeader {
 };
 std::optional<DiscHeader> read_disc_header(const std::filesystem::path& file);
 
-// `want` is a known build's title ("Beat the Beat: Rhythm Paradise (Europe, Australia)"), or
-// empty for any; `builds` the builds this port knows (the tests give their own).
+// `want` is a known build's title ("Rhythm Heaven Fever (USA)"), the
+// downloads' name that takes every release ("Rhythm Heaven Fever",
+// KnownBuild's `download`), or empty for any; `builds` the builds this port
+// knows (the tests give their own).
 Identity identify(const std::filesystem::path& input, std::string_view want, std::span<const KnownBuild> builds);
 inline Identity identify(const std::filesystem::path& input, std::string_view want) { return identify(input, want, known_builds()); }
 

@@ -10,12 +10,13 @@
 game=beatthebeat
 REPO="Qilin1066/RhythmHeavenFever--QilinRecomp"
 TITLE="Beat the Beat"; PACKAGE="RhythmHeavenFever--QilinRecomp"; EXE="BeatTheBeat.exe"; BOOT="main.dol"
-BUILD_TITLE="Beat the Beat: Rhythm Paradise (Europe, Australia)"; PRODUCT="SOMP01"; DISC_VERSION="0"
-RELEASE="the Europe/Australia release, disc SOMP01, revision 0"
+# `build` is identify.cpp's downloads' name, which takes both releases (KnownBuild's `download`, builds.cpp).
+BUILD_TITLE="Rhythm Heaven Fever"; PRODUCT="SOME01 or SOMP01"; DISC_VERSION="0"
+RELEASE="the North American release (Rhythm Heaven Fever, disc SOME01) or the Europe/Australia one (Beat the Beat: Rhythm Paradise, disc SOMP01), revision 0"
 STUDIO="Nintendo, Wii, 2012"
 # The game's full name, for the READMEs' prose; TITLE ("Play Beat the Beat",
 # the app, the menu entry) is short and holds nothing a file name can't.
-FULL_TITLE="Beat the Beat: Rhythm Paradise"
+FULL_TITLE="Rhythm Heaven Fever"
 # Fills a template's @NAME@ places with the game's details.
 fill() {
     sed -e "s|@GAME@|$game|g" -e "s|@FULL_TITLE@|$FULL_TITLE|g" -e "s|@TITLE@|$TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" -e "s|@EXE@|$EXE|g" \
@@ -27,7 +28,7 @@ fill() {
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the
 # launcher's defaults too, so the file says the whole story: the game's
 # names, the data it builds from (an extracted disc's folder; `build` is
-# recomp/src/dol.cpp's known build's title, which `qilin identify --build`
+# the downloads' name for the known builds (builds.cpp), which `qilin identify --build`
 # checks), how it is recompiled, what a compile needs, how the game starts
 # (BeatTheBeat <folder>, qilin_run's command line), and where releases are
 # published (tags vX.Y.Z).
@@ -63,8 +64,8 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\ndisc_version=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$DISC_VERSION" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=folder\ninput_noun=extracted disc\n'
-        printf 'input_hint=Choose the folder you extracted the disc into with Dolphin (right-click the game, Properties, Filesystem tab, right-click the disc, Extract Entire Disc): the one holding sys and files, or the DATA folder inside it.\n'
+        printf 'input=folder\ninput_noun=disc\ndolphin_images=wbfs;iso;rvz;wia;gcz;ciso\nnative_images=rvz;wia\n'
+        printf 'input_hint=Choose your disc image (.wbfs, .iso, .rvz, .wia, .gcz or .ciso), or the folder you extracted the disc into (the one holding sys and files, or the DATA folder inside it). Nothing is uploaded: an .rvz or .wia image is read by this download, the others by Dolphin\x27s disc tool, which it downloads once from dolphin-emu.org.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build}\n'
         printf 'step.1={qilin} symbols {input}/sys/main.dol --decomp {kit}/rhf -o {work}/pal_symbols.txt\n'
         printf 'step.2={qilin} lift {input}/sys/main.dol --out {gen} --runtime --symbols {work}/pal_symbols.txt\n'

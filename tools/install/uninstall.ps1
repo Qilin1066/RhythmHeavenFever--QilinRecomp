@@ -15,7 +15,7 @@ $InstallDir = $PSScriptRoot
 $exe = Join-Path $InstallDir 'qilin_run.exe'
 
 # Only a folder the installer made: it holds the game and the installer's own notes.
-if (-not (Test-Path $exe) -or -not (Test-Path (Join-Path $InstallDir 'install-info.txt'))) {
+if (-not (Test-Path -LiteralPath $exe) -or -not (Test-Path -LiteralPath (Join-Path $InstallDir 'install-info.txt'))) {
     Write-Host "This folder ($InstallDir) isn't an installed Beat the Beat: nothing was removed." -ForegroundColor Red
     exit 1
 }
@@ -25,17 +25,17 @@ if (Get-Process qilin_run -ErrorAction SilentlyContinue | Where-Object { $_.Path
 }
 
 $list = Join-Path $InstallDir 'shortcuts.txt'
-if (Test-Path $list) {
-    foreach ($link in (Get-Content $list)) {
+if (Test-Path -LiteralPath $list) {
+    foreach ($link in (Get-Content -LiteralPath $list)) {
         # Only shortcuts, and only the ones the installer recorded.
-        if ($link -and $link.EndsWith('.lnk') -and (Test-Path $link)) { Remove-Item $link -Force; Write-Host "Removed $link" }
+        if ($link -and $link.EndsWith('.lnk') -and (Test-Path -LiteralPath $link)) { Remove-Item -LiteralPath $link -Force; Write-Host "Removed $link" }
     }
 }
 if (Test-Path $UninstallKey) { Remove-Item $UninstallKey -Recurse -Force }
 
 if ($RemoveData) {
     $data = Join-Path $env:LOCALAPPDATA 'qilin\beatthebeat'
-    if (Test-Path $data) { Remove-Item $data -Recurse -Force; Write-Host "Removed the saves and settings ($data)" }
+    if (Test-Path -LiteralPath $data) { Remove-Item -LiteralPath $data -Recurse -Force; Write-Host "Removed the saves and settings ($data)" }
 } else {
     Write-Host 'Saves and settings are kept (%LOCALAPPDATA%\qilin\beatthebeat); -RemoveData removes them too.'
 }
@@ -44,7 +44,7 @@ if ($RemoveData) {
 # the folder itself from outside it (a script can't delete its own folder
 # while it runs in it).
 foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'Uninstall.cmd', 'ROM-Font-LICENSE.txt') {
-    Remove-Item (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
 Set-Location $env:TEMP
 $self = Join-Path $InstallDir 'uninstall.ps1'
