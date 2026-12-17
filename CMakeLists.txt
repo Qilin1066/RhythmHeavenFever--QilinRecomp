@@ -62,8 +62,9 @@ endif()
 # compile: the #if defined(QILIN_ANDROID) parts of the runtime, and the
 # touch controls' bridge (recomp/runtime/android_touch.cpp).
 if(ANDROID)
-    if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
-        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a only")
+    # x86_64 only for CI's self-test APK (android-apk.yml), which the emulator runs natively
+    if(NOT CMAKE_ANDROID_ARCH_ABI MATCHES "^(arm64-v8a|x86_64)$")
+        message(FATAL_ERROR "the experimental Android kit supports arm64-v8a (and x86_64, for CI's self-test) only")
     endif()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # linked into the app's shared library
     add_compile_definitions(QILIN_ANDROID=1)

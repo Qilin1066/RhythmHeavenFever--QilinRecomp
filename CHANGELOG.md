@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own extracted disc, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier on-device preview APK must be uninstalled first. CI builds the APK and runs its on-device toolchain (the recompiler on a tiny program, then zig's compiler and linker with the game's runtime) in an Android emulator before each release. The PC-assisted Android setup stays, as the older way.
+
 ## [0.21.6] - 2026-12-16
 
 - Fix A and B swapped on Nintendo controllers (Switch Pro Controller, Joy-Cons; X and Y too, and a GameCube controller's B and X): `pad:A`, `pad:B`, `pad:X` and `pad:Y` are now the buttons labelled so, not an Xbox pad's positions. Xbox and PlayStation pads are unchanged. A Nintendo controller's bindings changed by hand to swap them back need setting again (the Controls page's Back to the defaults) (#7).
