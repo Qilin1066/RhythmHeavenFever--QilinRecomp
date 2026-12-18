@@ -232,6 +232,19 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
     for (const KnownBuild& b : builds)
         if (b.disc_id == h->id && b.revision == h->revision && is_wanted(b)) {
             const bool direct = format == "RVZ" || format == "WIA";
+            // A WIA or RVZ image's compression (its disc struct's, at 0x4C): one `qilin extract`
+            // can't read (bzip2, as wit can make) was called the right disc, read directly, and
+            // the extraction then refused it.
+            if (direct) {
+                const auto method = read_range(input, 0x4C, 4);
+                const uint32_t m = method ? read_be32(method->data()) : 0xFFFFFFFFu;
+                // none, LZMA and LZMA2 in both; purge in WIA, Zstandard in RVZ (compressed_disc.cpp)
+                const bool readable = m == 0 || m == 3 || m == 4 || (format == "WIA" ? m == 1 : m == 5);
+                if (!readable)
+                    return answer(2, std::format("This is {}, but {} that this download can't read ({}): convert it to RVZ in Dolphin "
+                                                 "(right-click the game, Convert File, format RVZ), then choose the RVZ.",
+                                                 describe(b), kind, m == 2 ? "compressed with bzip2" : "an unknown compression"));
+            }
             i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.", describe(b), kind,
                                       direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)"));
             i.title = std::string(b.title);

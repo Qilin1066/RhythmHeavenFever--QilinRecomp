@@ -38,6 +38,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: a disc image or folder whose name holds a lone UTF-16 surrogate (possible on NTFS) no longer closes `qilin` and the game with no message before they start: the name is read, and said not to be found.
 - `QILIN_PROFILE`/`QILIN_SAMPLE` on Windows: threads that ended are let go (their handles stayed open, they counted as idle for the rest of the run, and a new thread given an ended one's ID was never sampled).
 - Building the player kit with MSVC stops at configure with what to use instead (LLVM-MinGW or MinGW), where it built everything and then failed at the last step.
+- Controllers: a trigger or stick resting past half when the controller connects no longer holds B or a direction down for good once that controller plays; a controller taking a player's place during a rumble rumbles at once.
+- Android and iPad: a controller no longer keeps rumbling while the app is in the background.
+- Texture packs: a picture larger than the GPU's textures go (an 8K or 16K replacement on a phone's or a Pi's GPU) is skipped, with a message, instead of stopping the game.
+- `qilin identify` no longer calls a bzip2-compressed WIA (as wit makes) the right disc, read directly, only for the extraction to refuse it: it says to convert it to RVZ.
+- `qilin extract`: running out of memory (or another error) while unpacking says so and cleans up, instead of closing with no message and the partial folder left; on Windows `qilin` takes paths over 260 characters (deep staging folders) where the system allows them.
 
 ## [0.22.0] - 2026-12-17
 

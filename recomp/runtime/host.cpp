@@ -206,7 +206,10 @@ uint16_t remote_buttons(uint32_t bits) {
     return held;
 }
 
+void apply_rumble();  // (below)
+
 void update_pad() {
+    bool joined = false;
     const uint32_t mouse = g_mouse_held ? uint32_t(kPadClick) : 0u;
     g_mouse_buttons.store(remote_buttons(mouse), std::memory_order_relaxed);
     uint32_t all_bits = mouse;
@@ -232,15 +235,21 @@ void update_pad() {
             while (slot != g_pads.end() && (*slot || (keyboard != 0 && unsigned(slot - g_pads.begin()) == keyboard))) ++slot;
             if (slot != g_pads.end()) {
                 *slot = pad;
+                joined = true;
                 std::fprintf(stderr, "qilin_run: controller: %s plays Wii Remote %u\n", SDL_GetGamepadName(pad),
                              unsigned(slot - g_pads.begin()) + 1);
             }
         }
-        if (slot != g_pads.end()) by_channel[size_t(slot - g_pads.begin())] = bits;
+        // (What it held as it opened stays no press after it takes a channel too, until let go: a
+        // trigger or a stick resting past half held B or a direction down for good.)
+        if (slot != g_pads.end()) by_channel[size_t(slot - g_pads.begin())] = bits & ~idle;
     }
     for (unsigned ch = 0; ch < g_pads.size(); ++ch)
         g_pad_state[ch].store(g_pads[ch] ? kPadConnected | remote_buttons(by_channel[ch]) : 0, std::memory_order_relaxed);
     g_pad_bits.store(all_bits, std::memory_order_relaxed);
+    // A pad taking a channel whose motor the game has on already: it rumbles now, not from the
+    // game's next change of it.
+    if (joined) apply_rumble();
 }
 // While the menu is up it takes the controllers' and the mouse's events (the
 // game is paused and doesn't see them), but what is held is still followed
@@ -356,9 +365,13 @@ constexpr uint32_t kRumbleMs = 300;       // each request
 constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
 bool g_rumbling = false, g_menu_open = false;  // the main thread's
 uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
+// The app in the background (Android, iPadOS), the game parked: set below (enter_background).
+std::atomic<bool> g_background{false};
 
 void apply_rumble() {
-    const bool enabled = settings().rumble && !g_menu_open;
+    // Off in the background too: the main loop goes on there (Android), and renewed the request
+    // the game left on, so a pad buzzed until the player came back.
+    const bool enabled = settings().rumble && !g_menu_open && !g_background.load(std::memory_order_relaxed);
     // The motor's speed: 0xA000 at full strength (settings: rumble_strength).
     const auto strength = uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100);
     g_rumbling = false;
@@ -373,6 +386,14 @@ void apply_rumble() {
     g_rumble_asked = SDL_GetTicks();
 }
 void renew_rumble() {
+    // Into the background or back (the app's event watch, which may run on another thread, only
+    // sets the flag): the motors off, or on again as the game holds them.
+    static bool was_background = false;
+    if (const bool now = g_background.load(std::memory_order_relaxed); now != was_background) {
+        was_background = now;
+        apply_rumble();
+        return;
+    }
     if (g_rumbling && SDL_GetTicks() - g_rumble_asked >= kRumbleRenewMs) apply_rumble();
 }
 // Opens the default output. `retry`: a later attempt after the device
@@ -743,7 +764,6 @@ SDL_Window* open_window() {
 // asks it not to block there), and the window's surface, which Android
 // takes away in the background, is made again at the next frame
 // (gx_vulkan.cpp's recreate_surface).
-std::atomic<bool> g_background{false};
 bool g_audio_paused_here = false;  // main thread
 
 void enter_background() {

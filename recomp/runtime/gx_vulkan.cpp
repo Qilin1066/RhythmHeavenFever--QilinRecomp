@@ -344,6 +344,7 @@ struct Vk {
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
     float max_lod_bias = 2;        // the GPU's maxSamplerLodBias (Vulkan's least, until create_device)
+    uint32_t max_image_2d = 4096;  // the GPU's maxImageDimension2D (Vulkan's least, until create_device)
     uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
     float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
@@ -1782,6 +1783,17 @@ const Image& texture(const State& s, const TexMap& t) {
                                            tlut ? 2u * std::min(reach, tlut->entries) : 0u, tlut ? tlut->format : 0u);
         if (p.has(name)) {
             replacement = p.replacement(name, levels > 1);
+            // Larger than this GPU's textures go (a pack's 8K or 16K picture, on a phone's or a
+            // Pi's GPU taking 4096 or 8192): the game's own texture, said once, where making the
+            // image failed and stopped the game.
+            if (replacement && (replacement->width > g.max_image_2d || replacement->height > g.max_image_2d)) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "qilin_run: texture pack: %s is %ux%u, larger than this GPU's textures go (%u): the game's own "
+                                         "texture is used (this is said once)\n",
+                                 name.c_str(), replacement->width, replacement->height, g.max_image_2d);
+                replacement = nullptr;
+            }
             if (replacement) tex.pack_replaced = true;
             else tex.pack_waiting = name;
         } else if (tex.pack_churn < 3 && p.want_dump(name)) {
@@ -3366,6 +3378,7 @@ bool create_device() {
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
     g.max_lod_bias = props.limits.maxSamplerLodBias;
+    g.max_image_2d = std::max<uint32_t>(props.limits.maxImageDimension2D, 4096);
     std::copy_n(props.limits.maxViewportDimensions, 2, g.max_viewport);
     std::copy_n(props.limits.viewportBoundsRange, 2, g.viewport_bounds);
 

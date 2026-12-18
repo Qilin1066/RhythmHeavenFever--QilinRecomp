@@ -9,6 +9,7 @@
 #include <format>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -401,6 +402,9 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     std::mutex error_mutex;
     std::string error;
     const auto worker = [&] {
+        // (An exception on a thread of its own, out of memory for a large chunk say, ended the
+        // program with no message and the partial folder left: it is this file's error instead.)
+        try {
         for (size_t k = next++; k < files.size(); k = next++) {
             {
                 const std::lock_guard lock(error_mutex);
@@ -411,6 +415,10 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
                 if (error.empty()) error = "files/" + shown(files[k]->path.generic_u8string()) + ": " + r.error();
                 return;
             }
+        }
+        } catch (const std::exception& e) {
+            const std::lock_guard lock(error_mutex);
+            if (error.empty()) error = std::string("unpacking stopped: ") + (dynamic_cast<const std::bad_alloc*>(&e) ? "out of memory" : e.what());
         }
     };
     const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);

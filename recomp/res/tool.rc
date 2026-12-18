@@ -1,0 +1,4 @@
+// qilin's application manifest where a MinGW linker makes it (MSVC's embeds
+// beatthebeat.manifest itself): UTF-8 narrow APIs and long paths, for `qilin extract`'s deep
+// staging folders. No icon: a command-line tool.
+1 24 "beatthebeat.manifest"

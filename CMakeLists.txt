@@ -518,6 +518,14 @@ function(beatthebeat_manifest target)
         target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/game.rc)
     endif()
 endfunction()
+# qilin too (the launcher runs it to unpack a disc image): paths past 260 characters, as deep
+# staging folders under OneDrive make them, where Windows allows them; before, "can't create
+# ...: No such file or directory" and the extraction stopped.
+if(MSVC)
+    target_sources(qilin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/beatthebeat.manifest)
+elseif(WIN32 AND QILIN_WINDOWS_RESOURCES)
+    target_sources(qilin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/tool.rc)
+endif()
 
 # The game: qilin_run, from `qilin lift --runtime` output.
 # Checked memory for now (bring-up): an access outside the memory lifted code

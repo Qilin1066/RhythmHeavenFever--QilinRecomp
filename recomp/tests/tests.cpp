@@ -561,6 +561,23 @@ void test_identify() {
                   i.message == "This is " + title + ", disc SOMP01 revision 0, " + article + upper +
                                    " image: the right disc. " + how + ", and its main.dol is checked then.");
         }
+        // A WIA or RVZ whose compression extract can't read: not "the right disc, read directly".
+        {
+            auto with_method = [&](std::string_view format, uint8_t method) {
+                std::vector<uint8_t> out = image(format, "SOMP01", 0);
+                out[0x4F] = method;
+                return out;
+            };
+            disc.write("bz.wia", with_method("wia", 2));
+            const Identity bz = identify(disc.dir / "bz.wia", "", ours);
+            CHECK(!bz.ok && bz.code == 2 && bz.message.contains("compressed with bzip2") && bz.message.contains("convert it to RVZ"));
+            disc.write("zstd.wia", with_method("wia", 5));  // Zstandard is RVZ's only
+            CHECK(identify(disc.dir / "zstd.wia", "", ours).code == 2);
+            disc.write("zstd.rvz", with_method("rvz", 5));
+            CHECK(identify(disc.dir / "zstd.rvz", "", ours).ok);
+            disc.write("lzma.wia", with_method("wia", 3));
+            CHECK(identify(disc.dir / "lzma.wia", "", ours).ok);
+        }
         disc.write("game.wbfs", image("wbfs", "SOMP01", 1));
         const Identity revision = identify(disc.dir / "game.wbfs", "", ours);
         CHECK(revision.code == 3 && revision.version == "1" &&
