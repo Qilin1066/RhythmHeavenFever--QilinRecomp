@@ -963,8 +963,12 @@ namespace {
 std::mutex g_write_lock;
 std::mutex g_later_lock;  // the below
 std::condition_variable g_later_changed;
-std::optional<Settings> g_later;  // the copy waiting to be written
-bool g_later_writing = false, g_later_thread = false;
+struct PendingSave {
+    std::filesystem::path path;
+    Settings settings;
+};
+std::optional<PendingSave> g_later;
+bool g_later_writing = false, g_later_stopping = false;
 // Each state asked to be saved is numbered (under g_later_lock), and the newest one written is
 // kept (under g_write_lock): a copy the writer took just before a save_settings, then waiting for
 // that write, isn't written over the newer settings after it.
@@ -974,31 +978,44 @@ std::atomic<bool> g_later_failed{false};
 void write_later() {
     std::unique_lock lock(g_later_lock);
     for (;;) {
-        g_later_changed.wait(lock, [] { return g_later.has_value(); });
-        Settings copy = std::move(*g_later);
+        g_later_changed.wait(lock, [] { return g_later.has_value() || g_later_stopping; });
+        if (!g_later) return;
+        PendingSave pending = std::move(*g_later);
         g_later.reset();
         const uint64_t number = g_save_number;
         g_later_writing = true;
         lock.unlock();
-        const std::filesystem::path path = settings_path();
         bool ok = true;
         {
             std::lock_guard write(g_write_lock);
             if (number > g_written_number) {
-                ok = save_settings_file(path, copy);
+                ok = save_settings_file(pending.path, pending.settings);
                 g_written_number = number;
             }
         }
         if (!ok) {
             g_later_failed.store(true);
             std::fprintf(stderr, "qilin_run: settings: %s couldn't be saved: the change lasts until the game closes\n",
-                         qilin::utf8_path(path).c_str());
+                         qilin::utf8_path(pending.path).c_str());
         }
         lock.lock();
         g_later_writing = false;
         g_later_changed.notify_all();
     }
 }
+
+struct SettingsWriter {
+    std::thread thread{write_later};
+
+    ~SettingsWriter() {
+        {
+            std::lock_guard lock(g_later_lock);
+            g_later_stopping = true;
+        }
+        g_later_changed.notify_all();
+        thread.join();
+    }
+};
 }  // namespace
 
 bool save_settings() {
@@ -1018,19 +1035,17 @@ bool save_settings() {
 }
 
 void save_settings_later() {
-    const std::filesystem::path path = settings_path();
+    std::filesystem::path path = settings_path();
     if (path.empty() || g_unreadable) return;
     if (!settings().save_allowed) {
         g_later_failed.store(true);
         return;
     }
+    // Created after its shared state, and joined before that state is destroyed.
+    static SettingsWriter writer;
     std::lock_guard lock(g_later_lock);
-    g_later = settings();  // a copy: the main thread may change them again while it's written
+    g_later = PendingSave{std::move(path), settings()};
     ++g_save_number;
-    if (!g_later_thread) {
-        g_later_thread = true;
-        std::thread(write_later).detach();
-    }
     g_later_changed.notify_all();
 }
 
