@@ -224,7 +224,18 @@ class Bot:
         log = open(self.log_path, 'wb') if self.log_path else subprocess.DEVNULL
         p = subprocess.Popen([self.exe, self.disc], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=self.env)
         rd, wr = p.stdout, p.stdin
+        try:
+            return self._play(p, rd, wr)
+        finally:
+            # Whatever ended it (a protocol error, the runtime gone mid-write): the runtime is
+            # stopped and waited for, and the log closed, not left open with a live child.
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            if log is not subprocess.DEVNULL:
+                log.close()
 
+    def _play(self, p, rd, wr):
         def read(n):
             b = rd.read(n)
             if len(b) != n:
@@ -281,7 +292,8 @@ class Bot:
             wr.flush()
         except EOFError as e:
             status = str(e)
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            # The runtime ended while presses were being written to it.
+            status = 'the runtime ended (its log has why): %s' % e
         p.wait()
-        if log is not subprocess.DEVNULL:
-            log.close()
         return status, p.returncode

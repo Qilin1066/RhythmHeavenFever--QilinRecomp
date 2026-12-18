@@ -257,6 +257,9 @@ def main():
     ap.add_argument('--env', action='append', default=[], help='KEY=VALUE for the runtime')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    bad = [kv for kv in a.env if '=' not in kv or kv.startswith('=')]
+    if bad:
+        ap.error('--env takes KEY=VALUE, not %s' % ', '.join(bad))
     env = dict(kv.split('=', 1) for kv in a.env)
     plan = Discover(a.first_press, a.quiet) if a.discover else Play()
     if a.trace and not a.discover:
@@ -265,7 +268,9 @@ def main():
                        shots=a.out, shot_every_s=1.0 if a.discover else 5.0)
     status, code = bot.run()
     print('[bot] finished: %s (runtime exit %s)' % (status, code))
+    # A stall or a runtime that ended by itself fails the run (a script or CI can tell).
+    return 0 if status in ('time limit', 'ended by the plan') else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
