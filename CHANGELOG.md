@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Load Dolphin-format PNG texture packs for unindexed, C4 and C8 textures directly from `textures/load` (#10). Existing Qilin replacements take priority and texture dumps retain their Qilin filenames.
+
 ## [0.22.3] - 2026-12-18
 
 - Fix a GCC build failure in the settings input parser.

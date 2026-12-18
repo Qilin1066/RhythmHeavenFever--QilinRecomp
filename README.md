@@ -167,7 +167,7 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 | `fullscreen` | `true` / `false` |
 | `internal_scale` | 1–8× the console's 640×528, or `0` for automatic |
 | `anisotropy` | 1, 2, 4, 8 or 16 |
-| `texture_packs` | `true`: PNG files in `textures/load` in the data folder are drawn in their textures' place (named `<hash>_<format>_<width>x<height>.png`, as `dump_textures` names them) |
+| `texture_packs` | `true`: PNG files in `textures/load` in the data folder replace matching textures. Supports Qilin dump names and exact Dolphin `tex1_…` names for unindexed, C4 and C8 textures. |
 | `dump_textures` | `true`: every texture drawn is saved to `textures/dump`, once, for making packs |
 | `vsync` | `true` (no tearing) / `false` (lowest latency) |
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |

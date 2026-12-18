@@ -1830,10 +1830,21 @@ const Image& texture(const State& s, const TexMap& t) {
     if (p.active()) {
         // (The TLUT's entries the format reaches, as Billy Hatcher hashes them.)
         const uint32_t reach = t.format == kTexC4 ? 16u : t.format == kTexC8 ? 256u : 16384u;
-        const std::string name = pack_name(t.format, t.width, t.height, levels, g_mem + t.image, bytes, tlut ? g_mem + tlut->data : nullptr,
-                                           tlut ? 2u * std::min(reach, tlut->entries) : 0u, tlut ? tlut->format : 0u);
-        if (p.has(name)) {
-            replacement = p.replacement(name, levels > 1);
+        const auto* palette = tlut ? g_mem + tlut->data : nullptr;
+        const uint32_t palette_bytes = tlut ? 2u * std::min(reach, tlut->entries) : 0u;
+        const std::string name = pack_name(t.format, t.width, t.height, levels, g_mem + t.image, bytes, palette, palette_bytes,
+                                           tlut ? tlut->format : 0u);
+        std::string dolphin_name;
+        bool found = p.has(name);
+        if (!found && p.has_dolphin_names()) {
+            const bool mip_sampling = ((t.mode0 >> 5) & 3) != 0;
+            dolphin_name = dolphin_pack_name(t.format, t.width, t.height, mip_sampling, g_mem + t.image,
+                                             texture_bytes(t.format, t.width, t.height), palette, palette_bytes);
+            found = p.has(dolphin_name);
+        }
+        if (found) {
+            const auto& replacement_name = dolphin_name.empty() ? name : dolphin_name;
+            replacement = p.replacement(replacement_name, levels > 1);
             // Larger than this GPU's textures go (a pack's 8K or 16K picture, on a phone's or a
             // Pi's GPU taking 4096 or 8192): the game's own texture, said once, where making the
             // image failed and stopped the game.
@@ -1842,11 +1853,11 @@ const Image& texture(const State& s, const TexMap& t) {
                 if (!said.exchange(true))
                     std::fprintf(stderr, "qilin_run: texture pack: %s is %ux%u, larger than this GPU's textures go (%u): the game's own "
                                          "texture is used (this is said once)\n",
-                                 name.c_str(), replacement->width, replacement->height, g.max_image_2d);
+                                 replacement_name.c_str(), replacement->width, replacement->height, g.max_image_2d);
                 replacement = nullptr;
             }
             if (replacement) tex.pack_replaced = true;
-            else tex.pack_waiting = name;
+            else tex.pack_waiting = replacement_name;
         } else if (tex.pack_churn < 3 && p.want_dump(name)) {
             std::vector<uint32_t> first(size_t(t.width) * t.height);
             decode_texture(t.format, t.image, t.width, t.height, tlut, reinterpret_cast<uint8_t*>(first.data()));

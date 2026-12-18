@@ -2822,12 +2822,25 @@ void test_texture_packs() {
     CHECK(pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 2) == "e5b49d1f08c969e1_C4_8x8_a11816d7c1a769ae.png");
     CHECK(pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 1) != pack_name(kTexC4, 8, 8, 1, data, sizeof data, tlut, sizeof tlut, 2));
     CHECK(pack_name(kTexI8, 8, 4, 2, data, sizeof data, nullptr, 0, 0) != pack_name(kTexI8, 8, 4, 1, data, sizeof data, nullptr, 0, 0));
+    // Seed-zero XXH64 reference vectors. Dolphin hashes only base-level texels and the span
+    // between the smallest and largest referenced palette entries, inclusive.
+    const std::string dolphin = "tex1_4x2_89614b7813c0bd7f_5.png";
+    CHECK(dolphin_pack_name(kTexRgb5A3, 4, 2, false, data, sizeof data, nullptr, 0) == dolphin);
+    CHECK(dolphin_pack_name(kTexRgb5A3, 4, 2, true, data, sizeof data, nullptr, 0) == "tex1_4x2_m_89614b7813c0bd7f_5.png");
+    uint8_t indexed[32];
+    for (unsigned i = 0; i < 32; ++i) indexed[i] = i % 2 ? 0x35 : 0x43;
+    CHECK(dolphin_pack_name(kTexC4, 8, 8, false, indexed, sizeof indexed, tlut, sizeof tlut) == "tex1_8x8_ec0aa09a5df31c62_eb9879f4c1aae431_8.png");
+    CHECK(dolphin_pack_name(kTexC4, 8, 8, false, indexed, sizeof indexed, tlut, 10).empty());
     std::string name;
     CHECK(parse_pack_name("E5B49D1F08C969E1_c4_8X8_A11816D7C1A769AE.PNG", name) && name == "e5b49d1f08c969e1_C4_8x8_a11816d7c1a769ae.png");
     CHECK(parse_pack_name("f281725135c725fc_CMPR_1024x512.png", name) && name == "f281725135c725fc_CMPR_1024x512.png");
+    CHECK(parse_pack_name("TEX1_1024X1024_DF67EAAD439CE8A3_5.PNG", name) && name == "tex1_1024x1024_df67eaad439ce8a3_5.png");
+    CHECK(parse_pack_name("TEX1_8X8_M_EC0AA09A5DF31C62_EB9879F4C1AAE431_8.PNG", name) &&
+          name == "tex1_8x8_m_ec0aa09a5df31c62_eb9879f4c1aae431_8.png");
     for (const char* not_one : {"f281725135c725fc_I8_8x4", "f281725135c725fc_I8_8x4_a11816d7c1a769ae.png", "e5b49d1f08c969e1_C4_8x8.png",
                                 "f281725135c725f_I8_8x4.png", "f281725135c725fc_XY_8x4.png", "f281725135c725fc_I8_8x4x.png", "f281725135c725fc_I8_0x4.png",
-                                "frame_00001.png"})
+                                "frame_00001.png", "tex1_4x2_89614b7813c0bd7f_5_mip1.png", "tex1_8x8_ec0aa09a5df31c62_$_8.png",
+                                "tex1_8x8_ec0aa09a5df31c62_8.png", "tex1_8x8_ec0aa09a5df31c62_eb9879f4c1aae431_5.png"})
         CHECK(!parse_pack_name(not_one, name));
     CHECK(texture_format_name(kTexRgb5A3) == "RGB5A3" && texture_format_name(7) == "F7");
     std::vector<uint32_t> px = {0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u, 0, 0, 0, 0};  // 4x2
@@ -2852,21 +2865,28 @@ void test_texture_packs() {
         // The dump as a pack, in a folder in the load folder, under a name in capitals: read on the worker, levels made.
         fs::create_directories(dir / "load" / "sub", ec);
         fs::copy_file(dir / "dump" / name, dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
+        fs::copy_file(dir / "dump" / name, dir / "load" / "sub" / dolphin, ec);
         packs.configure(dir / "load", {});
-        CHECK(packs.update() && packs.has(name) && !packs.dumping());
+        CHECK(packs.update() && packs.has(name) && packs.has(dolphin) && packs.has_dolphin_names() && !packs.dumping());
         CHECK(packs.replacement(name, true) == nullptr);  // asked for
         packs.wait_idle();
         CHECK(!packs.update() && packs.ready(name));
         const PackImage* p = packs.replacement(name, true);
         CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px && packs.replaced() == 1);
+        CHECK(packs.replacement(dolphin, false) == nullptr);
+        packs.wait_idle();
+        CHECK(!packs.update() && packs.ready(dolphin));
+        const auto* alias = packs.replacement(dolphin, false);
+        CHECK(alias && alias->pixels.size() == 8 && std::equal(alias->pixels.begin(), alias->pixels.end(), px.begin()));
         // Reload: what was read is dropped, the folder read again.
         packs.reload();
         CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
         // A file that can't be read: the game's own texture stays, nothing stops.
         fs::remove(dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
+        fs::remove(dir / "load" / "sub" / dolphin, ec);
         std::ofstream(dir / "load" / name, std::ios::binary) << "no";
         packs.reload();
-        CHECK(packs.update() && packs.has(name) && packs.replacement(name, false) == nullptr);
+        CHECK(packs.update() && packs.has(name) && !packs.has_dolphin_names() && packs.replacement(name, false) == nullptr);
         packs.wait_idle();
         CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
     }

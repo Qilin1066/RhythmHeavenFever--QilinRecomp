@@ -35,6 +35,59 @@ std::string name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t 
     return name;
 }
 
+// Seed-zero XXH64 is part of Dolphin's filename format. The native pack hash is independent.
+uint64_t dolphin_hash(const uint8_t* data, size_t size) {
+    constexpr uint64_t p1 = 11400714785074694791ull, p2 = 14029467366897019727ull, p3 = 1609587929392839161ull;
+    constexpr uint64_t p4 = 9650029242287828579ull, p5 = 2870177450012600261ull;
+    const auto read64 = [](const uint8_t* p) {
+        uint64_t value;
+        std::memcpy(&value, p, sizeof value);
+        return value;
+    };
+    const auto round = [=](uint64_t lane, uint64_t word) { return std::rotl(lane + word * p2, 31) * p1; };
+    uint64_t hash = p5;
+    size_t offset = 0;
+    if (size >= 32) {
+        std::array<uint64_t, 4> lanes{p1 + p2, p2, 0, 0 - p1};
+        while (size - offset >= 32) {
+            for (auto& lane : lanes) {
+                lane = round(lane, read64(data + offset));
+                offset += 8;
+            }
+        }
+        hash = std::rotl(lanes[0], 1) + std::rotl(lanes[1], 7) + std::rotl(lanes[2], 12) + std::rotl(lanes[3], 18);
+        for (uint64_t lane : lanes) hash = (hash ^ round(0, lane)) * p1 + p4;
+    }
+    hash += size;
+    while (size - offset >= 8) {
+        hash = std::rotl(hash ^ round(0, read64(data + offset)), 27) * p1 + p4;
+        offset += 8;
+    }
+    if (size - offset >= 4) {
+        uint32_t word;
+        std::memcpy(&word, data + offset, sizeof word);
+        hash = std::rotl(hash ^ (word * p1), 23) * p2 + p3;
+        offset += 4;
+    }
+    for (; offset < size; ++offset) hash = std::rotl(hash ^ (data[offset] * p5), 11) * p1;
+    hash = (hash ^ (hash >> 33)) * p2;
+    hash = (hash ^ (hash >> 29)) * p3;
+    return hash ^ (hash >> 32);
+}
+
+constexpr bool supported_dolphin_format(uint32_t format) { return format < 16 && kFormatNames[format] && format != 10; }
+
+std::string dolphin_name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t height, bool mipmapped, uint64_t tlut) {
+    char name[96];
+    const char* mip = mipmapped ? "_m" : "";
+    if (has_tlut(format))
+        std::snprintf(name, sizeof name, "tex1_%ux%u%s_%016llx_%016llx_%u.png", width, height, mip,
+                      static_cast<unsigned long long>(texture), static_cast<unsigned long long>(tlut), format);
+    else
+        std::snprintf(name, sizeof name, "tex1_%ux%u%s_%016llx_%u.png", width, height, mip, static_cast<unsigned long long>(texture), format);
+    return name;
+}
+
 // For an odd extent, an output texel covers up to three input texels
 // on each axis. Weigh fractional overlaps so the last row and column count.
 void downsample_odd_level(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh) {
@@ -93,6 +146,29 @@ std::string pack_name(uint32_t format, uint32_t width, uint32_t height, uint32_t
     return name_of(texture, format, width, height, palette);
 }
 
+std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, bool mipmapped,
+                              const uint8_t* data, size_t base_bytes, const uint8_t* tlut, size_t tlut_bytes) {
+    if (!supported_dolphin_format(format) || !base_bytes) return {};
+    uint64_t palette = 0;
+    if (has_tlut(format)) {
+        if (!tlut) return {};
+        unsigned first = 255, last = 0;
+        for (size_t i = 0; i < base_bytes; ++i) {
+            const unsigned value = data[i];
+            if (format == 8) {
+                first = std::min({first, value >> 4, value & 15});
+                last = std::max({last, value >> 4, value & 15});
+            } else {
+                first = std::min(first, value);
+                last = std::max(last, value);
+            }
+        }
+        if (2u * (last + 1) > tlut_bytes) return {};
+        palette = dolphin_hash(tlut + 2u * first, 2u * (last - first + 1));
+    }
+    return dolphin_name_of(dolphin_hash(data, base_bytes), format, width, height, mipmapped, palette);
+}
+
 bool parse_pack_name(std::string_view file_name, std::string& canonical) {
     std::string s(file_name);
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -115,6 +191,28 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
         }
         return true;
     };
+    const auto number = [](std::string_view text, unsigned& value) {
+        const char* end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    const auto dimensions = [&](std::string_view size, unsigned& w, unsigned& h) {
+        const auto x = size.find('x');
+        return x != size.npos && number(size.substr(0, x), w) && number(size.substr(x + 1), h) && w > 0 && h > 0 && w <= 1024 && h <= 1024;
+    };
+    unsigned w = 0, h = 0;
+    uint64_t texture = 0, palette = 0;
+    if (parts[0] == "tex1") {
+        if (parts.size() < 4 || !dimensions(parts[1], w, h)) return false;
+        const bool mipmapped = parts[2] == "m";
+        const size_t hash_part = mipmapped ? 3 : 2;
+        unsigned format = 0;
+        if (!number(parts.back(), format) || !supported_dolphin_format(format)) return false;
+        if (parts.size() != hash_part + (has_tlut(format) ? 3 : 2) || !hex(parts[hash_part], texture)) return false;
+        if (has_tlut(format) && !hex(parts[hash_part + 1], palette)) return false;
+        canonical = dolphin_name_of(texture, format, w, h, mipmapped, palette);
+        return true;
+    }
     if (parts.size() != 3 && parts.size() != 4) return false;
     uint32_t format = 16;
     for (uint32_t f = 0; f < 16; ++f)
@@ -122,16 +220,7 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
             std::equal(parts[1].begin(), parts[1].end(), kFormatNames[f], [](char a, char b) { return a == std::tolower(static_cast<unsigned char>(b)); }))
             format = f;
     if (format == 16 || (parts.size() == 4) != has_tlut(format)) return false;
-    const auto dimension = [](std::string_view text, unsigned& value) {
-        const char* end = text.data() + text.size();
-        const auto parsed = std::from_chars(text.data(), end, value);
-        return parsed.ec == std::errc{} && parsed.ptr == end && value > 0 && value <= 1024;
-    };
-    unsigned w = 0, h = 0;
-    const std::string_view size = parts[2];
-    const auto x = size.find('x');
-    if (x == size.npos || !dimension(size.substr(0, x), w) || !dimension(size.substr(x + 1), h)) return false;
-    uint64_t texture = 0, palette = 0;
+    if (!dimensions(parts[2], w, h)) return false;
     if (!hex(parts[0], texture) || (parts.size() == 4 && !hex(parts[3], palette))) return false;
     canonical = name_of(texture, format, w, h, palette);
     return true;
@@ -237,7 +326,8 @@ bool TexturePacks::update() {
             }
 
             index_.clear(), ready_.clear(), requested_.clear();
-            // The load folder's files named as pack_name names them, in it or
+            has_dolphin_names_ = false;
+            // The load folder's native or Dolphin PNG names, in it or
             // in folders in it. (Two for one texture: the first found is used,
             // and both are named in the log.)
             std::error_code ec;
@@ -248,6 +338,7 @@ bool TexturePacks::update() {
                     if (!it->is_regular_file(ec)) continue;
                     std::string name;
                     if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
+                    has_dolphin_names_ |= name.starts_with("tex1_");
                     if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
                         auto ignored = it->path();
                         if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())

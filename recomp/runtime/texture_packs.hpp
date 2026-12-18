@@ -43,8 +43,11 @@ namespace qilin::rt::gx {
 // (2 bytes each; `tlut_bytes`, the entries the format reaches), else null.
 std::string pack_name(uint32_t format, uint32_t width, uint32_t height, uint32_t levels, const uint8_t* data, size_t bytes, const uint8_t* tlut,
                       size_t tlut_bytes, uint32_t tlut_format);
-// A file name made by pack_name, in any case: the name pack_name makes for it
-// (`canonical`). False for any other name.
+// An exact Dolphin PNG name, using the base level and the referenced palette range.
+// Returns an empty string for formats whose Dolphin names are not supported.
+std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, bool mipmapped,
+                              const uint8_t* data, size_t base_bytes, const uint8_t* tlut, size_t tlut_bytes);
+// A native or supported Dolphin PNG name, in any case, normalized into `canonical`.
 bool parse_pack_name(std::string_view file_name, std::string& canonical);
 // GX's name for a texture format (I4 ... CMPR); "F<n>" for one that isn't.
 std::string texture_format_name(uint32_t format);
@@ -88,6 +91,7 @@ public:
     uint64_t generation() const { return generation_; }
     bool active() const { return !index_.empty() || !dump_.empty(); }
     bool dumping() const { return !dump_.empty(); }
+    bool has_dolphin_names() const { return has_dolphin_names_; }
     // Whether the load folder has a replacement for this name; the
     // replacement, once it has been read (else null, and it is asked for, once).
     bool has(const std::string& name) const { return index_.contains(name); }
@@ -114,6 +118,7 @@ private:
     std::unordered_set<std::string> requested_, dumped_;
     uint64_t generation_ = 0;
     uint32_t replaced_ = 0;
+    bool has_dolphin_names_ = false;
     // The worker: jobs in, replacements out.
     struct Job {
         uint64_t generation;
