@@ -16,6 +16,7 @@ inline constexpr unsigned kRemoteChannels = 4;
 #ifdef QILIN_HEADLESS_ONLY
 inline bool windowed() { return false; }
 inline uint16_t keyboard_buttons() { return 0; }
+inline uint16_t take_key_taps() { return 0; }
 inline void play_audio(const int16_t*, uint32_t) {}
 inline bool controller_connected(unsigned) { return false; }
 inline uint16_t controller_buttons(unsigned) { return 0; }
@@ -51,6 +52,9 @@ bool controller_connected(unsigned channel);
 uint16_t controller_buttons(unsigned channel);
 // Player one's keyboard, mouse and touch input.
 uint16_t keyboard_buttons();
+// The game's thread, at each remote report (wpad.cpp): the keyboard's buttons pressed since the
+// last call, held or not now (a tap shorter than the reports' 5 ms, or than the main loop's pass).
+uint16_t take_key_taps();
 // Plays stereo 16-bit frames (host byte order, left then right).
 void play_audio(const int16_t* lr, uint32_t frames);
 // For the settings menu (the main thread): the controllers' buttons held now

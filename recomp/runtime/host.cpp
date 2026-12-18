@@ -80,6 +80,11 @@ constexpr uint32_t kPadConnected = 1u << 16;
 std::array<std::atomic<uint32_t>, kRemoteChannels> g_pad_state{};
 std::array<std::atomic<bool>, kRemoteChannels> g_rumble{};
 std::atomic<uint16_t> g_keys{0}, g_mouse_buttons{0};
+// The keyboard's presses not yet seen by a remote report (key_taps): a key pressed and let go
+// between two reports, or both pumped before the main loop read the keyboard (its state is
+// after every event pumped), still presses its button for one report. Before, such a quick
+// tap was lost.
+std::atomic<uint16_t> g_key_taps{0};
 std::atomic<bool> g_unfocused{false};  // another window has the focus (settings: mute_unfocused)
 uint32_t g_wake_event = 0;  // an SDL user event: something for the main thread to do
 
@@ -816,6 +821,8 @@ uint16_t controller_buttons(unsigned channel) {
     return static_cast<uint16_t>(g_pad_state[channel].load(std::memory_order_relaxed));
 }
 
+uint16_t take_key_taps() { return g_key_taps.exchange(0, std::memory_order_relaxed); }
+
 uint16_t keyboard_buttons() {
     const uint16_t held = g_keys.load(std::memory_order_relaxed) | g_mouse_buttons.load(std::memory_order_relaxed);
 #if defined(QILIN_ANDROID)
@@ -1129,6 +1136,9 @@ bool run(const std::function<void()>& game) {
                     break;  // Alt+Enter isn't the remote's +
                 }
 #endif
+                if (!e.key.repeat)
+                    for (const auto& [code, button] : g_controls.keys)
+                        if (code == e.key.scancode) g_key_taps.fetch_or(button, std::memory_order_relaxed);
                 update_keys();
                 break;
             case SDL_EVENT_KEY_UP: update_keys(); break;
@@ -1240,6 +1250,7 @@ bool run(const std::function<void()>& game) {
             }
         }
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
+            g_key_taps.store(0, std::memory_order_relaxed);  // (a press for the menu isn't the game's)
             // The mouse's button is followed by its events, which the menu
             // takes while it's up: one let go there (held into the menu,
             // released in it) kept A held after it closed, until the next

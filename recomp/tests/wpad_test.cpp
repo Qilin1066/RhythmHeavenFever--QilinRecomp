@@ -58,6 +58,8 @@ uint16_t buttons() { return 0; }
 namespace host {
 bool windowed() { return true; }
 uint16_t keyboard_buttons() { return kButtonPlus; }
+uint16_t key_taps = 0;
+uint16_t take_key_taps() { return std::exchange(key_taps, uint16_t{0}); }
 bool controller_connected(unsigned ch) { return plugged[ch]; }
 uint16_t controller_buttons(unsigned ch) { return plugged[ch] ? held[ch] : 0; }
 void rumble(unsigned ch, bool on) { motor[ch] = on; }
@@ -132,5 +134,15 @@ int main() {
     check(read(0) == kButtonA && read(1) == kButtonPlus, "the keyboard plays Wii Remote 2 alone, the pad Wii Remote 1");
     settings().keyboard_remote = 1;
     check(read(0) == (kButtonA | kButtonPlus) && read(1) == 0, "back on Wii Remote 1");
+
+    // A key pressed and let go between two reports: every read of the next report has it, and
+    // the report after doesn't.
+    host::key_taps = kButtonB;
+    periodic(c);
+    check(read(0) == (kButtonA | kButtonPlus | kButtonB) && read(0) == (kButtonA | kButtonPlus | kButtonB),
+          "a tap between reports is pressed for the next report");
+    check(read(1) == 0, "a tap is the keyboard's player's only");
+    periodic(c);
+    check(read(0) == (kButtonA | kButtonPlus), "and only for that report");
     return failures != 0;
 }

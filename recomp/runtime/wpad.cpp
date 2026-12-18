@@ -49,6 +49,9 @@ struct Wpad {
     bool speaker_on[kChannels] = {};
     uint32_t format[kChannels] = {};
     bool dpd[kChannels] = {};
+    // The keyboard's taps since the last report (host::take_key_taps), shown by every read until
+    // the next one: a key pressed and let go within a report's 5 ms is still a press.
+    uint16_t key_taps = 0;
 } wpad;
 
 void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
@@ -80,6 +83,7 @@ void drop_connection(unsigned ch) {
 // Deliver hotplug and sampling to KPAD independently for each remote. A guest
 // disconnect leaves the source present, so only a fresh press reconnects it.
 void report(Context& c) {
+    wpad.key_taps = host::windowed() ? host::take_key_taps() : 0;
     for (unsigned ch = 0; ch < kChannels; ++ch) {
         const bool present = ch == 0 ? input_source()
                                      : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
@@ -158,7 +162,9 @@ QILIN_NATIVE(WPADRead) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
         return;
     }
-    poke16(st, input_buttons(ch));
+    uint16_t buttons = input_buttons(ch);
+    if (ch == keyboard_channel()) buttons |= wpad.key_taps;
+    poke16(st, buttons);
     poke8(st + kStatusDev, kDevCore);
 }
 

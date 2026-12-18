@@ -43,6 +43,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Texture packs: a picture larger than the GPU's textures go (an 8K or 16K replacement on a phone's or a Pi's GPU) is skipped, with a message, instead of stopping the game.
 - `qilin identify` no longer calls a bzip2-compressed WIA (as wit makes) the right disc, read directly, only for the extraction to refuse it: it says to convert it to RVZ.
 - `qilin extract`: running out of memory (or another error) while unpacking says so and cleans up, instead of closing with no message and the partial folder left; on Windows `qilin` takes paths over 260 characters (deep staging folders) where the system allows them.
+- Keyboard: a key pressed and let go quickly (between two of the Wii Remote's 5 ms reports, or before the game read the keyboard) is no longer lost: it presses its button for the next report.
 
 ## [0.22.0] - 2026-12-17
 
