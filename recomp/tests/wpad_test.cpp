@@ -132,5 +132,17 @@ int main() {
     check(read(0) == kButtonA && read(1) == kButtonPlus, "the keyboard plays Wii Remote 2 alone, the pad Wii Remote 1");
     settings().keyboard_remote = 1;
     check(read(0) == (kButtonA | kButtonPlus) && read(1) == 0, "back on Wii Remote 1");
+
+    // Extra Games asks both channels for remote info and waits for both completions.
+    constexpr uint32_t info_cb = 3;
+    events.clear();
+    poke32(status, 0x12345678u);
+    periodic(c);
+    events.clear();
+    c.r[3] = 1, c.r[4] = status, c.r[5] = info_cb;
+    qilin_native_WPADGetInfoAsync(c);
+    check(c.r[3] == absent && events == std::vector<Event>{{info_cb, 1, absent}},
+          "a missing remote reports failure in the callback before returning");
+    check(peek32(status) == 0x12345678u && !pending, "a failed request leaves the info buffer and interrupt queue alone");
     return failures != 0;
 }
