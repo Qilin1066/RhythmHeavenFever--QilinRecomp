@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Restore Shrimp Shuffle's beach and ocean. The renderer now preserves the EFB's color when the game clears only alpha and depth during its texture copy (#9).
 - Extra Games can start with one controller connected. The game waits for a Wii Remote status callback on both channels, including the empty second channel.
 
 ## [0.22.0] - 2026-12-17
