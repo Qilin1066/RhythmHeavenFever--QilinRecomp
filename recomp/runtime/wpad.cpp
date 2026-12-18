@@ -231,6 +231,9 @@ QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume[0] = static_cast<uint8_t>(
 QILIN_NATIVE(WPADGetInfoAsync) {
     const uint32_t ch = channel(c), info = c.r[4], cb = c.r[5];
     if (!wpad.connected[ch]) {
+        // The SDK completes a rejected request immediately. Extra Games queries both
+        // channels and waits for both callbacks, even with only one remote connected.
+        if (cb) call_back(c, cb, ch, static_cast<uint32_t>(kErrNoController));
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;
     }

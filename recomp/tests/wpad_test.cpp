@@ -173,5 +173,15 @@ int main() {
     check(info(1) == std::array<uint32_t, 3>{1, 1, 0}, "5% is nearly empty");
     host::battery[1] = 60;
     check(info(1) == std::array<uint32_t, 3>{0, 0, 3}, "60% is three bars");
+
+    // Extra Games asks both channels for remote info and waits for both completions.
+    constexpr uint32_t info_cb = 3;
+    events.clear();
+    poke32(status, 0x12345678u);
+    c.r[3] = 2, c.r[4] = status, c.r[5] = info_cb;
+    qilin_native_WPADGetInfoAsync(c);
+    check(c.r[3] == absent && events == std::vector<Event>{{info_cb, 2, absent}},
+          "a missing remote reports failure in the callback before returning");
+    check(peek32(status) == 0x12345678u && !pending, "a failed request leaves the info buffer and interrupt queue alone");
     return failures != 0;
 }
