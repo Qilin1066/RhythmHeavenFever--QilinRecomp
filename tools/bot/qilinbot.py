@@ -202,6 +202,13 @@ class Plan:
 
 class Bot:
     def __init__(self, exe, disc, plan, env=None, log=None, seconds=None, shots=None, shot_every_s=5.0, stall_s=30.0):
+        # A whole path, and on Windows with its .exe: CreateProcess didn't find a relative one
+        # written with '/' (the usage's build-rt/qilin_run), nor one without the .exe.
+        exe = os.path.abspath(exe)
+        if os.name == 'nt' and not os.path.isfile(exe) and os.path.isfile(exe + '.exe'):
+            exe += '.exe'
+        if not os.path.isfile(exe):
+            raise SystemExit('qilinbot: there is no program %s (build qilin_run first)' % exe)
         self.exe, self.disc, self.plan = exe, disc, plan
         self.stall_s = stall_s  # no change in picture or sound for this long: the run has stalled
         self.env = dict(os.environ)
