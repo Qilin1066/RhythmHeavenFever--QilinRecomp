@@ -7,6 +7,7 @@
 *.gcm
 *.ciso
 *.nkit*
+*.gcz
 *.dol
 *.rel
 *.elf
@@ -56,3 +57,9 @@ __pycache__/
 local.properties
 .gradle/
 .cxx/
+
+# What the bot and the runtime write from the game: screenshots (shot_*.ppm, stalled.ppm),
+# QILIN_AUDIO_DUMP's sound and QILIN_FRAME_DUMP's pictures.
+*.ppm
+*.wav
+*.bmp
