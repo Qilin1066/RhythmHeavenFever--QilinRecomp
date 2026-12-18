@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Launcher: choosing or dropping the disc's `sys` folder or its `sys/main.dol` is taken for the disc's folder (`input_inside` in `kit/game.txt`); it was refused with "That's a file, not a folder".
 - Controllers: a button pressed and let go quickly (both in one pass of SDL's events, or within one 5 ms Wii Remote report) is a press, as a key's already was; before, such a tap never reached the game, and rhythm games need them. The triggers and the stick as the d-pad press past half way and let go only below about a third, so one resting near half no longer chatters (each chatter was a press of B by default).
 - The Wii Remote's battery (the HOME Menu's bars, the low-battery warning) is the controller's as it reports it while it runs on its battery, where it always read full and a wireless pad's batteries ran out unwarned.
 - F3 and F11 save the settings on a thread of their own: the file's flush (about 10 ms on an SSD, more on a hard disc) held up input in the middle of a song. A failure still says so in the window, and closing the game waits for a save just asked for.
