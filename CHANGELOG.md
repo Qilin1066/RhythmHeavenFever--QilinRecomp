@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Close cleanly after asynchronous settings saves by draining and joining the writer before exit.
+
 ## [0.22.3] - 2026-12-18
 
 - Fix a GCC build failure in the settings input parser.
