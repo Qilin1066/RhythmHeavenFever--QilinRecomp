@@ -37,6 +37,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Checked -and $Unchecked) {
+    # Said before minutes of building, not after them.
+    Write-Host 'The installation stopped: -Checked and -Unchecked contradict each other: give one.' -ForegroundColor Red
+    exit 1
+}
 $GameName = 'Beat the Beat: Rhythm Paradise'
 $ShortcutName = 'Beat the Beat - Rhythm Paradise'   # a file name: no colon
 # main.dol's SHA-256 of each supported release, revision 0 (recomp/src/builds.cpp)
@@ -48,6 +53,7 @@ $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\BeatT
 $Repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
 $Work = Join-Path $Repo 'build-install'
 $Log = Join-Path $Work 'install.log'
+$StepDir = Join-Path ([System.IO.Path]::GetTempPath()) "beatthebeat-install-$PID"
 
 # SHA-256 of a file, upper-case hex. Not Get-FileHash: that cmdlet is missing
 # when Windows PowerShell inherits a PowerShell 7 module path, as it does
@@ -72,7 +78,10 @@ function Run([string]$what, [string]$exe, [string[]]$arguments) {
     Add-Content -LiteralPath $Log -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
     # Start-Process, not the call operator: Windows PowerShell 5.1 turns a
     # native program's error output into errors of its own.
-    $out = Join-Path $Work 'step.out.txt'; $err = Join-Path $Work 'step.err.txt'
+    # (In the temporary folder: Windows PowerShell reads Start-Process's redirect paths as
+    # wildcards, so a repository folder with [ ] in its name, "RhythmHeavenFever [0.22.0]",
+    # failed every step.)
+    $out = Join-Path $StepDir 'step.out.txt'; $err = Join-Path $StepDir 'step.err.txt'
     $quoted = $arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
     $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
     Get-Content -LiteralPath $out, $err -ErrorAction SilentlyContinue | Add-Content -LiteralPath $Log
@@ -160,6 +169,7 @@ Say "  The disc is a supported one ($($DolSha256[$hash]))."
 
 # ---- 3. the build ----
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
+New-Item -ItemType Directory -Force -Path $StepDir | Out-Null
 Set-Content -LiteralPath $Log -Value "$GameName installation, $(Get-Date -Format s)"
 $parallel = @('--parallel'); if ($Jobs -gt 0) { $parallel = @('--parallel', "$Jobs") }
 $tools = Join-Path $Work 'tools'; $game = Join-Path $Work 'game'; $gen = Join-Path $Work 'gen-rt'; $symbols = Join-Path $Work 'pal_symbols.txt'
@@ -177,7 +187,6 @@ Run "Recompiling the game's code to C++" $qilin @('lift', $Dol, '--out', $gen, '
 
 Step 'Building the game (3 of 4): this is the long step, several minutes'
 $configure = @('-S', $Repo, '-B', $game, '-DCMAKE_BUILD_TYPE=Release', "-DQILIN_RUNTIME_GEN_DIR=$gen")
-if ($Checked -and $Unchecked) { throw '-Checked and -Unchecked contradict each other: give one.' }
 if (-not $Checked) { $configure += '-DQILIN_RUNTIME_CHECKED=OFF' }
 else { $configure += '-DQILIN_RUNTIME_CHECKED=ON' }   # explicit: a kept build folder may hold OFF from before
 Run 'Configuring the game (fetches SDL3, the Vulkan headers and Dear ImGui)' 'cmake' $configure
@@ -189,7 +198,9 @@ Step 'Installing (4 of 4)'
 $version = '0'
 $m = Select-String -LiteralPath (Join-Path $Repo 'CMakeLists.txt') -Pattern 'project\([^)]*VERSION\s+([\d.]+)' | Select-Object -First 1
 if ($m) { $version = $m.Matches[0].Groups[1].Value }
-New-Item -ItemType Directory -Force $InstallDir | Out-Null
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+# A relative -InstallDir as a full path: the shortcuts, Play.cmd's place and "Installed apps" need one.
+$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
 $exe = Join-Path $InstallDir 'qilin_run.exe'
 Copy-Item -LiteralPath $built -Destination $exe -Force
 Copy-Item -LiteralPath (Join-Path $Repo 'third_party/romfont/LICENSE.txt') -Destination (Join-Path $InstallDir 'ROM-Font-LICENSE.txt') -Force
@@ -198,9 +209,12 @@ Set-Content -LiteralPath (Join-Path $InstallDir 'Uninstall.cmd') -Encoding ASCII
 # The game is started with the disc's folder: a launcher beside it, and the shortcuts.
 # A % in the folder's name is doubled (a batch file reads %...% as a variable), and the file is
 # UTF-8 read as such (chcp 65001): written as ASCII, a name with an accent became '?' there.
-$play = "@echo off`r`nchcp 65001 >nul`r`nstart """" ""%~dp0qilin_run.exe"" ""$($Disc -replace '%', '%%')""`r`n"
+# A disc at a drive's root ("E:\") is passed as "E:\.": quoted, "E:\" ends in \" (an escaped quote),
+# and the game got E:" for its folder.
+$DiscArg = $Disc; if ($DiscArg.EndsWith('\')) { $DiscArg += '.' }
+$play = "@echo off`r`nchcp 65001 >nul`r`nstart """" ""%~dp0qilin_run.exe"" ""$($DiscArg -replace '%', '%%')""`r`n"
 [System.IO.File]::WriteAllText((Join-Path $InstallDir 'Play.cmd'), $play, (New-Object System.Text.UTF8Encoding $false))
-Set-Content -LiteralPath (Join-Path $InstallDir 'install-info.txt') -Value @(
+Set-Content -LiteralPath (Join-Path $InstallDir 'install-info.txt') -Encoding UTF8 -Value @(
     "$GameName (Qilin recompilation) $version",
     "Installed $(Get-Date -Format 'yyyy-MM-dd HH:mm') from $Repo",
     "Disc folder: $Disc",
@@ -216,14 +230,16 @@ if (-not $NoShortcuts -and -not $Portable) {
         $link = Join-Path $place "$ShortcutName.lnk"
         $s = $shell.CreateShortcut($link)
         $s.TargetPath = $exe
-        $s.Arguments = '"' + $Disc + '"'
+        $s.Arguments = '"' + $DiscArg + '"'
         $s.WorkingDirectory = $InstallDir
         $s.Description = $GameName
         $s.Save()
         $made += $link
     }
 }
-Set-Content -LiteralPath (Join-Path $InstallDir 'shortcuts.txt') -Value $made
+# UTF-8: a desktop folder's name outside the ANSI code page (a OneDrive desktop in Cyrillic) was
+# written as '?', and the uninstaller couldn't find the shortcut to remove it.
+Set-Content -LiteralPath (Join-Path $InstallDir 'shortcuts.txt') -Encoding UTF8 -Value $made
 
 # "Installed apps" in Windows' settings (for this user; no administrator needed).
 if (-not $Portable) {
@@ -241,8 +257,9 @@ if (-not $Portable) {
 if (-not $KeepBuild) {
     # The build folder is several GB and only needed to build again.
     Remove-Item -LiteralPath $tools, $game, $gen -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $symbols, (Join-Path $Work 'step.out.txt'), (Join-Path $Work 'step.err.txt') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $symbols -ErrorAction SilentlyContinue
 }
+Remove-Item -LiteralPath $StepDir -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ''
 Write-Host "$GameName is installed." -ForegroundColor Green
@@ -251,7 +268,7 @@ if ($made.Count) {
     $where = 'the Start menu'; if (-not $NoDesktop) { $where = 'the Start menu or the desktop' }
     Say ("  Start it from $where (""$ShortcutName"").")
 } else { Say ("  Start it with:  ""$(Join-Path $InstallDir 'Play.cmd')""") }
-Say '  Keys: A = A, Right Shift or Right arrow; B = B, Left Shift or Left arrow; + = Enter, - = Backspace, Home = H, d-pad = I J K L; A and B together on the title.'
+Say '  Keys: A = A, Right Shift, Right arrow or Space; B = B, Left Shift or Left arrow; + = Enter, - = Backspace or Tab, Home = H, d-pad = I J K L (and the Up and Down arrows); A and B together on the title.'
 Say '  F1 or Esc opens the settings; a controller plays too (any gamepad).'
 Say '  The disc folder must stay where it is: the game reads its files from it.'
 if ($Portable) { Say '  To remove it: Uninstall.cmd in its folder.' }
