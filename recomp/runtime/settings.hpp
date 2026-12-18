@@ -71,7 +71,16 @@ struct Binding {
     enum Kind : uint8_t { kPad, kKey, kMouse } kind = kPad;
     uint32_t pad = 0;  // kPad: a PadButton bit
     std::string key;   // kKey: the key's name
-    bool operator==(const Binding& o) const { return kind == o.kind && pad == o.pad && key == o.key; }
+    // Key names in any case ("space" is SDL's "Space": it looks them up so), so a key bound
+    // again by the menu leaves its old control however the file wrote it.
+    bool operator==(const Binding& o) const {
+        if (kind != o.kind || pad != o.pad || key.size() != o.key.size()) return false;
+        for (size_t i = 0; i < key.size(); ++i) {
+            const auto a = static_cast<unsigned char>(key[i]), b = static_cast<unsigned char>(o.key[i]);
+            if ((a >= 'A' && a <= 'Z' ? a + 32 : a) != (b >= 'A' && b <= 'Z' ? b + 32 : b)) return false;
+        }
+        return true;
+    }
 };
 // As the file writes it ("pad:RB", "key:Space", "mouse") and as the menu
 // shows it ("Pad RB", "Space", "Mouse").

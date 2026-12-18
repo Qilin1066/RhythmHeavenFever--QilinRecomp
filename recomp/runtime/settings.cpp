@@ -193,7 +193,13 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
         why = "'" + text + "' isn't an input: write pad:<button>, key:<key> or mouse";
         return false;
     }
-    const std::string kind = lower(text.substr(0, colon)), name = text.substr(colon + 1);
+    // "key: Space" as "key:Space": SDL knows no key called " Space", so a space after the colon
+    // made an input that pressed nothing.
+    const auto strip = [](const std::string& t) {
+        const size_t a = t.find_first_not_of(" \t"), b = t.find_last_not_of(" \t");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    const std::string kind = lower(strip(text.substr(0, colon))), name = strip(text.substr(colon + 1));
     if (kind == "pad") {
         for (const PadName& p : kPadNames)
             if (lower(name) == lower(p.name)) {
@@ -410,9 +416,22 @@ unsigned control_of(const std::string& name) {
 // still reads (Mario Kart's keep_going).
 bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& line_number, std::vector<std::string>* problems) {
     std::string line, section;
+    // The settings under a section that doesn't read ([dispaly]): skipped, and counted, so its
+    // problem says how many went back to their defaults, not only that the name is wrong.
+    size_t section_problem = static_cast<size_t>(-1), skipped = 0;
+    const auto count_skipped = [&] {
+        if (problems && section_problem < problems->size() && skipped)
+            (*problems)[section_problem] += " (" + std::to_string(skipped) + (skipped == 1 ? " setting" : " settings") +
+                                            " under it went back to the default)";
+        section_problem = static_cast<size_t>(-1), skipped = 0;
+    };
     for (unsigned n = 1; std::getline(in, line); ++n) {
         line_number = n;
-        if (section == "?" && !trim(line).starts_with('[')) continue;
+        if (section == "?" && !trim(line).starts_with('[')) {
+            if (const std::string t = trim(line); !t.empty() && t.front() != '#' && t.find('=') != std::string::npos) ++skipped;
+            continue;
+        }
+        if (section == "?") count_skipped();
         const auto one = [&]() -> bool {
         auto bad = [&](const std::string& what) {
             error = what;
@@ -448,7 +467,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         if (line.empty()) return true;
         if (line.front() == '[') {
             if (line.back() != ']') return bad("a section is written [name]");
-            section = trim(line.substr(1, line.size() - 2));
+            section = lower(trim(line.substr(1, line.size() - 2)));  // [Display] as [display]
             if (section != "display" && section != "audio" && section != "controls" && section != "console") {
                 const std::string name = std::exchange(section, "?");  // its keys are nobody's: said once, here
                 return bad("no section [" + name + "]");
@@ -457,11 +476,14 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         }
         const size_t eq = line.find('=');
         if (eq == std::string::npos) return bad("a setting is written key = value");
-        const std::string key = trim(line.substr(0, eq));
+        // Names and the words a setting takes in any case (VSync = True, as editors and people
+        // write them); free text (a display's, a device's name) and key names stay as written.
+        const std::string key = lower(trim(line.substr(0, eq)));
+        const std::string word = lower(value);
         bool ok = true;
         auto boolean = [&](bool& out) {
-            if (value == "true") out = true;
-            else if (value == "false") out = false;
+            if (word == "true") out = true;
+            else if (word == "false") out = false;
             else ok = bad(key + " is true or false");
         };
         // Stored only when it reads: a refused value leaves the setting as it was.
@@ -475,14 +497,14 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             out = static_cast<std::remove_reference_t<decltype(out)>>(v);
         };
         if (section == "display" && key == "preset") {
-            if (!read_legacy_preset(s, value)) return bad("the presets are original, low-end and desktop");
+            if (!read_legacy_preset(s, word)) return bad("the presets are original, low-end and desktop");
         } else if (section == "display" && key == "fullscreen") {
             boolean(s.fullscreen);
         } else if (section == "display" && key == "internal_scale") {
             number(s.internal_scale, 0, 8);
         } else if (section == "display" && key == "look") {
-            if (value == "plain") s.look = Look::plain;
-            else if (value == "crt") s.look = Look::crt;
+            if (word == "plain") s.look = Look::plain;
+            else if (word == "crt") s.look = Look::crt;
             else return bad("look is plain or crt");
         } else if (section == "display" && key == "scanlines") {
             number(s.scanlines, 0, 100);
@@ -504,9 +526,9 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         } else if (section == "display" && key == "gpu") {
             s.gpu = value;
         } else if (section == "display" && key == "scaling") {
-            if (value == "integer") s.scaling = Scaling::integer;
-            else if (value == "fit") s.scaling = Scaling::fit;
-            else if (value == "stretch") s.scaling = Scaling::stretch;
+            if (word == "integer") s.scaling = Scaling::integer;
+            else if (word == "fit") s.scaling = Scaling::fit;
+            else if (word == "stretch") s.scaling = Scaling::stretch;
             else return bad("scaling is integer, fit or stretch");
         } else if (section == "display" && key == "smooth") {
             boolean(s.smooth);
@@ -589,7 +611,9 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         if (!problems) return false;
         if (trim(line).starts_with('[')) section = "?";
         problems->push_back("line " + std::to_string(n) + ": " + error);
+        if (section == "?") section_problem = problems->size() - 1;
     }
+    count_skipped();
     return true;
 }
 
@@ -735,13 +759,15 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
         }
         // The first start: the default file. A folder that can't be written
         // (read-only, full) doesn't stop the game: the defaults, said so.
-        if (!save_settings_file(path, Settings{}))
+        if (!save_settings_file(path, Settings{})) {
             std::fprintf(stderr, "qilin_run: settings: %s can't be written: playing with the defaults\n", name.c_str());
+            if (problems) problems->push_back(leaf + " can't be written (a read-only or full folder?): changes in the menu won't be kept.");
+        }
         return Settings{};
     }
     Settings s;
     std::vector<std::string> errors;
-    std::istringstream in(text);
+    std::istringstream in(qilin::settings_io::plain_text(text));
     parse_settings_keeping_going(in, s, errors);
     if (errors.empty()) return s;
     // A mistake in the file (an edit, a setting from another version) doesn't
@@ -754,12 +780,21 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     for (const std::string& e : errors) std::fprintf(stderr, "qilin_run: settings: %s, %s: left at its default\n", name.c_str(), e.c_str());
     s.save_allowed = backed_up;
     const bool kept = save_settings_file(path, s);
-    if (!kept) std::fprintf(stderr, "qilin_run: settings: could not repair %s on disk\n", name.c_str());
+    if (!kept) {
+        std::fprintf(stderr, "qilin_run: settings: could not repair %s on disk\n", name.c_str());
+        // The file is still as it was (a read-only file, one held by an editor): the copy made of
+        // it goes again, or every start added another .bad.N of the same file, up to thousands.
+        if (backed_up) {
+            std::error_code ec;
+            std::filesystem::remove(bad, ec);
+        }
+    }
     std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                  kept ? " (the file as it was is kept beside it, the rest is kept)" : "");
     if (problems) {
         problems->push_back(leaf + ": " + std::to_string(errors.size()) + (errors.size() == 1 ? " line" : " lines") +
-                            " didn't read and went back to the default" + (backed_up ? " (the old file is " + qilin::utf8_path(bad.filename()) + "):" : ":"));
+                            " didn't read and went back to the default" +
+                            (backed_up && kept ? " (the old file is " + qilin::utf8_path(bad.filename()) + "):" : ":"));
         if (!kept) problems->push_back("  The settings file could not be repaired on disk.");
         for (size_t i = 0; i < errors.size() && i < 3; ++i) problems->push_back("  " + errors[i]);
         if (errors.size() > 3) problems->push_back("  ... (the log has the rest)");
@@ -794,6 +829,12 @@ std::filesystem::path game_data_dir() {
         if (chosen.empty()) chosen = env_path("QILIN_SAVE_DIR");
         if (!chosen.empty()) {
             std::error_code ec;
+            // A relative folder is taken from where the game starts now, not wherever it starts next
+            // time (another working folder would mean other saves and settings).
+            if (chosen.is_relative()) {
+                if (std::filesystem::path whole = std::filesystem::absolute(chosen, ec); !ec) chosen = whole;
+                ec.clear();
+            }
             std::filesystem::create_directories(chosen, ec);
             if (ec) std::fprintf(stderr, "qilin_run: the data folder %s can't be made (%s)\n", qilin::utf8_path(chosen).c_str(), ec.message().c_str());
             return chosen;
@@ -894,7 +935,14 @@ void unlock_data_folder() {
 }
 
 std::filesystem::path settings_path() {
-    if (std::filesystem::path p = env_path("QILIN_SETTINGS"); !p.empty()) return p;  // (wide on Windows: any file name)
+    if (std::filesystem::path p = env_path("QILIN_SETTINGS"); !p.empty()) {  // (wide on Windows: any file name)
+        std::error_code ec;
+        if (p.is_relative()) {
+            static const std::filesystem::path whole = std::filesystem::absolute(p, ec);  // once, from the starting folder
+            if (!whole.empty()) return whole;
+        }
+        return p;
+    }
     const std::filesystem::path dir = game_data_dir();
     return dir.empty() ? dir : dir / "beatthebeat.ini";
 }

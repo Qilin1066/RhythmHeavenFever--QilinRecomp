@@ -33,6 +33,47 @@ namespace qilin::settings_io {
 // enforce the same limit while reading in case the file is still growing.
 inline constexpr size_t max_settings_bytes = 1024 * 1024;
 
+// A settings file's text as the parser reads it: UTF-16 (Notepad's "Unicode", with its byte-order
+// mark) turned into UTF-8, and a file whose lines end in CR alone (old Mac editors) given LF, so
+// neither reads as one long line or a NUL in every line. Anything else is returned as it is.
+inline std::string plain_text(const std::string& text) {
+    std::string out;
+    if (text.size() >= 2 && ((text[0] == '\xFF' && text[1] == '\xFE') || (text[0] == '\xFE' && text[1] == '\xFF'))) {
+        const bool little = text[0] == '\xFF';
+        out += "\xEF\xBB\xBF";  // the parser drops a UTF-8 mark
+        const auto unit = [&](size_t i) {
+            const auto a = static_cast<unsigned char>(text[i]), b = static_cast<unsigned char>(text[i + 1]);
+            return little ? char32_t(a | b << 8) : char32_t(a << 8 | b);
+        };
+        for (size_t i = 2; i + 1 < text.size(); i += 2) {
+            char32_t c = unit(i);
+            if (c >= 0xD800 && c < 0xDC00 && i + 3 < text.size() && unit(i + 2) >= 0xDC00 && unit(i + 2) < 0xE000) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (unit(i + 2) - 0xDC00);
+                i += 2;
+            } else if (c >= 0xD800 && c < 0xE000) {
+                c = 0xFFFD;
+            }
+            if (c < 0x80) {
+                out += static_cast<char>(c);
+            } else if (c < 0x800) {
+                out += static_cast<char>(0xC0 | c >> 6), out += static_cast<char>(0x80 | (c & 0x3F));
+            } else if (c < 0x10000) {
+                out += static_cast<char>(0xE0 | c >> 12), out += static_cast<char>(0x80 | (c >> 6 & 0x3F));
+                out += static_cast<char>(0x80 | (c & 0x3F));
+            } else {
+                out += static_cast<char>(0xF0 | c >> 18), out += static_cast<char>(0x80 | (c >> 12 & 0x3F));
+                out += static_cast<char>(0x80 | (c >> 6 & 0x3F)), out += static_cast<char>(0x80 | (c & 0x3F));
+            }
+        }
+    } else {
+        out = text;
+    }
+    if (out.find('\r') != std::string::npos && out.find('\n') == std::string::npos)
+        for (char& c : out)
+            if (c == '\r') c = '\n';
+    return out;
+}
+
 inline bool read_text(const std::filesystem::path& file, std::string& bytes, bool& missing) {
     namespace fs = std::filesystem;
     missing = false;

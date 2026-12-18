@@ -22,6 +22,7 @@
 // then writes depth for pixels the alpha test rejects; here they write none.
 // Runtime code: no std::format.
 #include "gx_vulkan.hpp"
+#include "env_flag.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -2273,10 +2274,7 @@ struct DrawStateCache {
 } g_state_cache;
 
 bool check_state_cache() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_CHECK_STATE_CACHE");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_CHECK_STATE_CACHE");
     return on;
 }
 
@@ -3812,7 +3810,7 @@ bool init_vulkan(SDL_Window* window) {
 #endif
     // What VK_EXT_swapchain_maintenance1 (g.present_fences) needs of the
     // instance, where it's offered (create_device asks the GPU for the rest).
-    if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); !(off && *off && *off != '0'))
+    if (!env_flag("QILIN_NO_PRESENT_FENCES"))
         if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
                 vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"))) {
             uint32_t offered_count = 0;

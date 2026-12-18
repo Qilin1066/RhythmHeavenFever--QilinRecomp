@@ -13,6 +13,8 @@
 #include "nand_io.hpp"
 
 #include <cerrno>
+#include <chrono>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -64,7 +66,14 @@ struct OpenFile {
 // the handle).
 bool sync_path(const std::filesystem::path& p) {
 #if defined(_WIN32)
-    const int fd = _wopen(p.c_str(), _O_RDWR | _O_BINARY);
+    // A virus scanner or the search indexer reading the file just written can hold it without
+    // sharing writes for a moment: the open is tried again for up to a second (as
+    // move_data_file's replace is), so a save on the disk isn't reported to the game as failed.
+    int fd = _wopen(p.c_str(), _O_RDWR | _O_BINARY);
+    for (int tries = 0; fd < 0 && errno == EACCES && tries < 100; ++tries) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        fd = _wopen(p.c_str(), _O_RDWR | _O_BINARY);
+    }
     if (fd < 0) return false;
     const bool ok = _commit(fd) == 0;
     return _close(fd) == 0 && ok;
@@ -507,12 +516,35 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code) {
         // save written in /tmp and not yet moved home, the backup manager's last step) stayed, and
         // the game's next NANDCreate of that name was refused (EXISTS). It goes, as on a console:
         // the save it was to replace is still home.
+        // One case is kept aside, not deleted: a save whose home copy is gone (the game deletes
+        // the old save before it moves the new one home, and the run ended between the two), the
+        // only copy of the newest progress. It goes to tmp-left beside /tmp, named in the log.
         std::vector<std::filesystem::path> left;
         for (std::filesystem::directory_iterator it(nand.root / "tmp", ec), end; !ec && it != end; it.increment(ec)) left.push_back(it->path());
-        for (const std::filesystem::path& p : left) std::filesystem::remove_all(p, ec);
+        const std::filesystem::path home_dir = nand.root / "title" / "00010000" / code / "data", aside = nand.root / "tmp-left";
+        size_t kept = 0, stuck = 0;
+        for (const std::filesystem::path& p : left) {
+            std::error_code e;
+            if (std::filesystem::is_regular_file(p, e) && std::filesystem::file_size(p, e) > 0 && !e &&
+                !std::filesystem::exists(home_dir / p.filename(), e)) {
+                std::filesystem::create_directories(aside, e);
+                std::filesystem::path to = aside / p.filename();
+                for (unsigned n = 1; std::filesystem::exists(to, e) && n < 1000; ++n) (to = aside / p.filename()) += "." + std::to_string(n);
+                std::filesystem::rename(p, to, e);
+                if (!e) {
+                    ++kept;
+                    std::fprintf(stderr, "qilin_run: NAND: /tmp/%s is a save that wasn't moved home (the run ended first), and home has none: "
+                                         "kept as %s\n", qilin::utf8_path(p.filename()).c_str(), qilin::utf8_path(to).c_str());
+                    continue;
+                }
+            }
+            std::filesystem::remove_all(p, e);
+            if (e) ++stuck;
+        }
         if (!left.empty())
-            std::fprintf(stderr, "qilin_run: NAND: /tmp held %zu file%s left by a run cut short: emptied, as a console does at its start\n",
-                         left.size(), left.size() == 1 ? "" : "s");
+            std::fprintf(stderr, "qilin_run: NAND: /tmp held %zu file%s left by a run cut short: %s, as a console does at its start%s\n",
+                         left.size(), left.size() == 1 ? "" : "s", kept ? "emptied (one kept aside, above)" : "emptied",
+                         stuck ? " (some couldn't be removed: the game may find their names taken)" : "");
     }
 }
 

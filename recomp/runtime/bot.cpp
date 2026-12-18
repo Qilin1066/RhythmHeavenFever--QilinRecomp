@@ -1,5 +1,6 @@
 // The lockstep test bot's channel (bot.hpp). Runtime code: no std::format.
 #include "bot.hpp"
+#include "env_flag.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -58,8 +59,7 @@ void get(void* p, size_t n) {
 bool active() {
     if (!g.checked) {
         g.checked = true;
-        const char* v = std::getenv("QILIN_BOT");
-        g.on = v && *v && *v != '0';
+        g.on = env_flag("QILIN_BOT");
         if (g.on) {
 #ifdef _WIN32
             _setmode(_fileno(stdin), _O_BINARY);

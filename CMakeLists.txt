@@ -813,6 +813,11 @@ set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
 add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
 set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
+# abort() (an assert, a library giving up): reported too, on Windows as well (before, __fastfail
+# went past the exception filter without a word).
+add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
+set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an abort[^\n]*)\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
 set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")

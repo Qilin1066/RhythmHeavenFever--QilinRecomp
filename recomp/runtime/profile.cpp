@@ -1,5 +1,6 @@
 // The profile's report (profile.hpp). Runtime code: no std::format.
 #include "profile.hpp"
+#include "env_flag.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -203,10 +204,7 @@ std::string sampled_thread_name(HANDLE proc, HANDLE h) {
 }
 
 bool sampling() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_SAMPLE");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_SAMPLE");
     return on;
 }
 #endif
@@ -308,10 +306,7 @@ double cpu_seconds() {
 }  // namespace
 
 bool profiling() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_PROFILE");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_PROFILE");
     return on;
 }
 

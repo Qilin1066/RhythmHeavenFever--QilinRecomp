@@ -5,6 +5,7 @@
 // arrives as an interrupt, after the call has returned, as on the console.
 // Runtime code: no std::format.
 #include "dvd.hpp"
+#include "env_flag.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -124,10 +125,7 @@ int32_t entry_of(const std::string& path) {
 // QILIN_DVD_TRACE=1: each file opened and each read, on stderr (what the
 // game loaded last, when it waits for something).
 bool tracing() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_DVD_TRACE");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_DVD_TRACE");
     return on;
 }
 
@@ -196,6 +194,18 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
         return f.seekg(offset) && f.read(reinterpret_cast<char*>(g_mem + addr), n);
     };
     bool ok = once();
+    // A file shorter than the disc's table says (an extraction cut short, a copy that stopped)
+    // can't be read however often it's tried: said at once, by name, not after 6 seconds of
+    // retries blamed on the drive.
+    if (std::error_code size_ec; !ok) {
+        const uintmax_t have = std::filesystem::file_size(host, size_ec);
+        if (!size_ec && have < uint64_t{offset} + n) {
+            std::fprintf(stderr, "qilin_run: cannot read %s: it is %ju bytes, and the disc's table says %u: the disc's extraction is "
+                                 "incomplete or damaged, extract the whole disc again (Dolphin: Extract Entire Disc)\n",
+                         e.path.c_str(), static_cast<uintmax_t>(have), e.size);
+            return false;
+        }
+    }
     // A read that fails from a file that is there is tried again for a few
     // seconds (Mario Kart's drive; it stopped the game at once): a folder on
     // a network or USB drive can stop answering for a moment (a drive
@@ -448,6 +458,11 @@ QILIN_NATIVE(DVDReadPrio) {
 // the callback gets (result, fileInfo) later.
 QILIN_NATIVE(DVDReadAsyncPrio) {
     const uint32_t fi = c.r[3], callback = c.r[7];
+    // A command block that wraps past guest memory (as DVDReadPrio checks): refused, not written.
+    if (!guest_range_ok(fi, kCallback + sizeof(uint32_t))) {
+        c.r[3] = 0;
+        return;
+    }
     const bool ok = read(fi, c.r[4], c.r[5], c.r[6]);
     poke32(fi + kCallback, callback);
     poke32(fi + kCbTransferred, 0);

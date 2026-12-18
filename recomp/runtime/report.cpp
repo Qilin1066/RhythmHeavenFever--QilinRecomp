@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <csignal>
 #else
 #include <csignal>
 #include <cstring>
@@ -47,6 +48,23 @@ thread_local const char* t_role = nullptr;
 }
 
 #if defined(_WIN32)
+// abort() (an assert, a library giving up) and the C runtime's own fatal errors end the process
+// with __fastfail, past the unhandled-exception filter: no report, and the log's last lines lost.
+// These see them first.
+void on_abort(int) {
+    report_crash("an abort (abort() was called)");
+    std::_Exit(70);
+}
+#if defined(_MSC_VER)
+void on_invalid_parameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    report_crash("an invalid argument to a C runtime function");
+    std::_Exit(70);
+}
+void on_purecall() {
+    report_crash("a call of a pure virtual function");
+    std::_Exit(70);
+}
+#endif
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
     // A C++ throw under GCC's or LLVM's runtime on Windows (MinGW, zig) is an SEH exception
@@ -113,6 +131,12 @@ void report_crash(const char* what) {
 void install_crash_handler() {
 #if defined(_WIN32)
     SetUnhandledExceptionFilter(on_exception);
+    std::signal(SIGABRT, on_abort);
+#if defined(_MSC_VER)
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+    _set_invalid_parameter_handler(on_invalid_parameter);
+    _set_purecall_handler(on_purecall);
+#endif
 #else
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);

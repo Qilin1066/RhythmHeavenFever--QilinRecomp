@@ -1,5 +1,6 @@
 // iPadOS and iOS (ios.hpp): QILIN_IOS builds only. Runtime code: no std::format.
 #include "ios.hpp"
+#include "env_flag.hpp"
 
 #include <SDL3/SDL.h>
 #include <TargetConditionals.h>
@@ -48,10 +49,7 @@ constexpr const char* kTitle = "Beat the Beat";  // the app's name under its ico
 }
 
 bool self_test() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_IOS_SELFTEST");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_IOS_SELFTEST");
     return on;
 }
 

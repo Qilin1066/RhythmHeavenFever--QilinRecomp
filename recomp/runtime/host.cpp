@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "env_flag.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -692,10 +693,7 @@ void apply_display_mode() {
 // shown and nothing is played (scripted runs on a computer someone is
 // using, with QILIN_FRAME_DUMP to see the frames).
 bool hidden() {
-    static const bool h = [] {
-        const char* v = std::getenv("QILIN_HIDDEN");
-        return v && *v && *v != '0';
-    }();
+    static const bool h = env_flag("QILIN_HIDDEN");
     return h;
 }
 
@@ -786,10 +784,7 @@ bool SDLCALL on_app_event(void*, SDL_Event* e) {
 }  // namespace
 
 bool windowed() {
-    static const bool w = [] {
-        const char* v = std::getenv("QILIN_HEADLESS");
-        return !(v && *v && *v != '0');
-    }();
+    static const bool w = !env_flag("QILIN_HEADLESS");
     return w;
 }
 
@@ -1033,7 +1028,8 @@ bool run(const std::function<void()>& game) {
         for (const char* p = v; *p;) {
             char* end = nullptr;
             const double s = std::strtod(p, &end);
-            if (end == p) {
+            // (A negative, infinite or NaN time made an out-of-range conversion below.)
+            if (end == p || !(s >= 0 && s < 1e7) || (*end && *end != ',')) {
                 std::fprintf(stderr, "qilin_run: QILIN_MENU_TOGGLE is seconds, comma-separated\n");
                 return false;
             }

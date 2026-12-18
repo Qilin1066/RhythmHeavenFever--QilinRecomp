@@ -33,6 +33,7 @@
 #include "decoder.hpp"
 #include "dol.hpp"
 #include "dpl2.hpp"
+#include "env_flag.hpp"
 #include "guest.hpp"
 #include "gx.hpp"
 #include "hwaccess.hpp"
@@ -2448,6 +2449,12 @@ void test_dpl2() {
 
 // ---------------------------------------------------------------- settings
 void test_settings() {
+    // On/off environment variables: "false", "off" and "no" are off (they turned QILIN_BOT on).
+    for (const char* off : {"", "0", "false", "FALSE", "off", "No", "00", " 0"})
+        CHECK(rt::flag_value(off) == std::optional<bool>(false));
+    CHECK(rt::flag_value(nullptr) == std::optional<bool>(false));
+    for (const char* on : {"1", "true", "True", "yes", "ON", "2"}) CHECK(rt::flag_value(on) == std::optional<bool>(true));
+    CHECK(!rt::flag_value("maybe") && !rt::flag_value("1x"));
     {
         rt::Settings display;
         display.internal_scale = 3;
@@ -2476,6 +2483,26 @@ void test_settings() {
         std::vector<std::string> errors;
         rt::parse_settings_keeping_going(input, s, errors);
         CHECK(s.vsync && s.internal_scale == 3 && errors.size() == 2);
+        // A misspelt section says how many settings under it went back to their defaults.
+        std::istringstream typo("[dispaly]\nvsync = false\n# a comment\nscanlines = 5\n[audio]\nvolume = 50\n");
+        rt::Settings t;
+        std::vector<std::string> said;
+        rt::parse_settings_keeping_going(typo, t, said);
+        CHECK(said.size() == 1 && said[0].ends_with("(2 settings under it went back to the default)") && t.audio_volume == 50);
+    }
+    // Sections, keys and the words settings take in any case; a space after "key:"; key names
+    // in any case are the same key.
+    {
+        std::istringstream in("[Display]\nVSync = FALSE\nScaling = Integer\nLook = CRT\n[CONTROLS]\nA = key: Space, Pad: rb\none = key:space, key:Space\n");
+        rt::Settings c;
+        std::vector<std::string> problems;
+        rt::parse_settings_keeping_going(in, c, problems);
+        CHECK(problems.empty() && !c.vsync && c.scaling == rt::Scaling::integer && c.look == rt::Look::crt);
+        CHECK(c.controls[rt::kCtlA].size() == 2 && c.controls[rt::kCtlA][0].key == "Space" && c.controls[rt::kCtlA][1].kind == rt::Binding::kPad);
+        CHECK(c.controls[rt::kCtlOne].size() == 1);
+        CHECK((rt::Binding{rt::Binding::kKey, 0, "space"} == rt::Binding{rt::Binding::kKey, 0, "Space"}));
+        CHECK(!(rt::Binding{rt::Binding::kKey, 0, "Space"} == rt::Binding{rt::Binding::kKey, 0, "Spade"}));
+        for (const std::string& p : problems) std::println(stderr, "settings: {}", p);
     }
     {
         std::string text = "[display]\ngpu = adapter";
@@ -2675,6 +2702,45 @@ void test_settings() {
         CHECK(was.str() == broken);  // the file as it was
         problems.clear();
         CHECK(rt::settings_text(rt::load_settings_file(file, &problems, &unreadable)) == rt::settings_text(kept) && problems.empty());  // the clean file
+        // UTF-16 (Notepad's "Unicode") and CR-only line ends: read as the text they are
+        {
+            const std::string ini = "[display]\ninternal_scale = 5\nmonitor = \"\xC3\x89" "cran\"\n";
+            std::string utf16 = "\xFF\xFE";
+            for (size_t i = 0; i < ini.size();) {  // (this text: one- and two-byte UTF-8 only)
+                const auto c = static_cast<unsigned char>(ini[i]);
+                const unsigned v = c < 0x80 ? c : (c & 0x1F) << 6 | (static_cast<unsigned char>(ini[i + 1]) & 0x3F);
+                i += c < 0x80 ? 1 : 2;
+                utf16 += static_cast<char>(v & 0xFF), utf16 += static_cast<char>(v >> 8);
+            }
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << utf16;
+            problems.clear();
+            const rt::Settings wide = rt::load_settings_file(file, &problems, &unreadable);
+            CHECK(problems.empty() && wide.internal_scale == 5 && wide.monitor == "\xC3\x89" "cran");
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << "[display]\rinternal_scale = 7\rscanlines = 9\r";
+            const rt::Settings mac = rt::load_settings_file(file, &problems, &unreadable);
+            CHECK(problems.empty() && mac.internal_scale == 7 && mac.scanlines == 9);
+#if defined(_WIN32)
+            // a mistake in a read-only file: it can't be repaired, and no .bad copy piles up per start
+            {
+                const fs::path ro = dir / "sub" / "readonly.ini";
+                std::ofstream(ro, std::ios::binary | std::ios::trunc) << "[display]\nvsync = maybe\n";
+                fs::permissions(ro, fs::perms::all & ~(fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write), fs::perm_options::replace, ec);
+                CHECK(!ec && (fs::status(ro, ec).permissions() & fs::perms::owner_write) == fs::perms::none);
+                problems.clear();
+                rt::load_settings_file(ro, &problems, &unreadable);
+                rt::load_settings_file(ro, &problems, &unreadable);
+                CHECK(!fs::exists(dir / "sub" / "readonly.ini.bad") && !fs::exists(dir / "sub" / "readonly.ini.bad.1"));
+                fs::permissions(ro, fs::perms::all, fs::perm_options::replace, ec);
+                problems.clear();
+            }
+#endif
+            // a first start where the file can't be written: said in the window, not only the log
+            std::ofstream(dir / "a-file", std::ios::binary) << "x";
+            rt::load_settings_file(dir / "a-file" / "beatthebeat.ini", &problems, &unreadable);
+            CHECK(problems.size() == 1 && problems[0].contains("can't be written") && !unreadable);
+            problems.clear();
+            fs::remove(dir / "a-file", ec);
+        }
         // a path that is there and can't be read as a file (a folder): the defaults, said, and nothing written
         problems.clear();
         CHECK(rt::settings_text(rt::load_settings_file(dir / "sub", &problems, &unreadable)) == rt::settings_text(rt::Settings{}));
