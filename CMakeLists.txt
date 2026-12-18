@@ -382,7 +382,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # The shaders: GLSL in recomp/runtime/shaders, SPIR-V headers
     # (uint32_t arrays) in its spirv folder, and the GLSL's SHA-256
     # (line endings normalised) in spirv/sources.sha256.
-    set(QILIN_SHADERS gx.vert gx.frag copy.vert copy.frag present.vert crt.frag)
+    set(QILIN_SHADERS gx.vert gx.frag copy.vert copy.frag clear.frag present.vert crt.frag)
     set(QILIN_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime/shaders")
     set(QILIN_SHADER_DIR "${QILIN_SHADER_SRC}/spirv")
     # The passes before the picture is shown (settings: smaa, fsr): SMAA 1x's

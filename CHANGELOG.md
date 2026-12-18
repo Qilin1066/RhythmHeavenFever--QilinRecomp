@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Restore Shrimp Shuffle's beach and ocean. The renderer now preserves the EFB's color when the game clears only alpha and depth during its texture copy (#9).
 - Extra Games can start with one controller connected. The game waits for a Wii Remote status callback on both channels, including the empty second channel.
 - Launcher: choosing or dropping the disc's `sys` folder or its `sys/main.dol` is taken for the disc's folder (`input_inside` in `kit/game.txt`); it was refused with "That's a file, not a folder".
 - Controllers: a button pressed and let go quickly (both in one pass of SDL's events, or within one 5 ms Wii Remote report) is a press, as a key's already was; before, such a tap never reached the game, and rhythm games need them. The triggers and the stick as the d-pad press past half way and let go only below about a third, so one resting near half no longer chatters (each chatter was a press of B by default).

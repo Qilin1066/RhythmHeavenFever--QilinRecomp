@@ -71,6 +71,7 @@
 #include "report.hpp"
 #include "settings.hpp"
 
+#include "clear_frag.h"
 #include "copy_frag.h"
 #include "copy_vert.h"
 #include "crt_frag.h"
@@ -112,7 +113,7 @@ namespace {
     X(vkCreateImage) X(vkDestroyImage) X(vkCreateImageView) X(vkDestroyImageView) X(vkGetImageMemoryRequirements)   \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkBindImageMemory) X(vkCreateBuffer) X(vkGetBufferMemoryRequirements)     \
     X(vkBindBufferMemory) X(vkMapMemory) X(vkCreateSampler) X(vkCreateDescriptorSetLayout)                          \
-    X(vkCreatePipelineLayout) X(vkCreateShaderModule) X(vkCreateGraphicsPipelines) X(vkCreateDescriptorPool)        \
+    X(vkCreatePipelineLayout) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateGraphicsPipelines) X(vkCreateDescriptorPool) \
     X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdPipelineBarrier2)         \
     X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                     \
     X(vkCmdBindVertexBuffers) X(vkCmdDraw) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetCullMode)               \
@@ -397,6 +398,7 @@ struct Vk {
     VkPipelineLayout copy_layout = VK_NULL_HANDLE;
     VkShaderModule copy_vert = VK_NULL_HANDLE, copy_frag = VK_NULL_HANDLE;
     VkPipeline copy_pipeline = VK_NULL_HANDLE;
+    VkPipeline clear_rgb = VK_NULL_HANDLE, clear_alpha = VK_NULL_HANDLE;
     VkSampler efb_sampler = VK_NULL_HANDLE;
     // GPU time per frame (QILIN_PROFILE): two timestamps per frame slot.
     VkQueryPool timestamps = VK_NULL_HANDLE;
@@ -1085,6 +1087,18 @@ void create_copy_pipeline() {
     pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy, pi.layout = g.copy_layout;
     vk_check(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &pi, nullptr, &g.copy_pipeline), "vkCreateGraphicsPipelines");
+
+    const VkShaderModule clear_frag = shader(k_clear_frag, sizeof k_clear_frag);
+    stages[1].module = clear_frag;
+    const VkPipelineDepthStencilStateCreateInfo ds =
+        vk_struct<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+    ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    pi.pDepthStencilState = &ds;
+    att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    vk_check(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &pi, nullptr, &g.clear_rgb), "vkCreateGraphicsPipelines");
+    att.colorWriteMask = VK_COLOR_COMPONENT_A_BIT;
+    vk_check(vkCreateGraphicsPipelines(g.device, VK_NULL_HANDLE, 1, &pi, nullptr, &g.clear_alpha), "vkCreateGraphicsPipelines");
+    vkDestroyShaderModule(g.device, clear_frag, nullptr);
     VkSamplerCreateInfo si = vk_struct<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -2370,25 +2384,48 @@ public:
     void copy_texture(const State& s, uint32_t dest, bool clear) override;
 } g_renderer;
 
-// Clears a rectangle of the EFB to GXSetCopyClear's colour and depth, as a
-// copy with its clear flag does.
+// GX copies clear only the channels enabled for updates. Shrimp Shuffle
+// clears alpha while retaining the RGB background for its next texture copy.
 void clear_efb(const State& s, const uint16_t rect[4]) {
+    if (!s.color_update && !s.alpha_update && !s.z_update) return;
     begin_rendering();
     flush_batch();  // the draws before the clear are recorded before it
     VkClearAttachment ca[2]{};
-    ca[0].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    ca[0].clearValue.color = {{s.clear_color.r / 255.0f, s.clear_color.g / 255.0f, s.clear_color.b / 255.0f, s.clear_color.a / 255.0f}};
-    ca[1].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-    ca[1].clearValue.depthStencil = {float(s.clear_z) / float(0xFFFFFF), 0};
+    unsigned count = 0;
+    const std::array<float, 4> color = {s.clear_color.r / 255.0f, s.clear_color.g / 255.0f,
+                                        s.clear_color.b / 255.0f, s.clear_color.a / 255.0f};
+    if (s.color_update && s.alpha_update) {
+        VkClearAttachment& attachment = ca[count++];
+        attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        std::copy(color.begin(), color.end(), attachment.clearValue.color.float32);
+    }
+    if (s.z_update) {
+        VkClearAttachment& attachment = ca[count++];
+        attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        attachment.clearValue.depthStencil = {float(s.clear_z) / float(0xFFFFFF), 0};
+    }
     const uint32_t x = std::min<uint32_t>(rect[0], kEfbWidth), y = std::min<uint32_t>(rect[1], kEfbHeight);
     const VkClearRect r{{{int32_t(x * g.scale), int32_t(y * g.scale)},
                          {std::min<uint32_t>(rect[2], kEfbWidth - x) * g.scale, std::min<uint32_t>(rect[3], kEfbHeight - y) * g.scale}},
                         0, 1};
     if (!r.rect.extent.width || !r.rect.extent.height) return;
-    record([c0 = ca[0], c1 = ca[1], r] {
+    const VkPipeline masked_clear =
+        s.color_update != s.alpha_update ? (s.color_update ? g.clear_rgb : g.clear_alpha) : VK_NULL_HANDLE;
+    record([c0 = ca[0], c1 = ca[1], count, color, masked_clear, r] {
         r_begin_rendering();
+        VkCommandBuffer cb = rcur().cb;
         const VkClearAttachment both[2] = {c0, c1};
-        vkCmdClearAttachments(rcur().cb, 2, both, 1, &r);
+        if (count) vkCmdClearAttachments(cb, count, both, 1, &r);
+        if (masked_clear) {
+            const VkViewport viewport{float(r.rect.offset.x), float(r.rect.offset.y), float(r.rect.extent.width),
+                                      float(r.rect.extent.height), 0, 1};
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, masked_clear);
+            vkCmdSetViewport(cb, 0, 1, &viewport);
+            vkCmdSetScissor(cb, 0, 1, &r.rect);
+            vkCmdPushConstants(cb, g.copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof color, color.data());
+            vkCmdDraw(cb, 3, 1, 0, 0);
+        }
         r_end_rendering();
     });
 }
