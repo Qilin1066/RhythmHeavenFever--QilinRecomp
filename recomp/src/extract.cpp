@@ -222,9 +222,21 @@ struct Scratch {
 
 Extracted done(int code, std::string message) { return Extracted{code, std::move(message)}; }
 
+// A system error's text without its own closing full stop (Windows ends them with one), so a
+// message that adds its own doesn't end in "..".
+std::string reason(const std::error_code& ec) {
+    std::string text = ec.message();
+    while (!text.empty() && (text.back() == '.' || text.back() == ' ' || text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    return text;
+}
+
 }  // namespace
 
-Extracted extract_image(const fs::path& image, const fs::path& out) {
+Extracted extract_image(const fs::path& image, const fs::path& out_given) {
+    // "game/" names the folder "game": without its trailing separator, so the work folder goes
+    // beside it (".game.partial"), not inside it as "..partial", which can't be renamed to its parent.
+    fs::path out = out_given;
+    while (!out.has_filename() && out.has_relative_path()) out = out.parent_path();
     const std::string name = shown(image.filename());
     std::error_code ec;
     if (!fs::is_regular_file(image, ec)) return done(2, "Can't find the disc image " + shown(image) + ".");
@@ -233,6 +245,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
     uint8_t start[0x60] = {};
     const size_t got = static_cast<size_t>(std::min<uint64_t>(file.size(), sizeof start));
     if (!file.read(0, std::span(start, got))) return done(2, "Can't read " + name + ".");
+    if (got == 0) return done(2, name + " is empty (0 bytes): the download or copy didn't finish. Copy the disc image again.");
     const auto needs_dolphin = [&](std::string_view format) {
         return done(4, std::format("{} is a Wii disc as {} {} image, whose game partition is encrypted: this reads only RVZ and WIA "
                                    "images (which keep it decrypted), so Dolphin's disc tool unpacks it.",
@@ -359,7 +372,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
     fs::remove_all(scratch.path, ec);  // an earlier attempt's, interrupted
     const auto made = [&](const fs::path& folder) -> bool { return fs::create_directories(folder, ec) || fs::is_directory(folder, ec); };
     if (!made(scratch.path / "sys") || !made(scratch.path / "files"))
-        return done(2, "Can't create a folder in " + shown(parent) + ": " + ec.message() + ".");
+        return done(2, "Can't create a folder in " + shown(parent) + ": " + reason(ec) + ".");
     const auto write_failed = [&](const std::string& why) { return done(2, "Can't extract " + name + ": " + why + "."); };
     const std::pair<const char*, const std::vector<uint8_t>*> system[] = {
         {"boot.bin", &*boot}, {"bi2.bin", &*bi2}, {"apploader.img", &*apploader}, {"main.dol", &*dol}, {"fst.bin", &*fst}};
@@ -367,7 +380,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
         if (auto r = write_file(scratch.path / "sys" / leaf, *bytes); !r) return write_failed(r.error());
     for (const auto& [e, bytes] : extra_bytes) {
         const fs::path path = scratch.path / fs::path(e->path);
-        if (!made(path.parent_path())) return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + ec.message() + ".");
+        if (!made(path.parent_path())) return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + reason(ec) + ".");
         if (auto r = write_file(path, bytes); !r) return write_failed(r.error());
     }
     std::vector<const Item*> files;
@@ -375,7 +388,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
     for (const Item& item : *items) {
         if (item.directory) {
             if (!made(scratch.path / "files" / item.path))
-                return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + ec.message() + ".");
+                return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + reason(ec) + ".");
         } else {
             files.push_back(&item);
             file_bytes += item.size;
@@ -407,9 +420,14 @@ Extracted extract_image(const fs::path& image, const fs::path& out) {
     for (std::thread& t : pool) t.join();
     if (!error.empty()) return write_failed(error);
 
-    if (fs::exists(out, ec)) fs::remove(out, ec);  // (an empty folder, checked above)
+    const bool given_empty = fs::exists(out, ec);
+    if (given_empty) fs::remove(out, ec);  // (an empty folder, checked above)
     fs::rename(scratch.path, out, ec);
-    if (ec) return done(2, "Can't move the extracted disc into " + shown(out) + ": " + ec.message() + ".");
+    if (ec) {
+        const std::string why = reason(ec);
+        if (given_empty) fs::create_directory(out, ec);  // the empty folder given, put back
+        return done(2, "Can't move the extracted disc into " + shown(out) + ": " + why + ".");
+    }
     scratch.keep = true;
     const char* id_end = reinterpret_cast<const char*>(compressed ? compressed->header().data() : start);
     return done(0, std::format("Extracted {} ({}, disc {} revision {}): {} files, {} bytes, into {}.", name, kind,

@@ -486,7 +486,26 @@ void test_identify() {
     CHECK(dol_alone.code == 2 && dol_alone.message.starts_with("This is main.dol on its own"));
     disc.write("game.WBFS", {1, 2, 3});
     CHECK(identify(disc.dir / "game.WBFS", "", ours).code == 2);
+    CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This file ends before its disc header"));
+    disc.write("game.WBFS", std::vector<uint8_t>(0x100, 0x41));
     CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This file isn't a Wii or GameCube disc image"));
+    // An unfinished download or copy: empty, all zeros, or a format's own header with nothing after it.
+    disc.write("empty.iso", {});
+    const Identity empty = identify(disc.dir / "empty.iso", "", ours);
+    CHECK(empty.code == 2 && empty.message.starts_with("This file is empty (0 bytes): the download or copy didn't finish."));
+    disc.write("zeros.iso", std::vector<uint8_t>(0x10000, 0));
+    CHECK(identify(disc.dir / "zeros.iso", "", ours).message.starts_with("This file ends before its disc header (or holds only zeros there)"));
+    {
+        std::vector<uint8_t> ciso(0x8000, 0);
+        ciso[0] = 'C', ciso[1] = 'I', ciso[2] = 'S', ciso[3] = 'O', ciso[6] = 0x20, ciso[8] = 1;
+        disc.write("cut.ciso", ciso);
+        const Identity cut = identify(disc.dir / "cut.ciso", "", ours);
+        CHECK(cut.code == 2 && cut.message.starts_with("This CISO image ends before its disc header") && cut.message.ends_with(for_text));
+        std::vector<uint8_t> wbfs(0x200, 0);
+        wbfs[0] = 'W', wbfs[1] = 'B', wbfs[2] = 'F', wbfs[3] = 'S', wbfs[8] = 9;
+        disc.write("cut.wbfs", wbfs);
+        CHECK(identify(disc.dir / "cut.wbfs", "", ours).message.starts_with("This WBFS image ends before its disc header"));
+    }
 
     // A disc image: its plain disc header, in each format that keeps one (no decryption).
     {
@@ -669,6 +688,30 @@ void test_identify_unicode(const std::filesystem::path& qilin) {
     const auto [missing_code, missing] = run_program(qilin, {"identify", named / "missing", "--json"});
     CHECK(missing_code == 2 && missing.find(leaf_utf8) != std::string::npos);
     if (failures) std::println(stderr, "qilin identify printed: {}{}", out, missing);
+
+    // The command line's own checks. --help: the usage, on standard output, exit 0.
+    const auto [help_code, help] = run_program(qilin, {"--help"});
+    CHECK(help_code == 0 && help.contains("usage:") && help.contains("qilin identify <disc image or extracted folder>"));
+    // An output naming the input: refused, main.dol left as it was.
+    const std::filesystem::path dol = named / "sys" / "main.dol";
+    const auto bytes_of = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    const std::string before = bytes_of(dol);
+    CHECK(run_program(qilin, {"info", dol, "--json", dol}).first == 1 && bytes_of(dol) == before);
+    CHECK(run_program(qilin, {"insns", dol, "-o", dol}).first == 1 && bytes_of(dol) == before);
+    CHECK(run_program(qilin, {"cfg", dol, "--json", dol}).first == 1 && bytes_of(dol) == before);
+    // lift --out naming a file: an error, not an internal one (exit 1 either way; the file kept).
+    CHECK(run_program(qilin, {"lift", dol, "--out", dol}).first == 1 && bytes_of(dol) == before);
+    // identify --build with nothing after it: says what it needs, in the JSON.
+    const auto [build_code, build_out] = run_program(qilin, {"identify", named, "--json", "--build"});
+    CHECK(build_code == 2 && build_out.contains("--build needs the title of a build"));
+    // extract --out with nothing after it.
+    CHECK(run_program(qilin, {"extract", dol, "--out"}).first == 2);
+    // --only and --range together: refused.
+    CHECK(run_program(qilin, {"lift", dol, "--out", named / "lifted", "--only", "0x80003100", "--range", "0x80003100-0x80003200"}).first == 1 &&
+          !std::filesystem::exists(named / "lifted"));
 }
 
 // ---------------------------------------------------------------- symbols
@@ -2750,6 +2793,25 @@ void test_extract() {
     namespace fs = std::filesystem;
     namespace t = compressed::testing;
     failures += t::run_compressed_disc_tests();
+    // A GCZ whose last block (the disc ends 0x1007 bytes into it, a zlib block as write_gcz
+    // alternates) was compressed whole, padding and all: read as the disc, the padding dropped.
+    {
+        // (Cut from the whole sample: gamecube_sample() puts its padding runs at fixed offsets.)
+        t::Source gc = t::gamecube_sample();
+        gc.iso.resize(2 * 0x4000 + 0x1007);
+        std::vector<uint8_t> padded = gc.iso;
+        padded.resize(3 * 0x4000, 0);
+        std::vector<uint8_t> gcz = t::write_gcz(padded, 0x4000);
+        for (int i = 0; i < 8; ++i) gcz[16 + size_t(i)] = static_cast<uint8_t>(uint64_t{gc.iso.size()} >> (8 * i));
+        auto image = compressed::Image::open(t::reader(gcz), gcz.size());
+        if (!image) std::println(stderr, "padded GCZ: {}", image.error());
+        std::string why;
+        CHECK(image && image->disc_size() == gc.iso.size());
+        if (image) {
+            CHECK(t::reads_back(gc.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why));
+            if (!why.empty()) std::println(stderr, "padded GCZ: {}", why);
+        }
+    }
     const fs::path root = fs::temp_directory_path() / std::format("qilin-extract-{}", std::random_device{}());
     fs::create_directories(root);
     const auto write = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
@@ -2797,6 +2859,23 @@ void test_extract() {
     // An empty folder is fine.
     fs::create_directories(root / "empty");
     CHECK(extract_image(root / "game.rvz", root / "empty").code == 0 && fs::is_regular_file(root / "empty" / "sys" / "main.dol"));
+    // A folder named with a trailing separator ("slash/"): the same folder, its work folder beside it.
+    {
+        const Extracted slash = extract_image(root / "game.rvz", (root / "slash") / "");
+        if (slash.code != 0) std::println(stderr, "extract into slash/: {}", slash.message);
+        CHECK(slash.code == 0 && fs::is_regular_file(root / "slash" / "sys" / "main.dol") && !fs::exists(root / "slash" / "..partial") &&
+              !fs::exists(root / ".slash.partial"));
+    }
+    // Into a folder under a file: can't be made, said once, with one full stop at the end.
+    {
+        const Extracted under_file = extract_image(root / "game.rvz", write("a-file", {1}) / "sub");
+        CHECK(under_file.code == 2 && under_file.message.starts_with("Can't create a folder in ") && under_file.message.ends_with(".") &&
+              !under_file.message.ends_with(".."));
+    }
+    // An empty image (a download that never started): said so.
+    const Extracted empty_image = extract_image(write("empty.rvz", {}), root / "from-empty");
+    CHECK(empty_image.code == 2 && empty_image.message == "empty.rvz is empty (0 bytes): the download or copy didn't finish. Copy the disc image again." &&
+          !fs::exists(root / "from-empty"));
     // Encrypted Wii images: exit 4, Dolphin's disc tool unpacks them.
     std::vector<uint8_t> wbfs(0x400, 0);
     std::memcpy(wbfs.data(), "WBFS", 4);

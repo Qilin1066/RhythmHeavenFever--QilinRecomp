@@ -130,9 +130,17 @@ std::optional<DiscHeader> parse_disc_header(const std::vector<uint8_t>& bytes);
 // block map, WIA and RVZ in their second header (0x58), a GCZ in its first
 // block (decompressed here). Nothing is decrypted: a Wii disc's header is not
 // encrypted. `format` is what the file's contents say it is.
-std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& format) {
+// `cut` is set when the file ends before the header (or is empty), so the
+// answer can say the copy is unfinished instead of "not a disc image".
+std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& format, bool& cut) {
+    std::error_code size_ec;
+    const uint64_t file_size = fs::file_size(file, size_ec);
+    const auto ends_before = [&](uint64_t end) {
+        cut = !size_ec && file_size < end;
+        return std::nullopt;
+    };
     const auto start = read_range(file, 0, 0x60);
-    if (!start) return std::nullopt;
+    if (!start) return ends_before(0x60);
     const std::string_view magic(reinterpret_cast<const char*>(start->data()), 4);
     uint64_t at = 0;
     if (magic == "WBFS") {
@@ -140,10 +148,12 @@ std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& f
         const unsigned shift = (*start)[8];  // the sector size's power of two
         if (shift < 9 || shift > 16) return std::nullopt;
         at = uint64_t{1} << shift;
+        if (!size_ec && file_size < at + 0x60) return ends_before(at + 0x60);
     } else if (magic == "CISO") {
         format = "CISO";
         if (!(*start)[8]) return std::nullopt;  // its block map: the disc's first block isn't stored
         at = 0x8000;
+        if (!size_ec && file_size < at + 0x60) return ends_before(at + 0x60);
     } else if (magic == std::string_view("WIA\x01", 4) || magic == std::string_view("RVZ\x01", 4)) {
         format = std::string(magic.substr(0, 3));
         at = 0x58;
@@ -167,9 +177,15 @@ std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& f
         return parse_disc_header(h);
     } else {
         format = "ISO";
+        // Nothing but zeros where the header goes: a file allocated in full but never written
+        // (a download or copy that stopped at once), not some other kind of file.
+        if (std::ranges::all_of(*start, [](uint8_t b) { return b == 0; })) {
+            cut = true;
+            return std::nullopt;
+        }
     }
     const auto bytes = at ? read_range(file, at, 0x60) : start;
-    if (!bytes) return std::nullopt;
+    if (!bytes) return ends_before(at + 0x60);
     // A Wii disc says so at 0x18, a GameCube disc at 0x1C.
     if (read_be32(bytes->data() + 0x18) != 0x5D1C9EA3 && read_be32(bytes->data() + 0x1C) != 0xC2339F3D) return std::nullopt;
     return parse_disc_header(*bytes);
@@ -184,11 +200,24 @@ std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& f
 // are unpacked by Dolphin's disc tool, which the launcher fetches.
 Identity identify_image(const fs::path& input, std::span<const KnownBuild* const> wanted, std::span<const KnownBuild> builds) {
     std::string format;
-    const std::optional<DiscHeader> h = image_disc_header(input, format);
+    bool cut = false;
+    const std::optional<DiscHeader> h = image_disc_header(input, format, cut);
     const auto is_wanted = [&](const KnownBuild& b) { return std::ranges::find(wanted, &b) != wanted.end(); };
     const std::string supported = describe(wanted);
     const std::string for_text = supported.empty() ? std::string() : " This download is for " + supported + ".";
     if (!h) {
+        std::error_code ec;
+        const uintmax_t size = fs::file_size(input, ec);
+        if (!ec && size == 0)
+            return answer(2, "This file is empty (0 bytes): the download or copy didn't finish. Copy the disc image again." + for_text);
+        if (std::ifstream probe(input, std::ios::binary); !probe)
+            return answer(2, "Can't read " + shown(input.filename()) + ": another program may have it open, or it isn't yours to read." +
+                                 for_text);
+        if (cut) {
+            const std::string what = format.empty() || format == "ISO" ? "This file" : "This " + format + " image";
+            return answer(2, what + " ends before its disc header (or holds only zeros there): it is cut short, as an unfinished download "
+                                    "or copy leaves it. Copy the disc image again." + for_text);
+        }
         if (format == "GCZ")
             return answer(2, "This is a GCZ image whose disc header can't be read: it may be cut short or damaged." + for_text);
         return answer(2, "This file isn't a Wii or GameCube disc image: no disc header in it (as an ISO, WBFS, CISO, WIA or RVZ image)." +
