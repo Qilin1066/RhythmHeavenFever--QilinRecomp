@@ -177,6 +177,14 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 
 `[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
+### Rhythm Heaven Fever HD texture pack
+
+Use QilinRecomp **v0.22.4 or newer** and the North American `SOME01` disc, the version supported by the [Rhythm Heaven Fever HD pack](https://github.com/Borists1/RhythmHeavenFeverHD).
+
+1. Download `PNG.zip` from the [pack's releases](https://github.com/Borists1/RhythmHeavenFeverHD/releases). QilinRecomp loads PNG replacements.
+2. Extract the ZIP into `textures/load` inside the game's data folder. Keep the `SOM` directory and its subfolders. On Windows, the default destination for the `SOM` folder is `%LOCALAPPDATA%\qilin\beatthebeat\textures\load\SOM`.
+3. Start the game. Make sure **Texture packs** is enabled in the display settings. The game loads replacements as it encounters their matching textures.
+
 ## Building
 
 Everything is **C++23**. You need CMake 3.25 or later and one of:
