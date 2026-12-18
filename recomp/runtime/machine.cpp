@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <cerrno>
 #include <filesystem>
@@ -59,8 +60,17 @@ void fine_timers() {
 
 void run_above_background() {
 #if defined(_WIN32)
-    const char* e = std::getenv("QILIN_PRIORITY");
-    if (e && std::strcmp(e, "normal") == 0) return;
+    // QILIN_PRIORITY=normal keeps the process at normal priority (any case, spaces around it);
+    // anything else is said, not silently taken as the default.
+    if (const char* e = std::getenv("QILIN_PRIORITY"); e && *e) {
+        std::string v(e);
+        v.erase(0, v.find_first_not_of(" \t"));
+        v.erase(v.find_last_not_of(" \t") + 1);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (v == "normal") return;
+        if (v != "above_normal" && v != "above")
+            std::fprintf(stderr, "qilin_run: QILIN_PRIORITY=%s isn't \"normal\": the process runs above normal\n", e);
+    }
     if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
         std::fprintf(stderr, "qilin_run: the process's priority stays normal (error %lu)\n", static_cast<unsigned long>(GetLastError()));
 #endif

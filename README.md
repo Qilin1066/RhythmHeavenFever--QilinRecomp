@@ -129,14 +129,15 @@ It checks for CMake 3.25 and Visual Studio 2022 17.10's C++ tools (naming the `w
 Build the tools ([Building](#building)), then lift the game with the runtime and build `qilin_run`:
 
 ```sh
-build/qilin symbols path/to/main.dol --decomp third_party/rhf/SOME01 -o pal_symbols.txt
-build/qilin lift path/to/main.dol --out gen-rt --runtime --symbols pal_symbols.txt
+build/qilin extract path/to/disc.rvz --out path/to/extracted-disc   # an .rvz or .wia: no Dolphin needed
+build/qilin symbols path/to/extracted-disc/sys/main.dol --decomp third_party/rhf/SOME01 -o pal_symbols.txt
+build/qilin lift path/to/extracted-disc/sys/main.dol --out gen-rt --runtime --symbols pal_symbols.txt
 cmake -S . -B build-rt -DQILIN_RUNTIME_GEN_DIR=$PWD/gen-rt -DQILIN_RUNTIME_CHECKED=OFF && cmake --build build-rt --target qilin_run
 build-rt/qilin_run path/to/extracted-disc
 build-rt/qilin_run --controllers        # lists the controllers SDL sees and shows their presses
 ```
 
-`qilin_run` takes the folder Dolphin's Extract Entire Disc writes (`sys/` and `files/`), not a `.wbfs` or `.iso`. Keep `pal_symbols.txt`, `gen-rt/` and the disc outside the repository. Leave out `-DQILIN_RUNTIME_CHECKED=OFF` to check every guest memory access, at about half the speed of the game's code.
+`qilin_run` takes an extracted disc's folder (`sys/` and `files/`), as `qilin extract` writes it from an `.rvz` or `.wia` image, or Dolphin's Extract Entire Disc from any; not an image itself. Keep `pal_symbols.txt`, `gen-rt/` and the disc outside the repository. Leave out `-DQILIN_RUNTIME_CHECKED=OFF` to check every guest memory access, at about half the speed of the game's code.
 
 ### Controls
 
@@ -260,6 +261,8 @@ Port the decomp's US function names to PAL addresses. `qilin symbols` is the C++
 | `QILIN_SAMPLE=1` | sampling profiler (Windows) |
 | `QILIN_DVD_TRACE=1` | log the disc's operations |
 | `QILIN_LOG=console` | the log on stderr only: no `qilin_run.log` in the data folder (the bot sets it) |
+| `QILIN_MENU_TOGGLE=5,8.5` | open or close the settings menu at those seconds after start (scripted runs of the pause and the overlay) |
+| `QILIN_PRIORITY=normal` | Windows: keep the game at normal priority (it runs above normal by default, so other programs' threads don't hold up its window, disc and log) |
 | `BEATTHEBEAT_SAVE_DIR=<folder>` | another data folder (saves, settings, cache, log), e.g. for a second copy of the game beside the first |
 
 One copy of the game runs on a data folder at a time: a second one started on the same folder says so and ends (exit status 4), since the two would overwrite each other's saves and settings. Runs with `QILIN_HEADLESS`, `QILIN_HIDDEN` or `QILIN_BOT` aren't held to it, so scripts and bots still run side by side and beside a game being played.

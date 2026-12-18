@@ -14,6 +14,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <print>
 #include <random>
@@ -2990,6 +2991,49 @@ void test_extract() {
     fs::remove_all(root, ec);
 }
 
+// F3 and F11 write the settings off the main thread (save_settings_later): the latest copy is
+// what ends up in the file, and a save_settings after it isn't undone by a copy still waiting.
+void test_settings_later() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("qilin_settings_later-" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "beatthebeat.ini";
+    const auto set_env = [](const char* name, const std::string& value) {
+#if defined(_WIN32)
+        _putenv_s(name, value.c_str());
+#else
+        if (value.empty()) unsetenv(name);
+        else setenv(name, value.c_str(), 1);
+#endif
+    };
+    set_env("QILIN_SETTINGS", file.string());
+    rt::Settings& s = rt::settings();
+    const auto text = [&] {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    s.performance_overlay = true;
+    rt::save_settings_later();
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos);
+    s.performance_overlay = false;
+    rt::save_settings_later();
+    s.performance_overlay = true;
+    rt::save_settings_later();  // the latest of the two
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos && !rt::settings_save_failed());
+    s.performance_overlay = false;
+    rt::save_settings_later();
+    s.performance_overlay = true;
+    CHECK(rt::save_settings());  // newer than the copy waiting, if it still is
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos);
+    s.performance_overlay = false;
+    set_env("QILIN_SETTINGS", "");
+    fs::remove_all(dir, ec);
+}
+
 int main(int argc, char** argv) {
     // qilin_tests --identify-unicode <qilin>: the one test that runs the program.
     if (argc == 3 && std::string_view(argv[1]) == "--identify-unicode") {
@@ -3000,6 +3044,7 @@ int main(int argc, char** argv) {
     }
     test_dpl2();
     test_settings();
+    test_settings_later();
     test_textures();
     test_texture_paths();
     test_viewports();

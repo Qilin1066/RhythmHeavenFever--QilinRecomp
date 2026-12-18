@@ -105,6 +105,7 @@ std::string folder_advice(const std::filesystem::path& folder) {
 // Once guest threads exist on host threads, the process ends without
 // running static destructors under them.
 [[noreturn]] void end(int code) {
+    rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
     std::fflush(stdout);
     std::fflush(stderr);
     rt::flush_log();

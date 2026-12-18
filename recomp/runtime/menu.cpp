@@ -342,7 +342,9 @@ bool Menu::handle(const SDL_Event& e) {
         }
         if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame times, kept in the settings
             settings().performance_overlay = !settings().performance_overlay;
-            if (!open_) save();
+            // Written on a thread of its own: the file's flush held up the main thread's input in
+            // the middle of a song (a failure is said at the next tick, settings_save_failed).
+            if (!open_) save_settings_later();
             return true;
         }
         if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -436,6 +438,10 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
 
 void Menu::tick() {
     if (!ok_) return;
+    if (settings_save_failed()) {  // an F3 or F11 written in the background (save_settings_later)
+        banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+    }
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_ = false;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -685,7 +691,20 @@ void Menu::draw_menu() {
         ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, outside the draw lock
     if (available >= buttons) ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    // Asked first: the button is one step of the d-pad from Close, and the game, a song half
+    // played and anything not yet saved went at once on a slip.
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Quit Beat the Beat? Progress the game hasn't saved yet is lost.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            quit_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {
         if (ImGui::BeginTabItem("Controls")) {

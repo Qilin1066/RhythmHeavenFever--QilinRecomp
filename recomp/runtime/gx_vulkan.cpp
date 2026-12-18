@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <exception>
 #include <utility>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -253,12 +254,17 @@ struct Buffer {
 // uploads): small to start with (memory is shared with the CPU on the
 // low-end boards), spilling into extra buffers when a frame needs more, and
 // replaced by one buffer of the size that frame needed when the frame slot
-// comes round again. It never stops a frame for want of space.
+// comes round again. It never stops a frame for want of space. Grown for a
+// burst (a scene's textures uploaded at once: tens of MB), it goes back down
+// once its frames have needed under a quarter of it for a while (reset).
 struct Ring {
     Buffer buf;
     std::vector<Buffer> spill;  // this frame's overflow, newest last
     VkDeviceSize used = 0, demand = 0;
     VkBufferUsageFlags usage = 0;
+    VkDeviceSize base = 0;   // its starting size: never below it
+    VkDeviceSize peak = 0;   // the most a frame needed since it was last sized
+    unsigned quiet = 0;      // frames in a row that needed under a quarter of it
 };
 struct Slice {
     VkBuffer buf;
@@ -1132,10 +1138,24 @@ const char* dump_dir() {
     }();
     return d;
 }
+// A whole number from the environment, or `otherwise` with a message for anything else ("60x",
+// "-1", "abc" read as 0 or a huge count before, and a dump or stats run silently did nothing).
+uint64_t env_count(const char* name, uint64_t otherwise) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return otherwise;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    if (*v == '-' || end == v || *end || errno == ERANGE) {
+        std::fprintf(stderr, "qilin_run: %s=%s isn't a whole number: left at %llu\n", name, v, static_cast<unsigned long long>(otherwise));
+        return otherwise;
+    }
+    return n;
+}
 uint32_t sample_every() {
     static const uint32_t n = [] {
-        const char* v = std::getenv("QILIN_FRAME_STATS");
-        return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : dump_dir() ? 60u : 0u;
+        const uint64_t every = env_count("QILIN_FRAME_STATS", dump_dir() ? 60u : 0u);
+        return static_cast<uint32_t>(std::min<uint64_t>(every, UINT32_MAX));
     }();
     return n;
 }
@@ -1157,10 +1177,7 @@ void sample_frame(Frame& f) {  // its fence has signalled
     std::fprintf(stderr, "qilin_run: frame %llu: %ux%u, %.1f%% not black, mean colour %.0f %.0f %.0f, %u colour buckets\n",
                  static_cast<unsigned long long>(f.sample_number), rw, rh, 100.0 * double(lit) / n, double(sum[0]) / n,
                  double(sum[1]) / n, double(sum[2]) / n, colours);
-    static const uint64_t dump_from = [] {
-        const char* v = std::getenv("QILIN_FRAME_DUMP_FROM");
-        return v ? std::strtoull(v, nullptr, 10) : 0ull;
-    }();
+    static const uint64_t dump_from = env_count("QILIN_FRAME_DUMP_FROM", 0);
     if (dump_dir() && f.sample_number >= dump_from) write_bmp(dump_dir(), f.sample_number, f.readback.map, rw, rh);
 }
 
@@ -1621,20 +1638,40 @@ void free_buffer(Buffer& b) {
 
 // A ring at the start of its frame (that frame's GPU work is done): if the
 // last frame spilled, one buffer as big as it needed, with a quarter more.
+// One grown past its starting size whose frames have all needed under a
+// quarter of it for 10 s (600 frames: past a scene's loading) goes down to
+// twice the most they needed: before, a single burst (60 MB of a scene's
+// textures) kept that much memory, shared with the CPU on the low-end
+// boards, for each frame in flight for the rest of the run.
+constexpr unsigned kRingShrinkFrames = 600;
 void reset(Ring& r) {
+    const auto whole_mb = [](VkDeviceSize bytes) { return (bytes + 0xFFFFF) & ~VkDeviceSize(0xFFFFF); };
     if (!r.spill.empty()) {
-        const VkDeviceSize size = (r.demand + r.demand / 4 + 0xFFFFF) & ~VkDeviceSize(0xFFFFF);  // whole MB
+        const VkDeviceSize size = whole_mb(r.demand + r.demand / 4);
         for (Buffer& b : r.spill) free_buffer(b);
         r.spill.clear();
         free_buffer(r.buf);
         r.buf = make_buffer(size, r.usage);
+        r.peak = 0, r.quiet = 0;
+    } else if (r.buf.size > r.base && r.demand < r.buf.size / 4) {
+        r.peak = std::max(r.peak, r.demand);
+        if (++r.quiet >= kRingShrinkFrames) {
+            const VkDeviceSize size = std::max(r.base, whole_mb(2 * r.peak));
+            if (size < r.buf.size) {
+                free_buffer(r.buf);
+                r.buf = make_buffer(size, r.usage);
+            }
+            r.peak = 0, r.quiet = 0;
+        }
+    } else {
+        r.peak = 0, r.quiet = 0;
     }
     r.used = 0, r.demand = 0;
 }
 
 Ring make_ring(VkDeviceSize size, VkBufferUsageFlags usage) {
     Ring r;
-    r.usage = usage, r.buf = make_buffer(size, usage);
+    r.usage = usage, r.buf = make_buffer(size, usage), r.base = r.buf.size;
     return r;
 }
 

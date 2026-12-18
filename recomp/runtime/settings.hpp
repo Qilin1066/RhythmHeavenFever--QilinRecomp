@@ -160,6 +160,14 @@ const std::vector<std::string>& settings_problems();
 // to the disc first. A file that was there and couldn't be read at start is
 // never written over.
 bool save_settings();
+// The same off the calling thread (F3 and F11 while the game plays: the write's flush stalled the
+// main thread's input): a copy of the settings now is written on a thread of its own, the latest
+// of several in a row only. save_settings, later, takes precedence over a copy still waiting.
+// finish_settings_saves waits (at most timeout_ms) for those to be written, before the program
+// ends; settings_save_failed says once that one couldn't be.
+void save_settings_later();
+bool finish_settings_saves(unsigned timeout_ms);
+bool settings_save_failed();
 // The two above on a named file (settings() and save_settings() use
 // settings_path()). Reading: no file writes the default one; a file that is
 // there and can't be read gives the defaults and `unreadable`; lines that

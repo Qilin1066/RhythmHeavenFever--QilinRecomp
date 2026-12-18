@@ -52,6 +52,8 @@ struct Wpad {
     // The keyboard's taps since the last report (host::take_key_taps), shown by every read until
     // the next one: a key pressed and let go within a report's 5 ms is still a press.
     uint16_t key_taps = 0;
+    // The same for each channel's controller (host::take_pad_taps).
+    uint16_t pad_taps[kChannels] = {};
 } wpad;
 
 void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
@@ -84,6 +86,7 @@ void drop_connection(unsigned ch) {
 // disconnect leaves the source present, so only a fresh press reconnects it.
 void report(Context& c) {
     wpad.key_taps = host::windowed() ? host::take_key_taps() : 0;
+    for (unsigned ch = 0; ch < kChannels; ++ch) wpad.pad_taps[ch] = host::windowed() ? host::take_pad_taps(ch) : 0;
     for (unsigned ch = 0; ch < kChannels; ++ch) {
         const bool present = ch == 0 ? input_source()
                                      : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
@@ -162,7 +165,7 @@ QILIN_NATIVE(WPADRead) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
         return;
     }
-    uint16_t buttons = input_buttons(ch);
+    uint16_t buttons = input_buttons(ch) | wpad.pad_taps[ch];
     if (ch == keyboard_channel()) buttons |= wpad.key_taps;
     poke16(st, buttons);
     poke8(st + kStatusDev, kDevCore);
@@ -221,8 +224,10 @@ QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume[0] = static_cast<uint8_t>(
 // Home Button menu reads it (24-byte records, the battery at +20): five
 // 4-byte flags (pointer on, speaker on, attachment, low battery, nearly
 // empty), then the battery level (0-4), LEDs, protocol and firmware bytes.
-// The virtual remote has a full battery and its player's LED. The callback
-// gets (chan, result) when the remote has answered.
+// The battery is the controller's playing the remote, as SDL reads it, while
+// it runs on one (the HOME Menu's bars, the low-battery warning); else, and
+// for the keyboard, full. Its player's LED. The callback gets (chan,
+// result) when the remote has answered.
 QILIN_NATIVE(WPADGetInfoAsync) {
     const uint32_t ch = channel(c), info = c.r[4], cb = c.r[5];
     if (!wpad.connected[ch]) {
@@ -231,8 +236,13 @@ QILIN_NATIVE(WPADGetInfoAsync) {
     }
     poke32(info + 0, wpad.dpd[ch] ? 1 : 0);
     poke32(info + 4, wpad.speaker_on[ch] ? 1 : 0);
-    poke32(info + 8, 0), poke32(info + 12, 0), poke32(info + 16, 0);
-    poke8(info + 20, 4);
+    // (It was always full, so a wireless controller's batteries ran out unwarned.)
+    const int percent = host::windowed() ? host::controller_battery(ch) : -1;
+    const uint8_t level = percent < 0 || percent >= 75 ? 4 : percent >= 50 ? 3 : percent >= 25 ? 2 : percent >= 10 ? 1 : 0;
+    poke32(info + 8, 0);
+    poke32(info + 12, level <= 1 ? 1 : 0);  // low
+    poke32(info + 16, level == 0 ? 1 : 0);  // nearly empty
+    poke8(info + 20, level);
     poke8(info + 21, uint8_t(1u << ch));
     poke8(info + 22, 0), poke8(info + 23, 0);
     if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, 0); }, kIoLatency);
