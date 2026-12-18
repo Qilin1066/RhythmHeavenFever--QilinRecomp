@@ -244,6 +244,24 @@ int main() {
               rt::g_slots.empty() && rt::peek32(fi3 + rt::kCbState) == rt::kStateEnd,
           "and it completes once, its earlier completions finding nothing");
 
+    // A file shorter than the table says (a copy that stopped): fails at once too, not after retries.
+    {
+        { std::ofstream(root / "files" / "a.dat", std::ios::binary | std::ios::trunc) << "AAA"; }
+        constexpr uint32_t fi5 = 0x80000500u;
+        c.r[3] = 1, c.r[4] = fi5;  // a.dat
+        qilin::rt::qilin_native_DVDFastOpen(c);
+        const auto start = std::chrono::steady_clock::now();
+        c.r[3] = fi5, c.r[4] = buffer, c.r[5] = 5, c.r[6] = 0, c.r[7] = 2;
+        qilin::rt::qilin_native_DVDReadPrio(c);
+        check(c.r[3] == 0xFFFFFFFFu && std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+              "a read of a file cut shorter than the disc's table fails at once");
+        { std::ofstream(root / "files" / "a.dat", std::ios::binary | std::ios::trunc) << "AAAAA"; }
+    }
+    // An asynchronous read with a command block that wraps: refused (FALSE), nothing written.
+    c.r[3] = 0xFFFFFFD0u, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 0;
+    qilin::rt::qilin_native_DVDReadAsyncPrio(c);
+    check(c.r[3] == 0, "an asynchronous read with a wrapped command block is refused");
+
     // A file the table lists but the folder lacks (an extraction cut short): the read fails at
     // once (no retries, which are for a drive that stopped answering) and reports -1.
     fs::remove(root / "files" / "b.dat", ec);

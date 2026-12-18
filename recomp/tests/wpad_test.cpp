@@ -58,6 +58,12 @@ uint16_t buttons() { return 0; }
 namespace host {
 bool windowed() { return true; }
 uint16_t keyboard_buttons() { return kButtonPlus; }
+uint16_t key_taps = 0;
+uint16_t take_key_taps() { return std::exchange(key_taps, uint16_t{0}); }
+std::array<uint16_t, kChannels> pad_taps{};
+uint16_t take_pad_taps(unsigned ch) { return std::exchange(pad_taps[ch], uint16_t{0}); }
+std::array<int, kChannels> battery{-1, -1, -1, -1};
+int controller_battery(unsigned ch) { return battery[ch]; }
 bool controller_connected(unsigned ch) { return plugged[ch]; }
 uint16_t controller_buttons(unsigned ch) { return plugged[ch] ? held[ch] : 0; }
 void rumble(unsigned ch, bool on) { motor[ch] = on; }
@@ -133,10 +139,46 @@ int main() {
     settings().keyboard_remote = 1;
     check(read(0) == (kButtonA | kButtonPlus) && read(1) == 0, "back on Wii Remote 1");
 
+    // A key pressed and let go between two reports: every read of the next report has it, and
+    // the report after doesn't.
+    host::key_taps = kButtonB;
+    periodic(c);
+    check(read(0) == (kButtonA | kButtonPlus | kButtonB) && read(0) == (kButtonA | kButtonPlus | kButtonB),
+          "a tap between reports is pressed for the next report");
+    check(read(1) == 0, "a tap is the keyboard's player's only");
+    periodic(c);
+    check(read(0) == (kButtonA | kButtonPlus), "and only for that report");
+
+    // A controller's press and release SDL delivered together (or both between two reports):
+    // the next report has it, on that controller's remote only, and the one after doesn't.
+    plugged[1] = true;
+    periodic(c);
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(read(1) == kButtonA && read(1) == kButtonA, "a controller's tap between reports is pressed for the next report");
+    check(read(0) == (kButtonA | kButtonPlus), "on its own remote only");
+    periodic(c);
+    check(read(1) == 0, "and only for that report (controller)");
+
+    // The battery as the HOME Menu reads it (WPADGetInfoAsync: low +12, nearly empty +16, level +20).
+    const auto info = [&](unsigned ch) {
+        c.r[3] = ch, c.r[4] = status, c.r[5] = 0;
+        qilin_native_WPADGetInfoAsync(c);
+        return std::array<uint32_t, 3>{peek32(status + 12), peek32(status + 16), peek8(status + 20)};
+    };
+    check(info(1) == std::array<uint32_t, 3>{0, 0, 4}, "a controller that tells no battery reads full");
+    host::battery[1] = 20;
+    check(info(1) == std::array<uint32_t, 3>{1, 0, 1}, "20% is one bar, low");
+    host::battery[1] = 5;
+    check(info(1) == std::array<uint32_t, 3>{1, 1, 0}, "5% is nearly empty");
+    host::battery[1] = 60;
+    check(info(1) == std::array<uint32_t, 3>{0, 0, 3}, "60% is three bars");
+
     // Extra Games asks both channels for remote info and waits for both completions.
     constexpr uint32_t info_cb = 3;
     events.clear();
     poke32(status, 0x12345678u);
+    plugged[1] = false;
     periodic(c);
     events.clear();
     c.r[3] = 1, c.r[4] = status, c.r[5] = info_cb;

@@ -22,6 +22,7 @@
 // then writes depth for pixels the alpha test rejects; here they write none.
 // Runtime code: no std::format.
 #include "gx_vulkan.hpp"
+#include "env_flag.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -42,6 +43,7 @@
 #include <cstdlib>
 #include <exception>
 #include <utility>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -253,12 +255,17 @@ struct Buffer {
 // uploads): small to start with (memory is shared with the CPU on the
 // low-end boards), spilling into extra buffers when a frame needs more, and
 // replaced by one buffer of the size that frame needed when the frame slot
-// comes round again. It never stops a frame for want of space.
+// comes round again. It never stops a frame for want of space. Grown for a
+// burst (a scene's textures uploaded at once: tens of MB), it goes back down
+// once its frames have needed under a quarter of it for a while (reset).
 struct Ring {
     Buffer buf;
     std::vector<Buffer> spill;  // this frame's overflow, newest last
     VkDeviceSize used = 0, demand = 0;
     VkBufferUsageFlags usage = 0;
+    VkDeviceSize base = 0;   // its starting size: never below it
+    VkDeviceSize peak = 0;   // the most a frame needed since it was last sized
+    unsigned quiet = 0;      // frames in a row that needed under a quarter of it
 };
 struct Slice {
     VkBuffer buf;
@@ -344,6 +351,7 @@ struct Vk {
     bool efb_fresh = false;        // new EFB images, to clear at the next frame
     float anisotropy_limit = 1;    // the GPU's (1 without anisotropic filtering)
     float max_lod_bias = 2;        // the GPU's maxSamplerLodBias (Vulkan's least, until create_device)
+    uint32_t max_image_2d = 4096;  // the GPU's maxImageDimension2D (Vulkan's least, until create_device)
     uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
     float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
@@ -1144,10 +1152,24 @@ const char* dump_dir() {
     }();
     return d;
 }
+// A whole number from the environment, or `otherwise` with a message for anything else ("60x",
+// "-1", "abc" read as 0 or a huge count before, and a dump or stats run silently did nothing).
+uint64_t env_count(const char* name, uint64_t otherwise) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return otherwise;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    if (*v == '-' || end == v || *end || errno == ERANGE) {
+        std::fprintf(stderr, "qilin_run: %s=%s isn't a whole number: left at %llu\n", name, v, static_cast<unsigned long long>(otherwise));
+        return otherwise;
+    }
+    return n;
+}
 uint32_t sample_every() {
     static const uint32_t n = [] {
-        const char* v = std::getenv("QILIN_FRAME_STATS");
-        return v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : dump_dir() ? 60u : 0u;
+        const uint64_t every = env_count("QILIN_FRAME_STATS", dump_dir() ? 60u : 0u);
+        return static_cast<uint32_t>(std::min<uint64_t>(every, UINT32_MAX));
     }();
     return n;
 }
@@ -1169,10 +1191,7 @@ void sample_frame(Frame& f) {  // its fence has signalled
     std::fprintf(stderr, "qilin_run: frame %llu: %ux%u, %.1f%% not black, mean colour %.0f %.0f %.0f, %u colour buckets\n",
                  static_cast<unsigned long long>(f.sample_number), rw, rh, 100.0 * double(lit) / n, double(sum[0]) / n,
                  double(sum[1]) / n, double(sum[2]) / n, colours);
-    static const uint64_t dump_from = [] {
-        const char* v = std::getenv("QILIN_FRAME_DUMP_FROM");
-        return v ? std::strtoull(v, nullptr, 10) : 0ull;
-    }();
+    static const uint64_t dump_from = env_count("QILIN_FRAME_DUMP_FROM", 0);
     if (dump_dir() && f.sample_number >= dump_from) write_bmp(dump_dir(), f.sample_number, f.readback.map, rw, rh);
 }
 
@@ -1633,20 +1652,40 @@ void free_buffer(Buffer& b) {
 
 // A ring at the start of its frame (that frame's GPU work is done): if the
 // last frame spilled, one buffer as big as it needed, with a quarter more.
+// One grown past its starting size whose frames have all needed under a
+// quarter of it for 10 s (600 frames: past a scene's loading) goes down to
+// twice the most they needed: before, a single burst (60 MB of a scene's
+// textures) kept that much memory, shared with the CPU on the low-end
+// boards, for each frame in flight for the rest of the run.
+constexpr unsigned kRingShrinkFrames = 600;
 void reset(Ring& r) {
+    const auto whole_mb = [](VkDeviceSize bytes) { return (bytes + 0xFFFFF) & ~VkDeviceSize(0xFFFFF); };
     if (!r.spill.empty()) {
-        const VkDeviceSize size = (r.demand + r.demand / 4 + 0xFFFFF) & ~VkDeviceSize(0xFFFFF);  // whole MB
+        const VkDeviceSize size = whole_mb(r.demand + r.demand / 4);
         for (Buffer& b : r.spill) free_buffer(b);
         r.spill.clear();
         free_buffer(r.buf);
         r.buf = make_buffer(size, r.usage);
+        r.peak = 0, r.quiet = 0;
+    } else if (r.buf.size > r.base && r.demand < r.buf.size / 4) {
+        r.peak = std::max(r.peak, r.demand);
+        if (++r.quiet >= kRingShrinkFrames) {
+            const VkDeviceSize size = std::max(r.base, whole_mb(2 * r.peak));
+            if (size < r.buf.size) {
+                free_buffer(r.buf);
+                r.buf = make_buffer(size, r.usage);
+            }
+            r.peak = 0, r.quiet = 0;
+        }
+    } else {
+        r.peak = 0, r.quiet = 0;
     }
     r.used = 0, r.demand = 0;
 }
 
 Ring make_ring(VkDeviceSize size, VkBufferUsageFlags usage) {
     Ring r;
-    r.usage = usage, r.buf = make_buffer(size, usage);
+    r.usage = usage, r.buf = make_buffer(size, usage), r.base = r.buf.size;
     return r;
 }
 
@@ -1795,6 +1834,17 @@ const Image& texture(const State& s, const TexMap& t) {
                                            tlut ? 2u * std::min(reach, tlut->entries) : 0u, tlut ? tlut->format : 0u);
         if (p.has(name)) {
             replacement = p.replacement(name, levels > 1);
+            // Larger than this GPU's textures go (a pack's 8K or 16K picture, on a phone's or a
+            // Pi's GPU taking 4096 or 8192): the game's own texture, said once, where making the
+            // image failed and stopped the game.
+            if (replacement && (replacement->width > g.max_image_2d || replacement->height > g.max_image_2d)) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "qilin_run: texture pack: %s is %ux%u, larger than this GPU's textures go (%u): the game's own "
+                                         "texture is used (this is said once)\n",
+                                 name.c_str(), replacement->width, replacement->height, g.max_image_2d);
+                replacement = nullptr;
+            }
             if (replacement) tex.pack_replaced = true;
             else tex.pack_waiting = name;
         } else if (tex.pack_churn < 3 && p.want_dump(name)) {
@@ -2287,10 +2337,7 @@ struct DrawStateCache {
 } g_state_cache;
 
 bool check_state_cache() {
-    static const bool on = [] {
-        const char* v = std::getenv("QILIN_CHECK_STATE_CACHE");
-        return v && *v && *v != '0';
-    }();
+    static const bool on = env_flag("QILIN_CHECK_STATE_CACHE");
     return on;
 }
 
@@ -3405,6 +3452,7 @@ bool create_device() {
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
     std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
     g.max_lod_bias = props.limits.maxSamplerLodBias;
+    g.max_image_2d = std::max<uint32_t>(props.limits.maxImageDimension2D, 4096);
     std::copy_n(props.limits.maxViewportDimensions, 2, g.max_viewport);
     std::copy_n(props.limits.viewportBoundsRange, 2, g.viewport_bounds);
 
@@ -3849,7 +3897,7 @@ bool init_vulkan(SDL_Window* window) {
 #endif
     // What VK_EXT_swapchain_maintenance1 (g.present_fences) needs of the
     // instance, where it's offered (create_device asks the GPU for the rest).
-    if (const char* off = std::getenv("QILIN_NO_PRESENT_FENCES"); !(off && *off && *off != '0'))
+    if (!env_flag("QILIN_NO_PRESENT_FENCES"))
         if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
                 vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"))) {
             uint32_t offered_count = 0;

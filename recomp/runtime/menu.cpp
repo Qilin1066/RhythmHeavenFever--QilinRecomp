@@ -264,7 +264,13 @@ Menu::~Menu() {
 
 void Menu::save() {
     settings().fullscreen = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
-    if (!save_settings()) std::fprintf(stderr, "qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(settings_path()).c_str());
+    if (!save_settings()) {
+        // Said in the window too: a player in a read-only or full folder otherwise changes the
+        // settings every time and never learns they weren't kept.
+        banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+        std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+    }
 }
 
 bool Menu::handle(const SDL_Event& e) {
@@ -314,6 +320,11 @@ bool Menu::handle(const SDL_Event& e) {
                 capture_ = -1, wait_release_ = true, note_ = "Cancelled: unchanged.";
             } else if (name && *name && !key_reserved(name)) {
                 bind(capture_, Binding::kKey, 0, name);
+            } else if (name && *name) {
+                // Said while still waiting, so the countdown doesn't end with "Nothing was pressed".
+                note_ = std::string(name) + " is kept for the program (the menu, frame times, a capture, full screen): press another.";
+            } else {
+                note_ = "That key has no name the settings can keep: press another.";
             }
         }
         return true;
@@ -331,7 +342,9 @@ bool Menu::handle(const SDL_Event& e) {
         }
         if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame times, kept in the settings
             settings().performance_overlay = !settings().performance_overlay;
-            if (!open_) save();
+            // Written on a thread of its own: the file's flush held up the main thread's input in
+            // the middle of a song (a failure is said at the next tick, settings_save_failed).
+            if (!open_) save_settings_later();
             return true;
         }
         if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -425,6 +438,10 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
 
 void Menu::tick() {
     if (!ok_) return;
+    if (settings_save_failed()) {  // an F3 or F11 written in the background (save_settings_later)
+        banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+    }
     if (opening_ && game_parked()) {
         opening_ = false, open_ = true, hint_ = false;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -560,7 +577,17 @@ void Menu::finish_capture(bool exiting) {
     std::fflush(nullptr);  // the log, as far as it has got
     const std::filesystem::path dir = game_data_dir() / "captures";
     std::error_code ec;
+    if (game_data_dir().empty()) {
+        // No data folder (no LOCALAPPDATA or HOME): not "captures" in whatever folder the game
+        // was started from, which may not be writable or the player's.
+        frames_.clear();
+        banner_ = "The capture can't be written: this game has no data folder (BEATTHEBEAT_SAVE_DIR names one).";
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+        std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+        return;
+    }
     std::filesystem::create_directories(dir, ec);
+    const std::string folder_problem = ec ? ec.message() : std::string();
     const std::string name = qilin::host::capture_archive_name();
     const std::filesystem::path file = dir / (name + ".tar");
     qilin::host::TarWriter tar(file);
@@ -588,7 +615,10 @@ void Menu::finish_capture(bool exiting) {
     tar.add(name + "/info.txt", info.data(), info.size());
     const bool ok = tar.close();
     frames_.clear();
-    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file) : "The capture couldn't be written to " + qilin::utf8_path(file);
+    // (Why, where it is known: the folder that couldn't be made says its reason.)
+    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file)
+                 : "The capture couldn't be written to " + qilin::utf8_path(file) +
+                       (folder_problem.empty() ? std::string(" (is the drive full?)") : ": " + folder_problem);
     banner_until_ = SDL_GetTicks() + kBannerMs;
     std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
 }
@@ -661,7 +691,20 @@ void Menu::draw_menu() {
         ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, outside the draw lock
     if (available >= buttons) ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) quit_ = true;
+    // Asked first: the button is one step of the d-pad from Close, and the game, a song half
+    // played and anything not yet saved went at once on a slip.
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Quit Beat the Beat? Progress the game hasn't saved yet is lost.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            quit_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
     ImGui::Separator();
     if (ImGui::BeginTabBar("pages")) {
         if (ImGui::BeginTabItem("Controls")) {

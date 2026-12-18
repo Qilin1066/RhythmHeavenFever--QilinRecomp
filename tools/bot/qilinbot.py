@@ -202,6 +202,13 @@ class Plan:
 
 class Bot:
     def __init__(self, exe, disc, plan, env=None, log=None, seconds=None, shots=None, shot_every_s=5.0, stall_s=30.0):
+        # A whole path, and on Windows with its .exe: CreateProcess didn't find a relative one
+        # written with '/' (the usage's build-rt/qilin_run), nor one without the .exe.
+        exe = os.path.abspath(exe)
+        if os.name == 'nt' and not os.path.isfile(exe) and os.path.isfile(exe + '.exe'):
+            exe += '.exe'
+        if not os.path.isfile(exe):
+            raise SystemExit('qilinbot: there is no program %s (build qilin_run first)' % exe)
         self.exe, self.disc, self.plan = exe, disc, plan
         self.stall_s = stall_s  # no change in picture or sound for this long: the run has stalled
         self.env = dict(os.environ)
@@ -224,7 +231,18 @@ class Bot:
         log = open(self.log_path, 'wb') if self.log_path else subprocess.DEVNULL
         p = subprocess.Popen([self.exe, self.disc], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, env=self.env)
         rd, wr = p.stdout, p.stdin
+        try:
+            return self._play(p, rd, wr)
+        finally:
+            # Whatever ended it (a protocol error, the runtime gone mid-write): the runtime is
+            # stopped and waited for, and the log closed, not left open with a live child.
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+            if log is not subprocess.DEVNULL:
+                log.close()
 
+    def _play(self, p, rd, wr):
         def read(n):
             b = rd.read(n)
             if len(b) != n:
@@ -281,7 +299,8 @@ class Bot:
             wr.flush()
         except EOFError as e:
             status = str(e)
+        except (BrokenPipeError, ConnectionResetError, OSError) as e:
+            # The runtime ended while presses were being written to it.
+            status = 'the runtime ended (its log has why): %s' % e
         p.wait()
-        if log is not subprocess.DEVNULL:
-            log.close()
         return status, p.returncode

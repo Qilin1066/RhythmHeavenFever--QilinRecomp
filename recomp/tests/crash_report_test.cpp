@@ -173,7 +173,7 @@ int log_cap() {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|log|old-log|old-log-stuck|log-cleanup\n");
+        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
@@ -194,9 +194,11 @@ int main(int argc, char** argv) {
     rt::g_build = "the test's build 1.2.3";  // (named in the report)
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, exception = std::strcmp(argv[1], "exception") == 0;
-    std::thread([overflow, exception] {
+    const bool abort_call = std::strcmp(argv[1], "abort") == 0;
+    std::thread([overflow, exception, abort_call] {
         rt::set_thread_role("the test's thread");
         rt::prepare_crash_stack();
+        if (abort_call) std::abort();
         if (exception) throw std::runtime_error("the test's exception");
         if (overflow) g_sum = deeper(0);
         else *g_nowhere = 1;

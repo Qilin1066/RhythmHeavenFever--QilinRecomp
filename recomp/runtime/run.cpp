@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "bot.hpp"
+#include "env_flag.hpp"
 #include "builds.hpp"
 #include "command_line.hpp"
 #include "console.hpp"
@@ -104,6 +105,7 @@ std::string folder_advice(const std::filesystem::path& folder) {
 // Once guest threads exist on host threads, the process ends without
 // running static destructors under them.
 [[noreturn]] void end(int code) {
+    rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
     std::fflush(stdout);
     std::fflush(stderr);
     rt::flush_log();
@@ -115,8 +117,14 @@ std::string folder_advice(const std::filesystem::path& folder) {
 void start_time_limit() {
     const char* v = std::getenv("QILIN_RUN_SECONDS");
     if (!v || !*v) return;
-    const long seconds = std::strtol(v, nullptr, 10);
-    if (seconds <= 0) return;
+    // Whole seconds, up to a year: "10abc" or a number past that (whose time would wrap, ending
+    // the run at once) is said and ignored, not taken in part.
+    char* rest = nullptr;
+    const long seconds = std::strtol(v, &rest, 10);
+    if (rest == v || *rest || seconds <= 0 || seconds > 366L * 24 * 3600) {
+        std::fprintf(stderr, "qilin_run: QILIN_RUN_SECONDS=%s isn't a whole number of seconds from 1 to 31622400: no time limit\n", v);
+        return;
+    }
     std::thread([seconds] {
         // The game's time: a pause for the settings menu doesn't count.
         const uint64_t until = rt::time_base() + uint64_t(seconds) * rt::kTimeBaseHz;
@@ -180,8 +188,7 @@ int main(int argc, char** argv) {
     // a player's game: no window (QILIN_HEADLESS), a hidden one
     // (QILIN_HIDDEN) or a bot's (QILIN_BOT). Side-by-side games:
     // BEATTHEBEAT_SAVE_DIR. Exit status 4 (3 is the time limit's).
-    const char* hidden = std::getenv("QILIN_HIDDEN");
-    const bool scripted = !rt::host::windowed() || rt::bot::active() || (hidden && *hidden && *hidden != '0');
+    const bool scripted = !rt::host::windowed() || rt::bot::active() || rt::env_flag("QILIN_HIDDEN");
     if (!scripted && !rt::lock_data_folder(3000)) {
         const std::string text = "Beat the Beat is already running with the data folder " + utf8_path(rt::game_data_dir()) +
                                  ". Close it first: two copies would overwrite each other's saves and settings.";
@@ -206,7 +213,14 @@ int main(int argc, char** argv) {
     // The extracted disc's folder (Dolphin: Extract Entire Disc) gives the
     // game and its files; main.dol alone runs until the game reads the disc.
     const std::filesystem::path arg = native_path(argv[1]);
-    const bool folder = std::filesystem::is_directory(arg);
+    // (The overload that doesn't throw: a folder that can't be looked at, no permission or a network
+    // path that stopped answering, is said as a disc that can't be read, not reported as a crash.)
+    std::error_code look;
+    const bool folder = std::filesystem::is_directory(arg, look);
+    if (look && look != std::errc::no_such_file_or_directory) {
+        std::fprintf(stderr, "qilin_run: %s can't be opened: %s\n", utf8_path(arg).c_str(), look.message().c_str());
+        return 2;
+    }
     const std::filesystem::path dol_path = folder ? arg / "sys" / "main.dol" : arg;
     const auto dol = Dol::load(dol_path);
     if (!dol) {

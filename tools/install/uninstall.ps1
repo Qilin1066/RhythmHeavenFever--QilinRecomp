@@ -31,7 +31,12 @@ if (Test-Path -LiteralPath $list) {
         if ($link -and $link.EndsWith('.lnk') -and (Test-Path -LiteralPath $link)) { Remove-Item -LiteralPath $link -Force; Write-Host "Removed $link" }
     }
 }
-if (Test-Path $UninstallKey) { Remove-Item $UninstallKey -Recurse -Force }
+# Only this copy's entry: a portable copy or a second -InstallDir removed the main install's entry
+# from "Installed apps", leaving it with no way to be removed there.
+if (Test-Path $UninstallKey) {
+    $registered = (Get-ItemProperty $UninstallKey -ErrorAction SilentlyContinue).InstallLocation
+    if ($registered -and ($registered.TrimEnd('\') -eq $InstallDir.TrimEnd('\'))) { Remove-Item $UninstallKey -Recurse -Force }
+}
 
 if ($RemoveData) {
     $data = Join-Path $env:LOCALAPPDATA 'qilin\beatthebeat'
@@ -43,11 +48,14 @@ if ($RemoveData) {
 # The folder this script is in: remove what the installer put there, then
 # the folder itself from outside it (a script can't delete its own folder
 # while it runs in it).
-foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'Uninstall.cmd', 'ROM-Font-LICENSE.txt') {
+# (Not Uninstall.cmd: it may be the batch file running this, which cmd reads line by line, so
+# deleting it lost the closing "pause" and the window closed on the player. The cleanup below
+# removes it.)
+foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'ROM-Font-LICENSE.txt') {
     Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
 Set-Location $env:TEMP
 $self = Join-Path $InstallDir 'uninstall.ps1'
 Start-Process powershell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command',
-    "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$($self -replace "'", "''")' -Force; if (-not (Get-ChildItem -LiteralPath '$($InstallDir -replace "'", "''")' -Force)) { Remove-Item -LiteralPath '$($InstallDir -replace "'", "''")' -Force }")
+    "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$($self -replace "'", "''")' -Force; Remove-Item -LiteralPath '$((Join-Path $InstallDir 'Uninstall.cmd') -replace "'", "''")' -Force -ErrorAction SilentlyContinue; if (-not (Get-ChildItem -LiteralPath '$($InstallDir -replace "'", "''")' -Force)) { Remove-Item -LiteralPath '$($InstallDir -replace "'", "''")' -Force }")
 Write-Host 'Beat the Beat: Rhythm Paradise is removed.' -ForegroundColor Green

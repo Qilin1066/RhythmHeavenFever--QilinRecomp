@@ -518,6 +518,14 @@ function(beatthebeat_manifest target)
         target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/game.rc)
     endif()
 endfunction()
+# qilin too (the launcher runs it to unpack a disc image): paths past 260 characters, as deep
+# staging folders under OneDrive make them, where Windows allows them; before, "can't create
+# ...: No such file or directory" and the extraction stopped.
+if(MSVC)
+    target_sources(qilin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/beatthebeat.manifest)
+elseif(WIN32 AND QILIN_WINDOWS_RESOURCES)
+    target_sources(qilin PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/recomp/res/tool.rc)
+endif()
 
 # The game: qilin_run, from `qilin lift --runtime` output.
 # Checked memory for now (bring-up): an access outside the memory lifted code
@@ -662,6 +670,13 @@ endif()
 if(QILIN_PLAYER_KIT)
     if(NOT TARGET SDL3-static)
         message(FATAL_ERROR "the player kit needs SDL3 built statically (it is fetched: no system SDL3)")
+    endif()
+    if(MSVC)
+        # Its archives are merged with GNU ar's scripts and linked by the kit's own MinGW clang;
+        # MSVC's lib.exe built everything first and then failed at the last step, with "The
+        # archiver succeeded without writing the player-kit archive".
+        message(FATAL_ERROR "the Windows player kit is built with LLVM-MinGW or GCC (MinGW), not MSVC: "
+                            "configure with tools/player-kit/mingw-cross.cmake or a MinGW toolchain, or without -DQILIN_PLAYER_KIT=ON")
     endif()
     set(kit_whole beatthebeat_runtime)
     set(kit_libraries qilin_dol qilin_imgui SDL3-static)
@@ -813,6 +828,11 @@ set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
 add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
 set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
+# abort() (an assert, a library giving up): reported too, on Windows as well (before, __fastfail
+# went past the exception filter without a word).
+add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
+set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an abort[^\n]*)\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
 set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")

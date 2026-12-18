@@ -6,6 +6,8 @@
 #include <fstream>
 #include <iterator>
 #include <cstdio>
+#include <ctime>
+#include <string>
 #include <random>
 #ifdef _WIN32
 #define NOMINMAX
@@ -53,6 +55,41 @@ int main() {
         fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
         check(qilin::rt::backup_save(nand, save, error), "a read-only save is kept");
         fs::permissions(save, fs::perms::owner_write, fs::perm_options::add);
+    }
+    {
+        // The clock set back (by hand, a flat CMOS battery): a copy kept from before is named two days
+        // ahead of it, the new one after that, and neither is labelled with a date to come.
+        const fs::path clocked = nand / "title/clock/save.dat";
+        fs::create_directories(clocked.parent_path());
+        std::ofstream(clocked, std::ios::binary) << "before";
+        const fs::path history = folder / "save-backups/title/clock/save.dat.history";
+        fs::create_directories(history);
+        const long long ahead = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch() + std::chrono::hours(48)).count();
+        char name[40];
+        std::snprintf(name, sizeof name, "%020lld-%06u.bak", ahead, 0u);
+        std::ofstream(history / name, std::ios::binary) << "earlier";
+        std::ofstream(clocked, std::ios::binary) << "after";
+        check(qilin::rt::backup_save(nand, clocked, error), "a backup with the clock set back");
+        const std::time_t later = std::time(nullptr) + 48 * 3600;
+        std::tm calendar{};
+#if defined(_WIN32)
+        localtime_s(&calendar, &later);
+#else
+        localtime_r(&later, &calendar);
+#endif
+        char future[16];
+        std::strftime(future, sizeof future, "%Y-%m-%d", &calendar);
+        unsigned seen = 0;
+        bool dated_ahead = false;
+        for (const auto& item : qilin::rt::save_backups(nand))
+            if (item.file.parent_path() == history) {
+                ++seen;
+                dated_ahead |= item.label.find(future) != std::string::npos;
+            }
+        check(seen == 2 && !dated_ahead, "copies named ahead of the clock are labelled by when they were written");
+        fs::remove_all(folder / "save-backups/title/clock");
+        fs::remove_all(nand / "title/clock");
     }
     auto backups = qilin::rt::save_backups(nand);
     check(backups.size() == 5, "history bounded to five per save");

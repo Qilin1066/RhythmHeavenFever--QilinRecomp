@@ -381,6 +381,10 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
         rename_save_exclusively(temporary, destination, ec);
         if (!ec) {
             snapshot.created = destination;
+            // When it was made, by the clock as it is: the name's time can be later (named after
+            // the newest copy, above), and the list's label then reads this instead.
+            std::error_code time_ec;
+            fs::last_write_time(destination, fs::file_time_type::clock::now(), time_ec);
             return true;
         }
         if (ec != std::errc::file_exists) return fail(error, "cannot commit save backup", ec);
@@ -435,6 +439,19 @@ std::vector<SaveBackup> save_backups(const fs::path& nand) {
             const auto parsed = std::from_chars(stamp.data(), stamp_end, ticks);
             const char* label = "Unknown date";
             char formatted[64]{};
+            // A copy named after a later one than the clock says now (made with the clock set
+            // back: make_snapshot) is labelled by when it was written, not by a date to come.
+            if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0) {
+                const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::system_clock::now().time_since_epoch()).count();
+                std::error_code time_ec;
+                const auto written = fs::last_write_time(it->path(), time_ec);
+                if (ticks > now + 60 * 1000000LL && !time_ec) {
+                    // (By its age on the file clock: clock_cast isn't in every C++ library yet.)
+                    const auto age = std::chrono::duration_cast<std::chrono::microseconds>(fs::file_time_type::clock::now() - written);
+                    ticks = std::clamp<int64_t>(now - age.count(), 0, ticks);
+                }
+            }
             if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {
                 const auto seconds = static_cast<std::time_t>(ticks / 1000000);
                 std::tm calendar{};

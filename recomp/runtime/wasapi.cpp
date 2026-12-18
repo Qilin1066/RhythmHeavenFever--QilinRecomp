@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <string>
 #include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -210,6 +211,17 @@ void run(std::promise<Result> ready) {
             ready.set_value(r);
 
             const int bytes = int(frames * block);
+            // The device's ID, to notice when Windows' default output becomes another (a headset
+            // plugged in): shared mode follows it, and so does this, as a loss (host.cpp opens the
+            // new default). Before, the sound stayed on the old device.
+            const auto device_id = [](IMMDevice* d) {
+                std::wstring id;
+                LPWSTR text = nullptr;
+                if (d && SUCCEEDED(d->GetId(&text)) && text) id = text;
+                if (text) CoTaskMemFree(text);
+                return id;
+            };
+            const std::wstring own_id = device_id(device.p);
             // A device asks every period while it runs. One that hasn't asked
             // for 2 s (a driver that hung, a Bluetooth or USB output that went
             // quiet without being removed) is taken as lost, as one whose
@@ -235,6 +247,12 @@ void run(std::promise<Result> ready) {
                     volume->GetMasterVolumeLevel(&db);
                     const float gain = mute ? 0.0f : soft_volume ? std::pow(10.0f, db / 20.0f) : 1.0f;
                     SDL_SetAudioStreamGain(stream, gain);
+                }
+                if (n % 512 == 256 && !own_id.empty()) {  // every second or so
+                    Com<IMMDevice> now;
+                    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, reinterpret_cast<IMMDevice**>(now.out()))) &&
+                        device_id(now.p) != own_id && !device_id(now.p).empty())
+                        break;  // the default output changed
                 }
             }
             client->Stop();

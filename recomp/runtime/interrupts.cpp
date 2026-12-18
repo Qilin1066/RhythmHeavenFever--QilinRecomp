@@ -85,7 +85,16 @@ HANDLE make_timer() {
 // on entry and exit).
 void idle_wait(std::unique_lock<std::mutex>& l, uint64_t ns) {
 #if defined(_WIN32)
-    thread_local const HANDLE timer = make_timer();  // one per host thread: a timer has one deadline
+    // One per host thread (a timer has one deadline), closed as the thread ends: kept, each guest
+    // thread that ended left its timer's handle behind for the rest of the run.
+    struct Timer {
+        HANDLE h = make_timer();
+        ~Timer() {
+            if (h) CloseHandle(h);
+        }
+    };
+    thread_local const Timer own;
+    const HANDLE timer = own.h;
     LARGE_INTEGER due;
     due.QuadPart = -static_cast<LONGLONG>(ns / 100);  // relative, in 100 ns units
     if (due.QuadPart == 0) return;

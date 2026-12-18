@@ -8,6 +8,15 @@
 #include <random>
 #include <string>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 // What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
 namespace qilin::rt {
@@ -65,6 +74,32 @@ int main() {
     check(qilin::rt::nand.root == flash && fs::is_directory(flash / "tmp") && fs::is_empty(flash / "tmp") &&
               fs::exists(home / "save.dat"),
           "a start empties /tmp, as a console does, and keeps the home folder's save");
+    // ... but a save in /tmp whose home copy is gone (the run ended between the game's delete of
+    // the old save and its move of the new one) is the only copy: kept aside, not deleted.
+    fs::remove(home / "save.dat");
+    std::ofstream(flash / "tmp" / "save.dat", std::ios::binary) << "newest";
+    qilin::rt::init_nand("SOMP");
+    {
+        std::ifstream kept(flash / "tmp-left" / "save.dat", std::ios::binary);
+        const std::string got((std::istreambuf_iterator<char>(kept)), std::istreambuf_iterator<char>());
+        check(fs::is_empty(flash / "tmp") && got == "newest", "a save only /tmp holds is kept aside in tmp-left");
+    }
+    std::ofstream(home / "save.dat", std::ios::binary) << "whole";
+#if defined(_WIN32)
+    // A file held a moment without write sharing (a virus scanner reading the save just written):
+    // its sync waits for it rather than failing (the game was told the save failed).
+    {
+        const HANDLE held = CreateFileW((home / "save.dat").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        check(held != INVALID_HANDLE_VALUE, "the save opened as a scanner would");
+        std::thread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            CloseHandle(held);
+        });
+        const bool synced = qilin::rt::sync_path(home / "save.dat");
+        release.join();
+        check(synced, "a sync waits for a file held a moment by another program");
+    }
+#endif
 
     using namespace qilin::rt;
     constexpr uint32_t name = 0x80000200u, info = 0x80000300u, buffer = 0x80000400u;

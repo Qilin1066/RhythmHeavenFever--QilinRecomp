@@ -71,7 +71,16 @@ struct Binding {
     enum Kind : uint8_t { kPad, kKey, kMouse } kind = kPad;
     uint32_t pad = 0;  // kPad: a PadButton bit
     std::string key;   // kKey: the key's name
-    bool operator==(const Binding& o) const { return kind == o.kind && pad == o.pad && key == o.key; }
+    // Key names in any case ("space" is SDL's "Space": it looks them up so), so a key bound
+    // again by the menu leaves its old control however the file wrote it.
+    bool operator==(const Binding& o) const {
+        if (kind != o.kind || pad != o.pad || key.size() != o.key.size()) return false;
+        for (size_t i = 0; i < key.size(); ++i) {
+            const auto a = static_cast<unsigned char>(key[i]), b = static_cast<unsigned char>(o.key[i]);
+            if ((a >= 'A' && a <= 'Z' ? a + 32 : a) != (b >= 'A' && b <= 'Z' ? b + 32 : b)) return false;
+        }
+        return true;
+    }
 };
 // As the file writes it ("pad:RB", "key:Space", "mouse") and as the menu
 // shows it ("Pad RB", "Space", "Mouse").
@@ -151,6 +160,14 @@ const std::vector<std::string>& settings_problems();
 // to the disc first. A file that was there and couldn't be read at start is
 // never written over.
 bool save_settings();
+// The same off the calling thread (F3 and F11 while the game plays: the write's flush stalled the
+// main thread's input): a copy of the settings now is written on a thread of its own, the latest
+// of several in a row only. save_settings, later, takes precedence over a copy still waiting.
+// finish_settings_saves waits (at most timeout_ms) for those to be written, before the program
+// ends; settings_save_failed says once that one couldn't be.
+void save_settings_later();
+bool finish_settings_saves(unsigned timeout_ms);
+bool settings_save_failed();
 // The two above on a named file (settings() and save_settings() use
 // settings_path()). Reading: no file writes the default one; a file that is
 // there and can't be read gives the defaults and `unreadable`; lines that

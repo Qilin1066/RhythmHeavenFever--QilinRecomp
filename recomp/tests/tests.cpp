@@ -14,6 +14,7 @@
 #include <format>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <print>
 #include <random>
@@ -33,6 +34,7 @@
 #include "decoder.hpp"
 #include "dol.hpp"
 #include "dpl2.hpp"
+#include "env_flag.hpp"
 #include "guest.hpp"
 #include "gx.hpp"
 #include "hwaccess.hpp"
@@ -486,7 +488,26 @@ void test_identify() {
     CHECK(dol_alone.code == 2 && dol_alone.message.starts_with("This is main.dol on its own"));
     disc.write("game.WBFS", {1, 2, 3});
     CHECK(identify(disc.dir / "game.WBFS", "", ours).code == 2);
+    CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This file ends before its disc header"));
+    disc.write("game.WBFS", std::vector<uint8_t>(0x100, 0x41));
     CHECK(identify(disc.dir / "game.WBFS", "", ours).message.starts_with("This file isn't a Wii or GameCube disc image"));
+    // An unfinished download or copy: empty, all zeros, or a format's own header with nothing after it.
+    disc.write("empty.iso", {});
+    const Identity empty = identify(disc.dir / "empty.iso", "", ours);
+    CHECK(empty.code == 2 && empty.message.starts_with("This file is empty (0 bytes): the download or copy didn't finish."));
+    disc.write("zeros.iso", std::vector<uint8_t>(0x10000, 0));
+    CHECK(identify(disc.dir / "zeros.iso", "", ours).message.starts_with("This file ends before its disc header (or holds only zeros there)"));
+    {
+        std::vector<uint8_t> ciso(0x8000, 0);
+        ciso[0] = 'C', ciso[1] = 'I', ciso[2] = 'S', ciso[3] = 'O', ciso[6] = 0x20, ciso[8] = 1;
+        disc.write("cut.ciso", ciso);
+        const Identity cut = identify(disc.dir / "cut.ciso", "", ours);
+        CHECK(cut.code == 2 && cut.message.starts_with("This CISO image ends before its disc header") && cut.message.ends_with(for_text));
+        std::vector<uint8_t> wbfs(0x200, 0);
+        wbfs[0] = 'W', wbfs[1] = 'B', wbfs[2] = 'F', wbfs[3] = 'S', wbfs[8] = 9;
+        disc.write("cut.wbfs", wbfs);
+        CHECK(identify(disc.dir / "cut.wbfs", "", ours).message.starts_with("This WBFS image ends before its disc header"));
+    }
 
     // A disc image: its plain disc header, in each format that keeps one (no decryption).
     {
@@ -540,6 +561,23 @@ void test_identify() {
             CHECK(i.ok && i.code == 0 && i.id == "SOMP01" && i.version == "0" &&
                   i.message == "This is " + title + ", disc SOMP01 revision 0, " + article + upper +
                                    " image: the right disc. " + how + ", and its main.dol is checked then.");
+        }
+        // A WIA or RVZ whose compression extract can't read: not "the right disc, read directly".
+        {
+            auto with_method = [&](std::string_view format, uint8_t method) {
+                std::vector<uint8_t> out = image(format, "SOMP01", 0);
+                out[0x4F] = method;
+                return out;
+            };
+            disc.write("bz.wia", with_method("wia", 2));
+            const Identity bz = identify(disc.dir / "bz.wia", "", ours);
+            CHECK(!bz.ok && bz.code == 2 && bz.message.contains("compressed with bzip2") && bz.message.contains("convert it to RVZ"));
+            disc.write("zstd.wia", with_method("wia", 5));  // Zstandard is RVZ's only
+            CHECK(identify(disc.dir / "zstd.wia", "", ours).code == 2);
+            disc.write("zstd.rvz", with_method("rvz", 5));
+            CHECK(identify(disc.dir / "zstd.rvz", "", ours).ok);
+            disc.write("lzma.wia", with_method("wia", 3));
+            CHECK(identify(disc.dir / "lzma.wia", "", ours).ok);
         }
         disc.write("game.wbfs", image("wbfs", "SOMP01", 1));
         const Identity revision = identify(disc.dir / "game.wbfs", "", ours);
@@ -669,6 +707,39 @@ void test_identify_unicode(const std::filesystem::path& qilin) {
     const auto [missing_code, missing] = run_program(qilin, {"identify", named / "missing", "--json"});
     CHECK(missing_code == 2 && missing.find(leaf_utf8) != std::string::npos);
     if (failures) std::println(stderr, "qilin identify printed: {}{}", out, missing);
+
+    // The command line's own checks. --help: the usage, on standard output, exit 0.
+    const auto [help_code, help] = run_program(qilin, {"--help"});
+    CHECK(help_code == 0 && help.contains("usage:") && help.contains("qilin identify <disc image or extracted folder>"));
+    // An output naming the input: refused, main.dol left as it was.
+    const std::filesystem::path dol = named / "sys" / "main.dol";
+    const auto bytes_of = [](const std::filesystem::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    };
+    const std::string before = bytes_of(dol);
+    CHECK(run_program(qilin, {"info", dol, "--json", dol}).first == 1 && bytes_of(dol) == before);
+    CHECK(run_program(qilin, {"insns", dol, "-o", dol}).first == 1 && bytes_of(dol) == before);
+    CHECK(run_program(qilin, {"cfg", dol, "--json", dol}).first == 1 && bytes_of(dol) == before);
+    // lift --out naming a file: an error, not an internal one (exit 1 either way; the file kept).
+    CHECK(run_program(qilin, {"lift", dol, "--out", dol}).first == 1 && bytes_of(dol) == before);
+    // identify --build with nothing after it: says what it needs, in the JSON.
+    const auto [build_code, build_out] = run_program(qilin, {"identify", named, "--json", "--build"});
+    CHECK(build_code == 2 && build_out.contains("--build needs the title of a build"));
+    // extract --out with nothing after it.
+    CHECK(run_program(qilin, {"extract", dol, "--out"}).first == 2);
+#ifdef _WIN32
+    // A name with a lone UTF-16 surrogate (NTFS allows one): not found, said so (exit 2), where
+    // reading the command line threw before main and the program died with no message.
+    {
+        const std::filesystem::path lone = named / std::wstring(L"lone-\xD800-name");
+        const auto [lone_code, lone_out] = run_program(qilin, {"identify", lone, "--json"});
+        CHECK(lone_code == 2 && lone_out.starts_with("{\"ok\": false"));
+    }
+#endif
+    // --only and --range together: refused.
+    CHECK(run_program(qilin, {"lift", dol, "--out", named / "lifted", "--only", "0x80003100", "--range", "0x80003100-0x80003200"}).first == 1 &&
+          !std::filesystem::exists(named / "lifted"));
 }
 
 // ---------------------------------------------------------------- symbols
@@ -2405,6 +2476,12 @@ void test_dpl2() {
 
 // ---------------------------------------------------------------- settings
 void test_settings() {
+    // On/off environment variables: "false", "off" and "no" are off (they turned QILIN_BOT on).
+    for (const char* off : {"", "0", "false", "FALSE", "off", "No", "00", " 0"})
+        CHECK(rt::flag_value(off) == std::optional<bool>(false));
+    CHECK(rt::flag_value(nullptr) == std::optional<bool>(false));
+    for (const char* on : {"1", "true", "True", "yes", "ON", "2"}) CHECK(rt::flag_value(on) == std::optional<bool>(true));
+    CHECK(!rt::flag_value("maybe") && !rt::flag_value("1x"));
     {
         rt::Settings display;
         display.internal_scale = 3;
@@ -2433,6 +2510,26 @@ void test_settings() {
         std::vector<std::string> errors;
         rt::parse_settings_keeping_going(input, s, errors);
         CHECK(s.vsync && s.internal_scale == 3 && errors.size() == 2);
+        // A misspelt section says how many settings under it went back to their defaults.
+        std::istringstream typo("[dispaly]\nvsync = false\n# a comment\nscanlines = 5\n[audio]\nvolume = 50\n");
+        rt::Settings t;
+        std::vector<std::string> said;
+        rt::parse_settings_keeping_going(typo, t, said);
+        CHECK(said.size() == 1 && said[0].ends_with("(2 settings under it went back to the default)") && t.audio_volume == 50);
+    }
+    // Sections, keys and the words settings take in any case; a space after "key:"; key names
+    // in any case are the same key.
+    {
+        std::istringstream in("[Display]\nVSync = FALSE\nScaling = Integer\nLook = CRT\n[CONTROLS]\nA = key: Space, Pad: rb\none = key:space, key:Space\n");
+        rt::Settings c;
+        std::vector<std::string> problems;
+        rt::parse_settings_keeping_going(in, c, problems);
+        CHECK(problems.empty() && !c.vsync && c.scaling == rt::Scaling::integer && c.look == rt::Look::crt);
+        CHECK(c.controls[rt::kCtlA].size() == 2 && c.controls[rt::kCtlA][0].key == "Space" && c.controls[rt::kCtlA][1].kind == rt::Binding::kPad);
+        CHECK(c.controls[rt::kCtlOne].size() == 1);
+        CHECK((rt::Binding{rt::Binding::kKey, 0, "space"} == rt::Binding{rt::Binding::kKey, 0, "Space"}));
+        CHECK(!(rt::Binding{rt::Binding::kKey, 0, "Space"} == rt::Binding{rt::Binding::kKey, 0, "Spade"}));
+        for (const std::string& p : problems) std::println(stderr, "settings: {}", p);
     }
     {
         std::string text = "[display]\ngpu = adapter";
@@ -2632,6 +2729,45 @@ void test_settings() {
         CHECK(was.str() == broken);  // the file as it was
         problems.clear();
         CHECK(rt::settings_text(rt::load_settings_file(file, &problems, &unreadable)) == rt::settings_text(kept) && problems.empty());  // the clean file
+        // UTF-16 (Notepad's "Unicode") and CR-only line ends: read as the text they are
+        {
+            const std::string ini = "[display]\ninternal_scale = 5\nmonitor = \"\xC3\x89" "cran\"\n";
+            std::string utf16 = "\xFF\xFE";
+            for (size_t i = 0; i < ini.size();) {  // (this text: one- and two-byte UTF-8 only)
+                const auto c = static_cast<unsigned char>(ini[i]);
+                const unsigned v = c < 0x80 ? c : (c & 0x1F) << 6 | (static_cast<unsigned char>(ini[i + 1]) & 0x3F);
+                i += c < 0x80 ? 1 : 2;
+                utf16 += static_cast<char>(v & 0xFF), utf16 += static_cast<char>(v >> 8);
+            }
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << utf16;
+            problems.clear();
+            const rt::Settings wide = rt::load_settings_file(file, &problems, &unreadable);
+            CHECK(problems.empty() && wide.internal_scale == 5 && wide.monitor == "\xC3\x89" "cran");
+            std::ofstream(file, std::ios::binary | std::ios::trunc) << "[display]\rinternal_scale = 7\rscanlines = 9\r";
+            const rt::Settings mac = rt::load_settings_file(file, &problems, &unreadable);
+            CHECK(problems.empty() && mac.internal_scale == 7 && mac.scanlines == 9);
+#if defined(_WIN32)
+            // a mistake in a read-only file: it can't be repaired, and no .bad copy piles up per start
+            {
+                const fs::path ro = dir / "sub" / "readonly.ini";
+                std::ofstream(ro, std::ios::binary | std::ios::trunc) << "[display]\nvsync = maybe\n";
+                fs::permissions(ro, fs::perms::all & ~(fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write), fs::perm_options::replace, ec);
+                CHECK(!ec && (fs::status(ro, ec).permissions() & fs::perms::owner_write) == fs::perms::none);
+                problems.clear();
+                rt::load_settings_file(ro, &problems, &unreadable);
+                rt::load_settings_file(ro, &problems, &unreadable);
+                CHECK(!fs::exists(dir / "sub" / "readonly.ini.bad") && !fs::exists(dir / "sub" / "readonly.ini.bad.1"));
+                fs::permissions(ro, fs::perms::all, fs::perm_options::replace, ec);
+                problems.clear();
+            }
+#endif
+            // a first start where the file can't be written: said in the window, not only the log
+            std::ofstream(dir / "a-file", std::ios::binary) << "x";
+            rt::load_settings_file(dir / "a-file" / "beatthebeat.ini", &problems, &unreadable);
+            CHECK(problems.size() == 1 && problems[0].contains("can't be written") && !unreadable);
+            problems.clear();
+            fs::remove(dir / "a-file", ec);
+        }
         // a path that is there and can't be read as a file (a folder): the defaults, said, and nothing written
         problems.clear();
         CHECK(rt::settings_text(rt::load_settings_file(dir / "sub", &problems, &unreadable)) == rt::settings_text(rt::Settings{}));
@@ -2750,6 +2886,25 @@ void test_extract() {
     namespace fs = std::filesystem;
     namespace t = compressed::testing;
     failures += t::run_compressed_disc_tests();
+    // A GCZ whose last block (the disc ends 0x1007 bytes into it, a zlib block as write_gcz
+    // alternates) was compressed whole, padding and all: read as the disc, the padding dropped.
+    {
+        // (Cut from the whole sample: gamecube_sample() puts its padding runs at fixed offsets.)
+        t::Source gc = t::gamecube_sample();
+        gc.iso.resize(2 * 0x4000 + 0x1007);
+        std::vector<uint8_t> padded = gc.iso;
+        padded.resize(3 * 0x4000, 0);
+        std::vector<uint8_t> gcz = t::write_gcz(padded, 0x4000);
+        for (int i = 0; i < 8; ++i) gcz[16 + size_t(i)] = static_cast<uint8_t>(uint64_t{gc.iso.size()} >> (8 * i));
+        auto image = compressed::Image::open(t::reader(gcz), gcz.size());
+        if (!image) std::println(stderr, "padded GCZ: {}", image.error());
+        std::string why;
+        CHECK(image && image->disc_size() == gc.iso.size());
+        if (image) {
+            CHECK(t::reads_back(gc.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why));
+            if (!why.empty()) std::println(stderr, "padded GCZ: {}", why);
+        }
+    }
     const fs::path root = fs::temp_directory_path() / std::format("qilin-extract-{}", std::random_device{}());
     fs::create_directories(root);
     const auto write = [&](const std::string& name, const std::vector<uint8_t>& bytes) {
@@ -2797,6 +2952,23 @@ void test_extract() {
     // An empty folder is fine.
     fs::create_directories(root / "empty");
     CHECK(extract_image(root / "game.rvz", root / "empty").code == 0 && fs::is_regular_file(root / "empty" / "sys" / "main.dol"));
+    // A folder named with a trailing separator ("slash/"): the same folder, its work folder beside it.
+    {
+        const Extracted slash = extract_image(root / "game.rvz", (root / "slash") / "");
+        if (slash.code != 0) std::println(stderr, "extract into slash/: {}", slash.message);
+        CHECK(slash.code == 0 && fs::is_regular_file(root / "slash" / "sys" / "main.dol") && !fs::exists(root / "slash" / "..partial") &&
+              !fs::exists(root / ".slash.partial"));
+    }
+    // Into a folder under a file: can't be made, said once, with one full stop at the end.
+    {
+        const Extracted under_file = extract_image(root / "game.rvz", write("a-file", {1}) / "sub");
+        CHECK(under_file.code == 2 && under_file.message.starts_with("Can't create a folder in ") && under_file.message.ends_with(".") &&
+              !under_file.message.ends_with(".."));
+    }
+    // An empty image (a download that never started): said so.
+    const Extracted empty_image = extract_image(write("empty.rvz", {}), root / "from-empty");
+    CHECK(empty_image.code == 2 && empty_image.message == "empty.rvz is empty (0 bytes): the download or copy didn't finish. Copy the disc image again." &&
+          !fs::exists(root / "from-empty"));
     // Encrypted Wii images: exit 4, Dolphin's disc tool unpacks them.
     std::vector<uint8_t> wbfs(0x400, 0);
     std::memcpy(wbfs.data(), "WBFS", 4);
@@ -2819,6 +2991,49 @@ void test_extract() {
     fs::remove_all(root, ec);
 }
 
+// F3 and F11 write the settings off the main thread (save_settings_later): the latest copy is
+// what ends up in the file, and a save_settings after it isn't undone by a copy still waiting.
+void test_settings_later() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("qilin_settings_later-" + std::to_string(std::random_device{}()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "beatthebeat.ini";
+    const auto set_env = [](const char* name, const std::string& value) {
+#if defined(_WIN32)
+        _putenv_s(name, value.c_str());
+#else
+        if (value.empty()) unsetenv(name);
+        else setenv(name, value.c_str(), 1);
+#endif
+    };
+    set_env("QILIN_SETTINGS", file.string());
+    rt::Settings& s = rt::settings();
+    const auto text = [&] {
+        std::ifstream in(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    s.performance_overlay = true;
+    rt::save_settings_later();
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos);
+    s.performance_overlay = false;
+    rt::save_settings_later();
+    s.performance_overlay = true;
+    rt::save_settings_later();  // the latest of the two
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos && !rt::settings_save_failed());
+    s.performance_overlay = false;
+    rt::save_settings_later();
+    s.performance_overlay = true;
+    CHECK(rt::save_settings());  // newer than the copy waiting, if it still is
+    CHECK(rt::finish_settings_saves(5000));
+    CHECK(text().find("performance_overlay = true") != std::string::npos);
+    s.performance_overlay = false;
+    set_env("QILIN_SETTINGS", "");
+    fs::remove_all(dir, ec);
+}
+
 int main(int argc, char** argv) {
     // qilin_tests --identify-unicode <qilin>: the one test that runs the program.
     if (argc == 3 && std::string_view(argv[1]) == "--identify-unicode") {
@@ -2829,6 +3044,7 @@ int main(int argc, char** argv) {
     }
     test_dpl2();
     test_settings();
+    test_settings_later();
     test_textures();
     test_texture_paths();
     test_viewports();
