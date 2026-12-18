@@ -442,14 +442,6 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
         return std::unexpected(std::string("a .dmg is a macOS download"));
 #endif
     }
-    if (name.ends_with(".zip")) {
-        const fs::path unzip = find_program("unzip");
-        if (unzip.empty()) return std::unexpected(std::string("install unzip to unpack this ZIP file"));
-        const auto code = run(tool(unzip, {"-q", fs::absolute(archive).string()}, into, log), cancel);
-        if (!code) return std::unexpected(code.error());
-        if (*code != 0) return std::unexpected(describe_exit(*code));
-        return {};
-    }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
     const auto code = run(tool(tar, {"-xzf", archive.string(), "-C", into.string()}, into, log), cancel);

@@ -47,7 +47,6 @@
 #include "build.hpp"
 #include "crash_report.hpp"
 #include "disc_image.hpp"
-#include "hd_pack.hpp"
 #include "imgui.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_sdlrenderer3.h"
@@ -628,10 +627,6 @@ private:
     std::string update_message_;
     std::optional<Release> release_;
     UpdateProgress download_;
-    UpdateProgress hd_download_;
-    std::optional<bool> hd_pack_installed_;
-    bool hd_installing_ = false;
-    std::string hd_pack_error_;
 
     std::mutex mutex_;
     std::function<void()> posted_;          // the worker's result, run on the main thread
@@ -1031,42 +1026,16 @@ private:
         });
     }
 
-    void draw_hd_pack(const Kit& kit) {
-        if (!hd_pack_installed_) hd_pack_installed_ = hd_pack_present(kit);
+    void draw_texture_packs(const Kit& kit) {
         ImGui::Spacing();
-        if (hd_installing_) {
-            const auto received = hd_download_.received.load();
-            const std::string label = hd_download_.unpacking ? "Installing HD texture pack..." :
-                                      hd_download_.verifying ? "Verifying HD texture pack..." :
-                                      "Downloading HD texture pack (" + show_bytes(received) + " of " + show_bytes(hd_pack_bytes) + ")";
-            const float percent = std::min(1.0f, static_cast<float>(received) / static_cast<float>(hd_pack_bytes));
-            ImGui::ProgressBar(percent, ImVec2(-1, 0), label.c_str());
-            ImGui::BeginDisabled(cancel_);
-            if (ImGui::Button("Cancel HD texture pack install")) cancel_ = true;
-            ImGui::EndDisabled();
-        } else if (*hd_pack_installed_) {
-            quiet("Rhythm Heaven Fever HD texture pack is in textures/load/SOM.");
-        } else {
-            ImGui::BeginDisabled(busy() || building_ >= 0);
-            if (ImGui::Button("Download and install HD texture pack")) {
-                hd_installing_ = true;
-                hd_pack_error_.clear();
-                cancel_ = false;
-                run_task([this, kit] {
-                    const auto result = install_hd_pack(kit, hd_download_, cancel_);
-                    post([this, result, kit] {
-                        hd_installing_ = false;
-                        hd_pack_installed_ = result.has_value() || hd_pack_present(kit);
-                        if (!result) hd_pack_error_ = result.error();
-                    });
-                });
-            }
-            ImGui::EndDisabled();
-            quiet("For the North American disc (SOME01). Download size: 210 MiB.");
+        if (ImGui::Button("Open texture packs folder")) {
+            const fs::path load = kit.user / "textures" / "load";
+            std::error_code ec;
+            fs::create_directories(long_path(load), ec);
+            if (ec) open_failure_ = "Can't create the texture packs folder (" + ec.message() + ").";
+            else show_file(load);
         }
-        ImGui::TextLinkOpenURL("Rhythm Heaven Fever HD by Borists and contributors",
-                               "https://github.com/Borists1/RhythmHeavenFeverHD#credits");
-        if (!hd_pack_error_.empty()) coloured(kWarning, hd_pack_error_);
+        quiet("Extract compatible PNG texture packs into this folder, keeping their subfolders.");
     }
 
     void install() {
@@ -1317,7 +1286,7 @@ void App::draw() {
         const bool focus_primary = !busy_ && std::exchange(g.drawn, g.screen) != g.screen;
         draw_one(focus_primary);
         draw_stop_preparing();
-        if (g.kit.game == "beatthebeat" && g.screen != Screen::Starting) draw_hd_pack(g.kit);
+        if (g.kit.game == "beatthebeat" && g.screen != Screen::Starting) draw_texture_packs(g.kit);
     }
 
     if (!open_failure_.empty()) coloured(kWarning, open_failure_);

@@ -177,17 +177,11 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 
 `[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
-### Rhythm Heaven Fever HD texture pack
+### Installing texture packs
 
-Use QilinRecomp **v0.22.4 or newer** and the North American `SOME01` disc, the version supported by the [Rhythm Heaven Fever HD pack](https://github.com/Borists1/RhythmHeavenFeverHD).
-
-In the desktop launcher, choose **Download and install HD texture pack**. It downloads the official v0.57 PNG archive from [Borists and contributors](https://github.com/Borists1/RhythmHeavenFeverHD#credits), verifies it, and installs it into the game's data folder. If you already have a `SOM` folder there, the launcher keeps that installation.
-
-To install it manually, including with v0.22.4:
-
-1. Download `PNG.zip` from the [pack's releases](https://github.com/Borists1/RhythmHeavenFeverHD/releases). QilinRecomp loads PNG replacements.
-2. Extract the ZIP into `textures/load` inside the game's data folder. Keep the `SOM` directory and its subfolders. On Windows, the default destination for the `SOM` folder is `%LOCALAPPDATA%\qilin\beatthebeat\textures\load\SOM`.
-3. Start the game. Make sure **Texture packs** is enabled in the display settings. The game loads replacements as it encounters their matching textures.
+1. Get a compatible PNG texture pack for your disc region. Dolphin-format PNG names require QilinRecomp v0.22.4 or newer.
+2. In the desktop launcher, choose **Open texture packs folder**. Extract the pack into that folder, keeping its subfolders. With earlier launchers, open `textures/load` inside the game's data folder. The default Windows location is `%LOCALAPPDATA%\qilin\beatthebeat\textures\load`.
+3. Start the game and make sure **Texture packs** is enabled under **F1 → Display**. The game loads replacements as it encounters their matching textures.
 
 ## Building
 

@@ -11,9 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-## [0.22.5] - 2026-12-18
+## [0.22.6] - 2026-12-18
 
-- Add an optional desktop launcher installer for the Rhythm Heaven Fever HD PNG texture pack.
+- Add a launcher button to open the texture packs folder. Players can extract compatible PNG packs there.
 
 ## [0.22.4] - 2026-12-18
 
