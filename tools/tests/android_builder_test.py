@@ -57,6 +57,19 @@ class InstallerTests(unittest.TestCase):
                 setup.download(spec, target, lambda *a, **k: None)
             self.assertEqual(target.read_bytes(), data)
 
+    def test_archive_without_a_folder_is_a_clear_error(self):
+        # A tool's zip holding only files (a damaged or changed download): a message the window
+        # shows, not a StopIteration traceback.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "flat.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("readme.txt", "no folder here")
+            with patch.object(setup, "download", return_value=archive):
+                with self.assertRaisesRegex(RuntimeError, "didn't hold the expected folder"):
+                    setup.install_archive({}, "flat.zip", root / "tools" / "jdk", root, None)
+            self.assertFalse((root / "tools" / "jdk").exists())
+
     def test_bad_checksum_does_not_install_or_leave_partial(self):
         with tempfile.TemporaryDirectory() as temporary:
             target = Path(temporary) / "tool.zip"

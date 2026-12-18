@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
@@ -124,6 +125,10 @@ public final class LauncherActivity extends Activity {
     }
     private void update() {
         choose.setEnabled(!copying); log.setEnabled(!copying);
+        // The screen stays on while the disc is copied or the game built (many minutes): a phone
+        // that sleeps partway can stop the app's work, and the build with it.
+        if (copying) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (copying) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = hasDisc(this);
@@ -145,12 +150,16 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> {
                     copying = false;
                     update();
-                    message("Could not build the game", e.getMessage());
+                    // (An exception without a message, a NullPointerException, gave an empty dialog.)
+                    message("Could not build the game", e.getMessage() != null ? e.getMessage() : e.toString());
                 });
             }
         }, "device-build").start();
     }
     private void message(String title, String text) {
+        // The player may have left the screen while the work ran: a dialog on a finished
+        // activity throws (BadTokenException) and ended the app.
+        if (isFinishing() || isDestroyed()) return;
         new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("OK", null).show();
     }
 
@@ -222,7 +231,8 @@ public final class LauncherActivity extends Activity {
                 runOnUiThread(() -> { copying = false; update(); });
             } catch (Exception e) {
                 String text = e instanceof IOException && e.getMessage() != null ? e.getMessage() : e.toString();
-                runOnUiThread(() -> { copying = false; update(); message("Could not complete the copy", text); });
+                String title = request == IMPORT ? "Could not complete the copy" : "Could not save the log";
+                runOnUiThread(() -> { copying = false; update(); message(title, text); });
             }
         }, "disc-copy").start();
     }

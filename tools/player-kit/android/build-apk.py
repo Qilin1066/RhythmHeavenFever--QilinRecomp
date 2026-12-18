@@ -98,11 +98,11 @@ def main():
         p.error("--tools must contain qilin from the desktop kit")
     if not (tools / "VERSION").is_file() or not (kit / "VERSION").is_file():
         p.error("use the complete Android and desktop kits, including their VERSION files")
-    if (tools / "VERSION").read_text().strip() != (kit / "VERSION").read_text().strip():
+    if (tools / "VERSION").read_text(encoding="utf-8").strip() != (kit / "VERSION").read_text(encoding="utf-8").strip():
         p.error("the desktop and Android kits must have the same version")
     # Check the supported disc before porting or lifting anything.
     identified = subprocess.run([str(qilin), "identify", str(disc), "--json", "--build", BUILD_TITLE],
-                                capture_output=True, text=True, encoding="utf-8")
+                                capture_output=True, text=True, encoding="utf-8", errors="replace")
     try:
         result = json.loads(identified.stdout)
     except ValueError:
@@ -156,7 +156,7 @@ def main():
             complete.write_text(digest, encoding="utf-8")
     else:
         print("Reusing the completed recompilation; resuming the Android build...", flush=True)
-    version = (work / "VERSION").read_text().strip()
+    version = (work / "VERSION").read_text(encoding="utf-8").strip()
     # Java directly also works with the portable Python distribution and paths
     # containing spaces, ampersands or non-ASCII characters: no shell/.bat.
     command = [java, "-Dfile.encoding=UTF-8", "-Dorg.gradle.appname=gradlew", "-classpath",

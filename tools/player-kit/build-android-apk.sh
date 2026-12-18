@@ -41,10 +41,16 @@ gradle_licence() {
     mkdir -p "$1/Gradle"
     curl -sSfL --retry 3 https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle/LICENSE.txt"
 }
+# x.y.z only, each part in base 10: "0.8.09" was read as octal (an error under set -e) and
+# "1.2.3.4" made patch "3.4" (a syntax error); anything else is a development build.
 case $version in
     *[!0-9.]*|"") code=1 ;;  # a development build
-    *) IFS=. read -r major minor patch <<< "$version"
-       code=$(( major * 1000000 + minor * 1000 + ${patch:-0} )) ;;
+    *) IFS=. read -r major minor patch extra <<< "$version"
+       if [ -n "$extra" ] || [ -z "$major" ] || [ -z "$minor" ]; then
+           code=1
+       else
+           code=$(( 10#$major * 1000000 + 10#$minor * 1000 + 10#${patch:-0} ))
+       fi ;;
 esac
 
 stage=$(mktemp -d)

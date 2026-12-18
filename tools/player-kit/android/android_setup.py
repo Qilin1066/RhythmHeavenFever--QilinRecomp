@@ -195,7 +195,10 @@ def install_archive(spec, cache_name, target, root, subfolder):
     with tempfile.TemporaryDirectory(prefix=".install-", dir=file_path(root)) as temporary:
         stage = Path(temporary)
         extract_zip(archive, stage)
-        source = stage / subfolder if subfolder else next(p for p in stage.iterdir() if p.is_dir())
+        source = stage / subfolder if subfolder else next((p for p in stage.iterdir() if p.is_dir()), None)
+        if source is None or not source.is_dir():
+            raise RuntimeError("The download of " + target.name + " didn't hold the expected folder: it may be damaged. "
+                               "Click Install dependencies again.")
         if target.exists():
             raise RuntimeError("An incomplete tools folder exists: " + str(target) +
                                ". Rename it and click Install dependencies again.")
@@ -297,7 +300,7 @@ def validate_disc(disc, tools):
         raise RuntimeError("Extract the whole Android setup ZIP, then open Set up Beat the Beat for Android.exe from that folder.")
     result = subprocess.run([str(tool), "identify", str(disc_folder(disc)), "--json", "--build",
                              "Rhythm Heaven Fever"],
-                            capture_output=True, text=True, encoding="utf-8", creationflags=hidden(), timeout=60)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=hidden(), timeout=60)
     try:
         identified = json.loads(result.stdout)
     except ValueError:
