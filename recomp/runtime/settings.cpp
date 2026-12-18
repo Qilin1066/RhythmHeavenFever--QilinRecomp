@@ -199,8 +199,8 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
     // "key: Space" as "key:Space": SDL knows no key called " Space", so a space after the colon
     // made an input that pressed nothing.
     const auto strip = [](const std::string& t) {
-        const size_t a = t.find_first_not_of(" \t"), b = t.find_last_not_of(" \t");
-        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+        const size_t first = t.find_first_not_of(" \t"), last = t.find_last_not_of(" \t");
+        return first == std::string::npos ? std::string() : t.substr(first, last - first + 1);
     };
     const std::string kind = lower(strip(text.substr(0, colon))), name = strip(text.substr(colon + 1));
     if (kind == "pad") {
