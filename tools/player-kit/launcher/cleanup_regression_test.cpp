@@ -6,6 +6,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include "hd_pack.hpp"
 #include "kit.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -44,6 +45,20 @@ int main(int argc, char** argv) {
     int failures = 0;
     const auto check = [&](bool ok, const char* message) { if (!ok) { ++failures; std::cerr << message << '\n'; } };
     const auto write = [](const fs::path& p, const char* value) { std::ofstream(p) << value; };
+    UpdateProgress hd_progress;
+    std::atomic<bool> hd_cancel{true};
+    Kit hd_kit;
+    hd_kit.user = root / "hd-data";
+    const auto pack_folder = hd_kit.user / "textures" / "load" / "SOM";
+    check(!hd_pack_present(hd_kit), "missing HD pack was reported as installed");
+    check(!install_hd_pack(hd_kit, hd_progress, hd_cancel) && !fs::exists(hd_kit.user),
+          "cancelled HD pack install changed the data folder");
+    fs::create_directories(pack_folder);
+    write(pack_folder / "existing.png", "keep");
+    hd_cancel = false;
+    check(hd_pack_present(hd_kit) && !install_hd_pack(hd_kit, hd_progress, hd_cancel),
+          "an existing HD pack should block the download");
+    check(read_file(pack_folder / "existing.png").value_or("") == "keep", "an existing texture was changed");
     const auto sample = kit.top / "sample.txt";
     write(sample, "first\r\nsecond\r\nthird\r\n");
     try {

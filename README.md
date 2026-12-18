@@ -181,6 +181,10 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 
 Use QilinRecomp **v0.22.4 or newer** and the North American `SOME01` disc, the version supported by the [Rhythm Heaven Fever HD pack](https://github.com/Borists1/RhythmHeavenFeverHD).
 
+In the desktop launcher, choose **Download and install HD texture pack**. It downloads the official v0.57 PNG archive from [Borists and contributors](https://github.com/Borists1/RhythmHeavenFeverHD#credits), verifies it, and installs it into the game's data folder. If you already have a `SOM` folder there, the launcher keeps that installation.
+
+To install it manually, including with v0.22.4:
+
 1. Download `PNG.zip` from the [pack's releases](https://github.com/Borists1/RhythmHeavenFeverHD/releases). QilinRecomp loads PNG replacements.
 2. Extract the ZIP into `textures/load` inside the game's data folder. Keep the `SOM` directory and its subfolders. On Windows, the default destination for the `SOM` folder is `%LOCALAPPDATA%\qilin\beatthebeat\textures\load\SOM`.
 3. Start the game. Make sure **Texture packs** is enabled in the display settings. The game loads replacements as it encounters their matching textures.

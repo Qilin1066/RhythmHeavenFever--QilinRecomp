@@ -67,7 +67,7 @@ endif()
 add_library(qilin_launcher_core STATIC ${QILIN_LAUNCHER_DIR}/kit.cpp ${QILIN_LAUNCHER_DIR}/input.cpp ${QILIN_LAUNCHER_DIR}/build.cpp
                                        ${QILIN_LAUNCHER_DIR}/disc_image.cpp ${QILIN_LAUNCHER_DIR}/dolphin_fetch.cpp
                                        ${QILIN_LAUNCHER_DIR}/crash_report.cpp
-                                       ${QILIN_LAUNCHER_DIR}/update.cpp ${QILIN_LAUNCHER_DIR}/tidy.cpp
+                                       ${QILIN_LAUNCHER_DIR}/update.cpp ${QILIN_LAUNCHER_DIR}/tidy.cpp ${QILIN_LAUNCHER_DIR}/hd_pack.cpp
                                        ${QILIN_LAUNCHER_DIR}/platform_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/process_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/shortcut_${qilin_launcher_system}.cpp)
