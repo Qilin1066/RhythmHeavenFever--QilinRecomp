@@ -663,6 +663,13 @@ if(QILIN_PLAYER_KIT)
     if(NOT TARGET SDL3-static)
         message(FATAL_ERROR "the player kit needs SDL3 built statically (it is fetched: no system SDL3)")
     endif()
+    if(MSVC)
+        # Its archives are merged with GNU ar's scripts and linked by the kit's own MinGW clang;
+        # MSVC's lib.exe built everything first and then failed at the last step, with "The
+        # archiver succeeded without writing the player-kit archive".
+        message(FATAL_ERROR "the Windows player kit is built with LLVM-MinGW or GCC (MinGW), not MSVC: "
+                            "configure with tools/player-kit/mingw-cross.cmake or a MinGW toolchain, or without -DQILIN_PLAYER_KIT=ON")
+    endif()
     set(kit_whole beatthebeat_runtime)
     set(kit_libraries qilin_dol qilin_imgui SDL3-static)
     set(kit_runtime "${CMAKE_BINARY_DIR}/kit/libbeatthebeat_kit.a")

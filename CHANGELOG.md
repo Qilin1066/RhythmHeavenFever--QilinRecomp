@@ -35,6 +35,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The bot (`tools/bot`): exits 1 when the run stalled or the runtime ended early (it always exited 0); a malformed `--env` says it needs KEY=VALUE; a runtime that ends mid-run is stopped and its log closed.
 - `.gitignore`: `.gcz` images, and the bot's and runtime's dumps from the game (`*.ppm`, `*.wav`, `*.bmp`), are never committed. CI runs the Android setup's tests on Windows too, where players run it.
 - README: a save the game hadn't finished moving into place is in `nand/tmp-left` (how to put it back).
+- Windows: a disc image or folder whose name holds a lone UTF-16 surrogate (possible on NTFS) no longer closes `qilin` and the game with no message before they start: the name is read, and said not to be found.
+- `QILIN_PROFILE`/`QILIN_SAMPLE` on Windows: threads that ended are let go (their handles stayed open, they counted as idle for the rest of the run, and a new thread given an ended one's ID was never sampled).
+- Building the player kit with MSVC stops at configure with what to use instead (LLVM-MinGW or MinGW), where it built everything and then failed at the last step.
 
 ## [0.22.0] - 2026-12-17
 

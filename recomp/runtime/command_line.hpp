@@ -30,10 +30,18 @@ public:
         if (!wide) throw std::runtime_error("Cannot read Windows command line");
         strings_.reserve(static_cast<std::size_t>(wide_count));
         for (int i = 0; i < wide_count; ++i) {
-            const int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.get()[i], -1, nullptr, 0, nullptr, nullptr);
+            // A name with a lone UTF-16 surrogate (NTFS allows one; UTF-8 can't hold it) was an
+            // uncaught exception before main, a crash with no word: it is read with U+FFFD in its
+            // place instead, and the file is then said not to be found, by its name.
+            DWORD flags = WC_ERR_INVALID_CHARS;
+            int bytes = WideCharToMultiByte(CP_UTF8, flags, wide.get()[i], -1, nullptr, 0, nullptr, nullptr);
+            if (!bytes && GetLastError() == ERROR_NO_UNICODE_TRANSLATION) {
+                flags = 0;
+                bytes = WideCharToMultiByte(CP_UTF8, flags, wide.get()[i], -1, nullptr, 0, nullptr, nullptr);
+            }
             if (!bytes) throw std::runtime_error("Invalid Unicode command line");
             std::string value(static_cast<std::size_t>(bytes), '\0');
-            if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.get()[i], -1, value.data(), bytes, nullptr, nullptr))
+            if (!WideCharToMultiByte(CP_UTF8, flags, wide.get()[i], -1, value.data(), bytes, nullptr, nullptr))
                 throw std::runtime_error("Cannot convert Windows command line");
             value.pop_back();
             strings_.push_back(std::move(value));

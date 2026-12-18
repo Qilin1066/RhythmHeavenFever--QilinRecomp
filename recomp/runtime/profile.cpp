@@ -134,6 +134,14 @@ void sample_forever() {
                 t.cycles = cycles;
             }
             ULONG64 n = t.credit / per_ms;
+            // A thread that ended uses no time, so it was never suspended (where an ended one is
+            // noticed): its handle stayed open, it counted as idle for the rest of the run, and a
+            // new thread given its ID (Windows reuses them) was never sampled.
+            if (DWORD code = 0; n == 0 && GetExitCodeThread(t.handle, &code) && code != STILL_ACTIVE) {
+                CloseHandle(t.handle);
+                it = threads.erase(it);
+                continue;
+            }
             if (n == 0) {
                 found.emplace_back(t.slot << 56, 1);
                 ++it;

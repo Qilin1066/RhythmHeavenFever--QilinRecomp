@@ -710,6 +710,15 @@ void test_identify_unicode(const std::filesystem::path& qilin) {
     CHECK(build_code == 2 && build_out.contains("--build needs the title of a build"));
     // extract --out with nothing after it.
     CHECK(run_program(qilin, {"extract", dol, "--out"}).first == 2);
+#ifdef _WIN32
+    // A name with a lone UTF-16 surrogate (NTFS allows one): not found, said so (exit 2), where
+    // reading the command line threw before main and the program died with no message.
+    {
+        const std::filesystem::path lone = named / std::wstring(L"lone-\xD800-name");
+        const auto [lone_code, lone_out] = run_program(qilin, {"identify", lone, "--json"});
+        CHECK(lone_code == 2 && lone_out.starts_with("{\"ok\": false"));
+    }
+#endif
     // --only and --range together: refused.
     CHECK(run_program(qilin, {"lift", dol, "--out", named / "lifted", "--only", "0x80003100", "--range", "0x80003100-0x80003200"}).first == 1 &&
           !std::filesystem::exists(named / "lifted"));
