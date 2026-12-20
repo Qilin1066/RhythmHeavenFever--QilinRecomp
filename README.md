@@ -38,7 +38,7 @@ Only these releases work: another region or revision is refused at once, with wh
 
 **Timing**
 
-- **Low-latency sound:** 10 ms of sound queued by default, and Windows' exclusive mode for about 10 ms less again: under 20 ms from the game to the speakers.
+- **Adjustable audio latency:** Windows uses shared audio with a 55 ms queue by default to reduce dropouts. Other platforms default to 10 ms, subject to the device's minimum.
 - **No repeated frames:** on a display within 0.5% of 59.94 Hz (or a whole multiple of it) the game runs at the display's own rate, so no frame is ever shown twice.
 - **Even frame pacing:** switches a 75 or 144 Hz display to 60 or 120 Hz in full screen, or follows a G-Sync, FreeSync or VRR display; vsync off for the lowest latency.
 
@@ -175,7 +175,7 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 | `smaa` | `true`: SMAA anti-aliasing |
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 
-`[audio]` holds `volume` (0 to 100), `latency_ms` (10 by default), `exclusive` (Windows' exclusive mode, on by default, the default device's), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `latency_ms` (55 ms on Windows by default, 10 ms elsewhere), `exclusive` (off by default, only available for the Windows default device), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ### Installing texture packs
 

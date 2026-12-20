@@ -120,8 +120,13 @@ struct Settings {
     std::string gpu;                  // the graphics device's name (empty: the best one)
     // [audio]
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
-    uint32_t audio_latency_ms = 10;   // the sound queued ahead of the speakers, held there (5-200; at least what the device can keep up)
-    bool exclusive_audio = true;      // Windows: the device for the game alone (WASAPI exclusive: the shortest periods)
+    // Windows defaults to shared output with extra queue headroom for scheduling stalls.
+#if defined(_WIN32)
+    uint32_t audio_latency_ms = 55;
+#else
+    uint32_t audio_latency_ms = 10;
+#endif
+    bool exclusive_audio = false;     // Windows: opt in to WASAPI exclusive mode for the shortest periods
     bool mute_unfocused = false;      // silent while another window has the focus
     std::string sound_device;         // the playback device by its name; empty: the system's default (read at start)
     // [controls]
