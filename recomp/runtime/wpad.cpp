@@ -91,6 +91,8 @@ void report(Context& c) {
         const bool present = ch == 0 ? input_source()
                                      : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
         const bool joined = present && !wpad.present[ch];
+        const bool was_connected = wpad.connected[ch];
+        const uint16_t taps = wpad.pad_taps[ch] | (ch == keyboard_channel() ? wpad.key_taps : 0);
         wpad.present[ch] = present;
         if (!present) {
             wpad.wait_for_release[ch] = false;
@@ -99,10 +101,13 @@ void report(Context& c) {
                 if (const uint32_t cb = wpad.connect_cb[ch]) call_back(c, cb, ch, static_cast<uint32_t>(kErrNoController));
             }
         } else if (!wpad.connected[ch]) {
-            const bool pressed = input_buttons(ch) != 0;
+            const bool pressed = (input_buttons(ch) | taps) != 0;
             if (joined || (pressed && !wpad.wait_for_release[ch])) connect(c, ch);
             if (!pressed) wpad.wait_for_release[ch] = false;
-        } else if (wpad.sampling_cb[ch]) {
+        }
+        // The next report replaces these taps. Let KPAD read a tap that arrived
+        // in the same report as a new connection.
+        if (wpad.connected[ch] && (was_connected || taps) && wpad.sampling_cb[ch]) {
             ++stats().remote_reports;
             call_back(c, wpad.sampling_cb[ch], ch, 0);
         }
