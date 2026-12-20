@@ -160,6 +160,27 @@ int main() {
     periodic(c);
     check(read(1) == 0, "and only for that report (controller)");
 
+    plugged[1] = false;
+    periodic(c);
+    events.clear();
+    plugged[1] = true;
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}} && read(1) == kButtonA,
+          "a tap that joins player two connects the remote and delivers the tap in the same report");
+    periodic(c);
+    check(read(1) == 0, "the joining tap is not replayed");
+
+    c.r[3] = 1;
+    qilin_native_WPADDisconnect(c);
+    deliver(c);
+    periodic(c);
+    events.clear();
+    host::pad_taps[1] = kButtonB;
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}} && read(1) == kButtonB,
+          "a fresh tap also reconnects a guest-disconnected remote");
+
     // The battery as the HOME Menu reads it (WPADGetInfoAsync: low +12, nearly empty +16, level +20).
     const auto info = [&](unsigned ch) {
         c.r[3] = ch, c.r[4] = status, c.r[5] = 0;
