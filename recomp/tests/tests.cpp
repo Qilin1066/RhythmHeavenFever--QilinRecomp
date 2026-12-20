@@ -2566,6 +2566,12 @@ void test_settings() {
                          BadFile{"[controls]\nkeyboard_remote = 3\n", 2}, BadFile{"[audio]\nmute_unfocused = 1\n", 2}}) {
         CHECK(!parse(b.text, s, error, line) && line == b.line && !error.empty());
     }
+    CHECK(parse("[audio]\nvolume = 75\n", s, error, line) && s.audio_volume == 75 && !s.exclusive_audio);
+#if defined(_WIN32)
+    CHECK(s.audio_latency_ms == 55);
+#else
+    CHECK(s.audio_latency_ms == 10);
+#endif
     // what the menu saves reads back as the same settings (every key, set
     // away from its default)
     rt::Settings w;
@@ -2573,7 +2579,7 @@ void test_settings() {
     w.smooth = false, w.internal_scale = 5, w.anisotropy = 8, w.vsync = false, w.gpu = "Some GPU", w.rumble = false;
     w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
-    w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = false, w.variable_refresh = true;
+    w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = true, w.variable_refresh = true;
     w.audio_volume = 35;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
@@ -2606,7 +2612,7 @@ void test_settings() {
         if (!unchanged.empty()) std::fprintf(stderr, "settings keys the round trip leaves at their defaults:%s\n", unchanged.c_str());
         CHECK(!defaults.empty() && unchanged.empty());
     }
-    CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && !s.exclusive_audio && s.variable_refresh);
+    CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && s.exclusive_audio && s.variable_refresh);
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
