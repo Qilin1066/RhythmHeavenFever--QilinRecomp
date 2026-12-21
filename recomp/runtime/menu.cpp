@@ -594,10 +594,10 @@ void Menu::finish_capture(bool exiting) {
     for (size_t i = 0; i < frames_.size(); ++i)
         tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
     const std::string text = settings_text(settings());
-    tar.add(name + "/beatthebeat.ini", text.data(), text.size());
+    tar.add_text(name + "/beatthebeat.ini", text);
     // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
     if (const std::string log_path = log_to_file(); !log_path.empty())
-        tar.add_file(name + "/qilin_run.log", qilin::native_path(log_path));
+        tar.add_text_file(name + "/qilin_run.log", qilin::native_path(log_path));
     std::string info = std::string(g_build ? g_build : "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION) + "\n";  // (run.cpp's)
     info += "graphics device: " + gx::gpu_in_use() + "\n";
     info += "internal resolution: " + std::to_string(gx::internal_scale()) + "x\n";
@@ -612,7 +612,7 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";
-    tar.add(name + "/info.txt", info.data(), info.size());
+    tar.add_text(name + "/info.txt", info);
     const bool ok = tar.close();
     frames_.clear();
     // (Why, where it is known: the folder that couldn't be made says its reason.)
