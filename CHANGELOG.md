@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.22.8] - 2026-12-21
+
+- Stream compressed Wii disc assets and expand the launcher’s disc inputs.
+- Refill audio promptly after playback-buffer changes and deliver held button taps when a Wii Remote joins.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.22.7] - 2026-12-20
 
 - Windows audio now defaults to shared output with a 55 ms queue to reduce crackling and dropouts. If you already have saved audio settings and hear glitches, open **F1 > Display > Sound**, set **Sound latency** to **55 ms**, turn off **Exclusive sound**, and restart the game.
