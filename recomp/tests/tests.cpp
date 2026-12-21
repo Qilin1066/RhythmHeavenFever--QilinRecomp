@@ -30,6 +30,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "audio_queue_recovery.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "dol.hpp"
@@ -3060,6 +3061,20 @@ void test_settings_later() {
     fs::remove_all(dir, ec);
 }
 
+void test_audio_queue_recovery() {
+    rt::host::AudioQueueRecovery recovery;
+    constexpr int bytes_per_ms = 128;
+    constexpr int old_target = 55 * bytes_per_ms, new_target = 84 * bytes_per_ms;
+    constexpr int queued = 30 * bytes_per_ms, incoming = 3 * bytes_per_ms;
+    CHECK(recovery.silence_needed(old_target, 0, incoming, false) == 0);
+    CHECK(recovery.silence_needed(old_target, queued, incoming, true) == 0);
+    CHECK(recovery.silence_needed(new_target, queued, incoming, true) == new_target - queued - incoming);
+    CHECK(recovery.silence_needed(new_target, queued, incoming, true) == 0);
+    CHECK(recovery.silence_needed(new_target, 0, incoming, true) == new_target - incoming);
+    CHECK(recovery.silence_needed(old_target, queued, incoming, true) == 0);
+    CHECK(recovery.silence_needed(new_target, new_target, incoming, true) == 0);
+}
+
 int main(int argc, char** argv) {
     // qilin_tests --identify-unicode <qilin>: the one test that runs the program.
     if (argc == 3 && std::string_view(argv[1]) == "--identify-unicode") {
@@ -3069,6 +3084,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_dpl2();
+    test_audio_queue_recovery();
     test_settings();
     test_settings_later();
     test_textures();

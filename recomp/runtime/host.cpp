@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "audio_queue_recovery.hpp"
 #include "env_flag.hpp"
 
 #include <SDL3/SDL.h>
@@ -149,6 +150,7 @@ struct AudioClock {
     unsigned frames = 0;  // since the ratio was last set
     uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
     float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
+    AudioQueueRecovery recovery;
 } g_clock;
 
 bool hidden();
@@ -712,17 +714,17 @@ bool open_audio(bool retry = false) {
 }
 
 #if !defined(QILIN_IOS)
-// Twice a second from the main loop: SDL moves a stream on the system's
-// default output to the new default when the system's changes, and that
+// On a playback format change, or twice a second from the main loop: SDL moves
+// a stream on the system's default output to the new default, and that
 // device takes its sound in pieces of its own size: the short buffer asked
 // for at opening (128 samples) isn't asked of it. The queue's floor follows
 // the period read again, so a longer one doesn't run the queue dry until a
 // restart. (It was read only at opening. iPadOS measures its output again
 // itself: ios_audio_tick.)
-void follow_audio_period() {
+void follow_audio_period(bool format_changed = false) {
     static uint64_t next = 0;
     const uint64_t now = SDL_GetTicks();
-    if (now < next) return;
+    if (!format_changed && now < next) return;
     next = now + 500;
 #if defined(_WIN32)
     if (g_exclusive.load(std::memory_order_relaxed)) return;  // (its own device, never moved)
@@ -732,7 +734,7 @@ void follow_audio_period() {
     int frames = 0;
     if (!audio || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &out, &frames) || out.freq <= 0 || frames <= 0) return;
     const double period = 1000.0 * frames / out.freq;
-    if (std::abs(period - g_device_period_ms) < 0.5) return;
+    if (std::ceil(period) == std::ceil(g_device_period_ms)) return;
     std::fprintf(stderr, "qilin_run: audio: the device's buffer is now %d samples (%.1f ms, was %.1f)\n", frames, period, g_device_period_ms);
     g_device_period_ms = period;
     set_audio_floor(period);
@@ -988,7 +990,8 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     if (!audio) return;
     const uint32_t serial = g_audio_serial.load();
     if (g_clock.stream != audio || g_clock.serial != serial) {  // a new output (opened again): fill it first
-        g_clock = AudioClock{audio};
+        g_clock = {};
+        g_clock.stream = audio;
         g_clock.serial = serial;
     }
     Stats& st = stats();
@@ -996,6 +999,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     const int target = target_ms * kBytesPerMs, bytes = int(frames * 4);
     int queued = SDL_GetAudioStreamQueued(audio);
     if (queued < 0) return;  // the device is gone
+    const int padding = g_clock.recovery.silence_needed(target, queued, bytes, g_clock.primed);
     if (queued > target + max_extra_bytes(target)) {
         ++st.audio_frames_dropped;
         // Two seconds of the game's sound dropped in a row: the device has
@@ -1019,17 +1023,16 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         return;
     }
     g_clock.dropped_in_row = 0;
-    if (g_clock.primed && queued == 0) {
-        // Ran dry (a stall, or the pause for the menu): silence up to the
-        // target at once, so the lag is the target again, not whatever the
-        // queue grows back to.
-        ++st.audio_underruns;
-        static const std::vector<uint8_t> silence(size_t(200) * kBytesPerMs, 0);  // the most the setting can ask for
-        // (The device's floor can be more, with a device buffer of 200 ms or
-        // so: never more than there is silence to read.)
-        const int fill = std::clamp(target - bytes, 0, int(silence.size()));
-        SDL_PutAudioStreamData(audio, silence.data(), fill & ~3);
-        queued = fill & ~3;
+    if (g_clock.primed && queued == 0) ++st.audio_underruns;
+    if (padding > 0) {
+        // Refill immediately after an underrun or a higher target. The usual
+        // drift correction is too slow to fill a larger device buffer.
+        static constexpr std::array<uint8_t, 200 * kBytesPerMs> silence{};
+        const int fill = std::min(padding, int(silence.size())) & ~3;
+        if (fill && SDL_PutAudioStreamData(audio, silence.data(), fill)) {
+            queued += fill;
+            g_clock.depth = queued + bytes;
+        }
     }
     // The game's volume (settings: [audio] volume), on the samples as they
     // are queued, so it is the same for a shared device and an exclusive one
@@ -1312,6 +1315,11 @@ bool run(const std::function<void()>& game) {
                 update_pad();
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED: g_unfocused.store(false, std::memory_order_relaxed); break;
+#if !defined(QILIN_IOS)
+            case SDL_EVENT_AUDIO_DEVICE_FORMAT_CHANGED:
+                if (!e.adevice.recording) follow_audio_period(true);
+                break;
+#endif
             // The output's device unplugged: a device chosen by name isn't
             // followed by SDL as the default is. Let go of its stream (left
             // as it is: the game's thread may be in it) and open the output
