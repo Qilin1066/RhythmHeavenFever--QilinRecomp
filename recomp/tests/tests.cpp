@@ -404,6 +404,13 @@ void test_identify() {
     CHECK(right.message == "This is " + title + ", disc SOMP01 revision 0: the right disc.");
     CHECK(identify(disc.dir, title, ours).code == 0);
     CHECK(identify(disc.dir, "No Such Build", ours).code == 2);
+    {
+        FakeDisc reissue("reissue");
+        reissue.header("disc/header.bin", "SOMP01", 99, "Fixture");
+        const Identity alternate = identify(reissue.dir, "", ours);
+        CHECK(alternate.ok && alternate.id == "SOMP01" && alternate.version == "99");
+        CHECK(alternate.message.find("Its main.dol matches revision ") != std::string::npos);
+    }
     CHECK(identify(disc.dir, "", known_builds()).code == 3);  // the real list: the fixture is no build of it
     // The real list: the USA release (the headline) and the Europe/Australia one, both under the downloads' name.
     CHECK(known_builds().size() == 2 && known_builds()[0].disc_id == "SOME01" && known_builds()[1].disc_id == "SOMP01" &&
@@ -572,7 +579,9 @@ void test_identify() {
             };
             disc.write("bz.wia", with_method("wia", 2));
             const Identity bz = identify(disc.dir / "bz.wia", "", ours);
-            CHECK(!bz.ok && bz.code == 2 && bz.message.contains("compressed with bzip2") && bz.message.contains("convert it to RVZ"));
+            CHECK(bz.ok && bz.message.contains("It is read directly"));
+            disc.write("bz.rvz", with_method("rvz", 2));
+            CHECK(identify(disc.dir / "bz.rvz", "", ours).ok);
             disc.write("zstd.wia", with_method("wia", 5));  // Zstandard is RVZ's only
             CHECK(identify(disc.dir / "zstd.wia", "", ours).code == 2);
             disc.write("zstd.rvz", with_method("rvz", 5));
@@ -582,8 +591,8 @@ void test_identify() {
         }
         disc.write("game.wbfs", image("wbfs", "SOMP01", 1));
         const Identity revision = identify(disc.dir / "game.wbfs", "", ours);
-        CHECK(revision.code == 3 && revision.version == "1" &&
-              revision.message == "This is " + title + ", disc SOMP01 revision 1, a WBFS image. This download is for revision 0 of that disc.");
+        CHECK(revision.ok && revision.version == "1" && revision.message.starts_with("This is " + title + ", disc SOMP01 revision 1") &&
+              revision.message.ends_with("exactly matches the supported revision."));
         disc.write("game.rvz", image("rvz", "SOME01", 0));
         const Identity region = identify(disc.dir / "game.rvz", "", ours);
         CHECK(region.code == 3 && region.id == "SOME01" &&
@@ -603,8 +612,9 @@ void test_identify() {
               usa_any.message == "This is Fixture Fever (USA), disc SOME01 revision 0, an ISO image: the right disc. Dolphin's disc tool "
                                  "unpacks it (fetched automatically), and its main.dol is checked then.");
         disc.write("game.iso", image("iso", "SOME01", 1));
-        CHECK(identify(disc.dir / "game.iso", "Fixture Fever", both).message ==
-              "This is Fixture Fever (USA), disc SOME01 revision 1, an ISO image. This download is for revision 0 of that disc.");
+        const Identity usa_revision = identify(disc.dir / "game.iso", "Fixture Fever", both);
+        CHECK(usa_revision.ok && usa_revision.version == "1" &&
+              usa_revision.message.starts_with("This is Fixture Fever (USA), disc SOME01 revision 1, an ISO image."));
         disc.write("game.iso", image("iso", "SOMK01", 0));
         CHECK(identify(disc.dir / "game.iso", "Fixture Fever", both).message ==
               "This is the game's release for Korea (SOMK01), revision 0, an ISO image. There is no build of this project for it. This "
@@ -2943,16 +2953,21 @@ void test_extract() {
     const auto part = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.data.begin() + std::ptrdiff_t(at), wii.data.begin() + std::ptrdiff_t(at + n)); };
     const auto disc = [&](uint64_t at, uint64_t n) { return std::vector<uint8_t>(wii.iso.begin() + std::ptrdiff_t(at), wii.iso.begin() + std::ptrdiff_t(at + n)); };
     const uint64_t p = wii.partition;
-    for (const t::Spec& spec : {t::Spec{true, t::kZstd, 0x8000}, t::Spec{false, t::kLzma2, 0x200000}}) {
-        const fs::path image = write(spec.rvz ? "game.rvz" : "game.wia", t::write_wia(wii, spec));
-        const fs::path out = root / (spec.rvz ? "rvz" : "wia");
+    const t::Spec specs[] = {{true, t::kZstd, 0x8000}, {false, t::kLzma2, 0x200000},
+                             {true, t::kBzip2, 0x8000}, {false, t::kBzip2, 0x200000}};
+    for (const t::Spec& spec : specs) {
+        const std::string extension = spec.rvz ? "rvz" : "wia";
+        const bool bzip2 = spec.method == t::kBzip2;
+        const std::string filename = (bzip2 ? "bzip2." : "game.") + extension;
+        const fs::path image = write(filename, t::write_wia(wii, spec));
+        const fs::path out = root / (bzip2 ? "bzip2-" + extension : extension);
         const Extracted e = extract_image(image, out);
         CHECK(e.code == 0);
         if (e.code != 0) {
             std::println(stderr, "extract: {}", e.message);
             continue;
         }
-        CHECK(e.message.starts_with(std::format("Extracted game.{} ({}, disc RQLE01 revision 1): 4 files", spec.rvz ? "rvz" : "wia",
+        CHECK(e.message.starts_with(std::format("Extracted {} ({}, disc RQLE01 revision 1): 4 files", filename,
                                                 spec.rvz ? "RVZ" : "WIA")));
         CHECK(slurp(out / "sys/boot.bin") == part(0, 0x440));
         CHECK(slurp(out / "sys/bi2.bin") == part(0x440, 0x2000));

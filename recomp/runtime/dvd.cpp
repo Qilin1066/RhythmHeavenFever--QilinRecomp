@@ -24,6 +24,7 @@
 #include "coherence.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
+#include "disc_assets.hpp"
 #include "path.hpp"
 
 namespace qilin::rt {
@@ -48,7 +49,7 @@ struct Entry {
 struct Disc {
     bool open = false;
     uint32_t fst_size = 0;
-    std::filesystem::path root;
+    std::filesystem::path assets;
     std::vector<Entry> entries;
     std::map<uint32_t, uint32_t> by_offset;  // a file's disc offset -> its entry (non-empty files)
 } disc;
@@ -155,7 +156,7 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
         const uint64_t start = uint64_t{f.disc_offset} << 2;
         const uint64_t lo = std::max(at, start), hi = std::min(at + count, start + f.size);
         if (lo >= hi) continue;
-        std::ifstream in(disc.root / "files" / std::filesystem::path(f.path), std::ios::binary);
+        std::ifstream in(disc.assets / std::filesystem::path(f.path), std::ios::binary);
         if (!in.seekg(static_cast<std::streamoff>(lo - start)) || !in.read(reinterpret_cast<char*>(out + (lo - at)), static_cast<std::streamsize>(hi - lo)))
             std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
     }
@@ -187,7 +188,7 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     }
     if (offset >= e.size) return true;
     const uint32_t n = std::min(length, e.size - offset);
-    const std::filesystem::path host = disc.root / "files" / std::filesystem::path(e.path);
+    const std::filesystem::path host = disc.assets / std::filesystem::path(e.path);
     // One try at the read (the file is opened for each, as before).
     const auto once = [&] {
         std::ifstream f(host, std::ios::binary);
@@ -221,9 +222,9 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     if (!ok) {
         // A file the disc's table lists but the folder doesn't hold (an extraction cut short, or
         // files deleted from it) is told apart from a drive that stopped answering.
-        if (std::error_code missing; !std::filesystem::exists(host, missing) && std::filesystem::is_directory(disc.root / "files", missing))
+        if (std::error_code missing; !std::filesystem::exists(host, missing) && std::filesystem::is_directory(disc.assets, missing))
             std::fprintf(stderr, "qilin_run: cannot read %s: it is missing from %s: the disc's extraction is incomplete, extract the whole disc again "
-                                 "(Dolphin: Extract Entire Disc)\n", e.path.c_str(), qilin::utf8_path(disc.root / "files").c_str());
+                                 "(Dolphin: Extract Entire Disc)\n", e.path.c_str(), qilin::utf8_path(disc.assets).c_str());
         else
             std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u): the folder was removed, or the drive it is on stopped answering\n",
                          e.path.c_str(), n, offset);
@@ -517,10 +518,10 @@ bool open_disc(const std::filesystem::path& root) {
         std::fprintf(stderr, "qilin_run: %s has no sys/fst.bin: not an extracted disc\n", qilin::utf8_path(root).c_str());
         return false;
     }
-    // Every file the game reads is under files/: without it the game would stop at its first read,
-    // later and with less to go on.
-    if (std::error_code ec; !std::filesystem::is_directory(root / "files", ec)) {
-        std::fprintf(stderr, "qilin_run: %s has no files folder: the disc's extraction is incomplete, extract the whole disc again "
+    // Check the assets directory before the first game read.
+    const auto assets = qilin::disc_assets(root);
+    if (std::error_code ec; !std::filesystem::is_directory(assets, ec)) {
+        std::fprintf(stderr, "qilin_run: %s has no files or root folder: the disc's extraction is incomplete, extract the whole disc again "
                              "(Dolphin: Extract Entire Disc)\n", qilin::utf8_path(root).c_str());
         return false;
     }
@@ -594,7 +595,7 @@ bool open_disc(const std::filesystem::path& root) {
             }
         }
     }
-    pending.root = root;
+    pending.assets = assets;
     pending.fst_size = static_cast<uint32_t>(b.size());
     pending.open = true;
     disc = std::move(pending);

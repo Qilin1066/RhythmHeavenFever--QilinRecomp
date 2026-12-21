@@ -137,7 +137,7 @@ std::filesystem::path find_game_data() {
         std::string text;
         if (found.empty()) {
             text = "No game data here yet.\n\nOn your Mac, open the Beat the Beat app and choose \"Play on iPad\": it copies "
-                   "your extracted disc here. Or copy the folder you extracted the disc into (the one holding sys and files) "
+                   "your extracted disc here. Or copy the folder you extracted the disc into (the one holding sys and either files or root) "
                    "with the Files app: On My iPad, Beat the Beat.";
         } else {
             text = "There is more than one game folder here:";

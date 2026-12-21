@@ -1,6 +1,8 @@
 // `qilin identify` (identify.hpp). Developer tool code: std::format is fine here.
 #include "identify.hpp"
 
+#include "disc_assets.hpp"
+
 #include "compressed_disc.hpp"
 
 #include <algorithm>
@@ -228,30 +230,34 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
     i.id = h->id;
     i.title = h->title;
     i.version = std::to_string(h->revision);
-    // A wanted build of this disc ID and revision.
+    // Prefer an exact revision. For other revisions with this disc ID, check main.dol after extraction.
+    const KnownBuild* candidate = nullptr;
     for (const KnownBuild& b : builds)
-        if (b.disc_id == h->id && b.revision == h->revision && is_wanted(b)) {
-            const bool direct = format == "RVZ" || format == "WIA";
-            // A WIA or RVZ image's compression (its disc struct's, at 0x4C): one `qilin extract`
-            // can't read (bzip2, as wit can make) was called the right disc, read directly, and
-            // the extraction then refused it.
-            if (direct) {
-                const auto method = read_range(input, 0x4C, 4);
-                const uint32_t m = method ? read_be32(method->data()) : 0xFFFFFFFFu;
-                // none, LZMA and LZMA2 in both; purge in WIA, Zstandard in RVZ (compressed_disc.cpp)
-                const bool readable = m == 0 || m == 3 || m == 4 || (format == "WIA" ? m == 1 : m == 5);
-                if (!readable)
-                    return answer(2, std::format("This is {}, but {} that this download can't read ({}): convert it to RVZ in Dolphin "
-                                                 "(right-click the game, Convert File, format RVZ), then choose the RVZ.",
-                                                 describe(b), kind, m == 2 ? "compressed with bzip2" : "an unknown compression"));
-            }
-            i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.", describe(b), kind,
-                                      direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)"));
-            i.title = std::string(b.title);
-            i.id = std::string(b.disc_id);
-            i.version = std::to_string(b.revision);
-            return i;
+        if (b.disc_id == h->id && is_wanted(b) && (!candidate || b.revision == h->revision)) candidate = &b;
+    if (candidate) {
+        const KnownBuild& b = *candidate;
+        const bool direct = format == "RVZ" || format == "WIA";
+        // Check the compression method before calling the image directly readable.
+        if (direct) {
+            const auto method = read_range(input, 0x4C, 4);
+            const uint32_t m = method ? read_be32(method->data()) : 0xFFFFFFFFu;
+            // none, bzip2, LZMA and LZMA2 in both; purge in WIA, Zstandard in RVZ (compressed_disc.cpp)
+            const bool readable = m == 0 || m == 2 || m == 3 || m == 4 || (format == "WIA" ? m == 1 : m == 5);
+            if (!readable)
+                return answer(2, std::format("This is {}, but {} with a compression method this download can't read: convert it to RVZ in Dolphin "
+                                             "(right-click the game, Convert File, format RVZ), then choose the RVZ.",
+                                             describe(b), kind));
         }
+        i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.", describe(b), kind,
+                                  direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)"));
+        i.title = std::string(b.title);
+        i.id = std::string(b.disc_id);
+        i.version = std::to_string(h->revision);
+        if (h->revision != b.revision)
+            i.message = std::format("This is {}, disc {} revision {}, {}. After extraction, this revision can build if its main.dol "
+                                    "exactly matches the supported revision.", b.title, h->id, h->revision, kind);
+        return i;
+    }
     // Another build this port knows (a download of one of several games).
     for (const KnownBuild& b : builds)
         if (b.disc_id == h->id && b.revision == h->revision) {
@@ -327,7 +333,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         std::ranges::transform(name, name.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
         std::ranges::transform(ext, ext.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
         if (name == "main.dol")
-            return answer(2, "This is main.dol on its own: choose the folder you extracted the whole disc into, the one holding sys and files.");
+            return answer(2, "This is main.dol on its own: choose the folder you extracted the whole disc into, the one holding sys and either files or root.");
         for (const std::string_view image : {".iso", ".wbfs", ".rvz", ".wia", ".gcz", ".ciso", ".gcm", ".nkit"})
             if (ext == image) return identify_image(input, wanted, builds);
         return answer(2, "This is a file, not the folder of an extracted disc." + extract);
@@ -338,7 +344,7 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const fs::path sys = input / "sys", dol_path = sys / "main.dol";
     if (!fs::is_regular_file(dol_path, ec)) {
         if (fs::is_regular_file(input / "main.dol", ec) && fs::is_regular_file(input / "boot.bin", ec))
-            return answer(2, "This is the disc's sys folder: choose the folder above it, the one holding sys and files.");
+            return answer(2, "This is the disc's sys folder: choose the folder above it, the one holding sys and either files or root.");
         if (fs::is_regular_file(input / "DATA" / "sys" / "main.dol", ec))
             return answer(2, "This folder holds the disc's partitions: choose the DATA folder inside it.");
         // A folder holding a disc image (the image itself is what to choose).
@@ -430,10 +436,10 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     }
     // The right main.dol: the game reads the rest of the disc from the folder too.
     const auto fst_path = sys / "fst.bin";
-    if (!fs::is_regular_file(fst_path, ec) || !fs::is_directory(input / "files", ec)) {
+    if (!fs::is_regular_file(fst_path, ec) || !fs::is_directory(qilin::disc_assets(input), ec)) {
         i.code = 2;
         i.ok = false;
-        i.message = "This folder has the right main.dol but not the rest of the disc (sys/boot.bin, sys/fst.bin and files): "
+        i.message = "This folder has the right main.dol but not the rest of the disc (sys/boot.bin, sys/fst.bin and either files or root): "
                     "extract the whole disc, not only main.dol." + extract;
         return i;
     }
@@ -445,6 +451,12 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
         i.code = 2;
         i.ok = false;
         i.message = "This folder has the right main.dol but sys/fst.bin is incomplete or malformed." + extract;
+        return i;
+    }
+    if (revision && *revision != build->revision) {
+        i.version = std::to_string(*revision);
+        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly. The port can build it; "
+                                "the rest of this revision's disc data is untested.", build->title, build->disc_id, *revision, build->revision);
         return i;
     }
     i.message = "This is " + describe(*build) + ": the right disc.";

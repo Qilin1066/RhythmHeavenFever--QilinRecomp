@@ -132,6 +132,15 @@ int main() {
     check(c.r[3] == 32, "the read reports its length");
     check(qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 32, "a synchronous read records the transferred bytes");
     check(std::memcmp(memory.data() + 0x1000, want.data(), 32) == 0, "a read past a file's end gets what follows it on the disc");
+    fs::rename(root / "files", root / "root");
+    check(qilin::rt::open_disc(root), "a disc with assets under root opens");
+    std::memset(memory.data() + 0x1000, 0xEE, 32);
+    c.r[3] = fi, c.r[4] = buffer, c.r[5] = 32, c.r[6] = 0, c.r[7] = 2;
+    qilin::rt::qilin_native_DVDReadPrio(c);
+    check(c.r[3] == 32 && std::memcmp(memory.data() + 0x1000, want.data(), 32) == 0,
+          "assets under root use the same offsets and padding");
+    fs::rename(root / "root", root / "files");
+    check(qilin::rt::open_disc(root), "a disc with assets under files opens again");
     // From inside the tail only.
     c.r[3] = fi, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 8, c.r[7] = 2;
     qilin::rt::qilin_native_DVDReadPrio(c);

@@ -96,10 +96,10 @@ void log_build() {
 std::string folder_advice(const std::filesystem::path& folder) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(folder / "main.dol", ec) && std::filesystem::is_regular_file(folder / "boot.bin", ec))
-        return "this is the disc's sys folder: give the folder above it, the one holding sys and files";
+        return "this is the disc's sys folder: give the folder above it, the one holding sys and either files or root";
     if (std::filesystem::is_regular_file(folder / "DATA" / "sys" / "main.dol", ec))
         return "this folder holds the disc's partitions: give the DATA folder inside it";
-    return "give the folder the whole disc was extracted into (Dolphin: Extract Entire Disc), the one holding sys and files";
+    return "give the folder the whole disc was extracted into (Dolphin: Extract Entire Disc), the one holding sys and either files or root";
 }
 
 // Once guest threads exist on host threads, the process ends without

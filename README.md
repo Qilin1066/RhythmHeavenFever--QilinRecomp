@@ -10,7 +10,13 @@ A static recompilation of **Rhythm Heaven Fever** (Nintendo, Wii, 2012; *Beat th
 
 ## Your disc
 
-**Two releases work: the North American disc and the Europe/Australia one.** Each is its own program (the same game, linked differently), and both are played and checked here. The Japanese release (*Minna no Rhythm Tengoku*, `SOMJ01`) and any other region or revision are other programs, with no build of this project.
+WIA and RVZ images support bzip2 compression.
+
+Extracted discs can store game assets in either `files/` or `root/` alongside `sys/`.
+
+Other revisions of SOME01 or SOMP01 can use the corresponding build if their executable matches exactly. The rest of their disc data is untested.
+
+**Two releases work: the North American disc and the Europe/Australia one.** Each is its own program (the same game, linked differently), and both are played and checked here. The Japanese release (*Minna no Rhythm Tengoku*, `SOMJ01`) and releases with a different executable still need their own build.
 
 | Game | Release | Disc ID | Revision | `main.dol` SHA-256 |
 |---|---|---|---|---|
@@ -94,7 +100,7 @@ A built game can't be shared: it is compiled from the game's own code. So the do
    | Android 13 or newer, ARM64, Vulkan 1.3 (experimental) | `RhythmHeavenFever--QilinRecomp-X.Y.Z-android.apk`, on the phone |
 
 3. Unpack it and double-click **Play Beat the Beat** (on a Mac, drag **Beat the Beat.app** to Applications and open it; the first time, allow it in System Settings, Privacy & Security, Open Anyway).
-4. Choose your disc image, or the folder holding `sys` and `files` (or drag either onto the window). It says at once if it is another game, region or revision, an unfinished copy, or an incomplete extraction.
+4. Choose or drag in your disc image, the extracted folder, or the `sys/main.dol` inside that folder. It says at once if it is another game, region or revision, an unfinished copy, or an incomplete extraction.
 5. The first start builds the game: a few minutes on a desktop PC, much longer on a Raspberry Pi. Then Play.
 
 The download holds the recompiler (`qilin`), the prebuilt runtime, a C++ compiler (LLVM-MinGW on Windows, zig on Linux; a Mac uses Apple's command line tools, which the app offers to install) and the Rhythm Heaven Fever decompilation's function names. Building runs `qilin symbols` (the names matched to your `main.dol`) and `qilin lift`, then compiles and links the result; nothing made from the game leaves your computer. Saves and settings are in the data folder below, shared with any earlier build. Each download's `README.txt` has the details, and "Check for updates" fetches new releases. Graphics need a Vulkan 1.3 driver.
