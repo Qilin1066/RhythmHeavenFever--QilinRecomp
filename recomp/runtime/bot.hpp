@@ -42,5 +42,8 @@ void audio(const int16_t* lr, uint32_t frames, uint64_t started);
 void frame(uint64_t number, const uint8_t* rgba, uint32_t w, uint32_t h);
 // The buttons the bot holds now (the game's clock).
 uint16_t buttons();
+// The buttons of the presses that began since the last call, held now or not: once a remote
+// report, so a press shorter than the reports' 5 ms (from and to inside one) isn't lost.
+uint16_t take_taps();
 
 }  // namespace qilin::rt::bot

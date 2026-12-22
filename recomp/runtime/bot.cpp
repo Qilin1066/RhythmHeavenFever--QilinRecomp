@@ -2,6 +2,7 @@
 #include "bot.hpp"
 #include "env_flag.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,10 +28,11 @@ constexpr uint32_t kVersion = 1, kSampleRate = 32000, kEnd = 0xFFFFFFFFu;
 struct Press {
     uint16_t buttons;
     uint64_t from, to;
+    bool reported = false;  // a remote report has seen it begin (take_taps)
 };
 
 struct State {
-    bool checked = false, on = false, greeted = false;
+    bool greeted = false;
     std::mutex lock;  // the audio interrupt and the frame's end are both the game's, but input reads come from WPAD's
     std::vector<int16_t> audio;  // since the last frame
     uint64_t audio_first = 0, audio_count = 0, audio_started = 0;
@@ -56,19 +58,22 @@ void get(void* p, size_t n) {
 
 }  // namespace
 
+// Asked from the game's thread, the renderer's, the sound's and the main one: worked out once,
+// under the language's guard for a local static (two plain flags, read and set from several
+// threads at start, were a data race, and the pipes' binary mode could be set twice).
 bool active() {
-    if (!g.checked) {
-        g.checked = true;
-        g.on = env_flag("QILIN_BOT");
-        if (g.on) {
+    static const bool on = [] {
+        const bool bot = env_flag("QILIN_BOT");
+        if (bot) {
 #ifdef _WIN32
             _setmode(_fileno(stdin), _O_BINARY);
             _setmode(_fileno(stdout), _O_BINARY);
 #endif
             std::fprintf(stderr, "qilin_run: bot: lockstep on standard input and output\n");
         }
-    }
-    return g.on;
+        return bot;
+    }();
+    return on;
 }
 
 void audio(const int16_t* lr, uint32_t frames, uint64_t started) {
@@ -129,8 +134,23 @@ void frame(uint64_t number, const uint8_t* rgba, uint32_t w, uint32_t h) {
     }
     const uint64_t now = time_base();
     std::lock_guard l(g.lock);
-    std::erase_if(g.presses, [now](const Press& p) { return p.to <= now; });  // the ones that are over
+    // The ones that are over, once a report has had them (a press between two reports is still
+    // given to the next: take_taps).
+    std::erase_if(g.presses, [now](const Press& p) { return p.to <= now && p.reported; });
     g.presses.insert(g.presses.end(), presses.begin(), presses.end());
+}
+
+uint16_t take_taps() {
+    if (!active()) return 0;
+    const uint64_t now = time_base();
+    std::lock_guard l(g.lock);
+    uint16_t taps = 0;
+    for (Press& p : g.presses)
+        if (!p.reported && now >= p.from) {
+            taps |= p.buttons;
+            p.reported = true;
+        }
+    return taps;
 }
 
 uint16_t buttons() {

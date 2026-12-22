@@ -82,6 +82,9 @@ void reap_audio() {
     for (SDL_AudioStream* stream : done) SDL_DestroyAudioStream(stream);
 }
 std::atomic<int> g_floor_ms{0};  // the least latency the open device can be held at (open_audio)
+// The output is on the settings' sound device by name (main thread; open_audio): false while it
+// is on the default because that device wasn't there, so its return can be followed.
+bool g_on_chosen_device = false;
 #if !defined(QILIN_IOS)  // (iOS follows its audio session's routes instead: g_ios_device_ms)
 double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
 #endif
@@ -187,11 +190,17 @@ void rebuild_controls() {
     g_controls = std::move(c);
 }
 
+// The key that switched full screen with Alt (Alt+Enter) while it stays down: it is no control
+// then. Before, Enter (the remote's + by default) was read as held at the next key event (Alt
+// let go first, or the key's own repeats while Alt+Enter was held), and the game paused.
+SDL_Scancode g_fullscreen_key = SDL_SCANCODE_UNKNOWN;
+
 void update_keys() {
     const bool* state = SDL_GetKeyboardState(nullptr);
+    if (g_fullscreen_key != SDL_SCANCODE_UNKNOWN && !state[g_fullscreen_key]) g_fullscreen_key = SDL_SCANCODE_UNKNOWN;
     uint16_t held = 0;
     for (const auto& [code, button] : g_controls.keys)
-        if (state[code]) held |= button;
+        if (state[code] && code != g_fullscreen_key) held |= button;
     g_keys.store(held, std::memory_order_relaxed);
 }
 
@@ -302,11 +311,17 @@ void update_battery();
 
 // Each channel's controller's battery (controller_battery): on joining, leaving, and SDL's
 // battery events. Only while it runs on its battery: wired or charging reads unknown (full).
+// 0% is unknown too: a controller that is playing isn't flat, and SDL says 0 for a battery whose
+// capacity the system doesn't report (Windows.Gaming.Input's report without one, as a pad may
+// give for a while after it connects). Taken for empty, it put up the low-battery warnings (the
+// HOME Menu's, and the game's own when a second player joins Dual Play), which wait for player
+// one's A, over a pad that was charged.
 void update_battery() {
     for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
         int percent = -1;
         if (g_pads[ch] && SDL_GetGamepadPowerInfo(g_pads[ch], &percent) != SDL_POWERSTATE_ON_BATTERY) percent = -1;
-        g_battery[ch].store(g_pads[ch] ? std::clamp(percent, -1, 100) : -1, std::memory_order_relaxed);
+        if (percent <= 0) percent = -1;
+        g_battery[ch].store(g_pads[ch] ? std::min(percent, 100) : -1, std::memory_order_relaxed);
     }
 }
 
@@ -660,7 +675,12 @@ bool open_audio(bool retry = false) {
     qilin_ios_audio_watch();
     qilin_ios_prefer_io_buffer(kIosIoBufferSeconds);
 #endif
-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
+    // Only for a short queue: with 30 ms and more queued (Windows' 55 ms default) a 128-sample
+    // device buffer, about 2.7 ms, saves nothing a player hears and asks the system to wake the
+    // device that often, where a late wake-up (a power plan's change, a busy laptop on its
+    // charger) is a glitch; the device's own buffer then.
+    if (settings().audio_latency_ms < 30) SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
+    else SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kSampleRate};
     // The settings' device by its name (Billy Hatcher's sound_device), else
     // the system's default, which SDL follows when it changes. One that isn't
@@ -682,6 +702,7 @@ bool open_audio(bool retry = false) {
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
         stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
     }
+    bool on_chosen = stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     if (!stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
         std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" won't open (%s): the system's default\n",
                      settings().sound_device.c_str(), SDL_GetError());
@@ -708,9 +729,29 @@ bool open_audio(bool retry = false) {
     g_device_period_ms = out.freq > 0 && frames > 0 ? 1000.0 * frames / out.freq : 0;
     if (g_device_period_ms > 0) set_audio_floor(g_device_period_ms);
 #endif
+    g_on_chosen_device = on_chosen;
     g_audio_serial.fetch_add(1);
     g_audio.store(stream);
     return true;
+}
+
+// A playback device plugged in (SDL_EVENT_AUDIO_DEVICE_ADDED): the settings' sound device, which
+// wasn't there when the output opened (a USB headset plugged in after the game started), takes
+// the sound over from the system's default, as it would have at start; before, the default kept
+// it until the next run. The output is let go of (left as it is: the game's thread may be in
+// it) and opened again by the main loop.
+void follow_chosen_device(SDL_AudioDeviceID added) {
+    const std::string& want = settings().sound_device;
+    if (want.empty() || g_on_chosen_device) return;
+#if defined(_WIN32)
+    if (g_exclusive.load(std::memory_order_relaxed)) return;  // (exclusive is the default's only)
+#endif
+    const char* name = SDL_GetAudioDeviceName(added);
+    if (!name || want != name) return;
+    SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed);
+    if (!stream) return;  // (none open: the main loop's next try finds it)
+    std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" is connected: the sound moves to it\n", name);
+    if (g_audio.compare_exchange_strong(stream, nullptr)) retire_audio(stream);
 }
 
 #if !defined(QILIN_IOS)
@@ -805,7 +846,12 @@ void choose_fullscreen_mode() {
     }
     int n = 0;
     SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(display, &n);
-    if (!modes) return;
+    if (!modes) {
+        // (Returning with the window's mode as it was kept a mode chosen for another display, or
+        // before the settings changed, which full screen then switched to.)
+        set_fullscreen_mode(nullptr);
+        return;
+    }
     const SDL_DisplayMode* best = nullptr;
     for (int i = 0; i < n; ++i) {
         const SDL_DisplayMode* m = modes[i];
@@ -962,7 +1008,14 @@ uint16_t controller_buttons(unsigned channel) {
     return static_cast<uint16_t>(g_pad_state[channel].load(std::memory_order_relaxed));
 }
 
-uint16_t take_key_taps() { return g_key_taps.exchange(0, std::memory_order_relaxed); }
+uint16_t take_key_taps() {
+    const uint16_t taps = g_key_taps.exchange(0, std::memory_order_relaxed);
+#if defined(QILIN_ANDROID)
+    return taps | android_touch::take_taps();  // (the touch controls play the keyboard's remote)
+#else
+    return taps;
+#endif
+}
 uint16_t take_pad_taps(unsigned channel) {
     return channel < kRemoteChannels ? g_pad_taps[channel].exchange(0, std::memory_order_relaxed) : 0;
 }
@@ -988,6 +1041,12 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     } leave;
     SDL_AudioStream* const audio = g_audio.load();
     if (!audio) return;
+    // In the background (Android, iPadOS) the device is paused until the app is in front, and the
+    // game plays on until it parks at its frame's end, which a long load puts off. Queued there,
+    // its sound piled up against the paused device until two seconds of it were dropped, the
+    // output was taken for stalled and opened again, and the new one, not paused, played in the
+    // background. Not queued, it's as if the device had taken it.
+    if (g_background.load(std::memory_order_relaxed)) return;
     const uint32_t serial = g_audio_serial.load();
     if (g_clock.stream != audio || g_clock.serial != serial) {  // a new output (opened again): fill it first
         g_clock = {};
@@ -1023,7 +1082,9 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         return;
     }
     g_clock.dropped_in_row = 0;
-    if (g_clock.primed && queued == 0) ++st.audio_underruns;
+    // (SDL keeps a few input frames back for its resampler, so a drained queue never reads 0:
+    // counted as SDL's dry, as the refill above takes it.)
+    if (g_clock.primed && AudioQueueRecovery::dry(queued)) ++st.audio_underruns;
     if (padding > 0) {
         // Refill immediately after an underrun or a higher target. The usual
         // drift correction is too slow to fill a larger device buffer.
@@ -1288,12 +1349,19 @@ bool run(const std::function<void()>& game) {
                 break;
             case SDL_EVENT_KEY_DOWN:
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
-                if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+                if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
+                    if (e.key.key == SDLK_RETURN) g_fullscreen_key = e.key.scancode;  // no control until let go
+                    update_keys();
+                    if (e.key.repeat) break;  // (held: once)
                     const bool full = !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
-                    SDL_SetWindowFullscreen(g_window, full);
-                    // Kept for the next start. With the game running, only
-                    // the main thread writes settings, and the game doesn't
-                    // read this one; the open menu saves when it closes.
+                    // Kept for the next start only if it happened (a display that refuses it
+                    // left the setting saying full screen while the window stayed as it was).
+                    // With the game running, only the main thread writes settings, and the game
+                    // doesn't read this one; the open menu saves when it closes.
+                    if (!SDL_SetWindowFullscreen(g_window, full)) {
+                        std::fprintf(stderr, "qilin_run: can't switch %s full screen: %s\n", full ? "to" : "out of", SDL_GetError());
+                        break;
+                    }
                     settings().fullscreen = full;
                     if (!menu.is_open()) save_settings_later();  // (its flush off the main thread: input goes on)
                     break;  // Alt+Enter isn't the remote's +
@@ -1334,6 +1402,9 @@ bool run(const std::function<void()>& game) {
                     if (g_audio.compare_exchange_strong(stream, nullptr)) retire_audio(stream);
                 }
                 break;
+            case SDL_EVENT_AUDIO_DEVICE_ADDED:
+                if (!e.adevice.recording && !hidden()) follow_chosen_device(e.adevice.which);
+                break;
             case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
             case SDL_EVENT_JOYSTICK_ADDED: note_joystick(e.jdevice.which); break;
             case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;
@@ -1346,6 +1417,10 @@ bool run(const std::function<void()>& game) {
             case SDL_EVENT_MOUSE_BUTTON_UP:
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     g_mouse_held = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    // A click is kept for the next report as a key is (the mouse plays the
+                    // keyboard's remote): its press and release pumped together, or both between
+                    // two 5 ms reports, never reached the game.
+                    if (g_mouse_held) g_key_taps.fetch_or(remote_buttons(kPadClick), std::memory_order_relaxed);
                     update_pad();
                 }
                 break;
@@ -1357,8 +1432,14 @@ bool run(const std::function<void()>& game) {
             case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: apply_display_mode(); break;
             // Another display, or another mode or scale under the window: a
             // new swapchain too (Mario Kart's), not only on a new size.
-            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
             case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                // Only the window's own display: SDL says it for every display, and another
+                // one's change (a second monitor's refresh, a laptop's panel as it goes on or
+                // off its charger while the game is on another) rebuilt the swapchain, a hitch
+                // with a wait for the GPU, for nothing.
+                if (e.display.displayID != SDL_GetDisplayForWindow(g_window)) break;
+                [[fallthrough]];
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
                 gx::window_resized();
                 apply_display_mode();
                 break;
@@ -1413,11 +1494,15 @@ bool run(const std::function<void()>& game) {
 #else
         follow_audio_period();  // a device SDL moved to takes its sound in pieces of another size
 #endif
-        // No sound device yet (it couldn't be opened): try again every 2 s.
-        if (!hidden() && !g_audio.load(std::memory_order_relaxed)) {
+        // No sound device (it couldn't be opened, or the one playing was let go of): open it
+        // again now, then every 2 s while that fails. (The first try after a loss waited 2 s:
+        // headphones unplugged, or a USB interface's driver restarting, left that much silence
+        // before the default device took over.)
+        if (!hidden()) {
             static uint64_t next_try = 0;
-            if (const uint64_t now = SDL_GetTicks(); now >= next_try) {
-                if (next_try) open_audio(true);
+            if (g_audio.load(std::memory_order_relaxed)) {
+                next_try = 0;
+            } else if (const uint64_t now = SDL_GetTicks(); now >= next_try && !open_audio(true)) {
                 next_try = now + 2000;
             }
         }

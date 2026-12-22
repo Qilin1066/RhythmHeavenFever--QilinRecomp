@@ -39,7 +39,11 @@ constexpr uint64_t kConnectDelay = kTimeBaseHz / 10;
 // WPADStatus, as KPAD reads it: buttons +0, acceleration +2/+4/+6, four IR
 // objects from +8 (8 bytes each), device type +40, error +41.
 constexpr uint32_t kStatusBytes = 42, kStatusDev = 40, kStatusErr = 41;
-constexpr uint8_t kDevCore = 0;
+// Device types (WPADProbe, the status's +40): a core remote, and none there.
+constexpr uint8_t kDevCore = 0, kDevNotFound = 253;
+// WPAD_FMT_CORE: buttons only, the report a remote sends from the moment it connects until the
+// game asks for another (WPADSetDataFormat).
+constexpr uint32_t kFormatCore = 0;
 
 struct Wpad {
     uint32_t alloc = 0, free = 0;  // WPADRegisterAllocator: WPAD's memory, which the native WPAD doesn't need
@@ -49,11 +53,11 @@ struct Wpad {
     bool speaker_on[kChannels] = {};
     uint32_t format[kChannels] = {};
     bool dpd[kChannels] = {};
-    // The keyboard's taps since the last report (host::take_key_taps), shown by every read until
-    // the next one: a key pressed and let go within a report's 5 ms is still a press.
-    uint16_t key_taps = 0;
-    // The same for each channel's controller (host::take_pad_taps).
-    uint16_t pad_taps[kChannels] = {};
+    // Each channel's taps since the last report, shown by every read until the next one: a
+    // button pressed and let go within a report's 5 ms is still a press. Its controller's
+    // (host::take_pad_taps), the keyboard's on the keyboard's channel (host::take_key_taps), and
+    // on channel 0 the script's and the bot's (input_taps).
+    uint16_t taps[kChannels] = {};
 } wpad;
 
 void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
@@ -68,6 +72,10 @@ const char* name_of(uint32_t fn) {
 
 void connect(Context& c, unsigned ch) {
     wpad.connected[ch] = true;
+    // A remote connects sending its core report: a format the game set for an earlier
+    // connection is gone with it (KPAD compares what WPADGetDataFormat says with what it wants,
+    // and asks again only when they differ).
+    wpad.format[ch] = kFormatCore;
     ++stats().remotes_connected;
     const uint32_t cb = wpad.connect_cb[ch];
     if (cb) call_back(c, cb, ch, 0);
@@ -85,14 +93,19 @@ void drop_connection(unsigned ch) {
 // Deliver hotplug and sampling to KPAD independently for each remote. A guest
 // disconnect leaves the source present, so only a fresh press reconnects it.
 void report(Context& c) {
-    wpad.key_taps = host::windowed() ? host::take_key_taps() : 0;
-    for (unsigned ch = 0; ch < kChannels; ++ch) wpad.pad_taps[ch] = host::windowed() ? host::take_pad_taps(ch) : 0;
+    const uint16_t key_taps = host::windowed() ? host::take_key_taps() : 0;
+    // (A scripted or bot press shorter than a report fell between two of them and was never
+    // read: a QILIN_INPUT press of 3 ms, or a bot's, timed to the game's clock, inside a frame.)
+    const uint16_t scripted_taps = input_taps();
+    for (unsigned ch = 0; ch < kChannels; ++ch)
+        wpad.taps[ch] = uint16_t((host::windowed() ? host::take_pad_taps(ch) : 0) | (ch == keyboard_channel() ? key_taps : 0) |
+                                 (ch == 0 ? scripted_taps : 0));
     for (unsigned ch = 0; ch < kChannels; ++ch) {
         const bool present = ch == 0 ? input_source()
                                      : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
         const bool joined = present && !wpad.present[ch];
         const bool was_connected = wpad.connected[ch];
-        const uint16_t taps = wpad.pad_taps[ch] | (ch == keyboard_channel() ? wpad.key_taps : 0);
+        const uint16_t taps = wpad.taps[ch];
         wpad.present[ch] = present;
         if (!present) {
             wpad.wait_for_release[ch] = false;
@@ -150,15 +163,14 @@ QILIN_NATIVE(WPADiGetMplsStatus) {
     c.r[3] = 0;
 }
 // WPADProbe(chan, u32* type): whether a remote is there and what kind (a
-// core remote, no extension); WPAD_ERR_NO_CONTROLLER if none is.
+// core remote, no extension); WPAD_ERR_NO_CONTROLLER if none is. The type is
+// written either way, as WPAD's own code does (WPAD_DEV_NOT_FOUND with no
+// remote): the game's controller keeps it (CController's probe at +0x0C) and
+// the HOME Menu's reads it, where a stale value was left before.
 QILIN_NATIVE(WPADProbe) {
     const uint32_t ch = channel(c);
-    if (!wpad.connected[ch]) {
-        c.r[3] = static_cast<uint32_t>(kErrNoController);
-        return;
-    }
-    if (c.r[4]) poke32(c.r[4], kDevCore);
-    c.r[3] = 0;
+    if (c.r[4]) poke32(c.r[4], wpad.connected[ch] ? kDevCore : kDevNotFound);
+    c.r[3] = wpad.connected[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
 }
 
 // WPADRead(chan, status): the latest report. Buttons from the input source;
@@ -170,9 +182,7 @@ QILIN_NATIVE(WPADRead) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
         return;
     }
-    uint16_t buttons = input_buttons(ch) | wpad.pad_taps[ch];
-    if (ch == keyboard_channel()) buttons |= wpad.key_taps;
-    poke16(st, buttons);
+    poke16(st, uint16_t(input_buttons(ch) | wpad.taps[ch]));
     poke8(st + kStatusDev, kDevCore);
 }
 

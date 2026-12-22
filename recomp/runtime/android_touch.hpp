@@ -19,6 +19,9 @@ namespace qilin::rt::android_touch {
 // (input.hpp's bits; none while they are off, the app is in the background,
 // or the settings menu is open or asked for: touch.hpp's touch_buttons).
 uint16_t buttons();
+// The game's thread, once a report: the buttons a finger pressed since the last call, held now
+// or not (a tap whose landing and lifting Android delivered together), past the same gate.
+uint16_t take_taps();
 
 // The main thread, once a pass of its loop: whether the Settings button
 // asked for the menu (once), and whether the menu is open or opening now.

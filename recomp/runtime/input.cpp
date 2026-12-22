@@ -53,6 +53,7 @@ void split(std::string_view s, char sep, F&& part) {
 struct Script {
     bool parsed = false, present = false;
     std::vector<ScriptedPress> presses;
+    std::vector<bool> reported;  // by press: a remote report has seen it begin (input_taps)
 } g_script;
 
 // Press times count from the runtime's start: this initialiser runs before main.
@@ -70,7 +71,10 @@ void load() {
         std::_Exit(2);
     }
     g_script.present = true;
+    g_script.reported.assign(g_script.presses.size(), false);
 }
+
+double seconds_since_start() { return double(time_base() - g_start) / double(kTimeBaseHz); }
 
 }  // namespace
 
@@ -125,10 +129,23 @@ uint16_t input_buttons(unsigned channel) {
     if (channel != 0) return held;
     load();
     held |= bot::buttons();
-    const double now = double(time_base() - g_start) / double(kTimeBaseHz);
+    const double now = seconds_since_start();
     for (const ScriptedPress& p : g_script.presses)
         if (now >= p.from && now < p.to) held |= p.buttons;
     return held;
+}
+
+uint16_t input_taps() {
+    load();
+    uint16_t taps = bot::take_taps();
+    if (g_script.presses.empty()) return taps;
+    const double now = seconds_since_start();
+    for (size_t i = 0; i < g_script.presses.size(); ++i)
+        if (!g_script.reported[i] && now >= g_script.presses[i].from) {
+            taps |= g_script.presses[i].buttons;
+            g_script.reported[i] = true;
+        }
+    return taps;
 }
 
 }  // namespace qilin::rt

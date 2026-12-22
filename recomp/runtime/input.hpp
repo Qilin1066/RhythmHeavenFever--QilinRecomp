@@ -27,6 +27,9 @@ bool parse_input_script(std::string_view script, std::vector<ScriptedPress>& out
 bool input_source();
 // The buttons held now on a channel.
 uint16_t input_buttons(unsigned channel);
+// Channel 0's scripted and bot presses that began since the last call, held now or not: once a
+// remote report (wpad.cpp), so a press shorter than the reports' 5 ms still reaches the game.
+uint16_t input_taps();
 // The channel the keyboard, mouse and touch play when there is a window: 0, or 1 for Dual Play
 // with one controller ([controls] keyboard_remote = 2). Scripted and bot input stay on 0.
 unsigned keyboard_channel();

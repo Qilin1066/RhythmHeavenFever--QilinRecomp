@@ -69,6 +69,26 @@ int main() {
     touch::configure(true);
     check(touch::buttons() == 0, "turning the touch controls on holds nothing");
 
+    // A quick tap whose landing and lifting Android hands over together, between two reports:
+    // the next report has it (take_taps, once), and not while the menu has the fingers.
+    touch::set_buttons(0);
+    (void)touch::take_taps();
+    touch::set_buttons(kButtonA);
+    touch::set_buttons(0);
+    check(touch::buttons() == 0 && touch::take_taps() == kButtonA, "a tap between two reports is pressed for the next");
+    check(touch::take_taps() == 0, "and only for that report");
+    touch::set_buttons(kButtonB);
+    check(touch::take_taps() == kButtonB && touch::take_taps() == 0 && touch::buttons() == kButtonB,
+          "a finger still down is held, its landing a tap once");
+    touch::set_buttons(0);
+    touch::request_menu();
+    touch::set_buttons(kButtonA);
+    touch::set_buttons(0);
+    (void)touch::take_menu_request();
+    touch::set_menu(true);
+    touch::set_menu(false);
+    check(touch::take_taps() == 0, "a tap while the menu has the fingers doesn't reach the game after it");
+
     check(touch_buttons(kButtonA, true, true, false) == kButtonA && touch_buttons(kButtonA, false, true, false) == 0 &&
               touch_buttons(kButtonA, true, false, false) == 0 && touch_buttons(kButtonA, true, true, true) == 0,
           "touch_buttons: only enabled, in front and with no menu");

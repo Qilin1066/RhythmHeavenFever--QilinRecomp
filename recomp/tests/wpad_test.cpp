@@ -49,11 +49,16 @@ Settings& settings() {
 uint64_t time_base() { return 0; }
 
 void post_interrupt(std::function<void(Context&)> handler, uint64_t) { pending = std::move(handler); }
-void add_periodic(uint64_t, std::function<void(Context&)> handler) { periodic = std::move(handler); }
+size_t add_periodic(uint64_t, std::function<void(Context&)> handler) {
+    periodic = std::move(handler);
+    return 0;
+}
 
 namespace bot {
 bool active() { return false; }
 uint16_t buttons() { return 0; }
+uint16_t bot_taps = 0;
+uint16_t take_taps() { return std::exchange(bot_taps, uint16_t{0}); }
 }  // namespace bot
 namespace host {
 bool windowed() { return true; }
@@ -180,6 +185,39 @@ int main() {
     periodic(c);
     check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}} && read(1) == kButtonB,
           "a fresh tap also reconnects a guest-disconnected remote");
+
+    // A bot's press shorter than a report (from and to between two of them): the next report
+    // has it on Wii Remote 1, and the one after doesn't.
+    bot::bot_taps = kButton2;
+    periodic(c);
+    check((read(0) & kButton2) && !(read(1) & kButton2), "a bot's press between reports is pressed for the next, on remote 1");
+    periodic(c);
+    check(!(read(0) & kButton2), "and only for that report (bot)");
+
+    // WPADProbe writes the device type whether or not a remote is there (none: 253), as WPAD does.
+    const auto probe = [&](unsigned ch) {
+        poke32(status, 0x12345678u);
+        c.r[3] = ch, c.r[4] = status;
+        qilin_native_WPADProbe(c);
+        return std::pair<uint32_t, uint32_t>{c.r[3], peek32(status)};
+    };
+    check(probe(0) == std::pair<uint32_t, uint32_t>{0, kDevCore}, "a connected remote probes as a core remote");
+    check(probe(2) == std::pair<uint32_t, uint32_t>{absent, kDevNotFound}, "an empty channel probes as no device, its type written");
+
+    // A data format the game set goes with the connection: the remote comes back on the core report.
+    c.r[3] = 1, c.r[4] = 0x31;
+    qilin_native_WPADSetDataFormat(c);
+    c.r[3] = 1;
+    qilin_native_WPADGetDataFormat(c);
+    check(c.r[3] == 0x31, "the data format is the one set");
+    plugged[1] = false;
+    periodic(c);
+    plugged[1] = true;
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    c.r[3] = 1;
+    qilin_native_WPADGetDataFormat(c);
+    check(c.r[3] == kFormatCore, "a remote that connects again reports the core format");
 
     // The battery as the HOME Menu reads it (WPADGetInfoAsync: low +12, nearly empty +16, level +20).
     const auto info = [&](unsigned ch) {
