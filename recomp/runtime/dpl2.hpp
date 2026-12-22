@@ -45,11 +45,17 @@ private:
     static constexpr float kA = 0.8718f, kB = 0.4899f;
 
     // A cascade of (c - z^-2) / (1 - c z^-2): y[n] = c (x[n] + y[n-2]) - x[n-2].
+    // In silence the state decays without end (the slowest section's poles
+    // are within 0.15% of the unit circle) and after a couple of seconds
+    // reaches the floats' denormal range, where each operation costs a
+    // hundred times as much on x86 (no flush-to-zero is set): a sum that
+    // small (a millionth of the samples' least step) is taken as 0.
     struct Chain {
         float x1[kSections] = {}, x2[kSections] = {}, y1[kSections] = {}, y2[kSections] = {};
         float run(float x, const float (&c)[kSections]) {
             for (int s = 0; s < kSections; ++s) {
-                const float y = c[s] * (x + y2[s]) - x2[s];
+                float y = c[s] * (x + y2[s]) - x2[s];
+                if (y < 1e-6f && y > -1e-6f) y = 0.0f;
                 x2[s] = x1[s], x1[s] = x;
                 y2[s] = y1[s], y1[s] = y;
                 x = y;

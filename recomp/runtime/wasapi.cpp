@@ -3,12 +3,15 @@
 
 #include <SDL3/SDL.h>
 
+#include "settings.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstring>
 #include <future>
 #include <string>
+#include <system_error>
 #include <thread>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -37,6 +40,9 @@ constexpr GUID kIidRender = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC
 constexpr GUID kIidVolume = {0x5CDF2C82, 0x841E, 0x4546, {0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A}};
 constexpr GUID kSubPcm = {0x00000001, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 constexpr GUID kSubFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+#ifndef AUDCLNT_E_BUFFER_ERROR
+#define AUDCLNT_E_BUFFER_ERROR AUDCLNT_ERR(0x018)
+#endif
 
 std::atomic<bool> g_playing{false}, g_lost{false};
 
@@ -139,7 +145,16 @@ void run(std::promise<Result> ready) {
             }
             REFERENCE_TIME default_period = 0, min_period = 0;
             client->GetDevicePeriod(&default_period, &min_period);
-            REFERENCE_TIME period = min_period ? min_period : default_period;
+            // The device's shortest period where the queue is held short (the latency asked for
+            // is under three of its default periods plus 4 ms: 34 ms for the usual 10 ms one),
+            // else its default one. Behind a long queue (55 ms, Windows' default now) a 3 ms
+            // period saves a few ms of the lag but wakes this thread three times as often, with
+            // 3 ms to answer each time: a busy laptop's thread that missed one (its power plan, a
+            // driver's DPC) was a click, where a 10 ms period has the slack. (Before, always the
+            // shortest.)
+            const double latency_ms = double(settings().audio_latency_ms);
+            const bool short_queue = latency_ms < 3.0 * double(default_period) / 10'000.0 + 4.0;
+            REFERENCE_TIME period = (short_queue && min_period) || !default_period ? min_period : default_period;
             HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period,
                                             &chosen.wf.Format, nullptr);
             if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
@@ -211,6 +226,11 @@ void run(std::promise<Result> ready) {
             ready.set_value(r);
 
             const int bytes = int(frames * block);
+            // Passes of the device a second, for the checks below to keep their pace whatever
+            // the period (they counted passes of a 3 ms one: a 10 ms period made Windows' volume
+            // take 1.3 s to apply and the change of default output 5 s to be followed).
+            const unsigned per_second = std::max(1u, unsigned(chosen.wf.Format.nSamplesPerSec / frames));
+            const unsigned volume_every = std::max(1u, per_second / 3), default_every = per_second;
             // The device's ID, to notice when Windows' default output becomes another (a headset
             // plugged in): shared mode follows it, and so does this, as a loss (host.cpp opens the
             // new default). Before, the sound stayed on the old device.
@@ -228,19 +248,32 @@ void run(std::promise<Result> ready) {
             // buffer can't be had: the output is opened again (host.cpp).
             // Before, the wait went on for ever, the queue filled, and every
             // frame of the game's sound was dropped from then on.
-            unsigned stalls = 0;
+            unsigned stalls = 0, refused = 0;
+            bool hung = false;
             for (unsigned n = 0;; ++n) {
                 if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) {
                     if (++stalls < 10) continue;  // a stall: wait on
+                    hung = true;
                     break;
                 }
                 stalls = 0;
-                if (FAILED(render->GetBuffer(frames, &data))) break;             // the device went away
+                // In exclusive mode Windows may answer a pass with no buffer (AUDCLNT_E_BUFFER_ERROR:
+                // the packet isn't free yet), and says to wait for the next pass, and only after
+                // many in a row to start the device again. Before, the first one was taken for a
+                // lost device: the sound stopped for the 2 s until the output was opened again,
+                // and the next opening could fall back to the shared mode.
+                const HRESULT got_buffer = render->GetBuffer(frames, &data);
+                if (got_buffer == AUDCLNT_E_BUFFER_ERROR) {
+                    if (++refused < 100) continue;  // 100 passes of them in a row: lost
+                    break;
+                }
+                refused = 0;
+                if (FAILED(got_buffer)) break;  // the device went away
                 int got = 0;
                 if (g_playing.load(std::memory_order_acquire)) got = std::max(SDL_GetAudioStreamData(stream, data, bytes), 0);
                 if (got < bytes) std::memset(data + got, 0, size_t(bytes - got));
                 render->ReleaseBuffer(frames, 0);
-                if (volume.p && n % 128 == 0) {  // every few tenths of a second
+                if (volume.p && n % volume_every == 0) {  // three times a second
                     BOOL mute = FALSE;
                     float db = 0;
                     volume->GetMute(&mute);
@@ -248,17 +281,28 @@ void run(std::promise<Result> ready) {
                     const float gain = mute ? 0.0f : soft_volume ? std::pow(10.0f, db / 20.0f) : 1.0f;
                     SDL_SetAudioStreamGain(stream, gain);
                 }
-                if (n % 512 == 256 && !own_id.empty()) {  // every second or so
+                if (n % default_every == default_every / 2 && !own_id.empty()) {  // every second
                     Com<IMMDevice> now;
                     if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, reinterpret_cast<IMMDevice**>(now.out()))) &&
                         device_id(now.p) != own_id && !device_id(now.p).empty())
                         break;  // the default output changed
                 }
             }
+            // A device that stopped asking (a driver that hung) is said lost before it is stopped:
+            // Stop() on it may never return, and the output must be opened again meanwhile.
+            // Otherwise the device is let go of first (the client, its services), so the next
+            // opening, on the same device when its format changed under it (some laptops' drivers
+            // do as the power source changes), doesn't find it still held by this one.
+            if (hung) g_lost.store(true, std::memory_order_release);
             client->Stop();
+            render.reset();
+            volume.reset();
+            client.reset();
             if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
             CloseHandle(event);
-            g_lost.store(true, std::memory_order_release);
+            // (Not again for a hung one: by now the next output may have been opened, and this
+            // would say it lost.)
+            if (!hung) g_lost.store(true, std::memory_order_release);
         }
     done:;
     }
@@ -271,7 +315,14 @@ bool open(Opened& out, const char*& why) {
     g_playing = false, g_lost = false;
     std::promise<Result> ready;
     std::future<Result> answer = ready.get_future();
-    std::thread(run, std::move(ready)).detach();
+    // (A thread that can't be started, the process short of resources, is a refusal like any
+    // other, and the shared mode is used: before, the exception ended the game.)
+    try {
+        std::thread(run, std::move(ready)).detach();
+    } catch (const std::system_error&) {
+        why = "the device's thread can't be started";
+        return false;
+    }
     const Result r = answer.get();
     if (!r.ok) {
         why = r.why;

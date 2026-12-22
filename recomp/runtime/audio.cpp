@@ -160,11 +160,20 @@ QILIN_NATIVE(AIRegisterDMACallback) {
     ai.callback = c.r[3];
     c.r[3] = old;
 }
+// The DMA's registers hold a physical address in 32-byte blocks (the low five
+// bits and the top three are dropped), whatever form the caller gives it in;
+// the buffer is played from cached memory here. One outside MEM1 and MEM2
+// stops here, rather than as a fault at the next DMA interrupt.
 QILIN_NATIVE(AIInitDMA) {
-    ai.start = c.r[3], ai.length = c.r[4];
+    const uint32_t phys = c.r[3] & 0x1FFFFFE0u;
+    ai.start = phys | 0x80000000u, ai.length = c.r[4];
     if (ai.length != kFrameBytes) {
         std::fprintf(stderr, "qilin_run: AI: a DMA of %u bytes (AX's frames are %u)\n", ai.length, kFrameBytes);
         throw Stop{Stop::Unsupported, c.lr - 4, ai.length};
+    }
+    if (!(phys < 0x01800000u || (phys >= 0x10000000u && phys < 0x14000000u)) || !guest_range_ok(ai.start, ai.length)) {
+        std::fprintf(stderr, "qilin_run: AI: a DMA from %08X, outside MEM1 and MEM2\n", c.r[3]);
+        throw Stop{Stop::Unsupported, c.lr - 4, c.r[3]};
     }
 }
 QILIN_NATIVE(AIStartDMA) {
@@ -211,12 +220,13 @@ int16_t clamp16(int64_t v) { return int16_t(std::clamp<int64_t>(v, -32768, 32767
 // The DSP's copy of a voice (AXPB, 320 bytes), as AX's __AXServiceVPB and
 // NW4R's setters lay it out.
 namespace pb {
-constexpr uint32_t kNext = 0, kSrcSelect = 8, kMixerCtrl = 12, kState = 16, kMix = 20, kItd = 68, kVeVolume = 106,
+constexpr uint32_t kNext = 0, kSrcSelect = 8, kMixerCtrl = 12, kState = 16, kType = 18, kMix = 20, kItd = 68, kVeVolume = 106,
                    kVeDelta = 108, kLoopFlag = 110, kFormat = 112, kLoopAddr = 114, kEndAddr = 118, kCurAddr = 122,
-                   kAdpcmCoefs = 126, kPredScale = 160, kYn1 = 162, kYn2 = 164, kRatio = 166, kFrac = 170,
+                   kAdpcmCoefs = 126, kGain = 158, kPredScale = 160, kYn1 = 162, kYn2 = 164, kRatio = 166, kFrac = 170,
                    kHistory = 172, kLoopPredScale = 180, kLoopYn1 = 182, kLoopYn2 = 184, kLpf = 186, kLpfYn1 = 188,
                    kLpfB0 = 190, kLpfA1 = 192, kBiquad = 194;
 constexpr uint16_t kRunning = 1, kStopped = 0;
+constexpr uint16_t kTypeStream = 1;  // the PB's type: 0 a sound, 1 a stream (a ring buffer refilled as it plays)
 // Sample formats (the DSP's codes) and resampler types.
 constexpr uint16_t kAdpcm = 0x00, kPcm16 = 0x0A, kPcm8 = 0x19;
 constexpr uint16_t kSrcLinear = 1, kSrcNone = 2;  // 0: polyphase
@@ -254,14 +264,15 @@ uint32_t sample_memory(uint32_t phys, uint32_t pb_addr) {
     unsupported("sample data outside MEM1 and MEM2", pb_addr);
 }
 
-// A voice's sample source: decodes one sample at a time, following loops.
+// A voice's sample source: decodes one sample at a time, following loops, as
+// the DSP's accelerator does.
 struct Source {
     uint32_t pb_addr;
     uint16_t format;
     uint32_t cur, end, loop;
-    bool looping, ended = false;
+    bool looping, stream, ended = false;
     int16_t coefs[16];
-    uint16_t ps;
+    uint16_t gain, ps;
     int16_t yn1, yn2;
 
     explicit Source(uint32_t p) : pb_addr(p) {
@@ -269,9 +280,27 @@ struct Source {
         if (format != pb::kAdpcm && format != pb::kPcm16 && format != pb::kPcm8) unsupported("a sample format", p);
         cur = half_pair(p + pb::kCurAddr), end = half_pair(p + pb::kEndAddr), loop = half_pair(p + pb::kLoopAddr);
         looping = peek16(p + pb::kLoopFlag) != 0;
+        stream = peek16(p + pb::kType) == pb::kTypeStream;
         for (unsigned i = 0; i < 16; ++i) coefs[i] = int16_t(peek16(p + pb::kAdpcmCoefs + 2 * i));
+        gain = peek16(p + pb::kGain);
         ps = peek16(p + pb::kPredScale);
         yn1 = int16_t(peek16(p + pb::kYn1)), yn2 = int16_t(peek16(p + pb::kYn2));
+    }
+    // PCM through the accelerator: the sample times the PB's gain, plus the
+    // predictor's two terms (each shifted on its own), wrapping to 16 bits,
+    // as ADPCM's history is kept. The shift is the format's gain scale: 11
+    // for PCM16 (AX's gain 0x0800 is 1.0), none for PCM8, whose byte is taken
+    // unsigned (AX's gain 0x0100 puts it in the high byte: 0x80 is -32768).
+    // AX zeroes the coefficients for PCM, so with its gains the sample comes
+    // out as stored; a voice given another gain is scaled by it, as on the
+    // console, where before the gain was ignored.
+    int16_t pcm(int64_t x, unsigned shift) {
+        const unsigned pred = (ps >> 4) & 7;
+        const int64_t v = ((int64_t(gain) * x) >> shift) + ((int64_t(coefs[2 * pred]) * yn1) >> shift) +
+                          ((int64_t(coefs[2 * pred + 1]) * yn2) >> shift);
+        const int16_t s = int16_t(uint16_t(v));
+        yn2 = yn1, yn1 = s;
+        return s;
     }
     int16_t next() {
         if (ended) return 0;
@@ -282,7 +311,7 @@ struct Source {
             // 14 four-bit samples. Nibble addresses; a frame's first two
             // nibbles are its header.
             if ((cur & 15) == 0) {
-                ps = peek8(sample_memory(cur >> 1, pb_addr));
+                ps = peek8(sample_memory(cur >> 1, pb_addr)) & 0x7F;  // (the register keeps seven bits)
                 cur += 2;
             }
             const uint8_t byte = peek8(sample_memory(cur >> 1, pb_addr));
@@ -295,8 +324,8 @@ struct Source {
             yn2 = yn1, yn1 = s;
             break;
         }
-        case pb::kPcm16: s = int16_t(peek16(sample_memory(cur * 2, pb_addr))); break;
-        default: s = int16_t(int8_t(peek8(sample_memory(cur, pb_addr))) * 256); break;
+        case pb::kPcm16: s = pcm(int16_t(peek16(sample_memory(cur * 2, pb_addr))), 11); break;
+        default: s = pcm(peek8(sample_memory(cur, pb_addr)), 0); break;
         }
         if (cur == end) {
             if (!looping) {
@@ -304,12 +333,15 @@ struct Source {
                 return s;
             }
             cur = loop;
-            if (format == pb::kAdpcm) {
-                // The loop context: the predictor and history at the loop
-                // start (streams rewrite it as they refill).
-                ps = peek16(pb_addr + pb::kLoopPredScale);
-                yn1 = int16_t(peek16(pb_addr + pb::kLoopYn1)), yn2 = int16_t(peek16(pb_addr + pb::kLoopYn2));
-            }
+            // The loop context: the predictor and scale at the loop start,
+            // and for a sound its history there. A stream's history isn't
+            // taken (the DSP checks the PB's type): its ring buffer goes on
+            // from the end to the start in one piece of sound, so the history
+            // is the samples just decoded, which the loop's history (set for
+            // the stream's start) is not. Before, each wrap of a stream's
+            // ring put that history in: a click at every turn of the buffer.
+            ps = peek16(pb_addr + pb::kLoopPredScale);
+            if (!stream) yn1 = int16_t(peek16(pb_addr + pb::kLoopYn1)), yn2 = int16_t(peek16(pb_addr + pb::kLoopYn2));
         } else {
             ++cur;
         }
@@ -333,7 +365,7 @@ int16_t cubic(const int16_t h[4], uint32_t frac) {
     return clamp16(int64_t(((a * t + b) * t + cc) * t + float(h[1])));
 }
 
-// One voice for one frame: decode, resample, filter, envelope, mix into the
+// One voice for one frame: decode, resample, envelope, filter, mix into the
 // buses; then the DSP's state goes back into the PB for AX to read.
 void mix_voice(uint32_t p, Bus* buses, Mode mode) {
     if (peek16(p + pb::kItd) != 0) unsupported("interaural time delay", p);
@@ -368,9 +400,13 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode) {
         int32_t s = src_select == pb::kSrcNone     ? h[3]
                     : src_select == pb::kSrcLinear ? h[1] + int32_t((int64_t(h[2] - h[1]) * frac) >> 16)
                                                    : cubic(h, frac);
-        if (lpf) s = lpf_y = int32_t((int64_t(lpf_b0) * s + int64_t(lpf_a1) * lpf_y) >> 15);
-        s = int32_t((int64_t(s) * ve) >> 15);
+        // The envelope, then the low-pass filter, as the DSP runs them (the
+        // filter after the envelope: it was before, so an envelope's ramp
+        // reached the filter's state a sample later and unfiltered), each
+        // saturating to 16 bits.
+        s = clamp16((int64_t(s) * ve) >> 15);
         ve = std::clamp(ve + ve_delta, 0, 0xFFFF);
+        if (lpf) s = lpf_y = clamp16((int64_t(lpf_b0) * s + int64_t(lpf_a1) * lpf_y) >> 15);
         for (unsigned m = 0; m < 12; ++m) {
             if (!(ctrl & kMixSlots[m].on)) continue;
             target[m][i] += int32_t((int64_t(s) * vol[m]) >> 15);
@@ -521,8 +557,8 @@ void run_frame(uint32_t list) {
         float lt[kFrameSamples], rt[kFrameSamples];
         g_dpl2.encode(buses[0][kL], buses[0][kR], buses[0][kLs], buses[0][kRs], lt, rt);
         for (uint32_t i = 0; i < kFrameSamples; ++i) {
-            poke16(output + 4 * i, uint16_t(clamp16((int64_t(std::lrint(lt[i])) * master) >> 15)));
-            poke16(output + 4 * i + 2, uint16_t(clamp16((int64_t(std::lrint(rt[i])) * master) >> 15)));
+            poke16(output + 4 * i, uint16_t(clamp16((int64_t(std::llrint(lt[i])) * master) >> 15)));
+            poke16(output + 4 * i + 2, uint16_t(clamp16((int64_t(std::llrint(rt[i])) * master) >> 15)));
         }
     } else {
         for (uint32_t i = 0; i < kFrameSamples; ++i) {
