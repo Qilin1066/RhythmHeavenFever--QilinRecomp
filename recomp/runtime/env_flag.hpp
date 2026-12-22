@@ -18,6 +18,10 @@ inline std::optional<bool> flag_value(const char* v) {
     std::string w;
     for (const char* p = v; *p; ++p) w += static_cast<char>(*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
     while (!w.empty() && (w.back() == ' ' || w.back() == '\t' || w.back() == '\r' || w.back() == '\n')) w.pop_back();
+    // Spaces before the word too (QILIN_HEADLESS=" true", as a quoted shell line leaves it): it was
+    // said to be neither and taken as off.
+    const size_t first = w.find_first_not_of(" \t\r\n");
+    w.erase(0, first == std::string::npos ? w.size() : first);
     if (w.empty() || w == "false" || w == "no" || w == "off") return false;
     if (w == "true" || w == "yes" || w == "on") return true;
     char* end = nullptr;

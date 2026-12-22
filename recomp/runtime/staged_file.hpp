@@ -2,9 +2,12 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <system_error>
+#include <vector>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -49,6 +52,26 @@ inline std::FILE* open_staged_output(const std::filesystem::path& path, std::fil
         if (errno != EEXIST) break;
     }
     return nullptr;
+}
+
+// What a run cut short (a crash or a power cut between a staged write and its rename) left
+// beside the files it replaces: its staged output, and a settings file's staged bad copy. Each
+// stayed in the data folder for good, one more at every such end. Removed once ten minutes old
+// (no writer still at work on one then; another copy of the game is refused the folder anyway).
+inline void remove_stale_staged_outputs(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto now = fs::file_time_type::clock::now();
+    std::vector<fs::path> stale;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().u8string();
+        if (!name.starts_with(u8".qilin.tmp.write.") && !name.starts_with(u8".qilin-settings-backup-")) continue;
+        std::error_code entry_ec;
+        if (!fs::is_regular_file(it->symlink_status(entry_ec)) || entry_ec) continue;
+        const auto written = fs::last_write_time(it->path(), entry_ec);
+        if (!entry_ec && now - written > std::chrono::minutes(10)) stale.push_back(it->path());
+    }
+    for (const fs::path& file : stale) fs::remove(file, ec);
 }
 
 #if !defined(_WIN32)

@@ -152,6 +152,16 @@ int main() {
               stops(qilin_native_NANDWrite, info, buffer, 1) && stops(qilin_native_NANDSeek, info, 0, 0) &&
               stops(qilin_native_NANDGetLength, info, answer),
           "operations on a closed file info stop");
+    // The flash keeps names of at most 12 characters: a longer one is INVALID, not a file on the host.
+    poke_string(name, "thirteen.chr");
+    check(call(qilin_native_NANDCreate, name) == 0 && call(qilin_native_NANDDelete, name) == 0, "a 12-character name is a name");
+    poke_string(name, "thirteen.char");
+    check(call(qilin_native_NANDCreate, name) == -8 && !fs::exists(home / "thirteen.char"), "a 13-character name is INVALID");
+    // A file the game has open isn't deleted (OPENFD), on any host.
+    poke_string(name, "save.dat");
+    check(call(qilin_native_NANDOpen, name, info, 1) == 0 && call(qilin_native_NANDDelete, name) == -14 && fs::exists(home / "save.dat") &&
+              call(qilin_native_NANDClose, info) == 0,
+          "an open file isn't deleted: OPENFD");
     poke_string(name, "/");
     check(call(qilin_native_NANDDelete, name) == -8 && fs::is_directory(home), "NAND deletion protects the root directory");
 

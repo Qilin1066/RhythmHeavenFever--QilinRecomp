@@ -655,6 +655,7 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
     if (ec) return finish(ec);
     std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec) return finish(ec);
+    remove_stale_staged_outputs(destination.parent_path());
     std::filesystem::path tmp;
     std::FILE* out = open_staged_output(destination, tmp);
     // Written, flushed and closed before it replaces the file: any failure

@@ -126,6 +126,23 @@ std::optional<std::vector<uint8_t>> read_range(const fs::path& file, uint64_t of
 
 std::optional<DiscHeader> parse_disc_header(const std::vector<uint8_t>& bytes);
 
+// An archive, by its contents whatever its name (a .zip renamed .iso, a .7z as downloaded): what is
+// inside it is the disc. Its kind, or null.
+const char* archive_kind(const fs::path& file) {
+    const auto magic = read_range(file, 0, 6);
+    if (!magic) return nullptr;
+    const std::string_view m(reinterpret_cast<const char*>(magic->data()), magic->size());
+    if (m.starts_with("PK\x03\x04")) return "a ZIP archive";
+    if (m.starts_with(std::string_view("7z\xBC\xAF\x27\x1C", 6))) return "a 7-Zip archive";
+    if (m.starts_with("Rar!\x1A\x07")) return "a RAR archive";
+    if (m.starts_with("\x1F\x8B")) return "a gzip archive";
+    return nullptr;
+}
+std::string archive_advice(const char* kind) {
+    return std::string("This is ") + kind + ", not a disc image: unpack it first (7-Zip opens every kind; Windows opens a ZIP with "
+           "Extract All), then choose the disc image or the extracted disc's folder inside it.";
+}
+
 // A disc image's own disc header (its first bytes: ID, revision, name),
 // where the format keeps it plain: an ISO (or GCM) at its start, a WBFS file
 // in its first disc slot one of its sectors in, a CISO after its 0x8000-byte
@@ -222,6 +239,7 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
         }
         if (format == "GCZ")
             return answer(2, "This is a GCZ image whose disc header can't be read: it may be cut short or damaged." + for_text);
+        if (const char* archive = archive_kind(input)) return answer(2, archive_advice(archive) + for_text);
         return answer(2, "This file isn't a Wii or GameCube disc image: no disc header in it (as an ISO, WBFS, CISO, WIA or RVZ image)." +
                              for_text);
     }
@@ -237,6 +255,18 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
     if (candidate) {
         const KnownBuild& b = *candidate;
         const bool direct = format == "RVZ" || format == "WIA";
+        // A WIA or RVZ image names its own file's size (0x2C): one shorter than that is a download or
+        // copy that stopped, whose missing chunks fail the extraction minutes in. (0: not recorded.)
+        if (direct) {
+            std::error_code size_ec;
+            const uint64_t have = fs::file_size(input, size_ec);
+            const auto recorded = read_range(input, 0x2C, 8);
+            const uint64_t want = recorded ? uint64_t{read_be32(recorded->data())} << 32 | read_be32(recorded->data() + 4) : 0;
+            if (!size_ec && want && have < want)
+                return answer(2, std::format("This is {}, {}, but it is cut short: it is {} bytes, and the image says {}, as an unfinished "
+                                             "download or copy leaves it. Copy the disc image again.",
+                                             describe(b), kind, have, want));
+        }
         // Check the compression method before calling the image directly readable.
         if (direct) {
             const auto method = read_range(input, 0x4C, 4);
@@ -327,7 +357,11 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     const std::string extract =
         " In Dolphin, right-click the game, choose Properties, and on the Filesystem tab right-click the disc and choose Extract Entire Disc.";
     std::error_code ec;
-    if (!fs::exists(input, ec)) return answer(2, "Can't find " + shown(input) + ".");
+    if (!fs::exists(input, ec)) {
+        // One that can't be looked at (no permission, a drive or share that stopped answering) isn't missing.
+        if (ec) return answer(2, "Can't look at " + shown(input) + ": " + ec.message() + "." + for_text);
+        return answer(2, "Can't find " + shown(input) + ".");
+    }
     if (!fs::is_directory(input, ec)) {
         std::string name = shown(input.filename()), ext = shown(input.extension());
         std::ranges::transform(name, name.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
@@ -336,6 +370,23 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
             return answer(2, "This is main.dol on its own: choose the folder you extracted the whole disc into, the one holding sys and either files or root.");
         for (const std::string_view image : {".iso", ".wbfs", ".rvz", ".wia", ".gcz", ".ciso", ".gcm", ".nkit"})
             if (ext == image) return identify_image(input, wanted, builds);
+        // A download still under way (a browser's or a download manager's name for one): the image
+        // it will be isn't there yet.
+        for (const std::string_view partial : {".part", ".crdownload", ".download", ".partial", ".opdownload", ".!ut", ".!qb"})
+            if (ext == partial)
+                return answer(2, "This is a download that hasn't finished (" + shown(input.filename()) +
+                                     "): wait for it to finish, then choose the disc image it becomes." + for_text);
+        // A WBFS image split into parts (.wbfs, .wbf1, .wbf2, ...) is read from its first part.
+        if (ext.size() == 5 && ext.starts_with(".wbf") && ext[4] >= '1' && ext[4] <= '9')
+            return answer(2, "This is a later part of a split WBFS image: choose the .wbfs file beside it (the parts are read with it)." +
+                                 for_text);
+        if (const char* archive = archive_kind(input)) return answer(2, archive_advice(archive) + for_text);
+        // A disc image under another name (.img, .bin, a renamed copy): known by its contents.
+        {
+            std::string format;
+            bool cut = false;
+            if (image_disc_header(input, format, cut)) return identify_image(input, wanted, builds);
+        }
         return answer(2, "This is a file, not the folder of an extracted disc." + extract);
     }
 

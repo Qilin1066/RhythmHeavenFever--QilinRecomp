@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <future>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <utility>
 
@@ -306,6 +309,7 @@ struct Image::Impl {
     uint32_t block_size = 0;
     uint64_t data_start = 0, compressed_size = 0;
     std::vector<uint64_t> blocks;
+    std::vector<uint32_t> hashes;  // each block's Adler-32, of its bytes as stored; empty: not kept
 
     // WIA and RVZ
     uint32_t method = kNone, chunk_size = 0;
@@ -338,6 +342,8 @@ struct Image::Impl {
     mutable std::mutex mutex;
     mutable std::vector<Cached> cache;
     mutable uint64_t tick = 0;
+    // Groups being decompressed now, by index: a second thread wanting one waits for it.
+    mutable std::map<uint32_t, std::shared_future<Result<Chunk>>> loading;
 
     Result<std::vector<uint8_t>> file(uint64_t offset, uint64_t size) const {
         if (offset > file_size || size > file_size - offset)
@@ -470,16 +476,30 @@ struct Image::Impl {
     Result<Chunk> load_block(uint32_t index) const {
         const uint64_t pointer = blocks[index], start = pointer & ~(1ull << 63);
         const uint64_t size = std::min<uint64_t>(block_size, disc_size - uint64_t{index} * block_size);
-        if (pointer >> 63) {
-            auto bytes = file(data_start + start, size);
-            if (!bytes) return fail(std::move(bytes.error()));
-            return std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
-        }
         uint64_t end = compressed_size;
         if (index + 1 < blocks.size()) end = blocks[index + 1] & ~(1ull << 63);
         if (end < start || end - start > kMaxChunk) return fail("block " + num(index) + "'s place in the image is invalid");
+        // A block stored as it is has nothing else to show it damaged (a zlib stream has its own
+        // check): its Adler-32, of the bytes as stored, which the writer keeps for every block.
+        const auto checked = [&](std::span<const uint8_t> bytes) -> Result<void> {
+            if (hashes.empty()) return {};
+            const auto sum = static_cast<uint32_t>(mz_adler32(MZ_ADLER32_INIT, bytes.data(), bytes.size()));
+            if (sum != hashes[index])
+                return fail("block " + num(index) + " is damaged (its checksum is " + hex(sum) + ", not " + hex(hashes[index]) + ")");
+            return {};
+        };
+        if (pointer >> 63) {
+            // Stored whole (the last block padded to the block size) or cut to the disc's end.
+            auto bytes = file(data_start + start, std::max(size, end - start));
+            if (!bytes) return fail(std::move(bytes.error()));
+            if (end - start >= size)
+                if (auto r = checked(std::span<const uint8_t>(*bytes).first(static_cast<size_t>(end - start))); !r) return fail(std::move(r.error()));
+            bytes->resize(static_cast<size_t>(size));
+            return std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
+        }
         auto bytes = file(data_start + start, end - start);
         if (!bytes) return fail(std::move(bytes.error()));
+        if (auto r = checked(*bytes); !r) return fail(std::move(r.error()));
         // The last block of a disc that isn't a whole number of blocks may be stored cut to the
         // disc's end or padded to a whole block (as a writer compressing whole blocks leaves it):
         // both are taken, the padding dropped.
@@ -492,20 +512,41 @@ struct Image::Impl {
         return out;
     }
 
-    // A group (or GCZ block), from the cache or decompressed now. Two threads
-    // wanting the same one may both decompress it: the work is not shared.
+    // A group (or GCZ block), from the cache or decompressed now. Two threads wanting the same
+    // one share the work: the second waits for the first's (an extraction's threads take the
+    // disc's files in order, so neighbours in one chunk were each decompressed again, a 2 MiB
+    // LZMA group once for every small file in it).
     Result<Chunk> chunk(uint32_t index) const {
+        std::promise<Result<Chunk>> mine;
         {
-            const std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
             for (Cached& c : cache)
                 if (c.key == index) {
                     c.used = ++tick;
                     return c.data;
                 }
+            if (const auto it = loading.find(index); it != loading.end()) {
+                const std::shared_future<Result<Chunk>> other = it->second;
+                lock.unlock();
+                return other.get();
+            }
+            loading.emplace(index, mine.get_future().share());
         }
-        auto loaded = format == Format::gcz ? load_block(index) : load_group(index);
-        if (!loaded) return loaded;
+        Result<Chunk> loaded = fail("");
+        try {
+            loaded = format == Format::gcz ? load_block(index) : load_group(index);
+        } catch (...) {  // (out of memory): the threads waiting hear it too
+            {
+                const std::lock_guard lock(mutex);
+                loading.erase(index);
+            }
+            mine.set_exception(std::current_exception());
+            throw;
+        }
         const std::lock_guard lock(mutex);
+        loading.erase(index);
+        mine.set_value(loaded);
+        if (!loaded) return loaded;
         uint64_t bytes = (*loaded)->size();
         for (const Cached& c : cache) bytes += c.data->size();
         while (!cache.empty() && (cache.size() >= kCacheEntries || bytes > kCacheBytes)) {
@@ -567,7 +608,15 @@ Result<void> Image::Impl::open_gcz() {
     for (uint32_t i = 0; i < count; ++i) {
         blocks[i] = le64(table->data() + 8 * i);
         if ((blocks[i] & ~(1ull << 63)) > compressed_size) return fail("a GCZ image whose block " + num(i) + " lies outside its data");
+        if (i && (blocks[i] & ~(1ull << 63)) < (blocks[i - 1] & ~(1ull << 63)))
+            return fail("a GCZ image whose block " + num(i) + " starts before the one before it");
     }
+    auto sums = file(32 + uint64_t{count} * 8, uint64_t{count} * 4);
+    if (!sums) return fail(std::move(sums.error()));
+    hashes.resize(count);
+    bool any = false;
+    for (uint32_t i = 0; i < count; ++i) any |= (hashes[i] = le32(sums->data() + 4 * i)) != 0;
+    if (!any) hashes.clear();  // (a writer that left them out: nothing to check against)
     header.resize(kHeaderSize);
     if (disc_size < kHeaderSize) return fail("a GCZ image too small to hold a disc");
     return read_areas({Area{0, disc_size, 0, count, block_size}}, 0, header);
@@ -583,6 +632,11 @@ Result<void> Image::Impl::open_wia() {
         return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of a newer version (" + hex(compatible) +
                     ") than this reads");
     disc_size = be64(h + 0x24);
+    // The image's own size, as its writer recorded it: a file shorter than that is a download or
+    // copy that stopped, said now rather than at the first chunk past its end (minutes into an
+    // extraction). 0: not recorded.
+    if (const uint64_t whole = be64(h + 0x2C); whole && file_size < whole)
+        return fail("the image is cut short: it is " + num(file_size) + " bytes, and its header says " + num(whole));
     if (disc_struct < 0xD5) return fail("its disc header is too short");
     // wia_disc_t, at 0x48: as long as it says, zeros for what it doesn't hold.
     auto d_bytes = file(0x48, std::min<uint64_t>(disc_struct, 0x1000));

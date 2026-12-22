@@ -484,16 +484,24 @@ inline Bytes write_gcz(const Bytes& iso, uint32_t block) {
     const uint32_t count = static_cast<uint32_t>((iso.size() + block - 1) / block);
     Bytes data;
     std::vector<uint64_t> pointers;
+    std::vector<uint32_t> sums;  // each block's Adler-32, of its bytes as stored
+    const auto adler = [](const uint8_t* p, size_t n) {
+        uint32_t a = 1, b = 0;
+        for (size_t i = 0; i < n; ++i) a = (a + p[i]) % 65521, b = (b + a) % 65521;
+        return b << 16 | a;
+    };
     for (uint32_t i = 0; i < count; ++i) {
         const size_t at = size_t{i} * block, n = std::min<size_t>(block, iso.size() - at);
         const Bytes piece(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + n));
         if (i % 2) {
             pointers.push_back(data.size() | 1ull << 63);
             data.insert(data.end(), piece.begin(), piece.end());
+            sums.push_back(adler(piece.data(), piece.size()));
         } else {
             pointers.push_back(data.size());
             const Bytes z = zlib_stored(piece);
             data.insert(data.end(), z.begin(), z.end());
+            sums.push_back(adler(z.data(), z.size()));
         }
     }
     Bytes file(32, 0);
@@ -509,7 +517,8 @@ inline Bytes write_gcz(const Bytes& iso, uint32_t block) {
         file.resize(file.size() + 8);
         for (int i = 0; i < 8; ++i) file[file.size() - 8 + i] = static_cast<uint8_t>(p >> (8 * i));
     }
-    file.resize(file.size() + 4 * size_t{count}, 0);  // the Adler-32s: not checked
+    for (const uint32_t sum : sums)
+        for (int i = 0; i < 4; ++i) file.push_back(static_cast<uint8_t>(sum >> (8 * i)));
     file.insert(file.end(), data.begin(), data.end());
     return file;
 }
@@ -697,6 +706,7 @@ inline int run_compressed_disc_tests() {
         // Cut short: an error, not a crash.
         const Bytes cut(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(file.size() * 2 / 3));
         auto short_image = Image::open(reader(cut), cut.size());
+        c.check(!short_image && short_image.error().contains("cut short"), (name + ": cut short, said at the open").c_str());
         if (short_image) {
             Bytes all(gc.iso.size());
             c.check(!short_image->read_disc(0, all), (name + ": cut short").c_str());
@@ -719,6 +729,14 @@ inline int run_compressed_disc_tests() {
             Bytes all(gc.iso.size());
             c.check(!bad->read_disc(0, all), "GameCube GCZ: a damaged block is an error");
         }
+        // A block stored as it is has only its checksum to show it damaged.
+        damaged = file;
+        const uint64_t second = 32 + 12 * ((gc.iso.size() + 0x3FFF) / 0x4000) +
+                                (uint64_t{damaged[40]} | uint64_t{damaged[41]} << 8 | uint64_t{damaged[42]} << 16);  // block 1's pointer
+        damaged[static_cast<size_t>(second) + 5] ^= 0x55;
+        bad = Image::open(reader(damaged), damaged.size());
+        Bytes all(gc.iso.size());
+        c.check(bad && !bad->read_disc(0, all), "GameCube GCZ: a damaged stored block is an error (its Adler-32)");
     }
     {
         const Bytes file = write_wia(gc, {false, kBzip2, 0x200000});

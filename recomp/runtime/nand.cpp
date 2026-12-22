@@ -46,7 +46,10 @@ namespace {
 
 // NAND results, as the game's callers test them (CBackupManager: 0 is fine,
 // -12 means "not there yet", anything else is an error).
-constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -10, kNoExists = -12, kUnknown = -64;
+constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -10, kNoExists = -12, kOpenFd = -14, kUnknown = -64;
+// The flash's file system keeps a name in 12 bytes (its table's entries hold no more): a longer
+// component is refused by IOS (as invalid), however roomy the host's folder.
+constexpr size_t kMaxName = 12;
 constexpr size_t kOpenLimit = 15;
 constexpr uint8_t kTypeFile = 1, kTypeDir = 2;
 constexpr uint32_t kModeRead = 1, kModeWrite = 2;  // NANDOpen's access bits
@@ -131,7 +134,7 @@ std::filesystem::path host_path(const Context& c, const std::string& path) {
     while (i <= full.size()) {
         const size_t slash = full.find('/', i);
         const std::string part = full.substr(i, slash == std::string::npos ? std::string::npos : slash - i);
-        if (part == ".." || part.find_first_of("\\:") != std::string::npos) return {};
+        if (part == ".." || part.find_first_of("\\:") != std::string::npos || part.size() > kMaxName) return {};
         if (!part.empty() && part != ".") p /= part;
         if (slash == std::string::npos) break;
         i = slash + 1;
@@ -139,8 +142,37 @@ std::filesystem::path host_path(const Context& c, const std::string& path) {
     return p;
 }
 
+// What a path is on the host. A path the host can't look at (no permission, a network drive that
+// stopped answering) is `error`, not `missing`: told "not there", the game takes it for no save
+// yet and starts a new one (CBackupManager), where the save is there and only unreadable.
+enum class Kind { missing, file, dir, other, error };
+Kind kind_of(const std::filesystem::path& p) {
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::status(p, ec);
+    if (st.type() == std::filesystem::file_type::not_found) return Kind::missing;
+    if (ec) {
+        std::fprintf(stderr, "qilin_run: NAND: %s can't be looked at (%s)\n", qilin::utf8_path(p).c_str(), ec.message().c_str());
+        return Kind::error;
+    }
+    return std::filesystem::is_regular_file(st) ? Kind::file : std::filesystem::is_directory(st) ? Kind::dir : Kind::other;
+}
+// A host failure as IOS would give it: ACCESS for a permission refused, else UNKNOWN.
+int32_t host_error(const std::error_code& ec) {
+    return ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted ? kAccess : kUnknown;
+}
+
+// Whether a file the game has open lies at `p` or under it: IOS refuses to delete or move
+// one (OPENFD). Here Windows refused it as ACCESS and other systems deleted the file under
+// the open stream, whose close then failed.
+bool holds_open_file(const std::filesystem::path& p);
+
+// A guest pointer a result is written through: one outside guest memory stops, naming it,
+// instead of writing into the host's memory.
+void out_range(const Context& c, uint32_t addr, uint32_t size, const char* what) { require_guest_range(addr, size, c.lr - 4, what); }
+
 // NANDGetHomeDir(path): the title's data directory; NAND_RESULT_OK.
 QILIN_NATIVE(NANDGetHomeDir) {
+    out_range(c, c.r[3], static_cast<uint32_t>(nand.home.size() + 1), "NANDGetHomeDir's buffer");
     poke_string(c.r[3], nand.home);
     c.r[3] = static_cast<uint32_t>(kOk);
 }
@@ -153,6 +185,7 @@ QILIN_NATIVE(NANDGetHomeDir) {
 // (NAND_CHECK_SYS_INSSPACE), as on a full console, rather than failing
 // partway through its writing (Punch-Out's). Files have no limit here.
 QILIN_NATIVE(NANDCheck) {
+    out_range(c, c.r[5], 4, "NANDCheck's answer");
     constexpr uint64_t kBlockBytes = 16 * 1024;  // NAND_FSBLOCK_SIZE
     constexpr uint32_t kSystemFull = 0x4;        // NAND_CHECK_SYS_INSSPACE
     std::error_code ec;
@@ -169,11 +202,14 @@ QILIN_NATIVE(NANDCheck) {
 constexpr uint8_t kPermOwnerReadWrite = 0x30;
 QILIN_NATIVE(NANDGetStatus) {
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    std::error_code ec;
+    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
     if (p.empty()) {
         c.r[3] = static_cast<uint32_t>(kInvalid);
-    } else if (std::filesystem::exists(p, ec)) {
+    } else if (kind == Kind::error) {
+        c.r[3] = static_cast<uint32_t>(kUnknown);
+    } else if (kind != Kind::missing) {
         const uint32_t st = c.r[4];
+        out_range(c, st, 8, "NANDGetStatus's status");
         poke32(st, 0);
         poke16(st + 4, 0);
         poke8(st + 6, 0);
@@ -193,13 +229,13 @@ QILIN_NATIVE(NANDCreate) {
         c.r[3] = static_cast<uint32_t>(kInvalid);
         return;
     }
-    if (std::filesystem::exists(p, ec)) {
-        c.r[3] = static_cast<uint32_t>(kExists);
+    if (const Kind kind = kind_of(p); kind != Kind::missing) {
+        c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kExists);
         return;
     }
     std::filesystem::create_directories(p.parent_path(), ec);  // the title's directory exists on a console
     if (ec) {
-        c.r[3] = static_cast<uint32_t>(kAccess);
+        c.r[3] = static_cast<uint32_t>(host_error(ec));
         return;
     }
 #if defined(_WIN32)
@@ -343,6 +379,7 @@ QILIN_NATIVE(NANDSeek) {
 // NANDGetLength(fileInfo, u32* length)
 QILIN_NATIVE(NANDGetLength) {
     OpenFile* const f = &open_file(c);
+    out_range(c, c.r[4], 4, "NANDGetLength's length");
     const auto bounds = file_bounds(f->stream);
     if (!bounds || uint64_t(bounds->length) > std::numeric_limits<uint32_t>::max()) {
         c.r[3] = static_cast<uint32_t>(kAccess);
@@ -377,19 +414,39 @@ QILIN_NATIVE(NANDMove) {
         c.r[3] = static_cast<uint32_t>(kInvalid);
         return;
     }
-    if (!std::filesystem::exists(from, ec) || !std::filesystem::is_directory(dir, ec)) {
+    const Kind from_kind = kind_of(from), dir_kind = kind_of(dir);
+    if (from_kind == Kind::error || dir_kind == Kind::error) {
+        c.r[3] = static_cast<uint32_t>(kUnknown);
+        return;
+    }
+    if (from_kind == Kind::missing || dir_kind != Kind::dir) {
         c.r[3] = static_cast<uint32_t>(kNoExists);
         return;
     }
+    if (holds_open_file(from)) {
+        c.r[3] = static_cast<uint32_t>(kOpenFd);
+        return;
+    }
     const std::filesystem::path to = dir / from.filename();
-    if (std::filesystem::exists(to, ec)) {
-        c.r[3] = static_cast<uint32_t>(kExists);
+    if (const Kind to_kind = kind_of(to); to_kind != Kind::missing) {
+        c.r[3] = static_cast<uint32_t>(to_kind == Kind::error ? kUnknown : kExists);
         return;
     }
     // On the disk before the game hears it: the move is the save's last step
     // (the file was synced at its close), and a power cut just after it
     // could otherwise leave the save in /tmp, where the next start doesn't look.
-    c.r[3] = static_cast<uint32_t>(move_data_file(from, to, false) ? kOk : kAccess);
+    c.r[3] = static_cast<uint32_t>(move_data_file(from, to, false, &ec) ? kOk : host_error(ec));
+}
+
+bool holds_open_file(const std::filesystem::path& p) {
+    const std::filesystem::path under = p.lexically_normal();
+    for (const auto& entry : g_open) {
+        const std::filesystem::path open = entry.second.path.lexically_normal();
+        auto a = under.begin(), b = open.begin();
+        while (a != under.end() && b != open.end() && *a == *b) ++a, ++b;
+        if (a == under.end()) return true;  // p itself, or a folder holding it
+    }
+    return false;
 }
 
 // ---- asynchronous requests ----
@@ -406,10 +463,9 @@ void complete(uint32_t callback, int32_t result, uint32_t block) {
 
 // Opens `path` for `fi` (the work of NANDOpen); the NAND result.
 int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
-    std::error_code ec;
     if (p.empty() || !fi || mode == 0 || mode > 3) return kInvalid;
     if (g_open.contains(fi)) return kInvalid;  // a file info opened twice
-    if (!std::filesystem::is_regular_file(p, ec)) return std::filesystem::exists(p, ec) ? kInvalid : kNoExists;
+    if (const Kind kind = kind_of(p); kind != Kind::file) return kind == Kind::missing ? kNoExists : kind == Kind::error ? kUnknown : kInvalid;
     if (g_open.size() >= kOpenLimit) return kMaxFd;
     OpenFile& f = g_open[fi];
     std::ios::openmode m = std::ios::binary;
@@ -466,23 +522,30 @@ QILIN_NATIVE(NANDPrivateCreateAsync) { async_of<qilin_native_NANDCreate>(c, 6); 
 QILIN_NATIVE(NANDDelete) {
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
     std::error_code ec;
+    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
     if (p.empty() || p == nand.root) c.r[3] = static_cast<uint32_t>(kInvalid);
-    else if (!std::filesystem::exists(p, ec)) c.r[3] = static_cast<uint32_t>(kNoExists);
+    else if (kind == Kind::error) c.r[3] = static_cast<uint32_t>(kUnknown);
+    else if (kind == Kind::missing) c.r[3] = static_cast<uint32_t>(kNoExists);
+    else if (holds_open_file(p)) c.r[3] = static_cast<uint32_t>(kOpenFd);
     else if (std::string error; !keep_before_change(nand.root, p, error)) {
         // What is deleted goes to the save history first; what can't be kept isn't deleted.
         std::fprintf(stderr, "qilin_run: saves: %s: %s isn't deleted\n", error.c_str(), qilin::utf8_path(p).c_str());
         c.r[3] = static_cast<uint32_t>(kAccess);
-    } else c.r[3] = static_cast<uint32_t>(std::filesystem::remove_all(p, ec) && !ec ? kOk : kAccess);
+    } else {
+        std::filesystem::remove_all(p, ec);
+        c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);
+    }
 }
 
 // NANDGetType(path, u8* type): file 1, directory 2; NOEXISTS if neither.
 QILIN_NATIVE(NANDGetType) {
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    std::error_code ec;
+    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
+    if (kind == Kind::dir || kind == Kind::file) out_range(c, c.r[4], 1, "NANDGetType's type");
     if (p.empty()) c.r[3] = static_cast<uint32_t>(kInvalid);
-    else if (std::filesystem::is_directory(p, ec)) poke8(c.r[4], kTypeDir), c.r[3] = kOk;
-    else if (std::filesystem::is_regular_file(p, ec)) poke8(c.r[4], kTypeFile), c.r[3] = kOk;
-    else c.r[3] = static_cast<uint32_t>(kNoExists);
+    else if (kind == Kind::dir) poke8(c.r[4], kTypeDir), c.r[3] = kOk;
+    else if (kind == Kind::file) poke8(c.r[4], kTypeFile), c.r[3] = kOk;
+    else c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kNoExists);
 }
 
 }  // namespace
@@ -509,8 +572,14 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code) {
     // runs (the system makes them); so does the host folder.
     if (!nand.root.empty()) {
         std::error_code ec;
-        std::filesystem::create_directories(nand.root / "title" / "00010000" / code / "data", ec);
-        std::filesystem::create_directories(nand.root / "tmp", ec);
+        // A folder that can't be made (a read-only or full drive, no permission) is said now: the
+        // game's first save would fail with no word of why.
+        for (const std::filesystem::path& dir : {nand.root / "title" / "00010000" / code / "data", nand.root / "tmp"}) {
+            std::filesystem::create_directories(dir, ec);
+            if (ec)
+                std::fprintf(stderr, "qilin_run: NAND: %s can't be made (%s): the game's saves can't be written there\n",
+                             qilin::utf8_path(dir).c_str(), ec.message().c_str());
+        }
         // The console's file system empties /tmp at every start (IOS's FS; Dolphin's
         // FileSystem::Init likewise), so a game finds it empty. What a run cut short left there (a
         // save written in /tmp and not yet moved home, the backup manager's last step) stayed, and

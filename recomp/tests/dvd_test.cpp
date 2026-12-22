@@ -1,6 +1,7 @@
 // The disc's reads (dvd.cpp) on a synthetic extracted disc: no game files.
 #include "../runtime/dvd.cpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -282,6 +283,41 @@ int main() {
     qilin::rt::qilin_native_DVDReadPrio(c);
     check(c.r[3] == 0xFFFFFFFFu && std::chrono::steady_clock::now() - asked < std::chrono::seconds(1),
           "a read of a file missing from the extraction fails at once");
+    check(rt::peek32(fi4 + rt::kCbState) == rt::kStateFatal, "a failed read leaves its block FATAL_ERROR, as the SDK's");
+    qilin::rt::qilin_native_DVDGetDriveStatus(c);
+    check(c.r[3] == 0xFFFFFFFFu, "and the drive says FATAL_ERROR from then on");
+
+    // An empty file: opened and read as on a console (nothing of its own, then what follows it on
+    // the disc), where the read failed as one from a place no file starts at.
+    {
+        { std::ofstream(root / "files" / "b.dat", std::ios::binary) << "BBBBBBBB"; }
+        { std::ofstream(root / "files" / "e.dat", std::ios::binary); }
+        std::vector<uint8_t> table(4 * 12 + 18, 0);
+        table[0] = 1;
+        put32(table, 8, 4);
+        put32(table, 16, 0x40 >> 2), put32(table, 20, 5);
+        put32(table, 24, 6), put32(table, 28, 0x48 >> 2), put32(table, 32, 8);
+        put32(table, 36, 12), put32(table, 40, 0x50 >> 2), put32(table, 44, 0);
+        std::memcpy(table.data() + 48, "a.dat\0b.dat\0e.dat", 17);
+        write_table(table);
+        check(qilin::rt::open_disc(root), "a disc with an empty file opens");
+        qilin::rt::qilin_native_DVDGetDriveStatus(c);
+        check(c.r[3] == 0, "a disc newly opened: the drive is ready again");
+        constexpr uint32_t fi6 = 0x80000600u;
+        c.r[3] = 3, c.r[4] = fi6;  // e.dat
+        qilin::rt::qilin_native_DVDFastOpen(c);
+        std::memset(memory.data() + 0x1000, 0xEE, 32);
+        c.r[3] = fi6, c.r[4] = buffer, c.r[5] = 32, c.r[6] = 0, c.r[7] = 2;
+        qilin::rt::qilin_native_DVDReadPrio(c);
+        check(c.r[3] == 32 && std::all_of(memory.begin() + 0x1000, memory.begin() + 0x1020, [](uint8_t b) { return b == 0; }) &&
+                  rt::peek32(fi6 + rt::kCbState) == rt::kStateEnd,
+              "a read of an empty file reads what follows it on the disc");
+        // A file info whose start the game moved inside a file: the disc's bytes there.
+        rt::poke32(fi6 + rt::kStart, (0x40 >> 2) + 1);  // 4 bytes into a.dat
+        c.r[3] = fi6, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 2;
+        qilin::rt::qilin_native_DVDReadPrio(c);
+        check(c.r[3] == 8 && std::memcmp(memory.data() + 0x1000, "A\0\0\0BBBB", 8) == 0, "a read from inside a file reads the disc there");
+    }
 
     fs::remove_all(root, ec);
     return failures ? 1 : 0;

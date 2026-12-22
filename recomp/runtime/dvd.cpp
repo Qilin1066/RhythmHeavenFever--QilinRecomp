@@ -35,7 +35,7 @@ namespace {
 // +0x34): a command block, then the file's place and the user's callback.
 constexpr uint32_t kCbState = 0x0C, kCbTransferred = 0x20, kStart = 0x30, kLength = 0x34, kCallback = 0x38;
 // Command block states and results (the SDK's values).
-constexpr uint32_t kStateEnd = 0, kStateBusy = 1, kStateCanceled = 10;
+constexpr uint32_t kStateEnd = 0, kStateBusy = 1, kStateCanceled = 10, kStateFatal = 0xFFFFFFFFu;  // FATAL_ERROR is -1
 constexpr int32_t kResultCanceled = -3, kResultFatal = -1;
 
 struct Entry {
@@ -52,7 +52,16 @@ struct Disc {
     std::filesystem::path assets;
     std::vector<Entry> entries;
     std::map<uint32_t, uint32_t> by_offset;  // a file's disc offset -> its entry (non-empty files)
+    // Empty files' disc offsets that no file with bytes starts at -> the first such entry: a read
+    // of one (of nothing, or rounded up to the drive's 32 bytes) gets what follows on the disc.
+    std::map<uint32_t, uint32_t> empty_at;
 } disc;
+// A read failed (a file missing or cut short, a drive that stopped answering): the SDK's
+// FatalErrorFlag. The block that failed reads as FATAL_ERROR and so does the drive from then on,
+// as on a console (where the game then shows its own disc error); before, both read as ended and
+// the game took the failed read for a good one. APPROX: a console's drive takes no more requests
+// after one; here later ones are still carried out (the log has said what failed).
+bool g_fatal = false;
 
 constexpr uintmax_t kMaxFstSize = (24ull + 64ull) << 20;  // Wii MEM1 and MEM2 combined.
 
@@ -130,8 +139,11 @@ bool tracing() {
     return on;
 }
 
-bool fast_open(int32_t entry, uint32_t fi) {
+bool fast_open(const Context& c, int32_t entry, uint32_t fi) {
     if (entry < 0 || static_cast<size_t>(entry) >= disc.entries.size() || disc.entries[entry].dir) return false;
+    // The file info is written below: one outside guest memory (a null pointer) stops, naming it,
+    // instead of writing into the host's memory.
+    require_guest_range(fi, kCallback + sizeof(uint32_t), c.lr - 4, "DVD: a file info");
     const Entry& e = disc.entries[entry];
     if (tracing()) std::fprintf(stderr, "[dvd %.3f] open %s (%u bytes) -> %08X\n", double(time_base()) / kTimeBaseHz, e.path.c_str(), e.size, fi);
     poke32(fi + kStart, e.disc_offset);
@@ -167,12 +179,30 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
 // Bytes past the file's end (the game rounds lengths up to 32) are what
 // follows it on the disc, as the console's drive returns them.
 bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
-    const auto it = disc.by_offset.find(peek32(fi + kStart));
+    const uint32_t start = peek32(fi + kStart);
+    auto it = disc.by_offset.find(start);
+    Entry empty;  // an empty file: no bytes of its own
     if (it == disc.by_offset.end()) {
-        std::fprintf(stderr, "qilin_run: a read from %08X, which no file of the disc starts at\n", peek32(fi + kStart));
-        return false;
+        // A place inside a file (a file info whose start the game moved into an archive, to read a
+        // part of it as a file of its own): the drive reads the disc there, so that file's bytes
+        // from the place's distance into it.
+        it = disc.by_offset.upper_bound(start);
+        if (it != disc.by_offset.begin()) --it;
+        const uint64_t into = (uint64_t{start} - (it == disc.by_offset.end() ? 0 : it->first)) << 2;
+        if (it != disc.by_offset.end() && it->first < start && into < disc.entries[it->second].size &&
+            into + offset <= UINT32_MAX) {
+            offset += static_cast<uint32_t>(into);
+        } else {
+            it = disc.by_offset.end();
+            const auto zero = disc.empty_at.find(start);
+            if (zero == disc.empty_at.end()) {
+                std::fprintf(stderr, "qilin_run: a read from %08X, which no file of the disc starts at or holds\n", start);
+                return false;
+            }
+            empty = disc.entries[zero->second];
+        }
     }
-    const Entry& e = disc.entries[it->second];
+    const Entry& e = it == disc.by_offset.end() ? empty : disc.entries[it->second];
     if (tracing())
         std::fprintf(stderr, "[dvd %.3f] read %s at %u, %u bytes -> %08X (block %08X)\n", double(time_base()) / kTimeBaseHz,
                      e.path.c_str(), offset, length, addr, fi);
@@ -323,8 +353,9 @@ void post_completion(uint32_t fi, uint64_t request, int32_t result, uint32_t cal
         g_pending.erase(it);
         g_slots.erase(fi);
         stats().dvd_pending = g_pending.size();
-        poke32(fi + kCbState, kStateEnd);
+        poke32(fi + kCbState, result >= 0 ? kStateEnd : kStateFatal);
         if (result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
+        else g_fatal = true;
         if (!callback) return;
         c.r[3] = static_cast<uint32_t>(result);
         c.r[4] = fi;
@@ -427,13 +458,13 @@ QILIN_NATIVE(DVDInit) {
 
 QILIN_NATIVE(DVDConvertPathToEntrynum) { c.r[3] = static_cast<uint32_t>(entry_of(guest_string(c, c.r[3]))); }
 
-QILIN_NATIVE(DVDFastOpen) { c.r[3] = fast_open(static_cast<int32_t>(c.r[3]), c.r[4]) ? 1 : 0; }
+QILIN_NATIVE(DVDFastOpen) { c.r[3] = fast_open(c, static_cast<int32_t>(c.r[3]), c.r[4]) ? 1 : 0; }
 
 QILIN_NATIVE(DVDOpen) {
     const std::string path = guest_string(c, c.r[3]);
     const int32_t entry = entry_of(path);
     if (entry < 0) std::fprintf(stderr, "[dvd] %s: not on the disc\n", path.c_str());  // the SDK warns too
-    c.r[3] = fast_open(entry, c.r[4]) ? 1 : 0;
+    c.r[3] = fast_open(c, entry, c.r[4]) ? 1 : 0;
 }
 
 // DVDClose(fileInfo): the SDK's cancels any request still pending on it.
@@ -452,6 +483,11 @@ QILIN_NATIVE(DVDReadPrio) {
     }
     const bool ok = read(fi, c.r[4], length, c.r[6]);
     poke32(fi + kCbTransferred, ok ? length : 0);
+    // The block as the SDK leaves it: ended, or FATAL_ERROR (one cancelled before no longer reads as
+    // cancelled after a read that worked). A block with an asynchronous read still pending keeps
+    // that read's state.
+    if (!g_pending.contains(fi)) poke32(fi + kCbState, ok ? kStateEnd : kStateFatal);
+    if (!ok) g_fatal = true;
     c.r[3] = ok ? length : static_cast<uint32_t>(kResultFatal);
 }
 
@@ -472,8 +508,9 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
     c.r[3] = 1;
 }
 
-// The drive: busy while a request waits for its completion, else idle.
-QILIN_NATIVE(DVDGetDriveStatus) { c.r[3] = g_pending.empty() ? kStateEnd : kStateBusy; }
+// The drive: FATAL_ERROR (-1) once a read has failed (the SDK's FatalErrorFlag comes first), busy
+// while a request waits for its completion, else idle.
+QILIN_NATIVE(DVDGetDriveStatus) { c.r[3] = g_fatal ? kStateFatal : g_pending.empty() ? kStateEnd : kStateBusy; }
 
 // DVDCancel(block): 0 once cancelled, the request finished (cancel_now).
 // -1 while an asynchronous cancel of the block is under way, as the SDK's DVDCancel answers
@@ -588,17 +625,22 @@ bool open_disc(const std::filesystem::path& root) {
             open.push_back(i);
         } else {
             e.disc_offset = w1, e.size = w2;
-            if (e.size && !pending.by_offset.emplace(e.disc_offset, i).second) {
+            if (!e.size) {
+                pending.empty_at.emplace(e.disc_offset, i);
+            } else if (!pending.by_offset.emplace(e.disc_offset, i).second) {
                 std::fprintf(stderr, "qilin_run: sys/fst.bin: files %u and %u start at the same place\n",
                              pending.by_offset[e.disc_offset], i);
                 return false;
             }
         }
     }
+    for (auto at = pending.empty_at.begin(); at != pending.empty_at.end();)  // a file with bytes there reads as itself
+        at = pending.by_offset.contains(at->first) ? pending.empty_at.erase(at) : std::next(at);
     pending.assets = assets;
     pending.fst_size = static_cast<uint32_t>(b.size());
     pending.open = true;
     disc = std::move(pending);
+    g_fatal = false;  // a disc newly in the drive
     return true;
 }
 

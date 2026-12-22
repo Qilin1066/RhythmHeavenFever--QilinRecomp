@@ -240,7 +240,12 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     while (!out.has_filename() && out.has_relative_path()) out = out.parent_path();
     const std::string name = shown(image.filename());
     std::error_code ec;
-    if (!fs::is_regular_file(image, ec)) return done(2, "Can't find the disc image " + shown(image) + ".");
+    if (!fs::is_regular_file(image, ec)) {
+        // A path that can't be looked at (no permission, a drive that stopped answering) isn't "not found".
+        if (ec && fs::status(image, ec).type() != fs::file_type::not_found)
+            return done(2, "Can't look at the disc image " + shown(image) + ": " + reason(ec) + ".");
+        return done(2, "Can't find the disc image " + shown(image) + ".");
+    }
     ImageFile file(image);
     if (!file.is_open()) return done(2, "Can't open " + name + ": " + std::strerror(errno) + ".");
     uint8_t start[0x60] = {};
@@ -337,6 +342,20 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     if (!fst) return unreadable(fst.error());
     auto items = parse_fst(*fst, shift, volume_size);
     if (!items) return unreadable(items.error());
+    // A plain GameCube image may be trimmed (the unused tail left off: it reads as zero), but what
+    // the disc's table places past the file's end is gone: a download or copy cut short. Its files
+    // were extracted as zeros, and the extraction said it had worked.
+    if (kind == "ISO") {
+        uint64_t end = std::max<uint64_t>(dol_offset + dol_size, (uint64_t{be32(boot->data() + 0x424)} << shift) + fst->size());
+        const Item* last = nullptr;
+        for (const Item& item : *items)
+            if (!item.directory && item.size && item.offset + item.size > end) end = item.offset + item.size, last = &item;
+        if (end > file.size())
+            return done(2, std::format("{} is cut short: it is {} bytes, and its disc needs {} ({}): an unfinished download or copy. "
+                                       "Copy the disc image again.",
+                                       name, file.size(), end, last ? "files/" + shown(last->path.generic_u8string()) + " lies past its end"
+                                                                    : "its system files lie past its end"));
+    }
     // A Wii disc's own header and its game partition's header: plain on the disc.
     struct Extra {
         const char* path;
@@ -369,6 +388,20 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     }
     const fs::path parent = out.has_parent_path() ? out.parent_path() : fs::path(".");
     fs::create_directories(parent, ec);
+    // Room for it all, asked before anything is written: a full drive was found only when a file's
+    // write failed, after minutes of unpacking (a Wii disc is gigabytes), with "is the drive full?".
+    {
+        uint64_t needed = 0;
+        for (const Item& item : *items) needed += item.size;
+        for (const auto* bytes : {&*boot, &*bi2, &*apploader, &*dol, &*fst}) needed += bytes->size();
+        for (const auto& extra : extra_bytes) needed += extra.second.size();
+        std::error_code space_ec;
+        const fs::space_info room = fs::space(parent, space_ec);
+        if (!space_ec && room.available < needed)
+            return done(2, std::format("Can't extract {}: it needs {} bytes ({:.1f} GB) and the drive {} is on has {} bytes ({:.1f} GB) free. "
+                                       "Free some space, or extract it to another drive.",
+                                       name, needed, double(needed) / 1e9, shown(parent), room.available, double(room.available) / 1e9));
+    }
     Scratch scratch{parent / ("." + shown(out.filename()) + ".partial")};
     fs::remove_all(scratch.path, ec);  // an earlier attempt's, interrupted
     const auto made = [&](const fs::path& folder) -> bool { return fs::create_directories(folder, ec) || fs::is_directory(folder, ec); };
@@ -423,7 +456,16 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     };
     const unsigned threads = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
     std::vector<std::thread> pool;
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+    pool.reserve(threads);
+    // A thread the system won't start (a limit on threads, as on some phones) leaves fewer workers,
+    // not an exception past the ones running (which ended the program with no word).
+    for (unsigned t = 1; t < threads; ++t) {
+        try {
+            pool.emplace_back(worker);
+        } catch (const std::system_error&) {
+            break;
+        }
+    }
     worker();
     for (std::thread& t : pool) t.join();
     if (!error.empty()) return write_failed(error);

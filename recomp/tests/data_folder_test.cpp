@@ -13,6 +13,7 @@
 //             next start's move (Windows: elsewhere an open file doesn't stop it)
 //   xdg-relative  a relative XDG_DATA_HOME is ignored (Linux and other XDG
 //             systems): ~/.local/share, not a folder under the working one
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,14 @@ int main(int argc, char** argv) {
         check(std::filesystem::is_directory(chosen, ec), "and it is made");
         check(!std::filesystem::exists(other, ec), "QILIN_SAVE_DIR's isn't");
         check(qilin::rt::settings_path() == chosen / "beatthebeat.ini", "the settings file is in it");
+        // A staged write a crash left (an hour old) goes at the next write there; one just made stays.
+        namespace fs = std::filesystem;
+        const fs::path stale = chosen / ".qilin.tmp.write.1.0", fresh = chosen / ".qilin.tmp.write.1.1";
+        std::ofstream(stale) << "half";
+        std::ofstream(fresh) << "half";
+        fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(1), ec);
+        check(qilin::rt::write_data_file_atomically(chosen / "written.txt", "whole"), "a file is written in the folder");
+        check(!fs::exists(stale, ec) && fs::exists(fresh, ec), "and a staged write a crash left long ago goes, a recent one stays");
     } else if (mode == "launcher") {
         if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", chosen)) return 2;
         check(qilin::rt::game_data_dir() == chosen, "the data folder is QILIN_SAVE_DIR's, BEATTHEBEAT_SAVE_DIR unset");
