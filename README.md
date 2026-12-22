@@ -10,6 +10,8 @@ A static recompilation of **Rhythm Heaven Fever** (Nintendo, Wii, 2012; *Beat th
 
 ## Your disc
 
+**Expanded disc inputs.** RVZ and WIA support bzip2 compression, and extracted images can use `files/` or `root/` alongside `sys/`. Other revisions of the two verified regions can reuse the corresponding build when their executable matches exactly. The Japanese release needs its own build.
+
 WIA and RVZ images support bzip2 compression.
 
 Extracted discs can store game assets in either `files/` or `root/` alongside `sys/`.
