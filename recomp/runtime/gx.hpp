@@ -111,7 +111,11 @@ struct State {
     std::array<float, 6> projection{};
     float viewport[6] = {};             // x, y, w, h, near, far
     bool viewport_jitter = false;
-    uint32_t scissor[4] = {}, scissor_offset[2] = {};
+    uint32_t scissor[4] = {};
+    // GXSetScissorBoxOffset's, as the hardware keeps it: in steps of two pixels from -342
+    // (an odd offset is taken down to the even one below). Screen coordinates (the viewport's
+    // and the scissor box's) less the offset are EFB pixels.
+    int32_t scissor_offset[2] = {};
     uint8_t cull = 0, clip = 0;
     bool coplanar = false;
     // lighting
@@ -155,6 +159,7 @@ struct State {
     Color fog_color;
     bool fog_range_adj = false;
     uint16_t fog_range_center = 0;
+    uint16_t fog_range_table[10] = {};  // GXFogAdjTable: the factors for the screen's edges, 4.8 fixed point
     uint8_t ztex_op = 0, ztex_fmt = 0;
     uint32_t ztex_bias = 0;
     uint8_t pixel_fmt = 0, z_fmt = 0;
@@ -182,6 +187,10 @@ struct State {
 };
 
 State& state();
+
+// GXSetScissorBoxOffset's argument as the hardware keeps it (gx.cpp): (offset + 342) / 2 in
+// 10 bits, so an odd offset is the even one below it.
+int32_t scissor_box_offset(uint32_t v);
 
 // Whether a viewport (State's) at an internal scale is one a Vulkan device with these limits
 // (maxViewportDimensions, viewportBoundsRange) can take: XF registers left wild, not a number or

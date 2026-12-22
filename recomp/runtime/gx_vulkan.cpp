@@ -12,13 +12,17 @@
 //
 // Not supported yet, each stopping with a message when a draw needs it:
 // indirect texturing's 5-, 4- and 3-bit formats and bump alpha (its 8-bit
-// offsets are drawn), bump-map texture coordinates, specular lighting, NBT
-// normals, logic ops other than copy, Z textures, depth or YUV copies to
-// textures, a scissor box offset. Values GX doesn't define stop too. APPROX
+// offsets are drawn), bump-map texture coordinates and the binormal and
+// tangent as texgen sources (NBT normals' normal is lit), specular lighting,
+// logic ops other than copy on a GPU without Vulkan's logic ops,
+// Z textures, depth or YUV copies to textures. Values GX doesn't define stop
+// too. APPROX
 // (marked where they are): the TEV's rounding and konst fractions, CMPR's
 // in-between colours, edge LOD and anisotropy, line and point texture
-// offsets, fog's fixed-point steps, destination alpha with blending, the
-// EFB's pixel format (always RGBA8), and Z compared before texturing: GX
+// offsets, fog's fixed-point steps and range adjustment, destination alpha
+// with blending, the EFB's pixel format (always RGBA8 underneath: the formats
+// without alpha read it as 255, but colour isn't cut to RGB565's or RGBA6's
+// bits), and Z compared before texturing: GX
 // then writes depth for pixels the alpha test rejects; here they write none.
 // Runtime code: no std::format.
 #include "gx_vulkan.hpp"
@@ -355,6 +359,7 @@ struct Vk {
     uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
     float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
+    bool logic_ops = false;        // the GPU has Vulkan's logic ops (GX_BM_LOGIC; MoltenVK and many phones don't)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
     // VK_EXT_swapchain_maintenance1, where the GPU has it: each image's last
@@ -752,16 +757,33 @@ VkBlendFactor blend_factor(uint8_t f, bool src) {
     }
 }
 
-// The fixed-function state a pipeline holds: blending and write masks. The
-// rest (viewport, scissor, culling, depth) is dynamic state.
+// Whether the EFB's pixel format has no alpha: GX_PF_RGB8_Z24 (GXInit's) and GX_PF_RGB565_Z16.
+// There the EFB keeps colour only and reads alpha as 255 (blending's destination alpha, copies to
+// textures); only GX_PF_RGBA6_Z24 keeps alpha. The renderer's EFB is RGBA8 whatever the format.
+bool efb_without_alpha(const State& s) { return s.pixel_fmt == 0 || s.pixel_fmt == 2; }
+
+// The fixed-function state a pipeline holds: blending (or a logic op) and
+// write masks. The rest (viewport, scissor, culling, depth) is dynamic state.
+// Bits: the blend type (0-1), source and destination factors (2-4, 5-7), the
+// colour and alpha writes (8, 9), the logic op (10-13).
 uint32_t pipeline_key(const State& s) {
-    uint32_t type = s.blend_type;
+    uint32_t type = s.blend_type, logic = 0;
+    if (type > 3) unsupported("a blend mode", type);  // (it ran into the factors' bits: another pipeline's blending)
     if (type == 2) {
-        if (s.logic_op != 3) unsupported("a logic op other than copy", s.logic_op);  // GX_LO_COPY
-        type = 0;
+        if (s.logic_op == 3) {
+            type = 0;  // GX_LO_COPY: the source as it is
+        } else {
+            if (s.logic_op > 15) unsupported("a logic op", s.logic_op);
+            if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", s.logic_op);
+            logic = s.logic_op;  // GXLogicOp's order is VkLogicOp's (GX_LO_REVAND is AND_REVERSE, GX_LO_INVOR OR_INVERTED ...)
+        }
     }
-    return type | uint32_t(s.blend_src) << 2 | uint32_t(s.blend_dst) << 5 | uint32_t(s.color_update) << 8 |
-           uint32_t(s.alpha_update) << 9;
+    uint32_t src = s.blend_src & 7, dst = s.blend_dst & 7;
+    if (efb_without_alpha(s)) {  // destination alpha reads 255: DSTALPHA is ONE, INVDSTALPHA ZERO
+        const auto fixed = [](uint32_t f) { return f == 6 ? 1u : f == 7 ? 0u : f; };
+        src = fixed(src), dst = fixed(dst);
+    }
+    return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update) << 9 | logic << 10;
 }
 
 // The pipeline cache on disk (pipelines.bin in the per-user folder): what
@@ -864,6 +886,10 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
     }
     VkPipelineColorBlendStateCreateInfo cb = vk_struct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     cb.attachmentCount = 1, cb.pAttachments = &att;
+    if (type == 2) {  // GX_BM_LOGIC: on the EFB's 8-bit values (blending is off then, as on GX)
+        if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", (key >> 10) & 15);
+        cb.logicOpEnable = VK_TRUE, cb.logicOp = static_cast<VkLogicOp>((key >> 10) & 15);
+    }
     const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,
                                   VK_DYNAMIC_STATE_CULL_MODE,         VK_DYNAMIC_STATE_FRONT_FACE,
                                   VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
@@ -951,6 +977,7 @@ void start_precompiling() {
         size_t made = 0;
         try {
             for (const PipelineKey& k : keys) {
+                if ((k.blend & 3) == 2 && !g.logic_ops) continue;  // (a logic op met on another GPU: this one stops there)
                 {
                     std::lock_guard l(g_prebuilt_lock);
                     if (g_prebuilt.contains(k)) continue;
@@ -1012,8 +1039,12 @@ VkPipeline pipeline(const PipelineKey& pk) {
 // the SDK's table maps GX_NEAR..GX_LIN_MIP_LIN to 0, 4, 1, 5, 2, 6) and the
 // LOD bias times 32 (bits 9-16, signed); mode1 the minimum and maximum LOD
 // times 16. APPROX: edge LOD, anisotropy and the bias clamp aren't modelled.
-VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1) {
-    const uint64_t key = (mode0 & 0x1FEFFu) | uint64_t(mode1 & 0xFFFFu) << 32 | uint64_t(levels) << 48;
+// `finer`: how many levels larger than the game's texture the image is (a
+// texture pack's replacement 4x as wide: 2), so the maximum LOD reaches as
+// far down its chain as the game's reaches down its own, in sixteenths.
+VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1, uint32_t finer = 0) {
+    finer = std::min(finer, 255u);
+    const uint64_t key = (mode0 & 0x1FEFFu) | uint64_t(mode1 & 0xFFFFu) << 32 | uint64_t(levels & 0xFF) << 48 | uint64_t(finer) << 56;
     if (auto it = g.samplers.find(key); it != g.samplers.end()) return it->second;
     auto wrap = [](uint32_t w) {
         if (w > 2) unsupported("a texture wrap mode", w);
@@ -1031,7 +1062,7 @@ VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1) {
     // Anisotropic filtering (a setting, beyond the console) where GX filters linearly.
     if (g.max_anisotropy > 1 && (min_code & 4)) si.anisotropyEnable = VK_TRUE, si.maxAnisotropy = g.max_anisotropy;
     if ((min_code & 3) && levels > 1) {
-        si.maxLod = std::min(float((mode1 >> 8) & 0xFF) / 16.0f, float(levels - 1));
+        si.maxLod = std::min(float(((mode1 >> 8) & 0xFF) + finer) / 16.0f, float(levels - 1));
         si.minLod = std::min(float(mode1 & 0xFF) / 16.0f, si.maxLod);  // Vulkan needs minLod <= maxLod
         // GX's -4 to +3.97, within what the GPU takes (VUID-VkSamplerCreateInfo-mipLodBias-01069:
         // Vulkan promises only 2; most GPUs take 15 or more).
@@ -1041,6 +1072,14 @@ VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1) {
     vk_check(vkCreateSampler(g.device, &si, nullptr, &s), "vkCreateSampler");
     g.samplers.emplace(key, s);
     return s;
+}
+// sampler()'s `finer` for an image drawn in place of a texture map's texture: a mipmapped
+// replacement larger than the game's (in sixteenths of a level; 0 for one the same size, smaller,
+// or with one level, an EFB copy's).
+uint32_t finer_levels(const Image& im, const TexMap& t) {
+    if (im.levels <= 1 || !t.width || !t.height || (im.w <= t.width && im.h <= t.height)) return 0;
+    const float ratio = std::max(float(im.w) / float(t.width), float(im.h) / float(t.height));
+    return static_cast<uint32_t>(std::lround(std::log2(ratio) * 16.0f));
 }
 
 // The copy pass: one triangle into an RGBA8 target, the EFB read with
@@ -1434,6 +1473,7 @@ void r_begin_rendering() {
 }
 
 // ---- the game's side of a frame ----
+void retire_idle_copies();
 void begin_frame() {
     if (g.recording) return;
     Frame& f = cur();
@@ -1462,12 +1502,14 @@ void begin_frame() {
     });
     // Textures unused for a while go (scenes load into new places; keeping
     // them all would grow without bound): retired like any other image.
-    if (g.frame_number % 60 == 0)
+    if (g.frame_number % 60 == 0) {
         std::erase_if(g.textures, [](auto& e) {
             if (e.second.last_used + kTextureIdleFrames > g.frame_number) return false;
             if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
             return true;
         });
+        retire_idle_copies();
+    }
     // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
     // 64, even of GX's largest with every level, are within the size.)
     if (g.textures.size() > 64) {
@@ -1751,9 +1793,29 @@ struct EfbCopy {
     uint32_t width = 0, height = 0, format = 0;
     uint32_t scale = 1;        // the internal resolution it was made at
     uint32_t guest_bytes = 0;  // the copy's size in guest memory
-    uint64_t made = 0;         // the write generation when it was made: a newer write there replaces it
+    // The write generation its guest bytes were last known unchanged at (made, or checked since),
+    // and their hash then. A flush or DMA over its pages after that replaces it only if it changed
+    // those bytes: DCFlushRange writes back only lines the CPU wrote, so a flush of clean lines,
+    // or of something else in the same 4 KB page (coherence.hpp's grain), leaves the copy on the
+    // console. Taken for a write, it made the texture the stale bytes in memory until the next copy.
+    uint64_t made = 0, hash = 0;
+    uint64_t last_used = 0;  // the frame it was last made or drawn in (copies unused for 10 s go)
 };
 std::unordered_map<uint32_t, EfbCopy> g_copies;
+
+// EFB copies unused as long as an idle texture (begin_frame, every second): a copy to a place no
+// copy or draw has used for 10 s (a heap's render target that moved on) kept its image, at the
+// internal resolution, for the rest of the run. Only once something has been written over its
+// guest bytes since (the place reused): a copy lives on the GPU alone, so one retired while its
+// place still holds it would come back as the stale bytes in memory the next time it is drawn.
+void retire_idle_copies() {
+    std::erase_if(g_copies, [](auto& e) {
+        if (e.second.last_used + kTextureIdleFrames > g.frame_number) return false;
+        if (newest_write(e.first, e.second.guest_bytes) <= e.second.made) return false;
+        if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
+        return true;
+    });
+}
 
 void require_texture_memory(uint32_t addr, uint32_t bytes, const char* what) {
     if (!guest_range_ok(addr, bytes)) unsupported(what, addr);
@@ -1783,10 +1845,17 @@ const Image& texture(const State& s, const TexMap& t) {
     if (!bytes) unsupported("texture format", t.format);
     if (auto it = g_copies.find(norm_addr(t.image)); it != g_copies.end()) {
         EfbCopy& c = it->second;
-        if (newest_write(t.image, c.guest_bytes) > c.made) {  // the CPU rewrote it: those bytes are a texture again
+        bool rewritten = false;
+        if (newest_write(t.image, c.guest_bytes) > c.made) {  // written there since: by the CPU, or only near it?
+            const uint64_t now = write_generation();
+            rewritten = !guest_range_ok(t.image, c.guest_bytes) || hash_bytes(g_mem + t.image, c.guest_bytes, 0) != c.hash;
+            if (!rewritten) c.made = now;  // (unchanged: not hashed again for the same writes)
+        }
+        if (rewritten) {  // the CPU rewrote it: those bytes are a texture again
             g.garbage.emplace_back(g.frame_number, c.image);
             g_copies.erase(it);
         } else if (copy_serves(c.guest_bytes, c.width, c.height, t.format, t.width, t.height)) {
+            c.last_used = g.frame_number;
             return c.image;
         }
         // (else read as something else: memory as it is, and the copy stays for reads as it was made)
@@ -1838,9 +1907,14 @@ const Image& texture(const State& s, const TexMap& t) {
         bool found = p.has(name);
         if (!found && p.has_dolphin_names()) {
             const bool mip_sampling = ((t.mode0 >> 5) & 3) != 0;
-            dolphin_name = dolphin_pack_name(t.format, t.width, t.height, mip_sampling, g_mem + t.image,
-                                             texture_bytes(t.format, t.width, t.height), palette, palette_bytes);
+            const uint32_t base_bytes = texture_bytes(t.format, t.width, t.height);
+            dolphin_name = dolphin_pack_name(t.format, t.width, t.height, mip_sampling, g_mem + t.image, base_bytes, palette, palette_bytes);
             found = p.has(dolphin_name);
+            if (!found && tlut) {  // (a pack's one picture for every palette: Dolphin's "$")
+                dolphin_name = dolphin_pack_name_any_palette(t.format, t.width, t.height, mip_sampling, g_mem + t.image, base_bytes);
+                found = !dolphin_name.empty() && p.has(dolphin_name);
+            }
+            if (!found) dolphin_name.clear();
         }
         if (found) {
             const auto& replacement_name = dolphin_name.empty() ? name : dolphin_name;
@@ -1983,17 +2057,21 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
     for (uint32_t a = kPos; a < kPosMtxArray; ++a) {
         const uint8_t desc = s.desc[a];
         if (desc == kNone) continue;
-        if (a == kNrm && f[a].cnt != 0) unsupported("normals with binormals and tangents", a);  // sized as three by vertex_size
+        // Normals with a binormal and a tangent (GX_VA_NBT: GX_NRM_NBT, one index for the three, or
+        // GX_NRM_NBT3, an index each): the normal comes first and is all lighting reads; the other
+        // two only feed bump-map coordinates and the binormal and tangent texgen sources, which stop
+        // (transform). Sized as vertex_size sizes them.
+        const bool nbt = a == kNrm && f[a].cnt != 0;
         const uint8_t* src;
         if (desc == kDirect) {
             src = v + off;
             off += a == kPos                    ? (f[a].cnt ? 3u : 2u) * comp_size(f[a].type, a)
-                   : a == kNrm                  ? 3u * comp_size(f[a].type, a)
+                   : a == kNrm                  ? (nbt ? 9u : 3u) * comp_size(f[a].type, a)
                    : a == kClr0 || a == kClr1   ? color_size(f[a].type, a)
                                                 : (f[a].cnt ? 2u : 1u) * comp_size(f[a].type, a);
         } else {
             const uint32_t index = desc == kIndex8 ? v[off] : be16(v + off);
-            off += desc == kIndex8 ? 1 : 2;
+            off += (desc == kIndex8 ? 1u : 2u) * (nbt && f[a].cnt == 2 ? 3u : 1u);  // (NBT3: the normal's index, then two more)
             const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride;
             const uint32_t n = (a == kClr0 || a == kClr1) ? 4 : 3 * 4;  // at most one element's bytes
             if (!guest_range_ok(at, n))  // (summed in 64 bits: an element at FFFFFFF8 doesn't wrap into MEM2's bounds)
@@ -2234,7 +2312,7 @@ void indirect_draw(const State& s, const Spec& k, DrawBlock& b, VkImageView (&vi
         begin_frame();
         const Image& im = texture(s, tm);
         views[map] = im.view;
-        samps[map] = sampler(tm.mode0, tm.mode1, im.levels);
+        samps[map] = sampler(tm.mode0, tm.mode1, im.levels, finer_levels(im, tm));
     }
 }
 
@@ -2255,7 +2333,8 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     k.v[kSpecAlphaCompare] = uint32_t(s.alpha_comp0 & 7) | uint32_t(s.alpha_comp1 & 7) << 3 | uint32_t(s.alpha_op & 3) << 6;
     b.misc[0] = uint32_t(s.alpha_ref0) | uint32_t(s.alpha_ref1) << 8;
     // APPROX: destination alpha only where blending doesn't read the source's.
-    if (s.dst_alpha_enable && s.blend_type != 1) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
+    // (None without alpha in the EFB: there is nothing for it to set.)
+    if (s.dst_alpha_enable && s.blend_type != 1 && !efb_without_alpha(s)) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
     // Fog (GXSetFog's start, end, near and far): with the depth zs from 0
     // at near to 1 at far, the distance into the fog (eye distance - start) /
     // (end - start) is A / (B - zs) - C in perspective (A = far * near /
@@ -2326,7 +2405,8 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
 // ---- the draw state, translated once for a run of draws alike ----
 // pack_draw's and pipeline_key's results, kept with the bytes of the state
 // they read (a superset: the TEV block from the stage count to the fog
-// colour, the manual texture-coordinate scales and the depth range). A draw
+// colour, the manual texture-coordinate scales, the depth range and the
+// EFB's pixel format). A draw
 // whose bytes there are the draw before's takes its block, specialisation
 // and pipeline as they are (a run of draws of one material: a layout's
 // panes, a font's glyphs). The bytes are compared where they are, and copied
@@ -2342,6 +2422,7 @@ struct DrawStateCache {
     uint8_t tev[kTevBytesTo - kTevBytesFrom];
     uint8_t scales[kScaleBytesTo - kScaleBytesFrom];
     float depth[2];
+    uint8_t pixel_fmt = 0;  // (pipeline_key's blend factors and pack_draw's destination alpha follow it)
     DrawBlock block;
     PipelineKey key;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -2358,7 +2439,8 @@ const DrawStateCache& translate_draw(const State& s) {
     DrawStateCache& c = g_state_cache;
     const auto* bytes = reinterpret_cast<const uint8_t*>(&s);
     if (c.valid && std::memcmp(c.tev, bytes + kTevBytesFrom, sizeof c.tev) == 0 &&
-        std::memcmp(c.scales, bytes + kScaleBytesFrom, sizeof c.scales) == 0 && std::memcmp(c.depth, &s.viewport[4], sizeof c.depth) == 0) {
+        std::memcmp(c.scales, bytes + kScaleBytesFrom, sizeof c.scales) == 0 && std::memcmp(c.depth, &s.viewport[4], sizeof c.depth) == 0 &&
+        c.pixel_fmt == s.pixel_fmt) {
         ++stats().state_cache_hits;
         if (check_state_cache()) {
             DrawBlock block{};
@@ -2382,6 +2464,7 @@ const DrawStateCache& translate_draw(const State& s) {
     std::memcpy(c.tev, bytes + kTevBytesFrom, sizeof c.tev);
     std::memcpy(c.scales, bytes + kScaleBytesFrom, sizeof c.scales);
     std::memcpy(c.depth, &s.viewport[4], sizeof c.depth);
+    c.pixel_fmt = s.pixel_fmt;
     c.valid = true;
     return c;
 }
@@ -2395,48 +2478,72 @@ public:
     void copy_texture(const State& s, uint32_t dest, bool clear) override;
 } g_renderer;
 
+// A copy's rectangle (EFB pixels: x, y, width, height) within the EFB, at the internal resolution.
+VkRect2D efb_rect(const uint16_t rect[4]) {
+    const uint32_t x = std::min<uint32_t>(rect[0], kEfbWidth), y = std::min<uint32_t>(rect[1], kEfbHeight);
+    return {{int32_t(x * g.scale), int32_t(y * g.scale)},
+            {std::min<uint32_t>(rect[2], kEfbWidth - x) * g.scale, std::min<uint32_t>(rect[3], kEfbHeight - y) * g.scale}};
+}
+// The render thread's: `colour` drawn over `r` through one of the masked clear pipelines.
+void r_masked_fill(VkPipeline pipeline, const std::array<float, 4>& colour, const VkRect2D& r) {
+    VkCommandBuffer cb = rcur().cb;
+    const VkViewport viewport{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    vkCmdSetViewport(cb, 0, 1, &viewport);
+    vkCmdSetScissor(cb, 0, 1, &r);
+    vkCmdPushConstants(cb, g.copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof colour, colour.data());
+    vkCmdDraw(cb, 3, 1, 0, 0);
+}
+
 // GX copies clear only the channels enabled for updates. Shrimp Shuffle
 // clears alpha while retaining the RGB background for its next texture copy.
+// In a format without alpha (efb_without_alpha) there is none to clear: the
+// colour's clear leaves it at 255, as such an EFB reads, and an alpha update
+// alone clears nothing.
 void clear_efb(const State& s, const uint16_t rect[4]) {
-    if (!s.color_update && !s.alpha_update && !s.z_update) return;
+    const bool no_alpha = efb_without_alpha(s);
+    const bool rgb = s.color_update, alpha = no_alpha ? s.color_update : s.alpha_update;
+    if (!rgb && !alpha && !s.z_update) return;
     begin_rendering();
     flush_batch();  // the draws before the clear are recorded before it
     VkClearAttachment ca[2]{};
     unsigned count = 0;
-    const std::array<float, 4> color = {s.clear_color.r / 255.0f, s.clear_color.g / 255.0f,
-                                        s.clear_color.b / 255.0f, s.clear_color.a / 255.0f};
-    if (s.color_update && s.alpha_update) {
+    const std::array<float, 4> colour = {s.clear_color.r / 255.0f, s.clear_color.g / 255.0f, s.clear_color.b / 255.0f,
+                                         no_alpha ? 1.0f : s.clear_color.a / 255.0f};
+    if (rgb && alpha) {
         VkClearAttachment& attachment = ca[count++];
         attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        std::copy(color.begin(), color.end(), attachment.clearValue.color.float32);
+        std::copy(colour.begin(), colour.end(), attachment.clearValue.color.float32);
     }
     if (s.z_update) {
         VkClearAttachment& attachment = ca[count++];
         attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
         attachment.clearValue.depthStencil = {float(s.clear_z) / float(0xFFFFFF), 0};
     }
-    const uint32_t x = std::min<uint32_t>(rect[0], kEfbWidth), y = std::min<uint32_t>(rect[1], kEfbHeight);
-    const VkClearRect r{{{int32_t(x * g.scale), int32_t(y * g.scale)},
-                         {std::min<uint32_t>(rect[2], kEfbWidth - x) * g.scale, std::min<uint32_t>(rect[3], kEfbHeight - y) * g.scale}},
-                        0, 1};
+    const VkClearRect r{efb_rect(rect), 0, 1};
     if (!r.rect.extent.width || !r.rect.extent.height) return;
-    const VkPipeline masked_clear =
-        s.color_update != s.alpha_update ? (s.color_update ? g.clear_rgb : g.clear_alpha) : VK_NULL_HANDLE;
-    record([c0 = ca[0], c1 = ca[1], count, color, masked_clear, r] {
+    const VkPipeline masked_clear = rgb != alpha ? (rgb ? g.clear_rgb : g.clear_alpha) : VK_NULL_HANDLE;
+    record([c0 = ca[0], c1 = ca[1], count, colour, masked_clear, r] {
         r_begin_rendering();
-        VkCommandBuffer cb = rcur().cb;
         const VkClearAttachment both[2] = {c0, c1};
-        if (count) vkCmdClearAttachments(cb, count, both, 1, &r);
-        if (masked_clear) {
-            const VkViewport viewport{float(r.rect.offset.x), float(r.rect.offset.y), float(r.rect.extent.width),
-                                      float(r.rect.extent.height), 0, 1};
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, masked_clear);
-            vkCmdSetViewport(cb, 0, 1, &viewport);
-            vkCmdSetScissor(cb, 0, 1, &r.rect);
-            vkCmdPushConstants(cb, g.copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof color, color.data());
-            vkCmdDraw(cb, 3, 1, 0, 0);
-        }
+        if (count) vkCmdClearAttachments(rcur().cb, count, both, 1, &r);
+        if (masked_clear) r_masked_fill(masked_clear, colour, r.rect);
+        r_end_rendering();
+    });
+}
+
+// Before a copy to a texture with alpha from a format without (efb_without_alpha): the EFB's
+// alpha made 255 over the copy's source, as that format reads it. The renderer's EFB keeps the
+// alpha draws write (RGBA8 underneath); copied as it was, a scene's translucent sprites, or the
+// copy clear's alpha, came out as holes in a texture that is opaque on the console.
+void opaque_efb_alpha(const uint16_t rect[4]) {
+    const VkRect2D r = efb_rect(rect);
+    if (!r.extent.width || !r.extent.height) return;
+    begin_rendering();
+    flush_batch();
+    record([r] {
+        r_begin_rendering();
+        r_masked_fill(g.clear_alpha, {0.0f, 0.0f, 0.0f, 1.0f}, r);
         r_end_rendering();
     });
 }
@@ -2454,6 +2561,8 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
         unsupported("a texture copy from outside the EFB", s.tex_src[0]);
     if (s.tex_dst_mipmap && (2 * w > s.tex_src[2] || 2 * h > s.tex_src[3])) unsupported("a halving copy larger than its source", w);
     begin_frame();
+    // (RGBA8 and RGB5A3, IA, RA and A8: the copy formats that keep alpha)
+    if (efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
     end_rendering();
     EfbCopy& c = g_copies[norm_addr(dest)];
     if (c.image.img && (c.width != w || c.height != h || c.scale != g.scale))  // (the menu can change the scale)
@@ -2464,8 +2573,13 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
         c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                              VK_IMAGE_ASPECT_COLOR_BIT);
     c.width = w, c.height = h, c.format = s.tex_dst_format;
-    c.guest_bytes = texture_bytes(cf.mem_format, w, h);
-    c.made = write_generation();
+    // The guest bytes' hash (texture() compares it after a write there): hashed again only if they
+    // may have changed since the copy before to the same place (a copy every frame costs none).
+    const uint32_t at = norm_addr(dest), bytes = texture_bytes(cf.mem_format, w, h);  // (as texture() reads it: the cached mirror)
+    if (!c.made || c.guest_bytes != bytes || newest_write(at, bytes) > c.made)
+        c.hash = guest_range_ok(at, bytes) ? hash_bytes(g_mem + at, bytes, 0) : 0;
+    c.guest_bytes = bytes;
+    c.made = write_generation(), c.last_used = g.frame_number;
 
     const uint32_t k = g.scale;  // the copy keeps the internal resolution
     const CopyBlock pc{{float(s.tex_src[0] * k), float(s.tex_src[1] * k), float(s.tex_src[2] * k), float(s.tex_src[3] * k)},
@@ -2513,9 +2627,17 @@ void Renderer::draw(const State& s, const Draw& d) {
     // unused, they are left alone (Shrimp Shuffle's layouts stopped here, #6).
     if (s.ztex_op != 0) unsupported("a Z texture", s.ztex_op);
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
-    if (s.scissor_offset[0] != 0 || s.scissor_offset[1] != 0) unsupported("a scissor box offset", s.scissor_offset[0]);
     if (!(s.viewport[2] > 0) || !(s.viewport[3] > 0)) unsupported("a viewport without a positive size", 0);
-    if (!viewport_fits(s.viewport, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
+    // The scissor box offset (GXSetScissorBoxOffset, for drawing a picture larger than the EFB a
+    // part at a time): screen coordinates less it are EFB pixels, the viewport's and the scissor's.
+    const float box_x = float(s.scissor_offset[0]), box_y = float(s.scissor_offset[1]);
+    const float placed[6] = {s.viewport[0] - box_x, s.viewport[1] - box_y, s.viewport[2], s.viewport[3], s.viewport[4], s.viewport[5]};
+    if (!viewport_fits(placed, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
+    if (s.fog_type != 0 && s.fog_range_adj) {
+        static bool said = false;  // APPROX
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: fog range adjustment isn't drawn: fog is as at the screen's centre across it (said once)\n");
+    }
 
     // vertices, transformed (into buffers kept from draw to draw: no
     // allocation per draw)
@@ -2601,7 +2723,7 @@ void Renderer::draw(const State& s, const Draw& d) {
         begin_frame();
         const Image& im = texture(s, tm);
         views[t.map & 7] = im.view;
-        samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels);
+        samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels, finer_levels(im, tm));
         // An image of another size than the game's texture, under a scale the
         // game set by hand (GXSetTexCoordScaleManually): the shader divides by
         // the image's size, so the scale grows with it and is taken against the
@@ -2625,11 +2747,14 @@ void Renderer::draw(const State& s, const Draw& d) {
     const VkPipeline pipe = translated.pipeline;  // (pipelines are never destroyed while the game runs)
     // GX's viewport and scissor are in EFB pixels: times the internal scale.
     const float k = float(g.scale);
-    VkViewport vp{s.viewport[0] * k, s.viewport[1] * k, s.viewport[2] * k, s.viewport[3] * k, s.viewport[4], s.viewport[5]};
+    VkViewport vp{placed[0] * k, placed[1] * k, placed[2] * k, placed[3] * k, placed[4], placed[5]};
     vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f), vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
-    const uint32_t sx = std::min(s.scissor[0], kEfbWidth), sy = std::min(s.scissor[1], kEfbHeight);
-    const VkRect2D sc{{int32_t(sx * g.scale), int32_t(sy * g.scale)},
-                      {std::min(s.scissor[2], kEfbWidth - sx) * g.scale, std::min(s.scissor[3], kEfbHeight - sy) * g.scale}};
+    // The scissor box, moved by the offset, within the EFB (Vulkan takes no negative corner).
+    const auto within = [](int64_t v, uint32_t most) { return uint32_t(std::clamp<int64_t>(v, 0, most)); };
+    const int64_t left = int64_t(s.scissor[0]) - s.scissor_offset[0], top = int64_t(s.scissor[1]) - s.scissor_offset[1];
+    const uint32_t sx = within(left, kEfbWidth), sy = within(top, kEfbHeight);
+    const uint32_t sx1 = within(left + s.scissor[2], kEfbWidth), sy1 = within(top + s.scissor[3], kEfbHeight);
+    const VkRect2D sc{{int32_t(sx * g.scale), int32_t(sy * g.scale)}, {(sx1 - sx) * g.scale, (sy1 - sy) * g.scale}};
     // GX culls by its screen-space winding: front faces are clockwise there,
     // as in Vulkan's framebuffer space (both y down). GX culls triangles only.
     const VkCullModeFlags cull = lines || points ? VK_CULL_MODE_NONE
@@ -2725,11 +2850,23 @@ VkRect2D picture_rect() {
 // The internal resolution for a setting: as set, or for 0 the whole number of
 // times the console's 480 lines fit the display's height in pixels (3x on a
 // 1440-line display, 2x at 1080, 4x at 2160), 1-8.
+// At most what the GPU's images and viewports take for the EFB (640 x 528 times it): a phone's
+// or a Pi's GPU with 4096 takes 6x, and 7x or 8x made images it can't (said once).
 uint32_t resolve_scale(uint32_t setting) {
-    if (setting) return setting;
-    const SDL_DisplayMode* m = g.window ? SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g.window)) : nullptr;
-    const double h = m ? double(m->h) * double(m->pixel_density > 0 ? m->pixel_density : 1.0f) : 480.0;
-    return std::clamp(uint32_t(h / 480.0), 1u, 8u);
+    uint32_t scale = setting;
+    if (!scale) {
+        const SDL_DisplayMode* m = g.window ? SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g.window)) : nullptr;
+        const double h = m ? double(m->h) * double(m->pixel_density > 0 ? m->pixel_density : 1.0f) : 480.0;
+        scale = std::clamp(uint32_t(h / 480.0), 1u, 8u);
+    }
+    const uint32_t most = std::max(1u, std::min({g.max_image_2d / kEfbWidth, g.max_viewport[0] / kEfbWidth, g.max_viewport[1] / kEfbHeight}));
+    if (scale > most) {
+        static bool said = false;
+        if (g.device && !std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: an internal resolution of %ux is more than this GPU's images take: %ux\n", scale, most);
+        scale = most;
+    }
+    return scale;
 }
 
 // ---- the CRT look (settings: look = crt; shaders/crt.frag) ----
@@ -3209,7 +3346,13 @@ void finish_frame(Frame& f) {
     cbi.commandBuffer = cb;
     VkSemaphoreSubmitInfo wait = vk_struct<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
     VkSemaphoreSubmitInfo signal = vk_struct<VkSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO);
-    wait.semaphore = f.acquired, wait.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    // The window's image is waited for only where it is first written (its clear and blit, the
+    // CRT pass and the menu: transfers and colour output): the frame's draws into the EFB, its
+    // copies and its passes run while the display still holds the image. Waited for at every stage,
+    // the whole frame waited behind the display, and a heavy frame at a high internal resolution
+    // started late enough to miss its vblank with vsync on.
+    wait.semaphore = f.acquired;
+    wait.stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo2 si = vk_struct<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
     si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cbi;
     if (image != UINT32_MAX) {
@@ -3489,6 +3632,8 @@ bool create_device() {
         std::fprintf(stderr, "qilin_run: this GPU has no anisotropic filtering: textures are filtered as the console does\n");
     }
     g.max_anisotropy = std::min(float(settings().anisotropy), g.anisotropy_limit);
+    // Logic ops (GX_BM_LOGIC), where the GPU has them: without, a draw with one other than copy stops.
+    if (f2.features.logicOp) want.features.logicOp = VK_TRUE, g.logic_ops = true;
 
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     vkEnumerateDeviceExtensionProperties(g.gpu, nullptr, &n, nullptr);
@@ -3564,6 +3709,7 @@ void create_efb_images() {
 }
 
 bool create_resources() {
+    g.scale = resolve_scale(settings().internal_scale);  // (again, within the GPU's limits now they're known)
     VkCommandPoolCreateInfo pi = vk_struct<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, pi.queueFamilyIndex = g.family;
     vk_check(vkCreateCommandPool(g.device, &pi, nullptr, &g.cmd_pool), "vkCreateCommandPool");

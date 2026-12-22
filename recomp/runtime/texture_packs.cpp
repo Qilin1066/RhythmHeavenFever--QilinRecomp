@@ -77,10 +77,15 @@ uint64_t dolphin_hash(const uint8_t* data, size_t size) {
 
 constexpr bool supported_dolphin_format(uint32_t format) { return format < 16 && kFormatNames[format] && format != 10; }
 
-std::string dolphin_name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t height, bool mipmapped, uint64_t tlut) {
+// `any_palette`: Dolphin's wildcard for an indexed texture's palette ("$" for its hash), one
+// picture whatever TLUT the texture is drawn with.
+std::string dolphin_name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t height, bool mipmapped, uint64_t tlut,
+                            bool any_palette = false) {
     char name[96];
     const char* mip = mipmapped ? "_m" : "";
-    if (has_tlut(format))
+    if (has_tlut(format) && any_palette)
+        std::snprintf(name, sizeof name, "tex1_%ux%u%s_%016llx_$_%u.png", width, height, mip, static_cast<unsigned long long>(texture), format);
+    else if (has_tlut(format))
         std::snprintf(name, sizeof name, "tex1_%ux%u%s_%016llx_%016llx_%u.png", width, height, mip,
                       static_cast<unsigned long long>(texture), static_cast<unsigned long long>(tlut), format);
     else
@@ -169,6 +174,12 @@ std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, 
     return dolphin_name_of(dolphin_hash(data, base_bytes), format, width, height, mipmapped, palette);
 }
 
+std::string dolphin_pack_name_any_palette(uint32_t format, uint32_t width, uint32_t height, bool mipmapped, const uint8_t* data,
+                                          size_t base_bytes) {
+    if (!supported_dolphin_format(format) || !has_tlut(format) || !base_bytes) return {};
+    return dolphin_name_of(dolphin_hash(data, base_bytes), format, width, height, mipmapped, 0, true);
+}
+
 bool parse_pack_name(std::string_view file_name, std::string& canonical) {
     std::string s(file_name);
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -209,8 +220,9 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
         unsigned format = 0;
         if (!number(parts.back(), format) || !supported_dolphin_format(format)) return false;
         if (parts.size() != hash_part + (has_tlut(format) ? 3 : 2) || !hex(parts[hash_part], texture)) return false;
-        if (has_tlut(format) && !hex(parts[hash_part + 1], palette)) return false;
-        canonical = dolphin_name_of(texture, format, w, h, mipmapped, palette);
+        const bool any_palette = has_tlut(format) && parts[hash_part + 1] == "$";
+        if (has_tlut(format) && !any_palette && !hex(parts[hash_part + 1], palette)) return false;
+        canonical = dolphin_name_of(texture, format, w, h, mipmapped, palette, any_palette);
         return true;
     }
     if (parts.size() != 3 && parts.size() != 4) return false;

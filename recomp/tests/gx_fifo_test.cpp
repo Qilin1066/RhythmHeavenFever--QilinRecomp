@@ -101,6 +101,25 @@ int main() {
         gx::set_sink(&sink);
     }
 
+    // A flush running past MEM1's end marks its part in MEM1 (coherence.hpp): textures there are
+    // checked again. One wholly outside memory marks nothing.
+    {
+        const uint64_t before = qilin::rt::write_generation();
+        qilin::rt::note_guest_write(0x817FF000u, 0x4000);
+        check(qilin::rt::newest_write(0x817FF800u, 32) > before, "a flush past MEM1's end marks the part in MEM1");
+        const uint64_t marked = qilin::rt::write_generation();
+        qilin::rt::note_guest_write(0x88000000u, 0x1000);
+        check(qilin::rt::write_generation() == marked && qilin::rt::newest_write(0x88000000u, 0x1000) == 0,
+              "a flush outside MEM1 and MEM2 marks nothing");
+    }
+
+    // GXSetScissorBoxOffset's offsets, as the hardware holds them: even, from -342.
+    check(gx::scissor_box_offset(0) == 0 && gx::scissor_box_offset(64) == 64 && gx::scissor_box_offset(static_cast<uint32_t>(-342)) == -342 &&
+              gx::scissor_box_offset(382) == 382,
+          "a scissor box offset that is even and in range is kept");
+    check(gx::scissor_box_offset(1) == 0 && gx::scissor_box_offset(static_cast<uint32_t>(-1)) == -2 && gx::scissor_box_offset(17) == 16,
+          "an odd scissor box offset is the even one below it");
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

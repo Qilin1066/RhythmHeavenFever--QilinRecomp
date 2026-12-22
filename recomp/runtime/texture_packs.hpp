@@ -47,7 +47,11 @@ std::string pack_name(uint32_t format, uint32_t width, uint32_t height, uint32_t
 // Returns an empty string for formats whose Dolphin names are not supported.
 std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, bool mipmapped,
                               const uint8_t* data, size_t base_bytes, const uint8_t* tlut, size_t tlut_bytes);
-// A native or supported Dolphin PNG name, in any case, normalized into `canonical`.
+// The same with Dolphin's wildcard palette (tex1_<w>x<h>[_m]_<hash>_$_<format>.png: one picture
+// for an indexed texture under any TLUT); empty for a format without a TLUT.
+std::string dolphin_pack_name_any_palette(uint32_t format, uint32_t width, uint32_t height, bool mipmapped, const uint8_t* data,
+                                          size_t base_bytes);
+// A native or supported Dolphin PNG name (the wildcard palette too), in any case, normalized into `canonical`.
 bool parse_pack_name(std::string_view file_name, std::string& canonical);
 // GX's name for a texture format (I4 ... CMPR); "F<n>" for one that isn't.
 std::string texture_format_name(uint32_t format);

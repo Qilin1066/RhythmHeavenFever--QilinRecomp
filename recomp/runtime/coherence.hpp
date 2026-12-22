@@ -14,12 +14,12 @@
 
 namespace qilin::rt {
 
-// A flush, store or DMA write of [addr, addr + length).
+// A flush, store or DMA write of [addr, addr + length): its part in MEM1 and MEM2.
 void note_guest_write(uint32_t addr, uint32_t length);
 // The current generation: everything written so far is at or below it.
 uint64_t write_generation();
 // The newest generation of a write touching [addr, addr + length) (0 if
-// none ever did, or the range is outside MEM1 and MEM2).
+// none ever did, or none of the range is in MEM1 or MEM2).
 uint64_t newest_write(uint32_t addr, uint32_t length);
 
 }  // namespace qilin::rt

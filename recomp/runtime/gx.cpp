@@ -230,7 +230,12 @@ QILIN_NATIVE(GXSetScissor) {
 QILIN_NATIVE(GXGetScissor) {
     for (unsigned i = 0; i < 4; ++i) poke32(c.r[3 + i], g_state.scissor[i]);
 }
-QILIN_NATIVE(GXSetScissorBoxOffset) { g_state.scissor_offset[0] = c.r[3], g_state.scissor_offset[1] = c.r[4]; }
+// (x_off, y_off): signed, kept as the hardware does: (offset + 342) / 2 in 10 bits, so an
+// odd offset is the even one below it (the renderer moves the viewport and scissor by it).
+int32_t scissor_box_offset(uint32_t v) { return int32_t(((static_cast<int32_t>(v) + 342) >> 1) & 0x3FF) * 2 - 342; }
+QILIN_NATIVE(GXSetScissorBoxOffset) {
+    g_state.scissor_offset[0] = scissor_box_offset(c.r[3]), g_state.scissor_offset[1] = scissor_box_offset(c.r[4]);
+}
 QILIN_NATIVE(GXSetCullMode) { g_state.cull = static_cast<uint8_t>(check(c, c.r[3], 4, "cull mode")); }
 QILIN_NATIVE(GXSetClipMode) { g_state.clip = static_cast<uint8_t>(c.r[3]); }
 QILIN_NATIVE(GXSetCoPlanar) { g_state.coplanar = c.r[3] & 0xFF; }
@@ -333,12 +338,16 @@ QILIN_NATIVE(GXLoadTlut) {
 // ---- TEV ----
 QILIN_NATIVE(GXSetNumTevStages) { g_state.num_tev_stages = static_cast<uint8_t>(check(c, c.r[3] & 0xFF, 17, "TEV stages")); }
 // (stage, coord, map, channel): the map may carry GX_TEX_DISABLE (0x100),
-// which keeps the coordinate (for indirect texturing) without a lookup.
+// which keeps the coordinate (for indirect texturing) without a lookup. The
+// rasteriser has one colour and alpha pair per channel: the SDK sends
+// GX_COLOR0 and GX_ALPHA0 as GX_COLOR0A0, GX_COLOR1 and GX_ALPHA1 as
+// GX_COLOR1A1 (they stopped the renderer as raster channels it doesn't draw).
 QILIN_NATIVE(GXSetTevOrder) {
     TevStage& t = stage(c, c.r[3]);
     const uint32_t map = c.r[5];
     if (map != 0xFF && (map & ~0x1FFu || (map & 0xFF) >= 8)) bad_arg(c, "TEV texture map", map);
-    t.coord = static_cast<uint8_t>(c.r[4]), t.channel = static_cast<uint8_t>(c.r[6]);
+    const uint32_t channel = c.r[6] <= 3 ? 4 + (c.r[6] & 1) : c.r[6];  // GX_COLOR0/1, GX_ALPHA0/1: the pair
+    t.coord = static_cast<uint8_t>(c.r[4]), t.channel = static_cast<uint8_t>(channel);
     t.map = static_cast<uint8_t>(map & 0xFF), t.tex_disabled = (map & 0x100) != 0;
 }
 QILIN_NATIVE(GXSetTevColorIn) {
@@ -441,9 +450,13 @@ QILIN_NATIVE(GXSetFog) {
     g_state.fog_start = arg_f(c, 1), g_state.fog_end = arg_f(c, 2), g_state.fog_near = arg_f(c, 3), g_state.fog_far = arg_f(c, 4);
     g_state.fog_color = guest_color(c.r[4]);
 }
+// (enable, center, table): the table (GXFogAdjTable, ten u16 factors) is read only when
+// enabling, as the SDK does. The renderer draws fog without the adjustment (APPROX, said once
+// there): it thickens fog towards the screen's sides by at most the table's factors.
 QILIN_NATIVE(GXSetFogRangeAdj) {
     g_state.fog_range_adj = c.r[3] & 0xFF, g_state.fog_range_center = static_cast<uint16_t>(c.r[4]);
-    if (g_state.fog_range_adj) bad_arg(c, "fog range adjustment (its table isn't kept yet)", 1);
+    if (g_state.fog_range_adj && c.r[5])
+        for (unsigned i = 0; i < 10; ++i) g_state.fog_range_table[i] = peek16(c.r[5] + 2 * i);
 }
 QILIN_NATIVE(GXSetZTexture) {
     g_state.ztex_op = static_cast<uint8_t>(c.r[3]), g_state.ztex_fmt = static_cast<uint8_t>(c.r[4]), g_state.ztex_bias = c.r[5];

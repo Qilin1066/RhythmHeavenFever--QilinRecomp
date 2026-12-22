@@ -91,6 +91,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "accepted invalid dimensions: %s\n", name);
         }
     }
+    // Dolphin's wildcard palette ("$"): read in any case, and the name a C8 texture is looked up by.
+    {
+        std::string wild;
+        const uint8_t texels[32] = {1, 2, 3};
+        const std::string made = qilin::rt::gx::dolphin_pack_name_any_palette(9, 8, 4, false, texels, sizeof texels);
+        if (!qilin::rt::gx::parse_pack_name("TEX1_64x32_0123456789ABCDEF_$_9.png", wild) || wild != "tex1_64x32_0123456789abcdef_$_9.png" ||
+            made.empty() || !qilin::rt::gx::parse_pack_name(made, canonical) || canonical != made ||
+            !qilin::rt::gx::dolphin_pack_name_any_palette(1, 8, 4, false, texels, sizeof texels).empty()) {
+            ++failures;
+            std::fprintf(stderr, "Dolphin's wildcard palette names aren't read or made\n");
+        }
+    }
     (void)packs.replacement(odd_name, true);
     (void)packs.replacement(flat_name, false);
     packs.wait_idle();
