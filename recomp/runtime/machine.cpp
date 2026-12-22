@@ -237,8 +237,18 @@ std::string log_to_file() {
     static const std::string once = []() -> std::string {
         // QILIN_LOG=console: the log stays on stderr only (scripted runs:
         // they leave the player's log alone).
-        const char* log = std::getenv("QILIN_LOG");
-        if (log && std::strcmp(log, "console") == 0) return {};
+        // In any case and with spaces around it, as the on/off variables are read; another word
+        // is said (it was taken in silence as "the file", and a script meaning to keep the
+        // player's log alone wrote over it).
+        if (const char* log = std::getenv("QILIN_LOG"); log && *log) {
+            std::string v(log);
+            v.erase(0, v.find_first_not_of(" \t"));
+            v.erase(v.find_last_not_of(" \t") + 1);
+            for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (v == "console") return {};
+            if (v != "file")
+                std::fprintf(stderr, "qilin_run: QILIN_LOG=%s isn't \"console\" (or \"file\"): the log goes to the file\n", log);
+        }
         const std::filesystem::path dir = game_data_dir();
         if (dir.empty()) return {};
         std::error_code ec;

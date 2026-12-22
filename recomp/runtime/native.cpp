@@ -27,6 +27,7 @@ struct Pending {
     Fn fn;
     uint32_t code[4];
     size_t code_words;
+    bool optional = false;
 };
 // Registrations run during static initialisation, in no particular order:
 // the list lives in a function so it exists before the first of them.
@@ -54,6 +55,12 @@ NativeRegistration::NativeRegistration(const char* name, Fn fn, std::initializer
     pending().push_back(p);
 }
 
+NativeRegistration::NativeRegistration(Optional, const char* name, Fn fn) {
+    Pending p{name, fn, {}, 0};
+    p.optional = true;
+    pending().push_back(p);
+}
+
 bool bind_natives() {
     g_slots.assign(g_native_count, nullptr);
     g_bound = 0;
@@ -62,6 +69,7 @@ bool bind_natives() {
         size_t found = g_native_count, matches = 0;
         for (size_t k = 0; k < g_native_count; ++k)
             if (std::strcmp(g_natives[k].name, p.name) == 0) found = k, ++matches;
+        if (matches == 0 && p.optional) continue;  // not in this game: nothing to bind
         if (matches != 1) {
             std::fprintf(stderr, "qilin_run: native %s: %s\n", p.name,
                          matches ? "several replaced functions have this name"

@@ -102,6 +102,8 @@ private:
     std::vector<SaveBackup> save_history_;
     bool history_loaded_ = false;
     bool restore_pending_ = false;
+    size_t restore_choice_ = 0;  // the backup "Restore and quit" asks about
+    int page_ = 0;               // the settings page shown (0 Controls, 1 Display, 2 Game)
     std::string restore_note_;
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place until banner_until_).

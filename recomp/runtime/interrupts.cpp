@@ -41,9 +41,19 @@ thread_local bool t_in_decrementer = false;  // inside the decrementer's handler
 
 constexpr unsigned kMaxCatchUp = 32;  // periods one delivery runs at most (about 100 ms of audio)
 
+// A period of `period` + `rem` / `den` ticks: the field at 59.94 Hz is
+// 1013512.5 ticks, and a whole number of them drifted from the console's
+// field rate by half a tick a field (30 ticks a second, without end).
 struct Periodic {
     uint64_t due, period;
     std::function<void(Context&)> handler;
+    uint64_t rem = 0, den = 1, acc = 0;  // the fraction, and its part carried so far (acc < den)
+    // The due time `n` periods on.
+    void advance(uint64_t n) {
+        const uint64_t frac = acc + n * rem;
+        due += n * period + frac / den;
+        acc = frac % den;
+    }
 };
 std::vector<Periodic> g_periodic;  // the running guest thread only
 
@@ -194,22 +204,36 @@ void deliver(Context& c, bool decrementer) {
         }
         // Each period that has come runs, in turn: on the console every one
         // arrives on time (the audio DMA, the retrace), so a late wake-up
-        // here catches up rather than losing them. Only a stall longer than
-        // kMaxCatchUp drops the rest, and counts them.
+        // here catches up rather than losing them. They run in the order
+        // they fell due, whichever source each is from, as the console took
+        // them: all of one source's and then all of the other's put a whole
+        // stall's retraces before its audio frames (or after). Only a stall
+        // longer than kMaxCatchUp periods of one source drops the rest of
+        // that source's, and counts them; the next stays on its beat (a
+        // whole number of periods on), not a period from whenever the
+        // delivery came.
         const uint64_t now = time_base();
-        for (size_t i = 0; i < g_periodic.size(); ++i) {
-            for (unsigned n = 0; now >= g_periodic[i].due; ++n) {
-                if (n == kMaxCatchUp) {
-                    stats().periods_dropped += (now - g_periodic[i].due) / g_periodic[i].period + 1;
-                    g_periodic[i].due = now + g_periodic[i].period;
-                    break;
-                }
-                g_periodic[i].due += g_periodic[i].period;
-                ++stats().interrupts;
-                const auto handler = g_periodic[i].handler;  // a copy: the handler may add a timer
-                run_posted(c, handler);
-                drain_immediate(c);
+        std::vector<unsigned> ran;  // periods run here, by source (a handler may add a source)
+        for (;;) {
+            size_t next = g_periodic.size();
+            for (size_t i = 0; i < g_periodic.size(); ++i)
+                if (now >= g_periodic[i].due && (next == g_periodic.size() || g_periodic[i].due < g_periodic[next].due)) next = i;
+            if (next == g_periodic.size()) break;
+            if (ran.size() < g_periodic.size()) ran.resize(g_periodic.size(), 0);
+            Periodic& p = g_periodic[next];
+            if (ran[next] == kMaxCatchUp) {
+                const uint64_t late = (now - p.due) / std::max<uint64_t>(p.period, 1) + 1;
+                stats().periods_dropped += late;
+                p.advance(late);
+                if (p.due <= now) p.advance(1);  // (the fraction's carry can leave one short)
+                continue;
             }
+            ++ran[next];
+            p.advance(1);
+            ++stats().interrupts;
+            const auto handler = p.handler;  // a copy: the handler may add a source (p may move)
+            run_posted(c, handler);
+            drain_immediate(c);
         }
         // The queued handlers that are due, in the order they were posted.
         for (;;) {
@@ -272,8 +296,28 @@ uint32_t set_exception_handler(unsigned exception, uint32_t handler) {
     return old;
 }
 
-void add_periodic(uint64_t period, std::function<void(Context&)> handler) {
-    g_periodic.push_back(Periodic{time_base() + period, period, std::move(handler)});
+size_t add_periodic(uint64_t period, std::function<void(Context&)> handler) {
+    return add_periodic(period, 1, std::move(handler));
+}
+
+size_t add_periodic(uint64_t ticks, uint64_t per, std::function<void(Context&)> handler) {
+    if (per == 0 || ticks / per == 0) throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(ticks)};  // no period at all
+    Periodic p{time_base(), ticks / per, std::move(handler), ticks % per, per, 0};
+    p.advance(1);
+    g_periodic.push_back(std::move(p));
+    return g_periodic.size() - 1;
+}
+
+void set_periodic_rate(size_t id, uint64_t ticks, uint64_t per) {
+    if (id >= g_periodic.size() || per == 0 || ticks / per == 0) throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(id)};
+    Periodic& p = g_periodic[id];
+    if (p.period == ticks / per && p.rem == ticks % per && p.den == per) return;
+    // The next comes one new period after the last that came (or now, if that is sooner).
+    const uint64_t old_period = p.period;
+    const uint64_t last = p.due > old_period ? p.due - old_period : 0;
+    p.period = ticks / per, p.rem = ticks % per, p.den = per, p.acc = 0;
+    p.due = last;
+    p.advance(1);
 }
 
 void deliver_due(Context& c) {

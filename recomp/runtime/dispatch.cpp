@@ -2,6 +2,8 @@
 // registers lifted code may read or write. Runtime code: no std::format.
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <ctime>
 
 #include "guest.hpp"
 
@@ -50,9 +52,49 @@ void mtspr(Context& c, unsigned spr, uint32_t v, uint32_t pc) {
     c.spr[spr] = v;
 }
 
+namespace {
+#ifndef QILIN_DETERMINISTIC_TIME
+// The console's time base counts from 2000-01-01 00:00 of its own clock (local time): the system
+// sets it from the real-time clock as it starts, so OSGetTime read through OSTicksToCalendarTime
+// is today's date and time. The runtime's clock counts from wherever the host's steady clock does
+// (often the computer's start), which read as a day in January 2000. The game's reads are moved
+// by the difference, taken at its first: from then on its time runs as the runtime's clock does.
+// APPROX: a pause in the settings menu holds the game's clock, so its date falls behind by that.
+uint64_t guest_time_offset() {
+    static const uint64_t offset = [] {
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+#if defined(_WIN32)
+        const bool ok = now != std::time_t(-1) && localtime_s(&local, &now) == 0;
+#else
+        const bool ok = now != std::time_t(-1) && localtime_r(&now, &local) != nullptr;
+#endif
+        if (!ok) return uint64_t{0};
+        // Days from 2000-01-01 to the local date in the Gregorian calendar (the leap years of
+        // 2000, 2100 and so on as it has them): days from 1970 by the civil-calendar formula
+        // (years from March, so the leap day ends one), less 2000's 10957.
+        const int64_t y = int64_t(local.tm_year) + 1900 - (local.tm_mon < 2 ? 1 : 0);
+        const int64_t era = (y >= 0 ? y : y - 399) / 400;
+        const int64_t yoe = y - era * 400;
+        const int64_t doy = (153 * ((local.tm_mon + 10) % 12) + 2) / 5 + local.tm_mday - 1;
+        const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        const int64_t days = era * 146097 + doe - 719468 - 10957;
+        const int64_t seconds = days * 86400 + int64_t(local.tm_hour) * 3600 + int64_t(local.tm_min) * 60 + local.tm_sec;
+        if (seconds <= 0) return uint64_t{0};  // a host clock set before 2000: as it was
+        return uint64_t(seconds) * kTimeBaseHz - time_base();
+    }();
+    return offset;
+}
+#endif
+}  // namespace
+
 // The time base itself is timebase.cpp's.
 uint32_t mftb(Context&, unsigned tbr) {
+#ifdef QILIN_DETERMINISTIC_TIME
     const uint64_t ticks = time_base();
+#else
+    const uint64_t ticks = time_base() + guest_time_offset();
+#endif
     return tbr == 269 ? static_cast<uint32_t>(ticks >> 32) : static_cast<uint32_t>(ticks);
 }
 

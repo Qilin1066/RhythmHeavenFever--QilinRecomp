@@ -23,6 +23,11 @@
 #else
 #include <csignal>
 #include <cstring>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>  // (ucontext.h itself wants _XOPEN_SOURCE there, for routines not used here)
+#else
+#include <ucontext.h>
+#endif
 #endif
 
 namespace qilin::rt {
@@ -80,11 +85,22 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
                        : r.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION   ? "an illegal instruction"
                        : r.ExceptionCode == EXCEPTION_INT_DIVIDE_BY_ZERO    ? "an integer division by zero"
                        : r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR         ? "a page that couldn't be read in"
+                       : r.ExceptionCode == EXCEPTION_PRIV_INSTRUCTION      ? "a privileged instruction"
+                       : r.ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT ? "a misaligned access"
+                       : r.ExceptionCode == EXCEPTION_INT_OVERFLOW          ? "an integer overflow (a division)"
+                       : r.ExceptionCode == 0xC0000374u                     ? "a corrupted heap"
+                       : r.ExceptionCode == 0xC0000409u                     ? "a corrupted stack (a buffer overrun found)"
                        : r.ExceptionCode == 0xE06D7363u                     ? "a C++ exception nothing caught"
                                                                             : "an exception";
-    char what[160];
-    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r.NumberParameters >= 2)
-        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind, r.ExceptionInformation[0] == 1 ? "writing" : "reading",
+    char what[200];
+    // The access's kind: 0 a read, 1 a write, 8 running code there (a call through a pointer gone
+    // wrong: data execution prevention), which was said as a read. A page that couldn't be read
+    // in (a disc file or the program on a drive that went away) has the address too.
+    if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2)
+        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind,
+                      r.ExceptionInformation[0] == 1   ? "writing"
+                      : r.ExceptionInformation[0] == 8 ? "running code at"
+                                                       : "reading",
                       reinterpret_cast<void*>(r.ExceptionInformation[1]), r.ExceptionAddress);
     else
         std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);
@@ -92,14 +108,43 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     std::_Exit(70);
 }
 #else
-void on_signal(int sig, siginfo_t* info, void*) {
+// Where the fault happened: the instruction's address from the interrupted context, as Windows'
+// report gives it (si_addr is only the address the access was to). Null where it isn't known.
+const void* fault_pc([[maybe_unused]] void* context) {
+    if (!context) return nullptr;
+    [[maybe_unused]] const auto* uc = static_cast<const ucontext_t*>(context);
+#if defined(__APPLE__) && defined(__aarch64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext->__ss.__rip);
+#elif defined(__linux__) && defined(__aarch64__)
+    return reinterpret_cast<const void*>(uc->uc_mcontext.pc);
+#elif defined(__linux__) && defined(__x86_64__) && defined(REG_RIP)
+    return reinterpret_cast<const void*>(uc->uc_mcontext.gregs[REG_RIP]);
+#else
+    return nullptr;
+#endif
+}
+
+void on_signal(int sig, siginfo_t* info, void* context) {
     const char* kind = sig == SIGSEGV ? "a segmentation fault"
                        : sig == SIGBUS ? "a bus error"
                        : sig == SIGILL ? "an illegal instruction"
                        : sig == SIGFPE ? "an arithmetic fault"
                                        : "an abort";
-    char what[128];
-    std::snprintf(what, sizeof what, "%s (address %p)", kind, info ? info->si_addr : nullptr);
+    // What kind of fault, where the system says (an unmapped address, or one the program may not
+    // touch; an integer division by zero).
+    const int code = info ? info->si_code : 0;
+    const char* detail = sig == SIGSEGV && code == SEGV_MAPERR   ? ", nothing mapped there"
+                         : sig == SIGSEGV && code == SEGV_ACCERR ? ", not allowed there"
+                         : sig == SIGFPE && code == FPE_INTDIV   ? ", an integer division by zero"
+                         : sig == SIGFPE && code == FPE_INTOVF   ? ", an integer overflow"
+                                                                 : "";
+    char what[192];
+    if (const void* pc = sig == SIGABRT ? nullptr : fault_pc(context))
+        std::snprintf(what, sizeof what, "%s (address %p%s) at %p", kind, info ? info->si_addr : nullptr, detail, pc);
+    else
+        std::snprintf(what, sizeof what, "%s (address %p%s)", kind, info ? info->si_addr : nullptr, detail);
     report_crash(what);
     std::_Exit(70);
 }

@@ -1,6 +1,9 @@
 // revolution/vi (video interface) and revolution/sc (system configuration),
 // native: what lifted code calls of them, added as bring-up reaches each.
 // Presentation itself comes with GX on Vulkan. Runtime code: no std::format.
+#include <cstdio>
+#include <utility>
+
 #include "console.hpp"
 #include "gx.hpp"
 #include "interrupts.hpp"
@@ -20,7 +23,7 @@ struct Vi {
     // width +4, EFB height +6, XFB height +8, origin and size +10..+16, XFB
     // mode +20, field rendering +24.
     uint32_t tv_mode = 0, xfb_mode = 0;
-    uint16_t fb_width = 0, efb_height = 0, xfb_height = 0, vi_width = 0, vi_height = 0;
+    uint16_t fb_width = 0, efb_height = 0, xfb_height = 0, vi_y_origin = 0, vi_width = 0, vi_height = 0;
     uint32_t next_fb = 0, pending_fb = 0, shown_fb = 0;
     bool black = true, flushed = false;
     uint32_t pre_cb = 0, post_cb = 0;
@@ -28,10 +31,14 @@ struct Vi {
     uint32_t queue = 0;  // an OSThreadQueue in guest memory: VIWaitForRetrace sleeps on it
 } vi;
 
-// The field rate: NTSC timing at 60 Hz (an NTSC console, or EuRGB60), PAL at 50 Hz.
-uint64_t retrace_period() {
-    return console().sixty_hz() ? kTimeBaseHz * 1001 / 60000 : kTimeBaseHz / 50;
+// The field rate: NTSC timing at 60 Hz (59.94: an NTSC console, or EuRGB60),
+// PAL at 50 Hz. As a fraction of ticks (add_periodic's), exactly: 1013512.5
+// ticks a field at 59.94 Hz.
+void set_field_rate(bool sixty, uint64_t& ticks, uint64_t& per) {
+    if (sixty) ticks = kTimeBaseHz * 1001, per = 60000;
+    else ticks = kTimeBaseHz, per = 50;
 }
+size_t g_retrace_source = 0;
 
 // The retrace, as the SDK's VI interrupt runs it: the pre-retrace callback,
 // the frame buffer VIFlush asked for goes on screen, the post-retrace
@@ -70,12 +77,33 @@ QILIN_NATIVE(VIInit) {
     if (vi.initialised) return;
     vi.initialised = true;
     vi.queue = guest_alloc(8, 4);  // an empty OSThreadQueue: head and tail 0
-    add_periodic(retrace_period(), retrace);
+    uint64_t ticks = 0, per = 1;
+    set_field_rate(console().sixty_hz(), ticks, per);
+    g_retrace_source = add_periodic(ticks, per, retrace);
 }
+// VI's TV formats with 50 Hz timing: PAL and the debugger's PAL.
+constexpr uint32_t kTvDebugPal = 4;
 QILIN_NATIVE(VIConfigure) {
     const uint32_t m = c.r[3];
+    require_guest_range(m, 26, c.lr - 4, "VIConfigure's render mode");
     vi.tv_mode = peek32(m), vi.fb_width = peek16(m + 4), vi.efb_height = peek16(m + 6), vi.xfb_height = peek16(m + 8);
+    vi.vi_y_origin = peek16(m + 12);
     vi.vi_width = peek16(m + 14), vi.vi_height = peek16(m + 16), vi.xfb_mode = peek32(m + 20);
+    // The fields come at the rate of the timing VI is set to, as on the console: the format is the
+    // mode's high bits (VI_TVMODE(format, scan): format * 4 + scan). A game that sets a 50 Hz
+    // mode on a console set to 60 Hz (or the other way) gets that mode's fields; said once, as
+    // the window's pacing follows the setting.
+    const uint32_t format = vi.tv_mode >> 2;
+    const bool sixty = format != kTvPal && format != kTvDebugPal;
+    if (vi.initialised) {
+        uint64_t ticks = 0, per = 1;
+        set_field_rate(sixty, ticks, per);
+        set_periodic_rate(g_retrace_source, ticks, per);
+    }
+    static bool told = false;
+    if (sixty != console().sixty_hz() && !std::exchange(told, true))
+        std::fprintf(stderr, "qilin_run: VI: the game set a %s Hz mode (TV mode %u) with the console at %s Hz: fields at %s Hz\n",
+                     sixty ? "60" : "50", vi.tv_mode, console().sixty_hz() ? "60" : "50", sixty ? "59.94" : "50");
 }
 QILIN_NATIVE(VISetNextFrameBuffer) { vi.next_fb = c.r[3]; }
 // The frame goes to the window here, not at GXCopyDisp: a game may copy to
@@ -102,6 +130,12 @@ QILIN_NATIVE(VISetPostRetraceCallback) {
 // thread sleeps on VI's queue until the retrace count moves (other threads
 // run meanwhile).
 QILIN_NATIVE(VIWaitForRetrace) {
+    // Before VIInit there are no retraces to wait for (and no queue to sleep on): the console
+    // would wait for ever; a stop names it.
+    if (!vi.initialised) {
+        std::fprintf(stderr, "qilin_run: VIWaitForRetrace before VIInit: no retrace would ever come\n");
+        throw Stop{Stop::Unsupported, c.lr - 4, 0};
+    }
     static uint32_t sleep = 0;
     if (!sleep) sleep = require_function("OSSleepThread");
     const bool level = interrupts_enabled();
@@ -119,6 +153,21 @@ QILIN_NATIVE(VIWaitForRetrace) {
 // region, builds.hpp); a PAL console set to 60 Hz shows EuRGB60. The game
 // only asks whether it is NTSC (0) here.
 QILIN_NATIVE(VIGetTvFormat) { c.r[3] = console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal; }
+// The retraces so far (the count the callbacks are given). Optional: a
+// two-instruction getter the symbol port may not name in every build.
+QILIN_NATIVE_OPTIONAL(VIGetRetraceCount) { c.r[3] = vi.retraces; }
+// The field VI scans after the present one (0 the upper, VI_FIELD_ABOVE; 1
+// the lower, VI_FIELD_BELOW): an interlaced mode's fields take turns, one a
+// retrace, and a picture placed on an odd line swaps which comes first. A
+// mode that isn't interlaced (scan 1, double-strike; 2, progressive) scans
+// the same field every time, the upper. APPROX: which field the first
+// retrace starts is the console's power-on state (the even one is taken).
+constexpr uint32_t kScanInterlaced = 0;
+QILIN_NATIVE(VIGetNextField) {
+    const bool interlaced = (vi.tv_mode & 3u) == kScanInterlaced;
+    const uint32_t next = interlaced ? (vi.retraces + 1) & 1u : 0u;
+    c.r[3] = next ^ (vi.vi_y_origin & 1u);
+}
 // 1: the cable can carry progressive scan.
 QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = console().component ? 1 : 0; }
 

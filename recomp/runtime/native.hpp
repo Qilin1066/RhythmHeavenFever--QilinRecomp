@@ -59,6 +59,11 @@ public:
     // equal-size accessors, where the ported names were once three
     // functions out). Empty: no check.
     NativeRegistration(const char* name, Fn fn, std::initializer_list<uint32_t> code = {});
+    // `optional`: a function not every build has, or whose name the port may
+    // not find (a two-instruction getter): bound where the game has it, left
+    // out without a word where it hasn't. Ambiguity and the rest still stop.
+    struct Optional {};
+    NativeRegistration(Optional, const char* name, Fn fn);
 };
 
 // The address of a lifted function native code calls by name. A missing or
@@ -131,6 +136,12 @@ size_t natives_bound();
 #define QILIN_NATIVE(name)                                                        \
     static void qilin_native_##name(::qilin::rt::Context& c);                     \
     static const ::qilin::rt::NativeRegistration qilin_reg_##name{#name, qilin_native_##name}; \
+    static void qilin_native_##name([[maybe_unused]] ::qilin::rt::Context& c)
+// A native the game may not have (NativeRegistration::Optional).
+#define QILIN_NATIVE_OPTIONAL(name)                                               \
+    static void qilin_native_##name(::qilin::rt::Context& c);                     \
+    static const ::qilin::rt::NativeRegistration qilin_reg_##name{::qilin::rt::NativeRegistration::Optional{}, #name, \
+                                                                  qilin_native_##name}; \
     static void qilin_native_##name([[maybe_unused]] ::qilin::rt::Context& c)
 // The same, checking the function's first instructions (encodings, not game
 // data: e.g. 0x7C7603A6 is `mtspr DEC, r3`).

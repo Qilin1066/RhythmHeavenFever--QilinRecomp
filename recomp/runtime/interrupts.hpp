@@ -10,6 +10,7 @@
 // and exit do.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 
@@ -37,8 +38,16 @@ void set_decrementer(uint32_t ticks);
 // A periodic interrupt (VI's retrace, AI's DMA): `handler` runs every
 // `period` ticks of the time base, as a queued handler runs. When delivery
 // comes late, each period that has passed runs in turn, as the console takes
-// every one; only a stall of more than about 100 ms drops periods (counted).
-void add_periodic(uint64_t period, std::function<void(Context&)> handler);
+// every one, in the order they fell due across sources; only a stall of more
+// than about 100 ms drops periods (counted), and the next stays on the beat.
+// Returns the source's number, for set_periodic_rate.
+size_t add_periodic(uint64_t period, std::function<void(Context&)> handler);
+// The same with a period of `ticks` / `per` ticks, kept exactly (the 59.94 Hz
+// field is 1013512.5 ticks): no drift from rounding it.
+size_t add_periodic(uint64_t ticks, uint64_t per, std::function<void(Context&)> handler);
+// A new period for a source (VI configured for another field rate): the next
+// comes one new period after the last.
+void set_periodic_rate(size_t id, uint64_t ticks, uint64_t per);
 
 // The exception handlers the OS installed (__OSSetExceptionHandler), by
 // exception number.

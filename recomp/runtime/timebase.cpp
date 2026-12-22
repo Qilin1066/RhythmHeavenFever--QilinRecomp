@@ -5,7 +5,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <mutex>
+#include <thread>
 
 #include "guest.hpp"
 
@@ -13,7 +16,28 @@ namespace qilin::rt {
 
 namespace {
 // Time the game was paused for (the settings menu): it doesn't see it pass.
-std::atomic<uint64_t> g_skipped{0};
+// While a pause lasts the game's clock stands where it stopped (g_frozen:
+// the host clock then, plus 1; 0 when it runs), so another host thread that
+// reads it meanwhile (a disc read finishing, timing its completion from now)
+// sees the time the game will resume at. Read as it ran on, a completion
+// posted during a minute in the menu came due a minute after the game
+// resumed, and the clock went back when the pause ended. Both words change
+// together under a sequence count (odd while they change): a reader takes a
+// pair from one moment, without a lock.
+std::atomic<uint64_t> g_skipped{0}, g_frozen{0};
+std::atomic<uint32_t> g_pause_seq{0};
+std::mutex g_pause_lock;  // writers
+unsigned g_freezes = 0;   // under g_pause_lock: pauses under way (the menu's, the bot's)
+
+// A change to the pause's words, as one.
+template <class F>
+void change_pause(F&& f) {
+    const uint32_t s = g_pause_seq.load(std::memory_order_relaxed);
+    g_pause_seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    f();
+    g_pause_seq.store(s + 2, std::memory_order_release);
+}
 
 uint64_t host_ns() {
     using namespace std::chrono;
@@ -49,6 +73,13 @@ uint64_t ticks_at(const Rate& r, uint64_t ns) {
 }  // namespace
 
 void set_time_base_speed(double speed) {
+    // A speed that isn't a positive number (a lock's sum gone wrong: a display reporting a 0 Hz
+    // refresh) would stop the clock, run it backwards, or turn every reading into an undefined
+    // conversion of not-a-number: refused, said, and the clock goes on at the speed it has.
+    if (!(speed > 0.0) || !std::isfinite(speed)) {
+        std::fprintf(stderr, "qilin_run: the game's clock was asked to run at %g times the host's: kept as it is\n", speed);
+        return;
+    }
     std::lock_guard l(g_rate_lock);
     const unsigned i = g_rate.load(std::memory_order_relaxed);
     if (g_rates[i % kRates].speed == speed) return;
@@ -76,14 +107,44 @@ uint64_t time_base_unpaused() {
     }
     return v > prev ? v : prev;
 }
-void skip_time_base(uint64_t ticks) { g_skipped.fetch_add(ticks, std::memory_order_relaxed); }
+void skip_time_base(uint64_t ticks) {
+    std::lock_guard l(g_pause_lock);
+    change_pause([ticks] { g_skipped.store(g_skipped.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed); });
+}
+
+void freeze_time_base() {
+    std::lock_guard l(g_pause_lock);
+    if (g_freezes++) return;  // already standing
+    const uint64_t now = time_base_unpaused();
+    change_pause([now] { g_frozen.store(now + 1, std::memory_order_relaxed); });
+}
+
+void thaw_time_base() {
+    std::lock_guard l(g_pause_lock);
+    if (g_freezes == 0 || --g_freezes) return;
+    const uint64_t now = time_base_unpaused(), stopped = g_frozen.load(std::memory_order_relaxed) - 1;
+    change_pause([now, stopped] {
+        g_skipped.store(g_skipped.load(std::memory_order_relaxed) + (now - stopped), std::memory_order_relaxed);
+        g_frozen.store(0, std::memory_order_relaxed);
+    });
+}
 
 // It runs at a quarter of the bus clock: 243 MHz / 4 on the Wii.
 uint64_t time_base() {
 #ifdef QILIN_DETERMINISTIC_TIME
     return kTimeStart + g_time_reads++ * kTimeStep;
 #else
-    return time_base_unpaused() - g_skipped.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint32_t s = g_pause_seq.load(std::memory_order_acquire);
+        if (s & 1) {  // a pause starting or ending this moment
+            std::this_thread::yield();
+            continue;
+        }
+        const uint64_t frozen = g_frozen.load(std::memory_order_relaxed), skipped = g_skipped.load(std::memory_order_relaxed);
+        const uint64_t host = frozen ? frozen - 1 : time_base_unpaused();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_pause_seq.load(std::memory_order_relaxed) == s) return host - skipped;
+    }
 #endif
 }
 

@@ -62,12 +62,15 @@ void park_if_requested() {
     if (!g_requested_fast.load(std::memory_order_acquire)) return;
     std::unique_lock l(g_mutex);
     if (!g_requested) return;
-    const uint64_t stopped = time_base_unpaused();
+    // The game's clock stands still for every thread while parked (timebase.cpp), and goes on
+    // from here after: the game doesn't see the pause go by, and a disc read finishing meanwhile
+    // is due as soon after the pause as it would have been without it.
+    freeze_time_base();
     g_parked = true;
     g_changed.notify_all();
     g_changed.wait(l, [] { return !g_requested; });
     g_parked = false;
-    skip_time_base(time_base_unpaused() - stopped);  // the game didn't see the pause go by
+    thaw_time_base();
 }
 
 }  // namespace qilin::rt

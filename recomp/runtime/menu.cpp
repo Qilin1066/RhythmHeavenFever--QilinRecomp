@@ -106,6 +106,12 @@ void move_to_display(SDL_Window* w, SDL_DisplayID id) {
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
+// Escape, or a controller's B (its "back"), in a question the menu asks: ImGui closes an ordinary
+// popup on either itself, but never a modal one, so a player with a controller could only answer.
+bool cancel_pressed() {
+    return ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+}
+
 // iPadOS and Android: the menu, the hint and the frame times keep to the
 // screen's safe area (the rounded corners, the home indicator's strip, a
 // camera's cut-out); the picture uses the whole screen. After each NewFrame,
@@ -652,13 +658,16 @@ void Menu::build_frame_times() {
         ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
         ImGui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ImGui::Text("worst %.1f ms", s.worst_ms);
-        // The game draws 60 frames a second, as on the Wii; a faster display
-        // shows each one more than once, with less wait before it's seen.
+        // The game draws a frame a field, as on the Wii: 60 a second, or 50
+        // with the console at PAL 50 Hz; a faster display shows each one more
+        // than once, with less wait before it's seen.
         const double hz = host::display_hz();
+        const double game_hz = console().sixty_hz() ? 60.0 : 50.0;
         if (hz > 0) {
-            const double k = hz / 60.0;
+            const double k = hz / game_hz;
             if (settings().variable_refresh) ImGui::Text("display up to %.0f Hz: variable refresh", hz);
-            else if (std::fabs(k - std::round(k)) * 60.0 > 0.3) ImGui::Text("display %.1f Hz: not a multiple of 60 (uneven)", hz);
+            else if (std::fabs(k - std::round(k)) * game_hz > 0.3)
+                ImGui::Text("display %.1f Hz: not a multiple of %.0f (uneven)", hz, game_hz);
             else if (std::round(k) >= 2) ImGui::Text("display %.0f Hz: each frame shown %d times", hz, int(std::round(k)));
             else ImGui::Text("display %.0f Hz", hz);
         }
@@ -697,7 +706,8 @@ void Menu::draw_menu() {
     if (ImGui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("Quit Beat the Beat? Progress the game hasn't saved yet is lost.");
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
-        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
+        // (A modal popup takes no "cancel" by itself: Escape, and a controller's B, are said here.)
+        if (ImGui::Button("Keep playing") || cancel_pressed()) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
         if (ImGui::Button("Quit")) {
             quit_ = true;
@@ -706,16 +716,33 @@ void Menu::draw_menu() {
         ImGui::EndPopup();
     }
     ImGui::Separator();
+    // A controller's shoulder buttons (LB, RB), or Ctrl+Page Up and Page Down, turn the page: the
+    // tabs were reached only by moving up past everything on a long page (the Display page is
+    // several screens on a small one), then across. Not while a question is asked, a control is
+    // being set or an item is in use (a held shoulder button tunes a slider's speed).
+    constexpr int kPages = 3;
+    int turn = -1;
+    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && !ImGui::IsAnyItemActive() && capture_ < 0) {
+        const bool ctrl = ImGui::GetIO().KeyCtrl;
+        if (ImGui::IsKeyPressed(ImGuiKey_GamepadL1, false) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_PageUp, false)))
+            turn = (page_ + kPages - 1) % kPages;
+        else if (ImGui::IsKeyPressed(ImGuiKey_GamepadR1, false) || (ctrl && ImGui::IsKeyPressed(ImGuiKey_PageDown, false)))
+            turn = (page_ + 1) % kPages;
+    }
     if (ImGui::BeginTabBar("pages")) {
-        if (ImGui::BeginTabItem("Controls")) {
+        const auto flags = [turn](int page) { return turn == page ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None; };
+        if (ImGui::BeginTabItem("Controls", nullptr, flags(0))) {
+            page_ = 0;
             controls_page();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Display")) {
+        if (ImGui::BeginTabItem("Display", nullptr, flags(1))) {
+            page_ = 1;
             display_page();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Game")) {
+        if (ImGui::BeginTabItem("Game", nullptr, flags(2))) {
+            page_ = 2;
             game_page();
             ImGui::EndTabItem();
         }
@@ -806,20 +833,31 @@ void Menu::controls_page() {
         ImGui::EndTable();
     }
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
-    if (ImGui::Button("Back to the defaults")) {
-        s.controls = default_controls();
-        host::controls_changed();
-        note_.clear();
+    // Asked first: every binding set by hand goes at once, a step of the d-pad from the table.
+    if (ImGui::Button("Back to the defaults")) ImGui::OpenPopup("Back to the default controls?");
+    if (ImGui::BeginPopupModal("Back to the default controls?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("Every control goes back to its default: the inputs you added or removed are lost.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep mine is the one chosen
+        if (ImGui::Button("Keep mine") || cancel_pressed()) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Use the defaults")) {
+            s.controls = default_controls();
+            host::controls_changed();
+            note_ = "The controls are the defaults again.";
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 #if defined(QILIN_IOS)
     ImGui::TextDisabled("An input added to one button moves there from another. A tap on the screen counts as the mouse's click.");
-    ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu. A keyboard's F3: frame times.");
+    ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu, LB and RB its pages. A keyboard's F3: frame times.");
 #elif defined(QILIN_ANDROID)
     ImGui::TextDisabled("An input added to one button moves there from another. The buttons on the screen are the app's own, not set here.");
-    ImGui::TextDisabled("Settings at the top right, or a controller's Back + Start (a keyboard: F1 or Esc): this menu.");
+    ImGui::TextDisabled("Settings at the top right, or a controller's Back + Start (a keyboard: F1 or Esc): this menu, LB and RB its pages.");
 #else
     ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3, F9 and F11 are kept for the program.");
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("The pages: a controller's LB and RB, or Ctrl+Page Up and Page Down.");
 #endif
 }
 
@@ -964,7 +1002,12 @@ void Menu::display_page() {
     const float limit = gx::anisotropy_limit();
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr uint32_t kAniso[] = {1, 2, 4, 8, 16};
-    std::snprintf(label, sizeof label, "%ux", s.anisotropy);
+    // As it is used: a setting above what this GPU does (from another computer, or the file)
+    // filters at the GPU's most, and the label said the setting.
+    if (limit > 1.0f && float(s.anisotropy) > limit)
+        std::snprintf(label, sizeof label, "%ux (this GPU's most: %.0fx)", s.anisotropy, double(limit));
+    else
+        std::snprintf(label, sizeof label, "%ux", limit > 1.0f ? s.anisotropy : 1u);
     if (ImGui::BeginCombo("Anisotropic filtering", label)) {
         for (uint32_t a : kAniso) {
             if (float(a) > limit && a > 1) continue;
@@ -1002,7 +1045,12 @@ void Menu::game_page() {
     // Wii's six (the PAL disc has English, German, French, Spanish and
     // Italian), an American Wii's English, French and Spanish.
     const ConsoleRegion& region = g_console_region;
+    // Shown as the console takes it (console.hpp): a language this region's consoles don't offer
+    // (German, kept from a PAL disc, with an American one) is played as the region's own, and
+    // showed as German while the game spoke English.
     int lang = std::clamp(int(s.language), int(Settings::kLanguageLeast), int(Settings::kLanguageMost));
+    if (!(region.languages >> lang & 1u))
+        lang = std::clamp(int(region.default_language), int(Settings::kLanguageLeast), int(Settings::kLanguageMost));
     if (ImGui::BeginCombo("Language", kLanguages[lang])) {
         for (int i = Settings::kLanguageLeast; i <= Settings::kLanguageMost; ++i)
             if ((region.languages >> i & 1u) && ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
@@ -1040,11 +1088,31 @@ void Menu::game_page() {
             ImGui::PushID(int(i));
             ImGui::TextWrapped("%s", save_history_[i].label.c_str());
             ImGui::SameLine();
-            if (ImGui::Button("Restore and quit") && request_save_restore(nand_root(), save_history_[i].file, restore_note_)) {
-                restore_pending_ = true;
-                quit_ = true;
+            // Asked first, as Quit is: it ends the game, and the save it has now stops being the one played.
+            if (ImGui::Button("Restore and quit")) {
+                restore_choice_ = i;
+                ImGui::OpenPopup("Restore this save?");
             }
             ImGui::PopID();
+        }
+        if (ImGui::BeginPopupModal("Restore this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            const bool listed = restore_choice_ < save_history_.size();
+            ImGui::TextUnformatted("The game closes, and starts next time with this copy of the save:");
+            ImGui::TextUnformatted(listed ? save_history_[restore_choice_].label.c_str() : "(no longer listed)");
+            ImGui::TextUnformatted("The save it has now is kept first, as a previous copy. Progress not yet saved is lost.");
+            if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
+            if (ImGui::Button("Keep playing") || cancel_pressed()) ImGui::CloseCurrentPopup();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!listed);
+            if (ImGui::Button("Restore and quit")) {
+                if (listed && request_save_restore(nand_root(), save_history_[restore_choice_].file, restore_note_)) {
+                    restore_pending_ = true;
+                    quit_ = true;
+                }
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndDisabled();
+            ImGui::EndPopup();
         }
         ImGui::TreePop();
     }

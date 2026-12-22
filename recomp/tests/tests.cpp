@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <print>
 #include <random>
@@ -2086,6 +2087,8 @@ void test_libraries() {
 // ---------------------------------------------------------------- native registry
 
 QILIN_NATIVE(TestDouble) { c.r[3] *= 2; }
+// One the game hasn't: left out, and the rest bind.
+QILIN_NATIVE_OPTIONAL(TestNotInTheGame) { c.r[3] = 0; }
 
 void test_natives() {
     CHECK(rt::bind_natives() && rt::natives_bound() == 1);
@@ -2399,7 +2402,24 @@ void test_time_base() {
     rt::skip_time_base(skip);
     const uint64_t game_clock = rt::time_base(), host_clock = rt::time_base_unpaused();
     CHECK(host_clock - game_clock >= skip);
+    // A pause: the clock stands for every reader until the last thaw, then goes on from there
+    // (the 50 ms spent standing don't show; well under half of them may pass in the checks).
+    rt::freeze_time_base();
+    const uint64_t stood = rt::time_base();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(rt::time_base() == stood);
+    rt::freeze_time_base();
+    rt::thaw_time_base();  // an overlapping pause ending: still standing
+    CHECK(rt::time_base() == stood);
+    rt::thaw_time_base();
+    const uint64_t resumed = rt::time_base();
+    CHECK(resumed >= stood && resumed - stood < rt::kTimeBaseHz / 40);
 #endif
+    // A speed that isn't a positive number is refused: the clock keeps its own.
+    rt::set_time_base_speed(0.0);
+    rt::set_time_base_speed(std::numeric_limits<double>::quiet_NaN());
+    rt::set_time_base_speed(-1.0);
+    CHECK(rt::time_base_speed() == 1.0);
 }
 
 // ---------------------------------------------------------------- input script
@@ -2854,9 +2874,10 @@ void test_texture_packs() {
     CHECK(parse_pack_name("TEX1_1024X1024_DF67EAAD439CE8A3_5.PNG", name) && name == "tex1_1024x1024_df67eaad439ce8a3_5.png");
     CHECK(parse_pack_name("TEX1_8X8_M_EC0AA09A5DF31C62_EB9879F4C1AAE431_8.PNG", name) &&
           name == "tex1_8x8_m_ec0aa09a5df31c62_eb9879f4c1aae431_8.png");
+    CHECK(parse_pack_name("TEX1_8X8_EC0AA09A5DF31C62_$_8.PNG", name) && name == "tex1_8x8_ec0aa09a5df31c62_$_8.png");
     for (const char* not_one : {"f281725135c725fc_I8_8x4", "f281725135c725fc_I8_8x4_a11816d7c1a769ae.png", "e5b49d1f08c969e1_C4_8x8.png",
                                 "f281725135c725f_I8_8x4.png", "f281725135c725fc_XY_8x4.png", "f281725135c725fc_I8_8x4x.png", "f281725135c725fc_I8_0x4.png",
-                                "frame_00001.png", "tex1_4x2_89614b7813c0bd7f_5_mip1.png", "tex1_8x8_ec0aa09a5df31c62_$_8.png",
+                                "frame_00001.png", "tex1_4x2_89614b7813c0bd7f_5_mip1.png", "tex1_8x8_ec0aa09a5df31c62_$_5.png",
                                 "tex1_8x8_ec0aa09a5df31c62_8.png", "tex1_8x8_ec0aa09a5df31c62_eb9879f4c1aae431_5.png"})
         CHECK(!parse_pack_name(not_one, name));
     CHECK(texture_format_name(kTexRgb5A3) == "RGB5A3" && texture_format_name(7) == "F7");

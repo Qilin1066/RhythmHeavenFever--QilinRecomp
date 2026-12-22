@@ -47,6 +47,11 @@ std::mutex g_sample_lock;
 std::unordered_map<uint64_t, uint64_t> g_samples;  // the thread's slot in the top 8 bits, the address below -> samples
 std::vector<std::pair<DWORD, HANDLE>> g_sample_threads;  // a slot's thread id and handle (kept open for its name)
 uint64_t g_sample_ticks = 0;
+// When sampling began, and the steady clock at the last tick (under g_sample_lock): the shares
+// of a core are of the time sampled. Counted in ticks, they took each Sleep(1) as a millisecond,
+// where a tick is a millisecond and more (the sleep rounds up, and suspending and reading each
+// busy thread takes its time), so "threads busy" and each thread's "% of a core" read high.
+std::chrono::steady_clock::time_point g_sample_from, g_sample_last;
 constexpr unsigned kSampleSlots = 255;  // more threads than that: the last slot takes the rest
 
 // The CPU's cycles (as QueryThreadCycleTime counts them) in a millisecond of one thread's CPU
@@ -101,6 +106,10 @@ void sample_forever() {
     std::unordered_map<DWORD, Sampled> threads;
     std::vector<std::pair<uint64_t, uint64_t>> found;  // key, samples
     found.reserve(256);
+    {
+        std::lock_guard l(g_sample_lock);
+        g_sample_from = g_sample_last = std::chrono::steady_clock::now();
+    }
     for (unsigned tick = 0;; ++tick) {
         if (tick % 100 == 0) {  // new threads (each guest thread has its own)
             const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -173,6 +182,7 @@ void sample_forever() {
         {
             std::lock_guard l(g_sample_lock);
             ++g_sample_ticks;
+            g_sample_last = std::chrono::steady_clock::now();
             for (const auto& [key, n] : found) g_samples[key] += n;
         }
         Sleep(1);
@@ -222,9 +232,11 @@ void report_samples() {
     if (!sampling()) return;
     std::unordered_map<uint64_t, uint64_t> samples;
     uint64_t ticks;
+    double ms = 0;  // the time sampled, in milliseconds (a sample is a millisecond of CPU time)
     {
         std::lock_guard l(g_sample_lock);
         samples = g_samples, ticks = g_sample_ticks;
+        ms = std::chrono::duration<double, std::milli>(g_sample_last - g_sample_from).count();
     }
     const HANDLE proc = GetCurrentProcess();
     SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
@@ -262,8 +274,8 @@ void report_samples() {
     }
     std::vector<std::pair<std::string, uint64_t>> top(by_name.begin(), by_name.end());
     std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-    std::fprintf(stderr, "qilin_run: samples: %llu ticks, %.2f threads busy on average (%llu busy samples, %llu waiting)\n",
-                 static_cast<unsigned long long>(ticks), ticks ? double(busy) / double(ticks) : 0.0,
+    std::fprintf(stderr, "qilin_run: samples: %llu ticks over %.1f s, %.2f threads busy on average (%llu busy samples, %llu waiting)\n",
+                 static_cast<unsigned long long>(ticks), ms / 1000.0, ms > 0 ? double(busy) / ms : 0.0,
                  static_cast<unsigned long long>(busy), static_cast<unsigned long long>(idle));
     for (size_t i = 0; i < top.size() && i < 60; ++i)
         std::fprintf(stderr, "qilin_run:   %6.2f%%  %s\n", busy ? 100.0 * double(top[i].second) / double(busy) : 0.0, top[i].first.c_str());
@@ -286,7 +298,7 @@ void report_samples() {
         const std::string name = slot < slots.size() ? sampled_thread_name(proc, slots[slot].second) : std::string("(the rest)");
         std::fprintf(stderr, "qilin_run: thread %llu (tid %lu) %s: %.2f%% of the busy samples, %.0f%% of a core\n",
                      static_cast<unsigned long long>(slot), slot < slots.size() ? static_cast<unsigned long>(slots[slot].first) : 0ul,
-                     name.c_str(), 100.0 * double(n) / double(busy), ticks ? 100.0 * double(n) / double(ticks) : 0.0);
+                     name.c_str(), 100.0 * double(n) / double(busy), ms > 0 ? 100.0 * double(n) / ms : 0.0);
         std::vector<std::pair<std::string, uint64_t>> mine(by_thread[slot].begin(), by_thread[slot].end());
         std::sort(mine.begin(), mine.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
         for (size_t i = 0; i < mine.size() && i < 15; ++i)
@@ -321,6 +333,11 @@ bool profiling() {
 void start_sampling() {
 #if defined(_WIN32)
     if (sampling()) std::thread(sample_forever).detach();
+#else
+    // The sampler is Windows' (it suspends and reads each thread): said, where it was silently
+    // nothing. QILIN_PROFILE's sections work everywhere; perf (Linux) or Instruments (macOS) sample.
+    if (env_flag("QILIN_SAMPLE"))
+        std::fprintf(stderr, "qilin_run: QILIN_SAMPLE samples on Windows only: here, QILIN_PROFILE=1 or the system's profiler (perf, Instruments)\n");
 #endif
 }
 

@@ -287,15 +287,64 @@ void adopt_boot_thread(const Context* c) {
     g_running = t_self;
 }
 
+namespace {
+// More of OSThread, for the report: the suspend count, the base priority,
+// the mutex it waits for, and the active list's link (every thread the OS
+// knows, from OSCreateThread to its exit; its head in low memory).
+constexpr uint32_t kSuspend = 716, kBasePriority = 724, kMutexWaited = 752, kActiveNext = 764;
+constexpr uint32_t kActiveHead = 0x800000DCu;
+constexpr uint16_t kWaiting = 4;
+
+const char* state_name(uint16_t state) {
+    switch (state) {
+    case 0: return "not started or ended";
+    case kReady: return "ready";
+    case kRunning: return "running";
+    case kWaiting: return "waiting";
+    case kMoribund: return "ended, not yet joined";
+    default: return "?";
+    }
+}
+
+bool guest_word_ok(uint32_t a) { return a % 4 == 0 && guest_range_ok(a, 4); }
+
+void report_thread(uint32_t t, const Host* h) {
+    if (!guest_range_ok(t, kActiveNext + 8)) {
+        std::fprintf(stderr, "qilin_run: guest thread %08X: outside guest memory\n", t);
+        return;
+    }
+    const uint16_t state = peek16(t + kState);
+    const uint32_t mutex = ld(t + kMutexWaited), queue = ld(t + kQueue);
+    std::fprintf(stderr, "qilin_run: guest thread %08X: %s (state %u), priority %u (base %u), suspended %d time(s)", t, state_name(state),
+                 state, ld(t + kPriority), ld(t + kBasePriority), static_cast<int32_t>(ld(t + kSuspend)));
+    if (state == kWaiting && queue) std::fprintf(stderr, ", sleeping on queue %08X", queue);
+    else if (queue) std::fprintf(stderr, ", in queue %08X", queue);
+    if (mutex) std::fprintf(stderr, ", waiting for mutex %08X", mutex);
+    // (A host thread goes when its guest thread ends: one without, not ended, hasn't run yet.)
+    const bool ended = state == 0 || state == kMoribund;
+    std::fprintf(stderr, "%s\n", !h && !ended      ? " (it hasn't run yet)"
+                                 : t == g_running ? " (its host thread has the run token; stack as last synced)"
+                                                  : "");
+    if (h && h->ctx) report_stack(*h->ctx);
+}
+}  // namespace
+
 void report_threads() {
     std::lock_guard l(g_lock);
     std::fprintf(stderr, "qilin_run: scheduler: current thread %08X, run queue bits %08X, reschedule %d, hint %u\n",
                  ld(kCurrentThread), ld(g.bits), static_cast<int32_t>(ld(g.reschedule)), ld(g.hint));
-    for (const auto& [t, h] : g_hosts) {
-        std::fprintf(stderr, "qilin_run: guest thread %08X: state %u, priority %u, queue %08X%s\n", t, peek16(t + kState),
-                     ld(t + kPriority), ld(t + kQueue), t == g_running ? " (its host thread has the run token; stack as last synced)" : "");
-        if (h.ctx) report_stack(*h.ctx);
+    // Every thread on the OS's active list, the ones that never ran (created and still suspended,
+    // often what a stuck game waits on) included, then any host thread's that isn't on it.
+    std::map<uint32_t, bool> told;
+    uint32_t t = guest_word_ok(kActiveHead) ? ld(kActiveHead) : 0;
+    for (unsigned n = 0; t && n < 256 && !told.contains(t); ++n) {
+        told[t] = true;
+        const auto it = g_hosts.find(t);
+        report_thread(t, it == g_hosts.end() ? nullptr : &it->second);
+        t = guest_range_ok(t + kActiveNext, 4) ? ld(t + kActiveNext) : 0;
     }
+    for (const auto& [ht, h] : g_hosts)
+        if (!told.contains(ht)) report_thread(ht, &h);
 }
 
 void wait_forever() {

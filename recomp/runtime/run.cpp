@@ -11,6 +11,7 @@
 // it, 4 another copy of the game has the data folder, 70 it crashed
 // (report.hpp: the report is in the log). Runtime code:
 // no std::format.
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -174,11 +175,20 @@ int main(int argc, char** argv) {
     // pressed, for 20 s: to check a controller without the game.
     if (argc == 2 && std::strcmp(argv[1], "--controllers") == 0) return rt::host::test_controllers(20) ? 0 : 2;
 #endif
-    if (argc != 2) {
-        std::fprintf(stderr, "qilin_run: %s\n", kBuild);
-        std::fprintf(stderr, "usage: qilin_run <extracted disc folder | main.dol>\n"
-                             "       qilin_run --controllers   (lists the controllers and shows their buttons as pressed)\n");
-        return 2;
+    // --help and --version answer on standard output and end there (exit 0), as qilin's do: taken
+    // as the disc's folder, --help was "can't be opened" and --version a main.dol not found.
+    if (argc == 2 && (std::strcmp(argv[1], "--version") == 0)) {
+        std::printf("%s\n", kBuild);
+        return 0;
+    }
+    const bool help = argc == 2 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0);
+    if (argc != 2 || help) {
+        std::FILE* to = help ? stdout : stderr;
+        std::fprintf(to, "qilin_run: %s\n", kBuild);
+        std::fprintf(to, "usage: qilin_run <extracted disc folder | main.dol>\n"
+                         "       qilin_run --controllers   (lists the controllers and shows their buttons as pressed)\n"
+                         "       qilin_run --version\n");
+        return help ? 0 : 2;
     }
     rt::bot::at_end = rt::report_threads;  // a bot's run ends with where the threads are
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID) && !defined(QILIN_HEADLESS_ONLY)  // (an app runs once, in a container of its own)
@@ -225,6 +235,14 @@ int main(int argc, char** argv) {
     const auto dol = Dol::load(dol_path);
     if (!dol) {
         std::fprintf(stderr, "qilin_run: %s: %s\n", utf8_path(dol_path).c_str(), dol.error().c_str());
+        // A disc image given where the extracted folder goes (dropped on the game, or named on a
+        // command line): said what to do with it, not only that it isn't a DOL.
+        std::string ext = utf8_path(arg.extension());
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (!folder && (ext == ".iso" || ext == ".rvz" || ext == ".wia" || ext == ".wbfs" || ext == ".gcz" || ext == ".ciso" ||
+                        ext == ".gcm" || ext == ".nkit"))
+            std::fprintf(stderr, "qilin_run: that is a disc image: the game runs from the disc extracted to a folder "
+                                 "(`qilin extract <image> --out <folder>`, or the launcher), given as that folder\n");
         if (std::error_code ec; folder && !std::filesystem::exists(dol_path, ec))
             std::fprintf(stderr, "qilin_run: %s has no sys/main.dol: %s\n", utf8_path(arg).c_str(), folder_advice(arg).c_str());
         return 2;

@@ -107,6 +107,7 @@ struct Args {
 };
 
 uint32_t parse_u32(std::string_view s) {
+    const std::string_view written = s;  // (said whole: "0x" alone said "not a number: ")
     int radix = 10;
     if (s.starts_with("0x") || s.starts_with("0X")) {
         s.remove_prefix(2);
@@ -114,17 +115,72 @@ uint32_t parse_u32(std::string_view s) {
     }
     uint32_t v = 0;
     const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), v, radix);
-    if (ec != std::errc{} || end != s.data() + s.size()) throw Failure{std::format("not a number: {}", s)};
+    if (s.empty() || ec != std::errc{} || end != s.data() + s.size())
+        throw Failure{std::format("not a number: {}{}", written, ec == std::errc::result_out_of_range ? " (above 0xFFFFFFFF)" : "")};
     return v;
+}
+
+// The options each command takes: any other was read and then ignored (`qilin cfg main.dol -o
+// out.txt` printed the listing and wrote no file, `qilin info --range ...` did nothing with it).
+struct CommandOptions {
+    std::string_view command;
+    std::string_view options;  // space-separated
+};
+constexpr CommandOptions kCommandOptions[] = {
+    {"info", "--json"},
+    {"insns", "-o"},
+    {"disasm", "--base -o"},
+    {"profile", ""},
+    {"cfg", "--json"},
+    {"coverage", "--list"},
+    {"suspects", ""},
+    {"lift", "--out --range --only --runtime --symbols --build"},
+    {"hwaccess", "--json"},
+    {"symbols", "--decomp -o"},
+};
+
+const CommandOptions* command_options(std::string_view command) {
+    for (const CommandOptions& c : kCommandOptions)
+        if (c.command == command) return &c;
+    return nullptr;
+}
+
+bool takes_option(const CommandOptions& c, std::string_view option) {
+    for (std::string_view rest = c.options; !rest.empty();) {
+        const size_t space = rest.find(' ');
+        if (rest.substr(0, space) == option) return true;
+        rest = space == std::string_view::npos ? std::string_view{} : rest.substr(space + 1);
+    }
+    return false;
 }
 
 Args parse_args(std::span<char*> argv) {
     Args a;
     a.command = argv[1];
+    const CommandOptions* allowed = command_options(a.command);
+    if (!allowed) throw Failure{std::format("unknown command {} (qilin --help lists them)", a.command)};
+    std::set<std::string, std::less<>> given;
     for (size_t i = 2; i < argv.size(); ++i) {
         const std::string_view arg = argv[i];
+        if (arg.starts_with("-") && arg.size() > 1) {
+            // Said here, not taken in silence: an option this command doesn't use, or one given twice
+            // (the last one won, so `-o a.txt ... -o b.txt` wrote only b.txt).
+            const std::string_view known[] = {"-o", "--json", "--base", "--list", "--out", "--symbols",
+                                              "--decomp", "--runtime", "--build", "--only", "--range"};
+            if (std::ranges::find(known, arg) != std::end(known)) {
+                if (!takes_option(*allowed, arg))
+                    throw Failure{std::format("{} doesn't take {}{}", a.command, arg,
+                                              allowed->options.empty() ? std::string(" (it takes no options)")
+                                                                       : std::format(" (it takes {})", allowed->options))};
+                if (!given.insert(std::string(arg)).second) throw Failure{std::format("{} is given twice", arg)};
+            }
+        }
         auto value = [&]() -> std::string {
             if (i + 1 >= argv.size()) throw Failure{std::format("{} needs a value", arg)};
+            // An option where the value goes (`-o --json x.json`) is the value forgotten, not a
+            // file named "--json".
+            if (const std::string_view next = argv[i + 1]; next.starts_with("--"))
+                throw Failure{std::format("{} needs a value, before {}", arg, next)};
             return argv[++i];
         };
         if (arg == "-o") a.out = value();
@@ -660,12 +716,13 @@ int cmd_identify(int argc, char** argv) {
         const std::string_view a = argv[i];
         if (a == "--json") json = true;
         else if (a == "--build" && i + 1 < argc) build = argv[++i];
-        else if (a == "--build") problem = "identify: --build needs the title of a build";
+        else if (a == "--build" && problem.empty()) problem = "identify: --build needs the title of a build";
         else if (!a.starts_with("-") && !path) path = std::string(a);
-        else problem = std::format("identify: unexpected argument {}", a);
+        else if (problem.empty()) problem = std::format("identify: unexpected argument {}", a);
     }
-    if (!path) problem = "identify takes one folder";
-    if (!json) problem = "identify needs --json";
+    // The first thing wrong is said (a second folder was reported as a missing --json).
+    if (!path && problem.empty()) problem = "identify takes one folder";
+    if (!json && problem.empty()) problem = "identify needs --json";
     Identity id;
     if (!problem.empty()) {
         id.message = problem;
@@ -688,7 +745,10 @@ int cmd_extract(int argc, char** argv) {
     std::optional<std::string> image, out;
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
-        if ((a == "--out" || a == "-o") && i + 1 < argc) {
+        if ((a == "--out" || a == "-o") && out) {
+            std::println(stderr, "qilin extract: the folder to extract into is given twice");
+            return 2;
+        } else if ((a == "--out" || a == "-o") && i + 1 < argc) {
             out = argv[++i];
         } else if (a == "--out" || a == "-o") {
             std::println(stderr, "qilin extract: {} needs the folder to extract into", a);
@@ -722,13 +782,21 @@ int main(int argc, char** argv) {
     const CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();
-    if (argc >= 2 && std::string_view(argv[1]) == "identify") return cmd_identify(argc, argv);
+    // --help (or -h) anywhere asks for the usage (`qilin lift --help` said "unknown option --help").
+    // Not for identify, whose every answer is JSON for the launcher.
+    const bool identifying = argc >= 2 && std::string_view(argv[1]) == "identify";
+    for (int i = 1; i < argc && !identifying; ++i)
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h" || (i == 1 && std::string_view(argv[i]) == "help"))
+            return usage(stdout, 0);
+    if (identifying) return cmd_identify(argc, argv);
     if (argc >= 2 && std::string_view(argv[1]) == "extract") return cmd_extract(argc, argv);
-    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h" || std::string_view(argv[1]) == "help"))
-        return usage(stdout, 0);
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::println("qilin " QILIN_VERSION);
         return 0;
+    }
+    if (argc >= 2 && !command_options(argv[1])) {
+        std::println(stderr, "qilin: unknown command {}", argv[1]);
+        return usage();
     }
     if (argc < 3) return usage();
     try {

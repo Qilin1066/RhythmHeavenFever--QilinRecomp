@@ -570,6 +570,11 @@ uint64_t time_base();
 // to the time the game doesn't see pass (the settings menu: pause.cpp).
 uint64_t time_base_unpaused();
 void skip_time_base(uint64_t ticks);
+// A pause (pause.cpp): from freeze to thaw the game's clock stands still for
+// every thread, then goes on from where it stopped (the time between is
+// skipped). Pauses may overlap: the clock runs again when the last ends.
+void freeze_time_base();
+void thaw_time_base();
 // The game's clock may run a little faster or slower than the host's, by
 // `speed`: the display lock sets it at start (host.cpp), the vblank lock
 // steers it by a little while the game runs (gx_vulkan.cpp). Any thread may

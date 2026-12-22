@@ -1,7 +1,10 @@
 // revolution/os and revolution/base, native: what lifted code calls of them
 // (the runtime's to-do list, tools/analysis/runtime_todo.py), added as
 // bring-up reaches each one. Runtime code: no std::format.
+#include <algorithm>
+#include <bit>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -206,12 +209,183 @@ QILIN_NATIVE(__write_file) {
 }
 
 // ---- the game ending itself ----
-// OSPanic(file, line, format, ...): the SDK prints and halts. The format is
-// shown as written (its arguments aren't formatted), with where it came
+// A variadic call's arguments as the PowerPC EABI passes them: words in r3-r10
+// (a 64-bit one in a pair that starts at an odd register), doubles in f1-f8,
+// the rest in the caller's parameter area, 8 bytes above its stack pointer
+// (a native makes no frame of its own), 64-bit ones there 8-aligned. Reads
+// past guest memory give 0 (it is a message being shown, not the game).
+struct GuestArgs {
+    const Context& c;
+    unsigned gpr, fpr = 1;
+    uint32_t stack;
+    GuestArgs(const Context& ctx, unsigned first) : c(ctx), gpr(first), stack(ctx.r[1] + 8) {}
+    uint32_t mem32(uint32_t a) const { return guest_range_ok(a, 4) ? peek32(a) : 0; }
+    uint32_t word() {
+        if (gpr <= 10) return c.r[gpr++];
+        const uint32_t v = mem32(stack);
+        stack += 4;
+        return v;
+    }
+    uint64_t dword() {
+        if (gpr <= 9) {
+            gpr += (gpr & 1) ^ 1;  // to the odd register
+            const uint64_t v = uint64_t(c.r[gpr]) << 32 | c.r[gpr + 1];
+            gpr += 2;
+            return v;
+        }
+        gpr = 11;
+        stack = (stack + 7) & ~7u;
+        const uint64_t v = uint64_t(mem32(stack)) << 32 | mem32(stack + 4);
+        stack += 8;
+        return v;
+    }
+    double fp() {
+        if (fpr <= 8) return c.f[fpr++];
+        stack = (stack + 7) & ~7u;
+        const uint64_t bits = uint64_t(mem32(stack)) << 32 | mem32(stack + 4);
+        stack += 8;
+        return std::bit_cast<double>(bits);
+    }
+};
+
+// A guest string for %s: at most `most` characters; a pointer outside guest
+// memory is named, not followed.
+std::string guest_text(uint32_t addr, size_t most) {
+    if (!addr) return "(null)";
+    std::string out;
+    for (uint32_t i = 0; out.size() < most; ++i) {
+        if (!guest_range_ok(addr + i, 1)) {
+            if (i == 0) {
+                char bad[48];
+                std::snprintf(bad, sizeof bad, "(a string at %08X, outside memory)", addr);
+                return bad;
+            }
+            break;
+        }
+        const char ch = static_cast<char>(peek8(addr + i));
+        if (!ch) break;
+        out += ch;
+    }
+    return out;
+}
+
+// printf's formatting of `format` with a variadic call's arguments from
+// register `first_gpr` on (C99's conversions and lengths, as MSL's vprintf
+// takes them). For a message the game shows as it ends: at most 4 KB.
+std::string format_guest(const std::string& format, const Context& c, unsigned first_gpr) {
+    GuestArgs args(c, first_gpr);
+    std::string out;
+    char piece[512];
+    for (size_t i = 0; i < format.size() && out.size() < 4096;) {
+        if (format[i] != '%') {
+            out += format[i++];
+            continue;
+        }
+        const size_t start = i++;
+        std::string spec = "%";
+        while (i < format.size() && std::strchr("-+ #0", format[i])) spec += format[i++];
+        // Widths and precisions as given (an argument's for '*'), held to 256: a message, not a
+        // way to make a megabyte of spaces.
+        const auto number = [&] {
+            int n = 0;
+            while (i < format.size() && format[i] >= '0' && format[i] <= '9') n = std::min(n * 10 + (format[i++] - '0'), 256);
+            return n;
+        };
+        if (i < format.size() && format[i] == '*') {
+            ++i;
+            const int64_t w = static_cast<int32_t>(args.word());  // negative: left-justified
+            if (w < 0) spec += '-';
+            spec += std::to_string(std::min<int64_t>(w < 0 ? -w : w, 256));
+        } else if (i < format.size() && format[i] >= '1' && format[i] <= '9') {
+            spec += std::to_string(number());
+        }
+        int precision = -1;
+        if (i < format.size() && format[i] == '.') {
+            ++i;
+            if (i < format.size() && format[i] == '*') {
+                ++i;
+                precision = std::min(static_cast<int32_t>(args.word()), 256);  // negative: as if none was given
+            } else {
+                precision = number();
+            }
+            if (precision >= 0) spec += "." + std::to_string(precision);
+        }
+        unsigned longs = 0;  // 0 int, 1 h, 2 hh, 3 l, 4 ll
+        while (i < format.size() && std::strchr("hlLqjzt", format[i])) {
+            const char l = format[i++];
+            if (l == 'h') longs = longs == 1 ? 2 : 1;
+            else if (l == 'l') longs = longs == 3 ? 4 : 3;
+            else if (l == 'L' || l == 'q' || l == 'j') longs = 4;
+            else longs = 3;  // z, t: 32 bits on the console
+        }
+        if (i >= format.size()) {
+            out += format.substr(start);
+            break;
+        }
+        const char conv = format[i++];
+        switch (conv) {
+        case 'd':
+        case 'i': {
+            const int64_t v = longs == 4 ? static_cast<int64_t>(args.dword())
+                              : longs == 2 ? static_cast<int8_t>(args.word())
+                              : longs == 1 ? static_cast<int16_t>(args.word())
+                                           : static_cast<int32_t>(args.word());
+            std::snprintf(piece, sizeof piece, (spec + "lld").c_str(), static_cast<long long>(v));
+            out += piece;
+            break;
+        }
+        case 'u':
+        case 'o':
+        case 'x':
+        case 'X': {
+            const uint64_t v = longs == 4 ? args.dword() : longs == 2 ? uint8_t(args.word()) : longs == 1 ? uint16_t(args.word()) : args.word();
+            std::snprintf(piece, sizeof piece, (spec + "ll" + conv).c_str(), static_cast<unsigned long long>(v));
+            out += piece;
+            break;
+        }
+        case 'c':
+            std::snprintf(piece, sizeof piece, (spec + "c").c_str(), static_cast<int>(static_cast<unsigned char>(args.word())));
+            out += piece;
+            break;
+        case 's': {
+            const std::string text = guest_text(args.word(), precision >= 0 ? size_t(precision) : 1024);
+            if (spec == "%" || spec.size() == 1) {
+                out += text;  // (whole: a piece's buffer would cut a long one)
+            } else {
+                std::snprintf(piece, sizeof piece, (spec + "s").c_str(), text.c_str());
+                out += piece;
+            }
+            break;
+        }
+        case 'p':
+            std::snprintf(piece, sizeof piece, "0x%08X", args.word());
+            out += piece;
+            break;
+        case 'f':
+        case 'F':
+        case 'e':
+        case 'E':
+        case 'g':
+        case 'G':
+        case 'a':
+        case 'A':
+            std::snprintf(piece, sizeof piece, (spec + conv).c_str(), args.fp());
+            out += piece;
+            break;
+        case 'n': args.word(); break;  // where to store the count: nothing is stored
+        case '%': out += '%'; break;
+        default: out += format.substr(start, i - start); break;  // not a conversion: as written
+        }
+    }
+    return out;
+}
+
+// OSPanic(file, line, format, ...): the SDK prints and halts. The message is
+// formatted with its arguments, as the console prints it, with where it came
 // from, and the run stops.
 QILIN_NATIVE(OSPanic) {
     const std::string file = guest_cstring(c.r[3], 256, c.lr - 4, "OSPanic's file name");
-    const std::string message = guest_cstring(c.r[5], 1024, c.lr - 4, "OSPanic's message");
+    const std::string message = format_guest(guest_cstring(c.r[5], 1024, c.lr - 4, "OSPanic's message"), c, 6);
     std::fprintf(stderr, "qilin_run: OSPanic in %s line %u: %s\n", file.c_str(), c.r[4], message.c_str());
     throw Stop{Stop::Trap, c.lr - 4, c.r[4]};
 }
