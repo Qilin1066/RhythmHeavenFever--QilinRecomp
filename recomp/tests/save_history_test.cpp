@@ -57,7 +57,12 @@ int main() {
         fs::create_directory_symlink(elsewhere, link, link_error);
         if (!link_error) {  // (Windows without developer mode can't make one: nothing to check there)
             { std::ofstream(elsewhere / "save.dat", std::ios::binary) << "linked save"; }
-            check(qilin::rt::keep_before_change(nand, link / "save.dat", error), "a save in a linked folder is kept before a change");
+            check(qilin::rt::keep_before_change(nand, link / "save.dat", error) &&
+                      fs::exists(folder / "save-backups/title/linked/save.dat.history"),
+                  "a save in a linked folder is kept before a change");
+            // Its copy is the linked title's, not the game's: taken out so the history counts below
+            // see only the saves they made.
+            fs::remove_all(folder / "save-backups/title/linked");
             fs::remove(link, link_error);
         }
     }

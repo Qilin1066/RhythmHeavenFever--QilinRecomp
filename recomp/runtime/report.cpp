@@ -96,8 +96,8 @@ void pause_a_moment() {
             std::snprintf(text, sizeof text, "a stop nothing caught (kind %u, at %08X, value %08X)", static_cast<unsigned>(s.kind), s.pc,
                           s.value);
             what = text;
-        } catch (const Exit& e) {
-            std::snprintf(text, sizeof text, "the game's end (status %d) where nothing could end the program", e.code);
+        } catch (const Exit& end) {
+            std::snprintf(text, sizeof text, "the game's end (status %d) where nothing could end the program", end.code);
             what = text;
         } catch (const ThreadEnd&) {
             what = "a guest thread's end outside its host thread";
