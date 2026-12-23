@@ -47,6 +47,59 @@ inline void append32(Bytes& b, uint32_t v) {
 }
 inline void append(Bytes& b, const uint8_t* p, size_t n) { b.insert(b.end(), p, p + n); }
 
+// ---------------------------------------------------------------- SHA-1, for the WIA and RVZ headers
+
+// FIPS 180-4, written out plainly (the reader's own is checked against it).
+inline std::array<uint8_t, 20> sha1(const uint8_t* data, size_t size) {
+    Bytes m(data, data + size);
+    m.push_back(0x80);
+    while (m.size() % 64 != 56) m.push_back(0);
+    for (int i = 7; i >= 0; --i) m.push_back(static_cast<uint8_t>((uint64_t{size} * 8) >> (8 * i)));
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    const auto rol = [](uint32_t x, int n) { return (x << n) | (x >> (32 - n)); };
+    for (size_t at = 0; at < m.size(); at += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i)
+            w[i] = uint32_t{m[at + 4 * i]} << 24 | uint32_t{m[at + 4 * i + 1]} << 16 | uint32_t{m[at + 4 * i + 2]} << 8 | m[at + 4 * i + 3];
+        for (int i = 16; i < 80; ++i) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20) f = (b & c) | (~b & d), k = 0x5A827999u;
+            else if (i < 40) f = b ^ c ^ d, k = 0x6ED9EBA1u;
+            else if (i < 60) f = (b & c) | (b & d) | (c & d), k = 0x8F1BBCDCu;
+            else f = b ^ c ^ d, k = 0xCA62C1D6u;
+            const uint32_t t = rol(a, 5) + f + e + k + w[i];
+            e = d, d = c, c = rol(b, 30), b = a, a = t;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
+    }
+    std::array<uint8_t, 20> out{};
+    for (int i = 0; i < 20; ++i) out[i] = static_cast<uint8_t>(h[i / 4] >> (24 - 8 * (i % 4)));
+    return out;
+}
+
+// A WIA or RVZ file's three header hashes, as its writer leaves them: the partition entries'
+// (in the disc header), the disc header's (in the header), the header's own (of what precedes it).
+inline void rehash(Bytes& file) {
+    const size_t d = 0x48;
+    const uint32_t disc_struct = uint32_t{file[12]} << 24 | uint32_t{file[13]} << 16 | uint32_t{file[14]} << 8 | file[15];
+    const auto be = [&](size_t at, int n) {
+        uint64_t v = 0;
+        for (int i = 0; i < n; ++i) v = v << 8 | file[at + i];
+        return v;
+    };
+    const uint64_t parts = be(d + 0x90, 4) * be(d + 0x94, 4), parts_at = be(d + 0x98, 8);
+    if (parts && parts_at + parts <= file.size()) {
+        const auto h = sha1(file.data() + parts_at, static_cast<size_t>(parts));
+        std::memcpy(file.data() + d + 0xA0, h.data(), 20);
+    }
+    const auto h2 = sha1(file.data() + d, disc_struct);
+    std::memcpy(file.data() + 0x10, h2.data(), 20);
+    const auto h1 = sha1(file.data(), 0x34);
+    std::memcpy(file.data() + 0x34, h1.data(), 20);
+}
+
 // ---------------------------------------------------------------- the padding, as the discs have it
 
 // A 32 KiB window of the discs' padding from a 68-byte seed, written out
@@ -476,6 +529,24 @@ inline Bytes write_wia(const Source& source, const Spec& spec) {
     put32(file, d + 0xD0, static_cast<uint32_t>(groups_stored.size()));
     file.insert(file.end(), groups_stored.begin(), groups_stored.end());
     put64(file, 0x2C, file.size());
+    rehash(file);
+    return file;
+}
+
+// CISO: blocks of `block`, those wholly zero left out (map byte 0); the last one stored only as far
+// as the disc goes.
+inline Bytes write_ciso(const Bytes& iso, uint32_t block) {
+    Bytes file(0x8000, 0);
+    std::memcpy(file.data(), "CISO", 4);
+    for (int i = 0; i < 4; ++i) file[4 + i] = static_cast<uint8_t>(block >> (8 * i));
+    for (size_t k = 0; uint64_t{k} * block < iso.size(); ++k) {
+        const size_t at = k * block, n = std::min<size_t>(block, iso.size() - at);
+        if (k > 0 && std::all_of(iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + n),
+                                 [](uint8_t c) { return c == 0; }))
+            continue;
+        file[8 + k] = 1;
+        file.insert(file.end(), iso.begin() + static_cast<std::ptrdiff_t>(at), iso.begin() + static_cast<std::ptrdiff_t>(at + n));
+    }
     return file;
 }
 
@@ -780,6 +851,92 @@ inline int run_compressed_disc_tests() {
             uint8_t b[4];
             c.check(!image->read_partition(0, 0, b), "Wii GCZ: no decrypted data");
         }
+    }
+
+    // The SHA-1s every WIA and RVZ header carries: the reader's own against the test's, and a
+    // damaged header, disc header or partition entry refused at the open, with what is damaged.
+    {
+        const uint8_t abc[] = {'a', 'b', 'c'};
+        const auto h = sha1(abc, 3);
+        c.check(h[0] == 0xA9 && h[1] == 0x99 && h[16] == 0x9C && h[17] == 0xD0 && h[19] == 0x9D, "SHA-1 of \"abc\" (FIPS 180-4's example)");
+        const Bytes file = write_wia(wii, {true, kZstd, 0x8000});
+        struct Damage {
+            size_t at;
+            const char* said;
+        };
+        for (const Damage& damage : {Damage{0x24, "its header is damaged"}, Damage{0x48 + 0x0C, "its disc header is damaged"},
+                                     Damage{0x48 + 0xDC + 16, "its partition entries are damaged"}}) {
+            Bytes bad = file;
+            bad[damage.at] ^= 0x10;
+            auto image = Image::open(reader(bad), bad.size());
+            c.check(!image && image.error().contains(damage.said), damage.said, image ? "opened" : image.error());
+        }
+        // Sizes a damaged image gives (hashes made to match): refused, not gigabytes read into memory.
+        Bytes huge = file;
+        put32(huge, 0x48 + 0xD0, 0x7FFFFFF0u);  // the group table's stored size
+        rehash(huge);
+        auto image = Image::open(reader(huge), huge.size());
+        c.check(!image && image.error().contains("too large"), "a group table's stored size of 2 GiB", image ? "opened" : image.error());
+        huge = file;
+        put32(huge, 0x48 + 0x94, 0x10000000u);  // a partition entry's size
+        rehash(huge);
+        image = Image::open(reader(huge), huge.size());
+        c.check(!image && image.error().contains("implausible"), "a partition entry of 256 MiB", image ? "opened" : image.error());
+    }
+
+    // GCZ: a block stored as it is whose place is shorter than the block (the next block's pointer
+    // too close) is damaged, not read on into the next block's bytes.
+    {
+        const Bytes file = write_gcz(gc.iso, 0x4000);
+        Bytes bad = file;
+        const auto pointer = [&](size_t i) {
+            uint64_t v = 0;
+            for (int k = 7; k >= 0; --k) v = v << 8 | bad[32 + 8 * i + static_cast<size_t>(k)];
+            return v;
+        };
+        const uint64_t second = pointer(1) & ~(1ull << 63), third = second + 0x100;  // block 1 (stored) keeps 0x100 bytes
+        for (int k = 0; k < 8; ++k) bad[32 + 16 + static_cast<size_t>(k)] = static_cast<uint8_t>(third >> (8 * k));
+        auto image = Image::open(reader(bad), bad.size());
+        Bytes block(0x4000);
+        c.check(image && !image->read_disc(0x4000, block), "GCZ: a stored block shorter than its size is an error");
+        if (image) {
+            const auto r = image->read_disc(0x4000, block);
+            c.check(!r && r.error().contains("damaged"), "GCZ: the short block named damaged", r ? "" : r.error());
+        }
+    }
+
+    // CISO: the GameCube disc with its zero blocks left out, read back whole; a Wii disc's
+    // partitions stay encrypted; a cut-short file and a damaged map refused at the open.
+    {
+        const Bytes file = write_ciso(gc.iso, 0x8000);
+        c.check(file.size() < 0x8000 + gc.iso.size(), "CISO: zero blocks left out");
+        auto image = Image::open(reader(file), file.size());
+        c.check(image.has_value(), "GameCube CISO", image ? "" : image.error());
+        if (image) {
+            c.check(image->format() == Format::ciso && image->disc_type() == DiscType::gamecube && image->partitions().empty() &&
+                        std::equal(image->header().begin(), image->header().end(), gc.iso.begin()),
+                    "GameCube CISO: header");
+            c.check(reads_back(gc.iso, [&](uint64_t o, std::span<uint8_t> out) { return image->read_disc(o, out); }, why), "GameCube CISO",
+                    why);
+        }
+        c.check(detect(std::span(file).first(4)) == Format::ciso && name(Format::ciso) == "CISO", "CISO: detect");
+        const Bytes cut(file.begin(), file.end() - 0x8000);
+        auto short_image = Image::open(reader(cut), cut.size());
+        c.check(!short_image && short_image.error().contains("cut short"), "CISO: cut short, said at the open");
+        Bytes bad_map = file;
+        bad_map[8 + 3] = 7;
+        c.check(!Image::open(reader(bad_map), bad_map.size()), "CISO: a damaged block map");
+        Bytes no_first = file;
+        no_first[8] = 0;
+        c.check(!Image::open(reader(no_first), no_first.size()), "CISO: without the disc's first block");
+        const Bytes wii_file = write_ciso(wii.iso, 0x8000);
+        auto wii_image = Image::open(reader(wii_file), wii_file.size());
+        c.check(wii_image && wii_image->disc_type() == DiscType::wii && wii_image->partitions().size() == 1 &&
+                    !wii_image->partitions()[0].readable && wii_image->partitions()[0].data_offset == wii.data_offset,
+                "Wii CISO: its partition table, encrypted", wii_image ? "" : wii_image.error());
+        if (wii_image)
+            c.check(reads_back(wii.iso, [&](uint64_t o, std::span<uint8_t> out) { return wii_image->read_disc(o, out); }, why), "Wii CISO",
+                    why);
     }
     return c.failures;
 }

@@ -20,6 +20,20 @@
 
 #include "compressed_disc.hpp"
 
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace qilin {
 
 namespace fs = std::filesystem;
@@ -43,8 +57,8 @@ std::string shown(const fs::path& p) {
 std::unexpected<std::string> fail(std::string message) { return std::unexpected(std::move(message)); }
 
 // std::fopen through the UTF-16 name on Windows (a narrow name is read in the
-// ANSI code page there), and 64-bit seeks: the tool's own, so the file is the
-// same in every project whatever its runtime offers.
+// ANSI code page there): the tool's own, so the file is the same in every
+// project whatever its runtime offers.
 std::FILE* open_file(const fs::path& path, const char* mode) {
 #if defined(_WIN32)
     const std::wstring wide_mode(mode, mode + std::strlen(mode));
@@ -53,49 +67,83 @@ std::FILE* open_file(const fs::path& path, const char* mode) {
     return std::fopen(path.c_str(), mode);
 #endif
 }
-bool seek_file(std::FILE* file, int64_t offset, int whence) {
-#if defined(_WIN32)
-    return _fseeki64(file, offset, whence) == 0;
-#else
-    return fseeko(file, static_cast<off_t>(offset), whence) == 0;
-#endif
-}
-int64_t tell_file(std::FILE* file) {
-#if defined(_WIN32)
-    return _ftelli64(file);
-#else
-    return static_cast<int64_t>(ftello(file));
-#endif
-}
 
-
-// The image file, read at any offset from any thread.
+// The image file, read at any offset from any thread. Positioned reads (pread, or ReadFile at an
+// offset): one FILE* behind a lock made the extraction's workers wait on each other's seek and
+// read, so the disc was read one piece at a time whatever the number of threads.
 class ImageFile {
 public:
-    explicit ImageFile(const fs::path& path) : file_(open_file(path, "rb")) {
-        if (file_ && seek_file(file_, 0, SEEK_END)) {
-            const int64_t end = tell_file(file_);
-            size_ = end > 0 ? static_cast<uint64_t>(end) : 0;
+    explicit ImageFile(const fs::path& path) {
+#if defined(_WIN32)
+        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file_ == INVALID_HANDLE_VALUE) {
+            error_ = std::system_category().message(static_cast<int>(GetLastError()));
+            while (!error_.empty() && (error_.back() == '.' || error_.back() == ' ' || error_.back() == '\n' || error_.back() == '\r'))
+                error_.pop_back();  // (Windows ends its texts with a full stop; the message adds its own)
+            return;
         }
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(file_, &size) && size.QuadPart > 0) size_ = static_cast<uint64_t>(size.QuadPart);
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) {
+            error_ = std::strerror(errno);
+            return;
+        }
+        struct stat st{};
+        if (::fstat(fd_, &st) == 0 && st.st_size > 0) size_ = static_cast<uint64_t>(st.st_size);
+#endif
     }
     ~ImageFile() {
-        if (file_) std::fclose(file_);
+#if defined(_WIN32)
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
     }
     ImageFile(const ImageFile&) = delete;
     ImageFile& operator=(const ImageFile&) = delete;
-    bool is_open() const { return file_ != nullptr; }
+#if defined(_WIN32)
+    bool is_open() const { return file_ != INVALID_HANDLE_VALUE; }
+#else
+    bool is_open() const { return fd_ >= 0; }
+#endif
+    const std::string& error() const { return error_; }  // why it didn't open
     uint64_t size() const { return size_; }
-    bool read(uint64_t offset, std::span<uint8_t> out) {
-        if (offset > size_ || out.size() > size_ - offset) return false;
-        const std::lock_guard lock(mutex_);
-        return seek_file(file_, static_cast<int64_t>(offset), SEEK_SET) &&
-               std::fread(out.data(), 1, out.size(), file_) == out.size();
+    bool read(uint64_t offset, std::span<uint8_t> out) const {
+        if (!is_open() || offset > size_ || out.size() > size_ - offset) return false;
+        while (!out.empty()) {
+#if defined(_WIN32)
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(out.size(), 1u << 30));
+            OVERLAPPED at{};
+            at.Offset = static_cast<DWORD>(offset);
+            at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+            DWORD got = 0;
+            if (!ReadFile(file_, out.data(), want, &got, &at) || got == 0) return false;
+#else
+#if defined(__ANDROID__) && !defined(__LP64__)  // (a 32-bit off_t stops at 2 GiB: a disc is larger)
+            const ssize_t got = ::pread64(fd_, out.data(), std::min<size_t>(out.size(), 1u << 30), static_cast<off64_t>(offset));
+#else
+            const ssize_t got = ::pread(fd_, out.data(), std::min<size_t>(out.size(), 1u << 30), static_cast<off_t>(offset));
+#endif
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+#endif
+            offset += static_cast<uint64_t>(got);
+            out = out.subspan(static_cast<size_t>(got));
+        }
+        return true;
     }
 
 private:
-    std::FILE* file_ = nullptr;
+#if defined(_WIN32)
+    HANDLE file_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
     uint64_t size_ = 0;
-    std::mutex mutex_;
+    std::string error_;
 };
 
 // Whether an FST name can be a file's name on every host: printable ASCII,
@@ -169,12 +217,22 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
     return items;
 }
 
+// Why a write failed, in the system's words: "is the drive full?" was said for every failure,
+// a drive gone read-only, a permission, or a FAT32 drive's 4 GiB limit on a file included.
+std::string write_error(const fs::path& path, int error) {
+    std::string why = error ? std::strerror(error) : "the drive may be full";
+    if (error == EFBIG) why += ": this drive's file system can't hold a file that large (FAT32 stops at 4 GiB); use an NTFS or exFAT drive";
+    return "can't write " + shown(path) + " (" + why + ")";
+}
+
 // A file written whole: an error names it.
 Result<void> write_file(const fs::path& path, std::span<const uint8_t> bytes) {
     std::FILE* f = open_file(path, "wb");
     if (!f) return fail("can't create " + shown(path) + ": " + std::strerror(errno));
+    errno = 0;
     const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
-    if (std::fclose(f) != 0 || !ok) return fail("can't write " + shown(path) + " (is the drive full?)");
+    const int write_errno = errno;
+    if (std::fclose(f) != 0 || !ok) return fail(write_error(path, write_errno ? write_errno : errno));
     return {};
 }
 
@@ -191,13 +249,16 @@ Result<void> copy_out(const Reader& read, uint64_t offset, uint64_t size, const 
             std::fclose(f);
             return r;
         }
+        errno = 0;
         if (std::fwrite(piece.data(), 1, n, f) != n) {
+            const int write_errno = errno;
             std::fclose(f);
-            return fail("can't write " + shown(path) + " (is the drive full?)");
+            return fail(write_error(path, write_errno));
         }
         done += n;
     }
-    if (std::fclose(f) != 0) return fail("can't write " + shown(path) + " (is the drive full?)");
+    errno = 0;
+    if (std::fclose(f) != 0) return fail(write_error(path, errno));
     return {};
 }
 
@@ -223,6 +284,23 @@ struct Scratch {
 
 Extracted done(int code, std::string message) { return Extracted{code, std::move(message)}; }
 
+// A path as Windows' extended-length form (\\?\C:\..., \\?\UNC\server\...): past 260
+// characters, plain paths fail unless the system's long-path setting is on, and a disc's
+// deepest file in a folder of the player's own easily goes past that. Elsewhere, as it is.
+fs::path extended_path(const fs::path& path) {
+#if defined(_WIN32)
+    std::error_code ec;
+    const fs::path whole = fs::absolute(path, ec);
+    if (ec) return path;
+    const std::wstring text = whole.lexically_normal().make_preferred().native();
+    if (text.starts_with(L"\\\\?\\")) return text;
+    if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));
+    return fs::path(L"\\\\?\\" + text);
+#else
+    return path;
+#endif
+}
+
 // A system error's text without its own closing full stop (Windows ends them with one), so a
 // message that adds its own doesn't end in "..".
 std::string reason(const std::error_code& ec) {
@@ -246,8 +324,8 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
             return done(2, "Can't look at the disc image " + shown(image) + ": " + reason(ec) + ".");
         return done(2, "Can't find the disc image " + shown(image) + ".");
     }
-    ImageFile file(image);
-    if (!file.is_open()) return done(2, "Can't open " + name + ": " + std::strerror(errno) + ".");
+    const ImageFile file(image);
+    if (!file.is_open()) return done(2, "Can't open " + name + ": " + file.error() + ".");
     uint8_t start[0x60] = {};
     const size_t got = static_cast<size_t>(std::min<uint64_t>(file.size(), sizeof start));
     if (!file.read(0, std::span(start, got))) return done(2, "Can't read " + name + ".");
@@ -271,11 +349,13 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
         auto opened = compressed::Image::open([&file](uint64_t offset, std::span<uint8_t> bytes) { return file.read(offset, bytes); },
                                               file.size());
         if (!opened) return done(2, "Can't read " + name + ", " + (kind == "RVZ" ? "an " : "a ") + kind + " image: " + opened.error() + ".");
+        // (A GameCube disc as a GCZ or CISO is read here too: neither keeps anything encrypted.)
         compressed.emplace(std::move(*opened));
         const compressed::Image& c = *compressed;
         disc = [&c](uint64_t offset, std::span<uint8_t> bytes) { return c.read_disc(offset, bytes); };
         if (c.disc_type() == compressed::DiscType::wii) {
-            if (*format == compressed::Format::gcz) return needs_dolphin("GCZ");
+            // GCZ and CISO hold the disc as an ISO does: its partitions encrypted.
+            if (*format == compressed::Format::gcz || *format == compressed::Format::ciso) return needs_dolphin(kind);
             const auto data = c.data_partition();
             if (!data) return done(2, name + " is a Wii disc without a game partition.");
             if (!c.partitions()[*data].readable) return done(2, name + "'s game partition isn't stored in it.");
@@ -292,8 +372,6 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
         }
     } else if (got >= 4 && std::memcmp(start, "WBFS", 4) == 0) {
         return needs_dolphin("WBFS");
-    } else if (got >= 4 && std::memcmp(start, "CISO", 4) == 0) {
-        return done(4, name + " is a CISO image: Dolphin's disc tool unpacks it.");
     } else if (got >= 0x20 && be32(start + 0x18) == compressed::kWiiMagic) {
         return needs_dolphin("ISO");
     } else if (got >= 0x20 && be32(start + 0x1C) == compressed::kGameCubeMagic) {
@@ -309,7 +387,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
         volume = disc;
         volume_size = std::max<uint64_t>(file.size(), 1'459'978'240);
     } else {
-        return done(2, name + " isn't a disc image this reads (RVZ, WIA, GCZ, or a GameCube ISO).");
+        return done(2, name + " isn't a disc image this reads (RVZ, WIA, or a GameCube disc as an ISO, GCZ or CISO).");
     }
     const unsigned shift = wii ? 2 : 0;
     const auto unreadable = [&](const std::string& why) {
@@ -402,7 +480,20 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
                                        "Free some space, or extract it to another drive.",
                                        name, needed, double(needed) / 1e9, shown(parent), room.available, double(room.available) / 1e9));
     }
-    Scratch scratch{parent / ("." + shown(out.filename()) + ".partial")};
+    // The work folder's name from the folder's own (UTF-8 on every host: a narrow string is read
+    // in the ANSI code page on Windows, where a Japanese or accented name came out mangled, or
+    // stopped the extraction with an exception).
+    const fs::path scratch_leaf(u8"." + out.filename().u8string() + u8".partial");
+    // Deep enough for a file to pass Windows' 260-character limit: the work folder and the folder
+    // given in their extended-length forms, which have none.
+    size_t deepest = 0;
+    for (const Item& item : *items) deepest = std::max(deepest, item.path.native().size());
+    std::error_code whole_ec;
+    const fs::path whole_parent = fs::absolute(parent, whole_ec);  // (the limit is on the whole path, not on a relative one)
+    const bool deep = ((whole_ec ? parent : whole_parent) / scratch_leaf).native().size() + std::string_view("/files/").size() + deepest >= 240;
+    const fs::path work_parent = deep ? extended_path(parent) : parent;
+    const fs::path out_final = deep ? extended_path(out) : out;
+    Scratch scratch{work_parent / scratch_leaf};
     fs::remove_all(scratch.path, ec);  // an earlier attempt's, interrupted
     const auto made = [&](const fs::path& folder) -> bool { return fs::create_directories(folder, ec) || fs::is_directory(folder, ec); };
     if (!made(scratch.path / "sys") || !made(scratch.path / "files"))
@@ -413,7 +504,7 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     for (const auto& [leaf, bytes] : system)
         if (auto r = write_file(scratch.path / "sys" / leaf, *bytes); !r) return write_failed(r.error());
     for (const auto& [e, bytes] : extra_bytes) {
-        const fs::path path = scratch.path / fs::path(e->path);
+        const fs::path path = scratch.path / fs::path(e->path).make_preferred();  // (an extended-length path takes no '/')
         if (!made(path.parent_path())) return done(2, "Can't create a folder in " + shown(scratch.path) + ": " + reason(ec) + ".");
         if (auto r = write_file(path, bytes); !r) return write_failed(r.error());
     }
@@ -470,12 +561,12 @@ Extracted extract_image(const fs::path& image, const fs::path& out_given) {
     for (std::thread& t : pool) t.join();
     if (!error.empty()) return write_failed(error);
 
-    const bool given_empty = fs::exists(out, ec);
-    if (given_empty) fs::remove(out, ec);  // (an empty folder, checked above)
-    fs::rename(scratch.path, out, ec);
+    const bool given_empty = fs::exists(out_final, ec);
+    if (given_empty) fs::remove(out_final, ec);  // (an empty folder, checked above)
+    fs::rename(scratch.path, out_final, ec);
     if (ec) {
         const std::string why = reason(ec);
-        if (given_empty) fs::create_directory(out, ec);  // the empty folder given, put back
+        if (given_empty) fs::create_directory(out_final, ec);  // the empty folder given, put back
         return done(2, "Can't move the extracted disc into " + shown(out) + ": " + why + ".");
     }
     scratch.keep = true;

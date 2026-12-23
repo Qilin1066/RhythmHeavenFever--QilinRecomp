@@ -169,8 +169,8 @@ void Emitter::instruction(uint32_t pc, const Insn& in) {
     auto store = [&](const std::string& fn, const std::string& ea, bool update) {
         use(rd);
         if (ra) use(ra);
-        if (fifo_.contains(pc) && (fn.ends_with("r") || update))
-            throw Unsupported{std::format("{} to the GX FIFO (only plain stores are taken over)", s.name)};
+        // On the pipe (store_fn): update forms leave rA at the address stored to, as in memory, and the
+        // byte-reversed forms store their bytes swapped (rt::fifo_st16r/32r).
         line(std::format("{{ const uint32_t ea = {}; QILIN_PC({}); rt::{}(ea, {});{} }}", ea, hex(pc), store_fn(pc, fn), S,
                          update ? std::format(" {} = ea;", A) : ""));
     };
@@ -326,7 +326,7 @@ void Emitter::instruction(uint32_t pc, const Insn& in) {
         for (unsigned r = rd; r < 32; ++r) {
             use(r);
             code += in.op == Op::lmw ? std::format(" r{} = rt::ld32(ea + {});", r, 4 * (r - rd))
-                                     : std::format(" rt::st32(ea + {}, r{});", 4 * (r - rd), r);
+                                     : std::format(" rt::{}(ea + {}, r{});", store_fn(pc, "st32"), 4 * (r - rd), r);
         }
         line(code + " }");
         break;
@@ -343,7 +343,7 @@ void Emitter::instruction(uint32_t pc, const Insn& in) {
                 code += i % 4 == 0 ? std::format(" r{} = uint32_t(rt::ld8(ea + {})) << {};", r, i, shift)
                                    : std::format(" r{} |= uint32_t(rt::ld8(ea + {})) << {};", r, i, shift);
             else
-                code += std::format(" rt::st8(ea + {}, r{} >> {});", i, r, shift);
+                code += std::format(" rt::{}(ea + {}, r{} >> {});", store_fn(pc, "st8"), i, r, shift);
         }
         line(code + " }");
         break;
@@ -551,11 +551,9 @@ void Emitter::floating(uint32_t pc, const Insn& in) {
     auto store = [&](const std::string& ea, bool update, const char* how) {
         if (a) use(a);
         const std::string v = F(d);
-        if (fifo_.contains(pc) && (update || std::string(how) == "d"))
-            throw Unsupported{std::format("{} to the GX FIFO (only stfs and stfiwx are taken over)", s.name)};
         const std::string st32 = store_fn(pc, "st32");
         const std::string st = std::string(how) == "s"   ? std::format("rt::{}(ea, rt::stfs({}))", st32, v)
-                               : std::string(how) == "d" ? std::format("rt::st64(ea, rt::bits({}))", v)
+                               : std::string(how) == "d" ? std::format("rt::{}(ea, rt::bits({}))", store_fn(pc, "st64"), v)
                                                          : std::format("rt::{}(ea, static_cast<uint32_t>(rt::bits({})))", st32, v);
         line(std::format("{{ const uint32_t ea = {}; QILIN_PC({}); {};{} }}", ea, hex(pc), st,
                          update ? std::format(" {} = ea;", R(a)) : ""));
@@ -905,6 +903,11 @@ LiftResult Emitter::run(const char* native_memory) {
         try {
             if (!in.valid()) throw Unsupported{"invalid instruction"};
             instruction(pc, in);
+            // A store hwaccess put on the pipe that was emitted as a memory store (stswx, stwcx.,
+            // dcbz and any form not handled above) would write the hardware page as memory and the
+            // vertex bytes would never reach the GPU: refused, by name.
+            if (fifo_.contains(pc) && !body_.contains("rt::fifo_"))
+                throw Unsupported{std::format("{} to the GX FIFO (this store form isn't taken over)", ppc::spec(in.op).name)};
         } catch (const Unsupported& u) {
             r.fail_at = pc;
             r.why = u.why;

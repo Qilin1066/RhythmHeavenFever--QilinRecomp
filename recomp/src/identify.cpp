@@ -214,9 +214,10 @@ std::optional<DiscHeader> image_disc_header(const fs::path& file, std::string& f
 // unpacked): what its header says, against the builds wanted. Exit 0 for a
 // wanted build's disc ID and revision (the folder it is unpacked into is
 // checked by main.dol's SHA-256 then), 3 for another game, region or
-// revision, 2 when the header can't be read. RVZ and WIA images are read
-// directly (`qilin extract`); the encrypted formats (ISO, WBFS, CISO, GCZ)
-// are unpacked by Dolphin's disc tool, which the launcher fetches.
+// revision, 2 when the header can't be read. RVZ and WIA images, and a
+// GameCube disc in any format, are read directly (`qilin extract`); a Wii
+// disc's encrypted formats (ISO, WBFS, CISO, GCZ) are unpacked by Dolphin's
+// disc tool, which the launcher fetches.
 Identity identify_image(const fs::path& input, std::span<const KnownBuild* const> wanted, std::span<const KnownBuild> builds) {
     std::string format;
     bool cut = false;
@@ -254,10 +255,14 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
         if (b.disc_id == h->id && is_wanted(b) && (!candidate || b.revision == h->revision)) candidate = &b;
     if (candidate) {
         const KnownBuild& b = *candidate;
-        const bool direct = format == "RVZ" || format == "WIA";
+        // RVZ and WIA keep a Wii disc's game partition decrypted; a GameCube disc has nothing
+        // encrypted, so `qilin extract` reads it in any of the formats it knows (it was said to
+        // need Dolphin's disc tool as an ISO, GCZ or CISO).
+        const bool direct = format == "RVZ" || format == "WIA" ||
+                            (h->gamecube && (format == "ISO" || format == "GCZ" || format == "CISO"));
         // A WIA or RVZ image names its own file's size (0x2C): one shorter than that is a download or
         // copy that stopped, whose missing chunks fail the extraction minutes in. (0: not recorded.)
-        if (direct) {
+        if (format == "RVZ" || format == "WIA") {
             std::error_code size_ec;
             const uint64_t have = fs::file_size(input, size_ec);
             const auto recorded = read_range(input, 0x2C, 8);
@@ -268,7 +273,7 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
                                              describe(b), kind, have, want));
         }
         // Check the compression method before calling the image directly readable.
-        if (direct) {
+        if (format == "RVZ" || format == "WIA") {
             const auto method = read_range(input, 0x4C, 4);
             const uint32_t m = method ? read_be32(method->data()) : 0xFFFFFFFFu;
             // none, bzip2, LZMA and LZMA2 in both; purge in WIA, Zstandard in RVZ (compressed_disc.cpp)
@@ -335,6 +340,7 @@ std::optional<DiscHeader> parse_disc_header(const std::vector<uint8_t>& bytes_in
         h.id += c;
     }
     h.revision = (*bytes)[7];
+    h.gamecube = read_be32(bytes->data() + 0x1C) == 0xC2339F3D && read_be32(bytes->data() + 0x18) != 0x5D1C9EA3;
     for (size_t i = 0x20; i < bytes->size() && (*bytes)[i]; ++i) {
         const auto c = static_cast<char>((*bytes)[i]);
         h.title += c >= 0x20 && c < 0x7F ? c : '?';

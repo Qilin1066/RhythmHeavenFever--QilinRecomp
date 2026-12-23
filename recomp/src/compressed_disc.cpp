@@ -4,6 +4,7 @@
 #include "compressed_disc.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
@@ -62,6 +63,45 @@ std::string hex(uint64_t value) {
     return "0x" + text;
 }
 std::string num(uint64_t value) { return std::to_string(value); }
+
+// SHA-1 (FIPS 180-4), for the WIA and RVZ headers' own hashes: here rather
+// than from another file so this reader stays self-contained in every project.
+std::array<uint8_t, 20> sha1_of(std::span<const uint8_t> data) {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    const auto rotl = [](uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); };
+    const auto block = [&](const uint8_t* p) {
+        uint32_t w[80];
+        for (unsigned i = 0; i < 16; ++i) w[i] = be32(p + 4 * i);
+        for (unsigned i = 16; i < 80; ++i) w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (unsigned i = 0; i < 80; ++i) {
+            const uint32_t f = i < 20 ? (b & c) | (~b & d) : i < 40 ? b ^ c ^ d : i < 60 ? (b & c) | (b & d) | (c & d) : b ^ c ^ d;
+            const uint32_t k = i < 20 ? 0x5A827999u : i < 40 ? 0x6ED9EBA1u : i < 60 ? 0x8F1BBCDCu : 0xCA62C1D6u;
+            const uint32_t t = rotl(a, 5) + f + e + k + w[i];
+            e = d, d = c, c = rotl(b, 30), b = a, a = t;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
+    };
+    size_t at = 0;
+    for (; data.size() - at >= 64; at += 64) block(data.data() + at);
+    uint8_t tail[128] = {};
+    const size_t rest = data.size() - at;
+    if (rest) std::memcpy(tail, data.data() + at, rest);
+    tail[rest] = 0x80;
+    const size_t tail_size = rest < 56 ? 64 : 128;
+    const uint64_t bits = uint64_t{data.size()} * 8;
+    for (int i = 0; i < 8; ++i) tail[tail_size - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
+    block(tail);
+    if (tail_size == 128) block(tail + 64);
+    std::array<uint8_t, 20> out{};
+    for (unsigned i = 0; i < 5; ++i)
+        for (unsigned k = 0; k < 4; ++k) out[4 * i + k] = static_cast<uint8_t>(h[i] >> (24 - 8 * k));
+    return out;
+}
+bool hash_matches(std::span<const uint8_t> data, const uint8_t* expected) {
+    const auto got = sha1_of(data);
+    return std::memcmp(got.data(), expected, got.size()) == 0;
+}
 
 std::string_view method_name(uint32_t method) {
     switch (method) {
@@ -283,6 +323,7 @@ std::string_view name(Format format) {
     case Format::gcz: return "GCZ";
     case Format::wia: return "WIA";
     case Format::rvz: return "RVZ";
+    case Format::ciso: return "CISO";
     }
     return "?";
 }
@@ -292,6 +333,7 @@ std::optional<Format> detect(std::span<const uint8_t> b) {
     if (le32(b.data()) == 0xB10BC001u) return Format::gcz;
     if (std::memcmp(b.data(), "WIA\x01", 4) == 0) return Format::wia;
     if (std::memcmp(b.data(), "RVZ\x01", 4) == 0) return Format::rvz;
+    if (std::memcmp(b.data(), "CISO", 4) == 0) return Format::ciso;
     return std::nullopt;
 }
 
@@ -310,6 +352,11 @@ struct Image::Impl {
     uint64_t data_start = 0, compressed_size = 0;
     std::vector<uint64_t> blocks;
     std::vector<uint32_t> hashes;  // each block's Adler-32, of its bytes as stored; empty: not kept
+
+    // CISO: the disc's blocks of block_size, each either stored (in order after the
+    // 0x8000-byte header) or left out (zeros): where each is in the file, or none.
+    static constexpr uint64_t kAbsent = ~0ull;
+    std::vector<uint64_t> ciso_blocks;
 
     // WIA and RVZ
     uint32_t method = kNone, chunk_size = 0;
@@ -402,7 +449,10 @@ struct Image::Impl {
 
     // A table (raw data, groups), compressed as the chunks are.
     Result<std::vector<uint8_t>> table(uint64_t offset, uint64_t stored, uint64_t size) const {
-        if (size > kMaxTable) return fail("its tables are too large (" + num(size) + " bytes)");
+        // Both sizes: a damaged stored size (up to 4 GiB) was read into memory whole before
+        // anything looked at it.
+        if (size > kMaxTable || stored > kMaxTable)
+            return fail("its tables are too large (" + num(std::max(size, stored)) + " bytes): the image is damaged");
         auto bytes = file(offset, stored);
         if (!bytes) return bytes;
         if (method == kNone) {
@@ -490,10 +540,14 @@ struct Image::Impl {
         };
         if (pointer >> 63) {
             // Stored whole (the last block padded to the block size) or cut to the disc's end.
-            auto bytes = file(data_start + start, std::max(size, end - start));
+            // Shorter than that, its place holds less than the block: the image is damaged (the
+            // next block's bytes were returned as this one's, unchecked).
+            if (end - start < size)
+                return fail("block " + num(index) + " is damaged (its place in the image holds " + num(end - start) + " bytes, not " +
+                            num(size) + ")");
+            auto bytes = file(data_start + start, end - start);
             if (!bytes) return fail(std::move(bytes.error()));
-            if (end - start >= size)
-                if (auto r = checked(std::span<const uint8_t>(*bytes).first(static_cast<size_t>(end - start))); !r) return fail(std::move(r.error()));
+            if (auto r = checked(*bytes); !r) return fail(std::move(r.error()));
             bytes->resize(static_cast<size_t>(size));
             return std::make_shared<const std::vector<uint8_t>>(std::move(*bytes));
         }
@@ -581,8 +635,32 @@ struct Image::Impl {
         return {};
     }
 
+    // CISO: what lies in [offset, offset + out.size()) of the disc.
+    Result<void> read_ciso(uint64_t offset, std::span<uint8_t> out) const {
+        while (!out.empty()) {
+            const uint64_t k = offset / block_size, within = offset % block_size;
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(out.size(), block_size - within));
+            const uint64_t at = k < ciso_blocks.size() ? ciso_blocks[k] : kAbsent;
+            if (at == kAbsent) {
+                std::fill_n(out.begin(), n, uint8_t{0});
+            } else {
+                // The last stored block may stop at the file's end (its tail is zeros).
+                const uint64_t from = at + within;
+                const size_t have = from >= file_size ? 0 : static_cast<size_t>(std::min<uint64_t>(n, file_size - from));
+                if (have && !read(from, out.first(have)))
+                    return fail("can't read " + num(have) + " bytes at " + hex(from) + " of the image");
+                std::fill(out.begin() + static_cast<std::ptrdiff_t>(have), out.begin() + static_cast<std::ptrdiff_t>(n), uint8_t{0});
+            }
+            offset += n;
+            out = out.subspan(n);
+        }
+        return {};
+    }
+
     Result<void> open_gcz();
     Result<void> open_wia();
+    Result<void> open_ciso();
+    Result<void> read_plain(uint64_t offset, std::span<uint8_t> out) const;
     Result<void> read_partition_table();
 };
 
@@ -628,6 +706,11 @@ Result<void> Image::Impl::open_wia() {
     if (!head) return fail(std::move(head.error()));
     const uint8_t* h = head->data();
     const uint32_t compatible = be32(h + 8), disc_struct = be32(h + 12);
+    // The header's own SHA-1 (of everything before it) and the disc header's (below): a damaged
+    // header was read as it was, giving a wrong disc size, method or table place, and a
+    // misleading error (or wrong bytes) later on.
+    if (!hash_matches(std::span<const uint8_t>(h, 0x34), h + 0x34))
+        return fail("its header is damaged (its SHA-1 doesn't match): copy the disc image again");
     if (compatible > 0x01000000u)
         return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of a newer version (" + hex(compatible) +
                     ") than this reads");
@@ -637,10 +720,11 @@ Result<void> Image::Impl::open_wia() {
     // extraction). 0: not recorded.
     if (const uint64_t whole = be64(h + 0x2C); whole && file_size < whole)
         return fail("the image is cut short: it is " + num(file_size) + " bytes, and its header says " + num(whole));
-    if (disc_struct < 0xD5) return fail("its disc header is too short");
-    // wia_disc_t, at 0x48: as long as it says, zeros for what it doesn't hold.
-    auto d_bytes = file(0x48, std::min<uint64_t>(disc_struct, 0x1000));
+    if (disc_struct < 0xD5 || disc_struct > 0x10000) return fail("its disc header is " + num(disc_struct) + " bytes: the image is damaged");
+    // wia_disc_t, at 0x48: as long as it says (its hash covers all of it), zeros for what it doesn't hold.
+    auto d_bytes = file(0x48, disc_struct);
     if (!d_bytes) return fail(std::move(d_bytes.error()));
+    if (!hash_matches(*d_bytes, h + 0x10)) return fail("its disc header is damaged (its SHA-1 doesn't match): copy the disc image again");
     d_bytes->resize(std::max<size_t>(d_bytes->size(), 0xDC), 0);
     const uint8_t* d = d_bytes->data();
     method = be32(d + 4);
@@ -666,7 +750,9 @@ Result<void> Image::Impl::open_wia() {
                                                                                      : chunk_size % kExceptionSpan == 0)
                               : chunk_size >= kExceptionSpan && chunk_size % kExceptionSpan == 0;
     if (!chunk_ok || chunk_size > kMaxChunk) return fail("a " + kind + " image with chunks of " + num(chunk_size) + " bytes");
-    if (n_groups > (1u << 24) || n_raw > (1u << 20) || n_parts > 64) return fail("a " + kind + " image with implausible table sizes");
+    // (A partition entry is 0x30 bytes; a damaged size made the reader take gigabytes for 64 of them.)
+    if (n_groups > (1u << 24) || n_raw > (1u << 20) || n_parts > 64 || (n_parts && (part_size < 0x30 || part_size > 0x1000)))
+        return fail("a " + kind + " image with implausible table sizes");
 
     // The groups.
     const uint32_t group_size = rvz ? 12 : 8;
@@ -722,6 +808,9 @@ Result<void> Image::Impl::open_wia() {
         if (auto r = read_partition_table(); !r) return r;
         auto part_bytes = file(parts_at, uint64_t{n_parts} * part_size);
         if (!part_bytes) return fail(std::move(part_bytes.error()));
+        // Their SHA-1, in the disc header: a damaged entry placed a partition's data wrongly.
+        if (!hash_matches(*part_bytes, d + 0xA0))
+            return fail("its partition entries are damaged (their SHA-1 doesn't match): copy the disc image again");
         partition_areas.resize(partitions.size());
         const uint64_t data_chunk = chunk_size / kWiiBlock * kWiiBlockData;
         for (uint32_t i = 0; i < n_parts; ++i) {
@@ -762,21 +851,60 @@ Result<void> Image::Impl::open_wia() {
     return {};
 }
 
+// CISO (as USB loaders and Nintendont keep discs): "CISO", a little-endian block size, then a
+// byte per block (1 stored, 0 left out) up to 0x8000; the stored blocks follow in order. Not
+// compressed: a GameCube disc reads as it is, a Wii disc's partitions stay encrypted.
+Result<void> Image::Impl::open_ciso() {
+    constexpr uint64_t kCisoHeader = 0x8000;
+    auto head = file(0, kCisoHeader);
+    if (!head) return fail(std::move(head.error()));
+    block_size = le32(head->data() + 4);
+    if (block_size == 0 || block_size % 0x800 || block_size > kMaxChunk)
+        return fail("a CISO image with blocks of " + num(block_size) + " bytes: the image is damaged");
+    const std::span<const uint8_t> map(head->data() + 8, kCisoHeader - 8);
+    uint64_t at = kCisoHeader, last = 0;
+    ciso_blocks.assign(map.size(), kAbsent);
+    for (size_t k = 0; k < map.size(); ++k) {
+        if (map[k] > 1) return fail("a CISO image whose block map is damaged (entry " + num(k) + " is " + num(map[k]) + ")");
+        if (!map[k]) continue;
+        ciso_blocks[k] = at;
+        at += block_size;
+        last = k + 1;
+    }
+    if (last == 0 || ciso_blocks[0] == kAbsent) return fail("a CISO image without the disc's first block");
+    ciso_blocks.resize(last);
+    // Every stored block but the last whole in the file, and some of the last: shorter is a
+    // download or copy that stopped.
+    if (file_size <= at - block_size)
+        return fail("the image is cut short: it is " + num(file_size) + " bytes, and its blocks need " + num(at));
+    // The disc's size as the map can describe it (left-out blocks read as zeros).
+    disc_size = uint64_t{map.size()} * block_size;
+    header.resize(kHeaderSize);
+    return read_ciso(0, header);
+}
+
+// The disc's bytes outside a WIA's or RVZ's partitions, or any of a GCZ's or CISO's.
+Result<void> Image::Impl::read_plain(uint64_t offset, std::span<uint8_t> out) const {
+    if (format == Format::ciso) return read_ciso(offset, out);
+    if (format == Format::gcz) return read_areas({Area{0, disc_size, 0, static_cast<uint32_t>(blocks.size()), block_size}}, offset, out);
+    return read_areas(raw, offset, out);
+}
+
 Result<void> Image::Impl::read_partition_table() {
     uint8_t table[32];
-    if (auto r = read_areas(raw, kPartitionTable, table); !r) return r;
+    if (auto r = read_plain(kPartitionTable, table); !r) return r;
     for (int t = 0; t < 4; ++t) {
         const uint32_t count = be32(table + 8 * t);
         const uint64_t at = uint64_t{be32(table + 8 * t + 4)} << 2;
         if (count > 64) return fail("the disc's partition table lists " + num(count) + " partitions");
         std::vector<uint8_t> entries(size_t{count} * 8);
-        if (auto r = read_areas(raw, at, entries); !r) return r;
+        if (auto r = read_plain(at, entries); !r) return r;
         for (uint32_t k = 0; k < count; ++k) {
             Partition p;
             p.offset = uint64_t{be32(&entries[8 * k])} << 2;
             p.type = be32(&entries[8 * k + 4]);
             uint8_t head[8];
-            if (auto r = read_areas(raw, p.offset + 0x2B8, head); !r) return r;
+            if (auto r = read_plain(p.offset + 0x2B8, head); !r) return r;
             p.data_offset = p.offset + (uint64_t{be32(head)} << 2);
             p.data_size = uint64_t{be32(head + 4)} << 2;
             if (p.data_offset > disc_size || p.data_size > disc_size - p.data_offset)
@@ -799,14 +927,14 @@ Result<Image> Image::open(ReadFn read, uint64_t file_size) {
     auto magic = impl->file(0, std::min<uint64_t>(file_size, 4));
     if (!magic) return fail(std::move(magic.error()));
     const auto format = detect(*magic);
-    if (!format) return fail("not a GCZ, WIA or RVZ image");
+    if (!format) return fail("not a GCZ, WIA, RVZ or CISO image");
     impl->format = *format;
-    if (auto r = *format == Format::gcz ? impl->open_gcz() : impl->open_wia(); !r) return fail(std::move(r.error()));
+    const Result<void> opened = *format == Format::gcz ? impl->open_gcz() : *format == Format::ciso ? impl->open_ciso() : impl->open_wia();
+    if (!opened) return fail(opened.error());
     Image image(std::move(impl));
-    // A GCZ image of a Wii disc: its partition table is there, encrypted data and all.
-    if (image.impl_->format == Format::gcz && image.disc_type() == DiscType::wii) {
+    // A GCZ or CISO image of a Wii disc: its partition table is there, encrypted data and all.
+    if ((image.impl_->format == Format::gcz || image.impl_->format == Format::ciso) && image.disc_type() == DiscType::wii) {
         Impl& i = *image.impl_;
-        i.raw.push_back(Impl::Area{0, i.disc_size, 0, static_cast<uint32_t>(i.blocks.size()), i.block_size});
         if (!i.read_partition_table()) i.partitions.clear();  // (only informational here: the data is encrypted)
     }
     return image;
@@ -836,10 +964,7 @@ Result<void> Image::read_disc(uint64_t offset, std::span<uint8_t> out) const {
     if (offset > i.disc_size || out.size() > i.disc_size - offset)
         return fail("a read of " + num(out.size()) + " bytes at " + hex(offset) + " runs past the end of the disc (" + hex(i.disc_size) + ")");
     if (out.empty()) return {};
-    if (i.format == Format::gcz) {
-        const std::vector<Impl::Area> all{Impl::Area{0, i.disc_size, 0, static_cast<uint32_t>(i.blocks.size()), i.block_size}};
-        return i.read_areas(all, offset, out);
-    }
+    if (i.format == Format::gcz || i.format == Format::ciso) return i.read_plain(offset, out);
     // WIA and RVZ: the header from the image's own copy, the encrypted
     // partition data not at all.
     for (const Partition& p : i.partitions)

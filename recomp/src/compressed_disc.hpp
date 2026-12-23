@@ -1,4 +1,5 @@
-// Compressed GameCube and Wii disc images, read in place: GCZ, WIA and RVZ.
+// Compressed GameCube and Wii disc images, read in place: GCZ, WIA, RVZ, and
+// CISO (blocks left out, not compressed).
 //
 // One self-contained reader, the same file in every project that reads such
 // images (a planned shared sync group): the Wii recompilers' `qilin extract`
@@ -18,9 +19,13 @@
 //        partitions are stored decrypted and without their hashes, so
 //        read_partition() reads their data with no key at all; the encrypted
 //        form is not reconstructed (read_disc() refuses those bytes).
+//   CISO "CISO", a little-endian block size and a byte per block (stored or
+//        left out) up to 0x8000, then the stored blocks: the disc as an ISO
+//        holds it, so a Wii disc's partitions stay encrypted, as in a GCZ.
 //
-// No key, no decryption, no SHA-1 checks (the images' own hashes are not
-// verified: a damaged chunk shows up as a decompression error or wrong bytes).
+// No key, no decryption. The WIA and RVZ headers' own SHA-1s (of the header,
+// the disc header and the partition entries) are checked at open; the
+// chunks' are not (a damaged chunk shows up as a decompression error).
 //
 // Runtime code (the GameCube games read their discs through it): no
 // std::format, nothing throws on purpose (errors come back as a message;
@@ -50,10 +55,10 @@ using Result = std::expected<T, std::string>;
 // threads at once: it must keep no seek state of its own.
 using ReadFn = std::function<bool(uint64_t offset, std::span<uint8_t> out)>;
 
-enum class Format { gcz, wia, rvz };
+enum class Format { gcz, wia, rvz, ciso };
 enum class DiscType { unknown, gamecube, wii };
 
-std::string_view name(Format format);  // "GCZ", "WIA", "RVZ"
+std::string_view name(Format format);  // "GCZ", "WIA", "RVZ", "CISO"
 
 // The format an image's first four bytes name, if they name one of these.
 std::optional<Format> detect(std::span<const uint8_t> first_bytes);

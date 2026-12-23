@@ -39,6 +39,7 @@ struct DiscHeader {
     std::string id;
     unsigned revision = 0;
     std::string title;
+    bool gamecube = false;  // a GameCube disc's (its magic word at 0x1C), not a Wii disc's
 };
 std::optional<DiscHeader> read_disc_header(const std::filesystem::path& file);
 

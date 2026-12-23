@@ -16,6 +16,7 @@
 //           count, count x (addr, 32 bytes)
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <print>
 #include <vector>
@@ -122,11 +123,14 @@ int main(int argc, char** argv) {
 
     for (uint32_t fn; read_u32(fn);) {
         rt::Context c;
-        for (uint32_t& r : c.r) read_u32(r);
-        read_u32(c.lr), read_u32(c.ctr), read_u32(c.cr), read_u32(c.xer);
-        for (double& f : c.f) read_f64(f);
-        for (double& f : c.ps1) read_f64(f);
-        for (unsigned i = 0; i < 8; ++i) read_u32(c.spr[912 + i]);
+        // A case cut short (difftest.py stopped mid-write, or a protocol mismatch) ran the
+        // function on whatever the reads had left, and answered for it: stop instead.
+        bool whole = true;
+        for (uint32_t& r : c.r) whole &= read_u32(r);
+        for (uint32_t* v : {&c.lr, &c.ctr, &c.cr, &c.xer}) whole &= read_u32(*v);
+        for (double& f : c.f) whole &= read_f64(f);
+        for (double& f : c.ps1) whole &= read_f64(f);
+        for (unsigned i = 0; i < 8; ++i) whole &= read_u32(c.spr[912 + i]);
         // Between cases MEM1 is the image again; if not, an earlier case's
         // memory survived (or the host's RAM flipped a bit) and results would
         // depend on what ran before: stop. Every 16th case, as difftest.py
@@ -142,7 +146,11 @@ int main(int argc, char** argv) {
             return 2;
         }
         uint32_t writes = 0;
-        read_u32(writes);
+        whole &= read_u32(writes);
+        if (!whole) {
+            std::println(stderr, "qilin_difftest: the case for {:08X} ends early", fn);
+            return 2;
+        }
         written.clear();
         for (uint32_t i = 0; i < writes; ++i) {
             uint32_t addr = 0, len = 0;
@@ -187,7 +195,8 @@ int main(int argc, char** argv) {
             write_u32(kMem1 + off);
             std::fwrite(mem1 + off, 1, 32, stdout);
         }
-        std::fflush(stdout);
+        // A result that didn't reach difftest.py (its end of the pipe closed) is the end.
+        if (std::fflush(stdout) != 0 || std::ferror(stdout)) return 2;
 
         // Back to the image: what the function changed, then the case's writes.
         for (uint32_t off : changed) std::memcpy(mem1 + off, baseline.data() + off, 32);

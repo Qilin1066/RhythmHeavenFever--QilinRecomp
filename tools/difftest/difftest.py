@@ -387,8 +387,11 @@ class Lifted:
                struct.pack("<8I", *gqr) + struct.pack("<I", len(writes)))
         for addr, blob in writes:
             msg += struct.pack("<II", addr, len(blob)) + blob
-        self.p.stdin.write(msg)
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(msg)
+            self.p.stdin.flush()
+        except OSError:  # the harness has exited (BrokenPipeError): say so, as a crash below is said
+            raise RuntimeError(f"qilin_difftest exited with status {self.p.wait()} before running {fn:08X}") from None
         try:
             result = self.results.get(timeout=timeout)
         except queue.Empty:

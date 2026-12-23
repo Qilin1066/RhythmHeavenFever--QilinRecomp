@@ -121,7 +121,11 @@ void begin(uint8_t primitive, uint8_t vtxfmt, uint16_t count, uint32_t pc) {
 }
 
 void append(uint32_t ea, uint32_t v, unsigned bytes) {
-    if (ea != kWgp) throw Stop{Stop::Memory, store_pc(), ea};  // a lifted store the analysis put on the pipe, elsewhere
+    // The gather pipe takes every store to the 32-byte block WPAR names (750CL manual: WPAR's
+    // address bits 0-26), in program order whatever the offset in it: an update-form store walking
+    // a pointer through it, stmw, stswi and stfd's second word all land there. Anywhere else, a lifted
+    // store the analysis put on the pipe went somewhere it can't follow.
+    if ((ea & ~31u) != kWgp) throw Stop{Stop::Memory, store_pc(), ea};
     if (!g_stream.open) {
         std::fprintf(stderr, "qilin_run: GX: FIFO data outside a draw (%u bytes, %08X)\n", bytes, v);
         throw Stop{Stop::Unsupported, store_pc(), v};

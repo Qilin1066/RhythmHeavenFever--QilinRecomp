@@ -33,6 +33,9 @@ bool writes_gpr(const Insn& in, unsigned r, bool reads_pc = false) {
         return true;  // update forms write their base
     if (s.flags & (ppc::kStore | ppc::kFloat)) return false;
     if (in.op == Op::mtmsr || in.op == Op::mtsrin) return false;  // read rS
+    // Cache operations only read their address registers (dcbz_l names rA as its first operand,
+    // which read as a write of it: a jump table's or an address's definition was lost past one).
+    if (s.flags & ppc::kCache) return false;
     if (in.op == Op::lmw) return in.rd() <= r;
     if (s.operands[0] == ppc::Opnd::rD) return in.rd() == r;
     if (s.operands[0] == ppc::Opnd::rA) return in.ra() == r;
@@ -119,6 +122,9 @@ Insn Cfg::insn(uint32_t a) const {
 bool Cfg::is_terminator(const Insn& in) {
     switch (in.op) {
     case Op::b: return !in.lk();
+    // bc with BO 1z1zz branches always: hand-written code's `bc 20,0,target` is a `b`, and the
+    // straight-line walks (definitions, jump-table bounds, boundaries) ran on past it.
+    case Op::bc:
     case Op::bclr:
     case Op::bcctr: return !in.lk() && branch_always(in.rd());
     case Op::rfi: return true;
@@ -281,6 +287,9 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         const Insn in = insn(p);
         if (!in.valid() || ends_straight_line(in) || branches_to.contains(p + 4)) break;
         if (in.op == Op::mtspr && in.spr() == kCtr) mt = p;
+        // A call between the mtctr and the bctr leaves CTR as the callee left it (the EABI
+        // doesn't preserve it): not the table's entry.
+        else if ((ppc::spec(in.op).flags & ppc::kLk) && in.lk() && !not_calls_.contains(p)) break;
         else if (in.op == Op::bc || in.op == Op::bcctr || in.op == Op::bclr) {
             if (!(in.rd() & 4)) break;  // decrements CTR
         }

@@ -135,7 +135,12 @@ std::optional<uint32_t> effective_address(const Insn& in, const Regs& r) {
 // a GPR, other than the forms followed here, makes it unknown.
 void transfer(const Insn& in, Regs& r, bool reads_pc) {
     const unsigned rd = in.rd(), ra = in.ra(), rb = in.rb();
-    if (update_form(in.op)) r.clear(ra);
+    // An update form leaves rA at the address it accessed: still known when the address was (a
+    // pointer walked through the pipe with stwu/stfsu stays on it).
+    if (update_form(in.op)) {
+        if (const std::optional<uint32_t> ea = effective_address(in, r)) r.set(ra, *ea);
+        else r.clear(ra);
+    }
     switch (in.op) {
     case Op::addi:
         if (!ra) r.set(rd, static_cast<uint32_t>(in.simm()));

@@ -42,8 +42,12 @@ def main():
     os.makedirs(out, exist_ok=True)
     includes = ["-I" + gen, "-I" + os.path.join(ROOT, "recomp", "runtime"), "-I" + os.path.join(ROOT, "recomp", "src")]
     sources = sorted(os.path.join(gen, f) for f in os.listdir(gen) if f.endswith(".cpp"))
-    sources += [os.path.join(ROOT, *p) for p in (("recomp", "runtime", "dispatch.cpp"), ("recomp", "src", "dol.cpp"),
-                                                  ("recomp", "src", "sha256.cpp"), ("tools", "difftest", "harness.cpp"))]
+    # What CMake's qilin_difftest links: qilin_gen_checked's runtime files (dispatch.cpp, and
+    # timebase.cpp for the deterministic time base mftb reads) and qilin_dol's (dol.cpp hashes the
+    # DOL with SHA-256 and SHA-1). Without timebase.cpp and sha1.cpp the link failed.
+    sources += [os.path.join(ROOT, *p) for p in (("recomp", "runtime", "dispatch.cpp"), ("recomp", "runtime", "timebase.cpp"),
+                                                  ("recomp", "src", "dol.cpp"), ("recomp", "src", "sha256.cpp"),
+                                                  ("recomp", "src", "sha1.cpp"), ("tools", "difftest", "harness.cpp"))]
     if not any(os.path.basename(s).startswith("lifted_") for s in sources):
         sys.exit(f"build_ubsan: no lifted code in {gen} (run qilin lift first)")
 

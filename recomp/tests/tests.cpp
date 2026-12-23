@@ -1519,6 +1519,98 @@ void test_hwaccess() {
     const std::vector<HwAccess> through = hardware_accesses(crs, crs.functions().at(0x80003260));
     CHECK(through.size() == 1 && through[0].pc == 0x80003270u && through[0].ea == 0xCC008000u);
 
+    // Every store form on the pipe is lifted as a pipe store: update forms walk a pointer through
+    // the gather block (rA stays known, at the address stored to), the byte-reversed forms swap,
+    // stfd stores two words, stmw and stswi store theirs in order.
+    Program fs;
+    const uint32_t forms[] = {
+        0x3C60CC01,  // lis r3,0xCC01
+        0x94A38000,  // stwu r5,-0x8000(r3)   -> 0xCC008000, r3 = 0xCC008000
+        0x94C30004,  // stwu r6,4(r3)         -> 0xCC008004, r3 = 0xCC008004
+        0x7CA01F2C,  // sthbrx r5,0,r3        -> 0xCC008004
+        0x7CA01D2C,  // stwbrx r5,0,r3        -> 0xCC008004
+        0xD8230000,  // stfd f1,0(r3)         -> 0xCC008004
+        0xDC430004,  // stfdu f2,4(r3)        -> 0xCC008008, r3 = 0xCC008008
+        0x38800004,  // li r4,4
+        0x7C63256E,  // stfsux f3,r3,r4       -> 0xCC00800C, r3 = 0xCC00800C
+        0xBFC30000,  // stmw r30,0(r3)        -> 0xCC00800C
+        0x7CA325AA,  // stswi r5,r3,4         -> 0xCC00800C
+        0x4E800020,  // blr
+    };
+    at = 0x80003260;
+    for (uint32_t w : forms) fs.word(at, w), at += 4;
+    fs.word(0x80005020, 0x80003260);
+    auto dfs = Dol::parse(fs.bytes);
+    CHECK(dfs.has_value());
+    if (!dfs) return;
+    Cfg cfs(*dfs);
+    cfs.run();
+    const std::vector<HwAccess> pipe = hardware_accesses(cfs, cfs.functions().at(0x80003260));
+    const std::pair<uint32_t, uint32_t> want[] = {{0x80003264u, 0xCC008000u}, {0x80003268u, 0xCC008004u},
+                                                  {0x8000326Cu, 0xCC008004u}, {0x80003270u, 0xCC008004u},
+                                                  {0x80003274u, 0xCC008004u}, {0x80003278u, 0xCC008008u},
+                                                  {0x80003280u, 0xCC00800Cu}, {0x80003284u, 0xCC00800Cu},
+                                                  {0x80003288u, 0xCC00800Cu}};
+    CHECK(pipe.size() == std::size(want));
+    for (size_t i = 0; i < pipe.size() && i < std::size(want); ++i)
+        CHECK(pipe[i].pc == want[i].first && pipe[i].ea == want[i].second && pipe[i].store);
+    if (pipe.size() == std::size(want)) CHECK(pipe[7].size == 8 && pipe[8].size == 4);  // stmw r30: two words; stswi: 4 bytes
+    const LiftResult lf = Lifter(cfs).lift(cfs.functions().at(0x80003260));
+    CHECK(lf.ok);
+    CHECK(lf.code.contains("rt::fifo_st32(ea, r5); r3 = ea;") && lf.code.contains("rt::fifo_st32(ea, r6); r3 = ea;"));
+    CHECK(lf.code.contains("rt::fifo_st16r(ea, r5);") && lf.code.contains("rt::fifo_st32r(ea, r5);"));
+    CHECK(lf.code.contains("rt::fifo_st64(ea, rt::bits(f1));") && lf.code.contains("rt::fifo_st64(ea, rt::bits(f2)); r3 = ea;"));
+    CHECK(lf.code.contains("rt::fifo_st32(ea, rt::stfs(f3)); r3 = ea;"));
+    CHECK(lf.code.contains("rt::fifo_st32(ea + 0, r30); rt::fifo_st32(ea + 4, r31);"));
+    CHECK(lf.code.contains("rt::fifo_st8(ea + 0, r5 >> 24);") && lf.code.contains("rt::fifo_st8(ea + 3, r5 >> 0);"));
+    CHECK(!lf.code.contains("rt::st32(") && !lf.code.contains("rt::st64(") && !lf.code.contains("rt::st16r(") &&
+          !lf.code.contains("rt::st8("));  // nothing of it went to memory
+
+    // A store form the runtime can't take on the pipe is refused by name, not written as memory.
+    const std::pair<uint32_t, const char*> refused[] = {
+        {0x7CA01D2A, "stswx to the GX FIFO"},   // stswx r5,0,r3 (its count is in XER at run time)
+        {0x7CA0192D, "stwcx. to the GX FIFO"},  // stwcx. r5,0,r3
+        {0x7C001FEC, "dcbz to the GX FIFO"},    // dcbz 0,r3
+    };
+    for (const auto& [word, why] : refused) {
+        Program rf;
+        const uint32_t body[] = {
+            0x3C60CC01,  // lis r3,0xCC01
+            0x38638000,  // addi r3,r3,-0x8000    -> 0xCC008000
+            word,
+            0x4E800020,  // blr
+        };
+        at = 0x80003260;
+        for (uint32_t w : body) rf.word(at, w), at += 4;
+        rf.word(0x80005020, 0x80003260);
+        auto drf = Dol::parse(rf.bytes);
+        CHECK(drf.has_value());
+        if (!drf) return;
+        Cfg crf(*drf);
+        crf.run();
+        const LiftResult lr2 = Lifter(crf).lift(crf.functions().at(0x80003260));
+        CHECK(!lr2.ok && lr2.fail_at == 0x80003268u && lr2.why.contains(why));
+    }
+
+    // A pointer walked with an update form through cached memory stays known too, and the store after
+    // it is no hardware access (the walk doesn't put it anywhere).
+    Program wk;
+    const uint32_t walk[] = {
+        0x3C608000,  // lis r3,0x8000
+        0x94A30010,  // stwu r5,16(r3)        -> 0x80000010, r3 = 0x80000010
+        0x90A30000,  // stw r5,0(r3)          -> cached MEM1: not reported
+        0x4E800020,  // blr
+    };
+    at = 0x80003260;
+    for (uint32_t w : walk) wk.word(at, w), at += 4;
+    wk.word(0x80005020, 0x80003260);
+    auto dwk = Dol::parse(wk.bytes);
+    CHECK(dwk.has_value());
+    if (!dwk) return;
+    Cfg cwk(*dwk);
+    cwk.run();
+    CHECK(hardware_accesses(cwk, cwk.functions().at(0x80003260)).empty());
+
     // A loop's backward branch is a safe point, with the loop's stack pointer.
     Program lp;
     const uint32_t loop[] = {

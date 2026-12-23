@@ -472,6 +472,14 @@ inline double dequantize(uint32_t ea, unsigned type, int scale) {
 void fifo_st8(uint32_t ea, uint32_t v);
 void fifo_st16(uint32_t ea, uint32_t v);
 void fifo_st32(uint32_t ea, uint32_t v);
+// The other store forms on the pipe: byte-reversed (sthbrx, stwbrx) and double (stfd, its 8 bytes in
+// memory order, high word first), as the gather pipe takes the bytes in the order they are stored.
+inline void fifo_st16r(uint32_t ea, uint32_t v) { fifo_st16(ea, std::byteswap(static_cast<uint16_t>(v))); }
+inline void fifo_st32r(uint32_t ea, uint32_t v) { fifo_st32(ea, std::byteswap(v)); }
+inline void fifo_st64(uint32_t ea, uint64_t v) {
+    fifo_st32(ea, static_cast<uint32_t>(v >> 32));
+    fifo_st32(ea + 4, static_cast<uint32_t>(v));
+}
 
 // Fifo: the store goes to the GX write-gather pipe (psq_st there, which the
 // GX library's matrix loads do), not to memory.
@@ -586,7 +594,7 @@ double time_base_speed();
 uint64_t host_ns_for_ticks(uint64_t ticks);
 void syscall(Context& c, uint32_t pc);
 // fifo_st8/16/32 (declared above psq_st): stores to the GX write-gather pipe
-// (0xCC008000). The lifter emits them for the stores hwaccess finds there
+// (0xCC008000, the 32-byte block WPAR names). The lifter emits them for the stores hwaccess finds there
 // (the SDK's inline vertex functions, compiled into lifted code). The
 // runtime decodes the command stream; the differential test stops on them as
 // it does on any address it doesn't map.
