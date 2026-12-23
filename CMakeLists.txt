@@ -961,6 +961,16 @@ find_package(Java QUIET COMPONENTS Runtime Development)
 if(Python3_FOUND AND Java_FOUND)
     add_test(NAME qilin_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
              --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+    # The Android app's Java compiled against the SDK (ANDROID_HOME, or -DQILIN_ANDROID_SDK) with
+    # SDL's Java, where SDL's sources were fetched: otherwise only CI's APK job compiles it.
+    set(QILIN_ANDROID_SDK "$ENV{ANDROID_HOME}" CACHE PATH "Android SDK, for the app's Java compile test")
+    file(GLOB qilin_android_jars "${QILIN_ANDROID_SDK}/platforms/android-*/android.jar")
+    if(qilin_android_jars AND sdl3_SOURCE_DIR AND EXISTS "${sdl3_SOURCE_DIR}/android-project")
+        list(SORT qilin_android_jars COMPARE NATURAL ORDER DESCENDING)
+        list(GET qilin_android_jars 0 qilin_android_jar)
+        add_test(NAME qilin_android_java_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_java_test.py
+                 --javac ${Java_JAVAC_EXECUTABLE} --android-jar ${qilin_android_jar} --sdl ${sdl3_SOURCE_DIR})
+    endif()
 endif()
 # guest.hpp's floating-point and quantisation helpers against the differential test's own model
 # (tools/difftest/paired.py), on seeded random operands: no disc needed.

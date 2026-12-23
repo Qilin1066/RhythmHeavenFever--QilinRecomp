@@ -17,8 +17,9 @@ public final class RestartActivity extends Activity {
     private static final long WAIT_MS = 10000;
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        // Recreated (a rotation while it waited): the first one starts the game.
-        if (state != null) { finish(); return; }
+        // It keeps itself through a rotation (the manifest's configChanges): recreated, the
+        // waiting thread's activity was destroyed and never started the game, and the new one
+        // finished at once, ending this process with the wait. Recreated anyway, it waits again.
         final int pid = getIntent().getIntExtra(GAME_PID, 0);
         new Thread(() -> {
             final long until = SystemClock.uptimeMillis() + WAIT_MS;
