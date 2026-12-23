@@ -415,6 +415,16 @@ int main() {
         check(st.fog_type == 2 && near_to(abc[0], 1000.0f / (999.0f * 90.0f)) && near_to(abc[1], 1000.0f / 999.0f) && near_to(abc[2], 10.0f / 90.0f) &&
                   st.fog_color.r == 0x11 && st.fog_color.b == 0x33,
               "recorded: GXSetFog's registers (A, B, C, the type, the colour)");
+        {
+            // The type is the registers' (C's function and projection bits): an orthographic type with
+            // function 0 is no fog, as the hardware reads it; the orthographic types keep their own.
+            const gx::State fog_kept = st;
+            call("GXSetFog", {8, kColor}, {10.0, 100.0, 1.0, 1000.0});
+            const bool none = st.fog_type == 0 && ((st.fog_regs[3] >> 20) & 1) != 0;
+            call("GXSetFog", {12, kColor}, {10.0, 100.0, 1.0, 1000.0});
+            check(none && st.fog_type == 12 && ((st.fog_regs[3] >> 21) & 7) == 4, "GXSetFog: type 8 is no fog, type 12 orthographic exponential");
+            st = fog_kept;
+        }
         check(st.mtx[12] == 0.5f && st.mtx[23] == 11.5f && st.current_mtx == 3, "recorded: a position matrix into XF and the matrix index");
         check(st.chan[0].enable && st.chan[0].mat_src == 1 && st.chan[0].light_mask == 1 && st.chan[0].diff_fn == 2 && st.chan[0].attn_fn == 1 &&
                   st.chan[2].enable,

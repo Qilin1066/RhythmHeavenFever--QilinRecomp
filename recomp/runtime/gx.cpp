@@ -545,11 +545,13 @@ QILIN_NATIVE(GXSetDstAlpha) { g_state.dst_alpha_enable = c.r[3] & 0xFF, g_state.
 // (type, startz, endz, nearz, farz, color): kept as the registers the SDK writes (fog_registers),
 // which draws and display lists read.
 QILIN_NATIVE(GXSetFog) {
-    g_state.fog_type = static_cast<uint8_t>(c.r[3]);
     g_state.fog_start = arg_f(c, 1), g_state.fog_end = arg_f(c, 2), g_state.fog_near = arg_f(c, 3), g_state.fog_far = arg_f(c, 4);
     g_state.fog_color = guest_color(c.r[4]);
-    const std::array<uint32_t, 4> r = fog_registers(g_state.fog_type, g_state.fog_start, g_state.fog_end, g_state.fog_near, g_state.fog_far);
+    const std::array<uint32_t, 4> r = fog_registers(static_cast<uint8_t>(c.r[3]), g_state.fog_start, g_state.fog_end, g_state.fog_near, g_state.fog_far);
     std::copy(r.begin(), r.end(), g_state.fog_regs);
+    // The type as the registers hold it, as a display list's would be read: an orthographic type
+    // with function 0 (8) is no fog, as on the hardware.
+    g_state.fog_type = fog_type_of(r[3]);
 }
 namespace {
 // A float in the fog registers' 20 bits (sign, 8-bit exponent, the mantissa's top 11 bits), and back.
@@ -593,8 +595,8 @@ uint8_t fog_type_of(uint32_t c_reg) {
     return fsel ? static_cast<uint8_t>(fsel | ((c_reg >> 20) & 1) << 3) : uint8_t(0);
 }
 // (enable, center, table): the table (GXFogAdjTable, ten u16 factors) is read only when
-// enabling, as the SDK does. The renderer draws fog without the adjustment (APPROX, said once
-// there): it thickens fog towards the screen's sides by at most the table's factors.
+// enabling, as the SDK does. The renderer multiplies the eye's depth by the factor for each
+// pixel's distance from the centre column (gx_tev.glsl).
 QILIN_NATIVE(GXSetFogRangeAdj) {
     g_state.fog_range_adj = c.r[3] & 0xFF, g_state.fog_range_center = static_cast<uint16_t>(c.r[4]);
     if (g_state.fog_range_adj && c.r[5])

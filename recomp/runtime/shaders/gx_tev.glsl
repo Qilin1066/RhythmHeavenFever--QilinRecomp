@@ -415,13 +415,14 @@ void main() {
         float zs = gl_FragCoord.z;
         float eye = (FOG_TYPE & 8u) != 0u ? fog_abc.x * zs : fog_abc.x / (fog_abc.y - zs);
         if ((FLAGS & 4u) != 0u) {
-            // Range adjustment: the distance grows away from the centre column by 1 / k, k
-            // between the table's 32-pixel steps (1 at the centre, its last entry beyond).
+            // Range adjustment: the distance grows away from the centre column by k, the
+            // table's factor (GXInitFogAdjTable's 256 * sqrt(1 + (x / z)^2), over 256) between
+            // its 32-pixel steps (1 at the centre, its last entry beyond).
             float at = min(abs(gl_FragCoord.x - fog_range[2].z) * fog_range[2].w, 10.0);
             int n = int(floor(at));
             float k0 = n == 0 ? 1.0 : fog_range[(n - 1) >> 2][(n - 1) & 3];
             float k1 = fog_range[min(n, 9) >> 2][min(n, 9) & 3];
-            eye /= mix(k0, k1, n >= 10 ? 0.0 : at - float(n));
+            eye *= mix(k0, k1, n >= 10 ? 0.0 : at - float(n));
         }
         float ze = eye - fog_abc.z;
         float f = clamp(ze, 0.0, 1.0);

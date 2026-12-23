@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Graphics: range fog (GXSetFogRangeAdj) thickens toward the screen's sides as on the console: the table's factors (256 and up) multiply the fog's distance, where they divided it and thinned the fog there. GXSetFog with an orthographic type of no function (8) is no fog, as the registers say, and the two fog functions the SDK doesn't name (1, 3) draw as linear: each of these stopped the game.
 - Input (#4): the press that connects a Wii Remote (a second controller's first press, or a press that reconnects a remote the game disconnected) only wakes the remote, as on a console, instead of also being given to the game in the same moment. Player two's joining press at Dual Play's game select was taken as a choice on a remote the game was still setting up, before it knew the remote's type, which fits the reports of an empty game card when the second player joined late. Join, then press: the next press is the game's. Remotes connected when the game starts are unchanged. Scripted runs (`QILIN_INPUT=2:A@20,2:A@21`) and the bot follow the same rule.
 - Android: a new test, `qilin_android_java_test`, compiles the app's Java against the Android SDK wherever a JDK and the SDK are installed.
 

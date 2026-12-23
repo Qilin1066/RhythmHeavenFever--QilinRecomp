@@ -2453,18 +2453,31 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     // is A = 0, B = 0.5, C = 0, which is no fog anywhere (a way to turn fog off with its type left
     // set).
     if (s.fog_type != 0) {
-        // GXFogType: 2, 4-7 perspective, 10, 12-15 orthographic.
-        if (s.fog_type == 1 || s.fog_type == 3 || s.fog_type == 8 || s.fog_type == 9 || s.fog_type == 11 || s.fog_type > 15)
-            unsupported("a fog type", s.fog_type);
+        // GXFogType: 2, 4-7 perspective, 10, 12-15 orthographic. The function's other two values
+        // (1 and 3, which the SDK never names) still fog: drawn as linear, said once. (Function 0 is
+        // no fog in either projection: State::fog_type is 0 for it.)
+        if ((s.fog_type & 7) == 1 || (s.fog_type & 7) == 3) {
+            static bool said = false;
+            if (!said) said = true, std::fprintf(stderr, "qilin_run: GX: fog function %u (no GXFogType of its own): drawn as linear\n", unsigned(s.fog_type & 7));
+        }
         k.v[kSpecFog] = s.fog_type;
         b.misc[2] = uint32_t(s.fog_color.r) | uint32_t(s.fog_color.g) << 8 | uint32_t(s.fog_color.b) << 16;
         const std::array<float, 3> abc = fog_constants(s);
         b.fog_abc[0] = abc[0], b.fog_abc[1] = abc[1], b.fog_abc[2] = abc[2];
         // GXSetFogRangeAdj (it was drawn as at the screen's centre everywhere): the eye's distance
-        // grows towards the sides by 1 / k, k the table's factor (256ths, 12 bits) at that distance
-        // from the centre column, between its 32-pixel steps. draw() adds the centre's place.
+        // grows towards the sides by k, the table's factor (256ths, 12 bits, 256 and up) at that
+        // distance from the centre column, between its 32-pixel steps. draw() adds the centre's place.
         if (s.fog_range_adj) {
             k.v[kSpecFlags] |= kFlagFogRange;
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "qilin_run: GX: range fog on: centre %d, factors %u %u %u %u %u %u %u %u %u %u (256 = 1)\n",
+                             int(int16_t(s.fog_range_center)), unsigned(s.fog_range_table[0]), unsigned(s.fog_range_table[1]),
+                             unsigned(s.fog_range_table[2]), unsigned(s.fog_range_table[3]), unsigned(s.fog_range_table[4]),
+                             unsigned(s.fog_range_table[5]), unsigned(s.fog_range_table[6]), unsigned(s.fog_range_table[7]),
+                             unsigned(s.fog_range_table[8]), unsigned(s.fog_range_table[9]));
+            }
             for (unsigned i = 0; i < 10; ++i) {
                 const float f = float(s.fog_range_table[i] & 0xFFF) / 256.0f;
                 b.fog_range[i / 4][i % 4] = f > 0.0f ? f : 1.0f / 256.0f;
