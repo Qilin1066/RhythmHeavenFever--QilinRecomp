@@ -2422,10 +2422,13 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         if (s.fog_type == 1 || s.fog_type == 3 || s.fog_type == 8 || s.fog_type == 9 || s.fog_type == 11 || s.fog_type > 15)
             unsupported("a fog type", s.fog_type);
         const float n = s.fog_near, fr = s.fog_far, range = s.fog_end - s.fog_start;
-        if (range == 0.0f || fr == n) unsupported("fog with an empty range", 0);
         k.v[kSpecFog] = s.fog_type;
         b.misc[2] = uint32_t(s.fog_color.r) | uint32_t(s.fog_color.g) << 8 | uint32_t(s.fog_color.b) << 16;
-        if (s.fog_type & 8) {
+        if (range == 0.0f || fr == n) {
+            // An empty range: GXSetFog itself writes A = 0, B = 0.5, C = 0, which is no fog
+            // anywhere (a way to turn fog off with its type left set). It stopped the game.
+            b.fog_abc[0] = 0.0f, b.fog_abc[1] = 0.5f, b.fog_abc[2] = 0.0f;
+        } else if (s.fog_type & 8) {
             b.fog_abc[0] = (fr - n) / range, b.fog_abc[2] = (s.fog_start - n) / range;
         } else {
             b.fog_abc[0] = fr * n / ((fr - n) * range), b.fog_abc[1] = fr / (fr - n), b.fog_abc[2] = s.fog_start / range;
@@ -2646,7 +2649,9 @@ CopyBlock copy_block(const State& s, const uint16_t rect[4], uint32_t conversion
     CopyBlock pc{};
     pc.src[0] = rect[0] * k, pc.src[1] = rect[1] * k, pc.src[2] = rect[2] * k, pc.src[3] = rect[3] * k;
     pc.mode[0] = conversion, pc.mode[1] = box ? 1u : 0u, pc.mode[2] = quant, pc.mode[3] = display ? 1u : 0u;
-    const std::array<uint32_t, 3> lines = copy_filter_lines(s.vfilter_enable && settings().copy_filter, s.vfilter);
+    // The setting is the display's deflicker: a texture copy keeps the game's filter (a blur
+    // it draws with, for a glow or a soft shadow, is the picture's content).
+    const std::array<uint32_t, 3> lines = copy_filter_lines(s.vfilter_enable && (!display || settings().copy_filter), s.vfilter);
     pc.filter[0] = float(lines[0]) / 64.0f, pc.filter[1] = float(lines[1]) / 64.0f, pc.filter[2] = float(lines[2]) / 64.0f;
     pc.filter[3] = display ? copy_gamma_exponent(s.gamma) : 1.0f;
     const float top = (s.copy_clamp & 1) ? float(rect[1]) * k : 0.0f;
@@ -2745,11 +2750,15 @@ void Renderer::draw(const State& s, const Draw& d) {
     // unused, they are left alone (Shrimp Shuffle's layouts stopped here, #6).
     if (s.ztex_op != 0) unsupported("a Z texture", s.ztex_op);
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
-    if (!(s.viewport[2] > 0) || !(s.viewport[3] > 0)) unsupported("a viewport without a positive size", 0);
+    // A negative height flips the picture (Vulkan takes it as GX does); an empty viewport draws
+    // nothing. Only a negative width, which Vulkan can't take, still stops.
+    if (s.viewport[2] == 0 || s.viewport[3] == 0) return;
+    if (!(s.viewport[2] > 0) || !(s.viewport[3] == s.viewport[3])) unsupported("a viewport with a negative width", 0);
     // The scissor box offset (GXSetScissorBoxOffset, for drawing a picture larger than the EFB a
     // part at a time): screen coordinates less it are EFB pixels, the viewport's and the scissor's.
     const float box_x = float(s.scissor_offset[0]), box_y = float(s.scissor_offset[1]);
-    const float placed[6] = {s.viewport[0] - box_x, s.viewport[1] - box_y, s.viewport[2], s.viewport[3], s.viewport[4], s.viewport[5]};
+    const float vp_top = s.viewport[1] + (s.viewport_jitter ? 0.5f : 0.0f);  // (field 0's half line: not drawn, gx.cpp)
+    const float placed[6] = {s.viewport[0] - box_x, vp_top - box_y, s.viewport[2], s.viewport[3], s.viewport[4], s.viewport[5]};
     if (!viewport_fits(placed, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
 
     // vertices, transformed (into buffers kept from draw to draw: no
@@ -2953,7 +2962,10 @@ VkRect2D picture_rect() {
     const Scaling mode = settings().scaling;
     if (mode == Scaling::stretch) return {{0, 0}, g.extent};
     if (mode == Scaling::integer) {
-        const uint32_t bw = wide ? 854 : 640, bh = 480;
+        // The picture's own lines (528 for a PAL 50 Hz copy, 456 for some): 480 squeezed
+        // those into uneven multiples, the line doubling the mode is there to avoid.
+        const uint32_t bh = g.last_h && g.scale ? std::max<uint32_t>(g.last_h / g.scale, 1) : 480;
+        const uint32_t bw = uint32_t(std::ceil(float(bh) * (wide ? 16.0f / 9.0f : 4.0f / 3.0f) - 0.01f));
         const uint32_t k = std::min(g.extent.width / bw, g.extent.height / bh);
         if (k >= 1)
             return {{int32_t((g.extent.width - bw * k) / 2), int32_t((g.extent.height - bh * k) / 2)}, {bw * k, bh * k}};
@@ -3384,8 +3396,17 @@ void finish_frame(Frame& f) {
     VkCommandBuffer cb = f.cb;
     if (g.surface_lost.exchange(false)) recreate_surface();
     if (g.resized.exchange(false) || !g.swapchain) {
-        vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
-        make_swapchain();
+        // Minimised (no size: make_swapchain fails), tried again every quarter second, not
+        // every frame: each try waited for the GPU to go idle, a stall in every frame for as
+        // long as the window stayed minimised.
+        static std::chrono::steady_clock::time_point s_failed{};
+        const auto now = std::chrono::steady_clock::now();
+        if (s_failed != std::chrono::steady_clock::time_point{} && now - s_failed < std::chrono::milliseconds(250)) {
+            g.resized.store(true);
+        } else {
+            vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+            s_failed = make_swapchain() ? std::chrono::steady_clock::time_point{} : now;
+        }
     }
     uint32_t image = UINT32_MAX;
     if (g.swapchain && !g.surface_lost.load()) {
@@ -3625,20 +3646,29 @@ uint32_t g_shown_w = 0, g_shown_h = 0;
 // picture shown already: no copy to it since); black while VISetBlack blanks the screen. Then the
 // game parks here if the menu asked.
 void Renderer::show_display(uint32_t xfb, bool black) {
+    // -1: nothing new (the same XFB again, or the screen still blanked): the picture on screen is
+    // shown again, as VI scans the same memory. The frame still ends here: before, nothing was
+    // submitted while the screen stayed black or unchanged, every draw piled into one command
+    // buffer, the menu couldn't pause the game and the frame counters stood still.
     const int at = g.xfb_book.show(xfb, black);
-    if (at == -1) return;
+    const bool repeat = at == -1;
     {
         const Timed timed(Section::Present);
         Frame& f = cur();
         const unsigned slot = g.frame;
         if (at >= 0) {
             g_shown_w = g.xfb_book.slot[unsigned(at)].w, g_shown_h = g.xfb_book.slot[unsigned(at)].h;
-        } else if (!g_shown_w || !g_shown_h) {
+        } else if (!g_shown_w || !g_shown_h) {  // (black, or a repeat with nothing shown yet)
             g_shown_w = kEfbWidth * g.scale, g_shown_h = 480 * g.scale;
         }
         const uint32_t rw = g_shown_w, rh = g_shown_h;
-        record([at, rw, rh] {
+        record([at, rw, rh, repeat] {
             r_end_rendering();
+            if (repeat) {
+                if (!g.last_w || !g.last_h) g.last_w = rw, g.last_h = rh;
+                g_last_frame_unsubmitted = true;
+                return;
+            }
             VkCommandBuffer cb = rcur().cb;
             transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
             if (at >= 0) {
@@ -3853,6 +3883,7 @@ void create_efb_images() {
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT);  // sampled by the CRT look
     g.last_w = g.last_h = 0;
+    g_shown_w = g_shown_h = 0;  // the picture shown was the old resolution's: its size would overrun the new images
     g.efb_fresh = true;
 }
 

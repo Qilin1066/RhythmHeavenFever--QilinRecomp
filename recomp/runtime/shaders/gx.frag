@@ -171,7 +171,9 @@ ivec4 swizzle(ivec4 c, uint table) {
 }
 
 // Konst fractions (selectors 0-7: 1, 7/8 ... 1/8) and the K registers.
-int kfrac(uint sel) { return sel == 0u ? 255 : int(8u - sel) * 32 - 1; }
+// 255, 223, 191, 159 for 1 to 5/8; 128, 96, 64, 32 for 1/2 to 1/8 (the hardware's table:
+// the lower four are exact multiples of 32, not one less).
+int kfrac(uint sel) { return sel == 0u ? 255 : sel < 4u ? int(8u - sel) * 32 - 1 : int(8u - sel) * 32; }
 ivec3 kcolor(uint sel) {
     if (sel < 8u) return ivec3(kfrac(sel));
     if (sel < 16u) return konst[sel - 12u].rgb;
@@ -339,6 +341,17 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     set_out_a(aout, av);
 }
 
+ivec4 reg_of(uint reg) { return reg == 0u ? r[0] : reg == 1u ? r[1] : reg == 2u ? r[2] : r[3]; }
+// The last stage's colour and alpha words: its result goes to the EFB whatever register it
+// writes (one ending in REG0-2 drew the stale PREV).
+uint last_word(uint n, bool alpha) {
+    uvec2 w = n == 1u ? uvec2(S0C, S0A) : n == 2u ? uvec2(S1C, S1A) : n == 3u ? uvec2(S2C, S2A) : n == 4u ? uvec2(S3C, S3A)
+            : n == 5u ? uvec2(S4C, S4A) : n == 6u ? uvec2(S5C, S5A) : n == 7u ? uvec2(S6C, S6A) : n == 8u ? uvec2(S7C, S7A)
+            : n == 9u ? uvec2(S8C, S8A) : n == 10u ? uvec2(S9C, S9A) : n == 11u ? uvec2(S10C, S10A) : n == 12u ? uvec2(S11C, S11A)
+            : n == 13u ? uvec2(S12C, S12A) : n == 14u ? uvec2(S13C, S13A) : n == 15u ? uvec2(S14C, S14A) : uvec2(S15C, S15A);
+    return alpha ? w.y : w.x;
+}
+
 bool alpha_test(uint comp, int a, int ref) {
     switch (comp) {
     case 0u: return false;
@@ -371,6 +384,8 @@ void main() {
     if (NUM_STAGES > 14u) stage(S14C, S14A, S14O, S14K, S14I);
     if (NUM_STAGES > 15u) stage(S15C, S15A, S15O, S15K, S15I);
     ivec4 res = clamp(r[0], 0, 255);
+    if (NUM_STAGES > 0u)
+        res = clamp(ivec4(reg_of((last_word(NUM_STAGES, false) >> 25) & 3u).rgb, reg_of((last_word(NUM_STAGES, true) >> 25) & 3u).a), 0, 255);
 
     uint comp0 = ACOMPARE & 7u, comp1 = (ACOMPARE >> 3) & 7u, aop = (ACOMPARE >> 6) & 3u;
     bool t0 = alpha_test(comp0, res.a, int(misc.x & 255u)), t1 = alpha_test(comp1, res.a, int((misc.x >> 8) & 255u));

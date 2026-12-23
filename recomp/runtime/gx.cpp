@@ -7,9 +7,11 @@
 // Runtime code: no std::format.
 #include "gx.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <vector>
 
 #include "machine.hpp"
 #include "native.hpp"
@@ -24,6 +26,14 @@ State g_state;
 float guest_float(uint32_t a) { return std::bit_cast<float>(peek32(a)); }
 Color guest_color(uint32_t a) { return Color{peek8(a), peek8(a + 1), peek8(a + 2), peek8(a + 3)}; }
 float arg_f(const Context& c, unsigned n) { return static_cast<float>(c.f[n]); }
+// A state kept but not drawn as the console draws it, set away from GXInit's value: said once
+// (APPROX), as the renderer's other approximations are. These were silent.
+void not_drawn(bool differs, const char* what) {
+    static std::vector<const char*> said;
+    if (!differs || std::find(said.begin(), said.end(), what) != said.end()) return;
+    said.push_back(what);
+    std::fprintf(stderr, "qilin_run: GX: APPROX: %s isn't drawn as the console does (said once)\n", what);
+}
 // A virtual address from a physical one GX objects hold (MEM1 or MEM2).
 uint32_t virt(uint32_t phys) { return phys | 0x80000000u; }
 
@@ -218,12 +228,18 @@ QILIN_NATIVE(GXSetViewport) {
 }
 QILIN_NATIVE(GXSetViewportJitter) {
     for (unsigned i = 0; i < 6; ++i) g_state.viewport[i] = arg_f(c, i + 1);
-    g_state.viewport_jitter = c.r[3] == 0;  // field 0: offset by half a line
+    // Field 0: half a line up, as the SDK stores it (GXGetViewportv reads it back so: a viewport
+    // saved and restored around a draw came back half a line off the console's). Drawn without
+    // the half line (the renderer adds it back): a progressive picture would shimmer by it.
+    g_state.viewport_jitter = c.r[3] == 0;
+    if (g_state.viewport_jitter) g_state.viewport[1] -= 0.5f;
 }
 QILIN_NATIVE(GXGetViewportv) {
     for (unsigned i = 0; i < 6; ++i) poke32(c.r[3] + 4 * i, std::bit_cast<uint32_t>(g_state.viewport[i]));
 }
-QILIN_NATIVE(GXSetZScaleOffset) {}  // depth scale and offset for the 16-bit depth formats: none here yet
+QILIN_NATIVE(GXSetZScaleOffset) {  // depth scale and offset for the 16-bit depth formats: none here yet
+    not_drawn(arg_f(c, 1) != 1.0f || arg_f(c, 2) != 0.0f, "GXSetZScaleOffset (the 16-bit depth's scale)");
+}
 QILIN_NATIVE(GXSetScissor) {
     for (unsigned i = 0; i < 4; ++i) g_state.scissor[i] = c.r[3 + i];
 }
@@ -237,8 +253,14 @@ QILIN_NATIVE(GXSetScissorBoxOffset) {
     g_state.scissor_offset[0] = scissor_box_offset(c.r[3]), g_state.scissor_offset[1] = scissor_box_offset(c.r[4]);
 }
 QILIN_NATIVE(GXSetCullMode) { g_state.cull = static_cast<uint8_t>(check(c, c.r[3], 4, "cull mode")); }
-QILIN_NATIVE(GXSetClipMode) { g_state.clip = static_cast<uint8_t>(c.r[3]); }
-QILIN_NATIVE(GXSetCoPlanar) { g_state.coplanar = c.r[3] & 0xFF; }
+QILIN_NATIVE(GXSetClipMode) {
+    g_state.clip = static_cast<uint8_t>(c.r[3]);
+    not_drawn(g_state.clip != 0, "GXSetClipMode(GX_CLIP_DISABLE) (drawing is still clipped)");
+}
+QILIN_NATIVE(GXSetCoPlanar) {
+    g_state.coplanar = c.r[3] & 0xFF;
+    not_drawn(g_state.coplanar != 0, "GXSetCoPlanar (coplanar decals)");
+}
 
 // ---- lighting ----
 QILIN_NATIVE(GXSetNumChans) { g_state.num_chans = static_cast<uint8_t>(check(c, c.r[3] & 0xFF, 3, "colour channels")); }
@@ -301,6 +323,7 @@ QILIN_NATIVE(GXSetTexCoordScaleManually) {
 QILIN_NATIVE(GXSetTexCoordCylWrap) {
     const uint32_t coord = check(c, c.r[3], 8, "texture coordinate");
     g_state.cyl_wrap_s[coord] = c.r[4] & 0xFF, g_state.cyl_wrap_t[coord] = c.r[5] & 0xFF;
+    not_drawn(g_state.cyl_wrap_s[coord] || g_state.cyl_wrap_t[coord], "GXSetTexCoordCylWrap (cylindrical wrapping)");
 }
 QILIN_NATIVE(GXSetLineWidth) {
     g_state.line_width = static_cast<float>(c.r[3] & 0xFF) / 6.0f;  // in sixths of a pixel
@@ -352,6 +375,9 @@ QILIN_NATIVE(GXSetTevOrder) {
     const uint32_t channel = c.r[6] <= 3 ? 4 + (c.r[6] & 1) : c.r[6];  // GX_COLOR0/1, GX_ALPHA0/1: the pair
     t.coord = static_cast<uint8_t>(c.r[4]), t.channel = static_cast<uint8_t>(channel);
     t.map = static_cast<uint8_t>(map & 0xFF), t.tex_disabled = (map & 0x100) != 0;
+    // A map with GX_TEXCOORD_NULL still looks the texture up: the SDK writes coordinate 0 for
+    // it (the lookup is enabled by the map alone). It was drawn untextured.
+    if (t.coord >= 8 && map != 0xFF && !t.tex_disabled) t.coord = 0;
 }
 QILIN_NATIVE(GXSetTevColorIn) {
     TevStage& t = stage(c, c.r[3]);
@@ -471,8 +497,14 @@ QILIN_NATIVE(GXGetPixelFmt) {
     poke32(c.r[3], g_state.pixel_fmt);
     poke32(c.r[4], g_state.z_fmt);
 }
-QILIN_NATIVE(GXSetFieldMask) { g_state.field_mask_odd = c.r[3] & 0xFF, g_state.field_mask_even = c.r[4] & 0xFF; }
-QILIN_NATIVE(GXSetFieldMode) { g_state.field_mode = c.r[3] & 0xFF, g_state.half_aspect = c.r[4] & 0xFF; }
+QILIN_NATIVE(GXSetFieldMask) {
+    g_state.field_mask_odd = c.r[3] & 0xFF, g_state.field_mask_even = c.r[4] & 0xFF;
+    not_drawn(!g_state.field_mask_odd || !g_state.field_mask_even, "GXSetFieldMask (drawing one field's lines)");
+}
+QILIN_NATIVE(GXSetFieldMode) {
+    g_state.field_mode = c.r[3] & 0xFF, g_state.half_aspect = c.r[4] & 0xFF;
+    not_drawn(g_state.field_mode || g_state.half_aspect, "GXSetFieldMode (field rendering, half-aspect lines)");
+}
 // CPU access to the embedded frame buffer (GXPeek/GXPoke): its own state,
 // for when the game reads or writes pixels directly. Nothing here does yet.
 QILIN_NATIVE(GXPokeColorUpdate) {}
@@ -531,7 +563,10 @@ QILIN_NATIVE(GXSetCopyFilter) {
     for (unsigned i = 0; i < 7; ++i) g_state.vfilter[i] = g_state.vfilter_enable && c.r[6] ? peek8(c.r[6] + i) : kPlain[i];
 }
 QILIN_NATIVE(GXSetDispCopyGamma) { g_state.gamma = static_cast<uint8_t>(c.r[3]); }
-QILIN_NATIVE(GXSetDispCopyFrame2Field) { g_state.frame2field = c.r[3] & 0xFF; }
+QILIN_NATIVE(GXSetDispCopyFrame2Field) {
+    g_state.frame2field = c.r[3] & 0xFF;
+    not_drawn(g_state.frame2field != 0, "GXSetDispCopyFrame2Field (a frame copied as a field)");
+}
 QILIN_NATIVE(GXCopyDisp) { sink().copy_display(g_state, c.r[3], c.r[4] & 0xFF); }
 QILIN_NATIVE(GXCopyTex) { sink().copy_texture(g_state, c.r[3], c.r[4] & 0xFF); }
 

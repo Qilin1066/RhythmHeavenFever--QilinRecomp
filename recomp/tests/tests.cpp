@@ -1144,6 +1144,112 @@ void test_cfg_far_bound_check() {
     CHECK(f->second.jtabs[0].entries == (std::vector<uint32_t>{0x800032F0, 0x800032F8}));
 }
 
+// A switch whose shift CodeWarrior scheduled above its bound check, one whose
+// bound check's CR field is rewritten before the branch (not proven), one on
+// a nibble (clrlslwi: the mask bounds it), and nop padding between functions.
+namespace {
+const Function* cfg_function(const Cfg& cfg, uint32_t a) {
+    const auto it = cfg.functions().find(a);
+    return it == cfg.functions().end() ? nullptr : &it->second;
+}
+}  // namespace
+
+void test_cfg_table_bounds() {
+    {  // slwi, then cmplwi and bgt
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x5460103A);  // slwi r0,r3,2
+        p.word(0x80003264, 0x28030001);  // cmplwi r3,1
+        p.word(0x80003268, 0x3C808000);  // lis r4,0x8000
+        p.word(0x8000326C, Program::bc(0x8000326C, 12, 1, 0x8000328C));  // bgt default
+        p.word(0x80003270, 0x38845040);  // addi r4,r4,0x5040
+        p.word(0x80003274, 0x7C04002E);  // lwzx r0,r4,r0
+        p.word(0x80003278, 0x7C0903A6);  // mtctr r0
+        p.word(0x8000327C, 0x4E800420);  // bctr
+        p.word(0x80003280, Program::li(3, 0));
+        p.word(0x80003284, 0x4E800020);
+        p.word(0x80003288, Program::li(3, 1));
+        p.word(0x8000328C, 0x4E800020);
+        p.word(0x80005040, 0x80003280);
+        p.word(0x80005044, 0x80003288);
+        p.word(0x80005048, 0x80003284);  // past the bound: not an entry
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2);
+    }
+    {  // cmplwi r3,1; cmpwi r5,0; bgt: the branch tests r5's compare
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x28030001);  // cmplwi r3,1
+        p.word(0x80003264, 0x2C050000);  // cmpwi r5,0
+        p.word(0x80003268, Program::bc(0x80003268, 12, 1, 0x8000328C));  // bgt
+        p.word(0x8000326C, 0x3C808000);  // lis r4,0x8000
+        p.word(0x80003270, 0x5460103A);  // slwi r0,r3,2
+        p.word(0x80003274, 0x38845040);  // addi r4,r4,0x5040
+        p.word(0x80003278, 0x7C04002E);  // lwzx r0,r4,r0
+        p.word(0x8000327C, 0x7C0903A6);  // mtctr r0
+        p.word(0x80003280, 0x4E800420);  // bctr
+        p.word(0x80003284, Program::li(3, 0));
+        p.word(0x80003288, Program::li(3, 1));
+        p.word(0x8000328C, 0x4E800020);
+        p.word(0x80005040, 0x80003284);
+        p.word(0x80005044, 0x80003288);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->jtabs.size() == 1 && !f->jtabs[0].proven);
+    }
+    {  // clrlslwi r0,r3,28,2 with no compare: 16 entries
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x3C808000);  // lis r4,0x8000
+        p.word(0x80003264, 0x546016BA);  // rlwinm r0,r3,2,26,29
+        p.word(0x80003268, 0x38845040);  // addi r4,r4,0x5040
+        p.word(0x8000326C, 0x7C04002E);  // lwzx r0,r4,r0
+        p.word(0x80003270, 0x7C0903A6);  // mtctr r0
+        p.word(0x80003274, 0x4E800420);  // bctr
+        p.word(0x80003278, Program::li(3, 0));
+        p.word(0x8000327C, 0x4E800020);
+        p.word(0x80003280, Program::li(3, 1));
+        p.word(0x80003284, 0x4E800020);
+        for (uint32_t k = 0; k < 17; ++k) p.word(0x80005040 + 4 * k, k % 2 ? 0x80003280 : 0x80003278);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 16);
+    }
+}
+
+void test_cfg_nop_padding() {
+    Program p;
+    put_be32(p.bytes, 0xE0, 0x80003260);
+    p.word(0x80003260, Program::li(3, 1));
+    p.word(0x80003264, 0x4E800020);  // blr
+    p.word(0x80003268, 0x60000000);  // nop padding
+    p.word(0x8000326C, 0x60000000);
+    p.word(0x80003270, Program::li(3, 2));  // reached only through a pointer in data
+    p.word(0x80003274, 0x4E800020);
+    p.word(0x80005040, 0x80003270);
+    const auto dol = Dol::parse(p.bytes);
+    CHECK(dol.has_value());
+    if (!dol) return;
+    Cfg cfg(*dol);
+    cfg.run();
+    CHECK(!cfg_function(cfg, 0x80003268));
+    const Function* f = cfg_function(cfg, 0x80003270);
+    CHECK(f && f->origin == Origin::DataPtr);
+}
+
 // ---------------------------------------------------------------- lifter
 
 void test_lifter() {
@@ -1406,7 +1512,7 @@ void test_paired() {
     CHECK(st(dbl(0x7FF0000000000000ull), 6, 0) == 127 && st(dbl(0xFFF0000000000000ull), 6, 0) == 0x80);
     CHECK(st(dbl(0x7FF8000000000000ull), 7, 0) == 0x7FFF && st(dbl(0xFFF8000000000000ull), 7, 0) == 0x8000);
     CHECK(st(1.5, 0, 5) == 0x3FC00000u);  // single: no scaling, no conversion
-    CHECK(st(1e-40, 0, 0) == 0 && st(-1e-40, 0, 0) == 0);  // a denormal stores 0.0
+    CHECK(st(1e-40, 0, 0) == 0 && st(-1e-40, 0, 0) == 0x80000000u);  // a denormal stores a zero of its sign
     CHECK(st(-0.0, 0, 0) == 0x80000000u);
     // Loads: I * 2^-S; W = 1 loads one value and sets ps1 to 1.0.
     mem[0] = 0xFF, mem[1] = 0x80;  // s16 -128, or u8 255 and 128
@@ -2148,6 +2254,9 @@ void test_viewports() {
                              {0, 0, 1.0e7f, 528, 1, 0}, {-4.0e6f, 0, 640, 528, 1, 0}, {0, 0, std::numeric_limits<float>::infinity(), 528, 1, 0},
                              {0, 0, 0, 528, 1, 0}};
     for (const auto& v : wild) CHECK(!gx::viewport_fits(v, 1, most, bounds));
+    // Upside down (a negative height): its rows from y + h to y, checked as such.
+    const float flipped[6] = {0, 528, 640, -528, 0, 1}, flipped_out[6] = {0, -8000, 640, -528, 0, 1};
+    CHECK(gx::viewport_fits(flipped, 1, most, bounds) && !gx::viewport_fits(flipped_out, 1, most, bounds));
 }
 
 // Saving the pipelines into a folder that can't take them (gx.hpp): told once, at the third
@@ -3144,6 +3253,8 @@ int main(int argc, char** argv) {
     test_cfg_ori_table_address();
     test_cfg_loop_callback();
     test_cfg_far_bound_check();
+    test_cfg_table_bounds();
+    test_cfg_nop_padding();
     test_lifter();
     test_runtime();
     test_native_memory_polling();

@@ -4,6 +4,7 @@
 // tiles.
 // Runtime code: no std::format.
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstring>
@@ -82,16 +83,28 @@ void ia8(uint8_t* p, uint16_t v) {  // alpha in the high byte, intensity in the 
 }
 
 void palette(uint8_t* p, uint32_t index, const Tlut& t) {
-    if (index >= t.entries) {  // GX reads whatever TMEM holds there; nothing here does that yet
-        std::fprintf(stderr, "qilin_run: GX: texel index %u past the TLUT's %u entries\n", index, t.entries);
-        throw Stop{Stop::Unsupported, 0, index};
+    if (index >= t.entries) {
+        // GX reads whatever TMEM holds past the loaded table: here what memory holds past it
+        // (APPROX), or transparent black outside memory. It stopped the game (a palette padded
+        // past its loaded size, a C8 image drawn with a 16-entry table).
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "qilin_run: GX: texel index %u past the TLUT's %u entries (APPROX: memory past it is read)\n",
+                         index, t.entries);
+        }
+        if (!guest_range_ok(t.data + 2 * index, 2)) {
+            put(p, 0, 0, 0, 0);
+            return;
+        }
     }
     const uint16_t v = peek16(t.data + 2 * index);
     switch (t.format) {
     case 0: ia8(p, v); break;
     case 1: rgb565(p, v); break;
     case 2: rgb5a3(p, v); break;
-    default: throw Stop{Stop::Unsupported, 0, t.format};
+    default:
+        std::fprintf(stderr, "qilin_run: GX: TLUT format %u\n", t.format);  // (a stop said, as the others are)
+        throw Stop{Stop::Unsupported, 0, t.format};
     }
 }
 
