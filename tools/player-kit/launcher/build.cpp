@@ -548,6 +548,22 @@ bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& inp
     return current;
 }
 
+bool built_from(const Kit& kit, const fs::path& input) {
+    const auto recorded = read_file(kit.work / "built-with.txt", 8192);
+    if (!recorded || input.empty()) return false;
+    const auto stamp = parse_build_stamp(*recorded);
+    if (stamp.input.size() != 64 || stamp.executable.size() != 64) return false;
+    FileDigests digests(kit.user / "input-hashes.txt");
+    const auto executable = digests.digest(kit.game_exe());
+    bool same = executable && *executable == stamp.executable;
+    if (same) {
+        const auto input_identity = build_input_identity(input, nullptr, &digests);
+        same = input_identity && *input_identity == stamp.input;
+    }
+    digests.save();
+    return same;
+}
+
 std::expected<std::vector<std::string>, std::string> compile_lifted(const CompileJob& job, BuildLog& log, BuildProgress& progress,
                                                                    const std::atomic<bool>& cancel) {
     const auto stopped = [] { return std::unexpected(std::string("The build was stopped.")); };
@@ -705,7 +721,9 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
 
     // Compile the rest: one worker per core, each taking the next largest.
     if (!misses.empty()) {
-        unsigned jobs = job.jobs ? job.jobs : std::max(1u, std::thread::hardware_concurrency());
+        // One per processor this launcher may use (a container's, or a taskset's), not per one the
+        // computer has: past them, more compilers at once only take turns, each holding its memory.
+        unsigned jobs = job.jobs ? job.jobs : usable_processors();
         // No more at once than memory allows: game.txt's compile_memory_mb a
         // compiler at its peak (with 1.2 GB, a Raspberry Pi with 2 GB
         // compiles one file at a time).
@@ -817,6 +835,10 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
     c.out = kit.run_log();
     c.err = kit.run_errors();
     c.build_tool = false;
+    // The game knows the launcher started it: it leaves showing a stop to the launcher's own
+    // screen (no second message box over it), and asks it, by exit status 5, to start it again
+    // for a restart (the HOME Menu's Reset, OSRestart) instead of starting itself.
+    c.environment.emplace_back("QILIN_LAUNCHED", "1");
     // Propagate the game's resolved directory, including the per-game name
     // added by a multi-game launcher after reading a parent override.
     bool save_override = !environment("QILIN_SAVE_DIR").empty();
@@ -828,6 +850,13 @@ std::expected<Command, std::string> game_command(const Kit& kit, const fs::path&
         const auto directory = fs::absolute(kit.user, ec);
         if (ec) return std::unexpected("Can't resolve " + show(kit.user) + ": " + ec.message());
         c.environment.emplace_back("QILIN_SAVE_DIR", show(directory));
+    }
+    // The game's own variable (kit.save_env), which it reads first, names the same folder, whole.
+    if (!kit.save_env.empty() && !environment(kit.save_env.c_str()).empty()) {
+        std::error_code ec;
+        const auto directory = fs::absolute(kit.user, ec);
+        if (ec) return std::unexpected("Can't resolve " + show(kit.user) + ": " + ec.message());
+        c.environment.emplace_back(kit.save_env, show(directory));
     }
     return c;
 }

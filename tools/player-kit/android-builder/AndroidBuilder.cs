@@ -104,6 +104,7 @@ internal sealed class Builder : Form
     readonly List<Button> browseButtons = new List<Button>();
     string apk;
     string operation, lastProject;
+    string builtDisc;  // the disc's folder read from an image for the last app (empty: the player's own folder)
     bool restoring;
     string Version { get { return File.Exists(Path.Combine(kit, "VERSION")) ? File.ReadAllText(Path.Combine(kit, "VERSION")).Trim() : "new"; } }
     string logFile { get { return Path.Combine(root, "builder.log"); } }
@@ -122,7 +123,7 @@ internal sealed class Builder : Form
         page.Controls.Add(new Label { Text = "Use this Windows PC to create the app for your phone.", AutoSize = true, Margin = new Padding(3, 4, 3, 12) });
         page.Controls.Add(new Label { Text = "PC: 64-bit Windows (Intel / AMD). Phone: Android 13+, ARM64, Vulkan 1.3.\nExperimental Android build. Your game stays on this PC.", AutoSize = true, Margin = new Padding(3, 0, 3, 14) });
 
-        var game = Card("1  Choose your extracted disc (SOME01 or SOMP01, revision 0)", 96); page.Controls.Add(game);
+        var game = Card("1  Choose your disc: its extracted folder, or its RVZ or WIA image (SOME01 or SOMP01, revision 0)", 96); page.Controls.Add(game);
         var gamePath = PathRow(disc, BrowseDisc); gamePath.SetBounds(14, 42, 760, 34); gamePath.Dock = DockStyle.None; gamePath.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         game.Controls.Add(gamePath);
 
@@ -141,7 +142,7 @@ internal sealed class Builder : Form
 
         var activity = new TableLayoutPanel { Width = 795, Height = 34, ColumnCount = 2, Margin = new Padding(3, 8, 3, 2) };
         activity.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); activity.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
-        status.Text = "Choose the folder you extracted your own disc into with Dolphin (the one holding sys and files)."; status.Dock = DockStyle.Fill;
+        status.Text = "Choose your own disc: the folder you extracted it into (holding sys and files), or its RVZ or WIA image (no Dolphin needed)."; status.Dock = DockStyle.Fill;
         progress.Visible = false; progress.Dock = DockStyle.Fill; activity.Controls.Add(status, 0, 0); activity.Controls.Add(progress, 1, 0); page.Controls.Add(activity);
         var options = new LinkLabel { UseMnemonic = false, Text = "Options & build details", AutoSize = true, Margin = new Padding(3, 7, 3, 5) };
         page.Controls.Add(options);
@@ -210,17 +211,40 @@ internal sealed class Builder : Form
         row.Controls.Add(box, 0, 0); row.Controls.Add(button, 1, 0); return row;
     }
 
+    // An extracted disc's folder, or an RVZ or WIA image (which the desktop recompiler reads itself).
     void BrowseDisc(object sender, EventArgs args)
+    {
+        if (busy) return;
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("RVZ or WIA disc image...", null, delegate { BrowseImage(); });
+        menu.Items.Add("Extracted disc folder...", null, delegate { BrowseFolder(); });
+        var button = sender as Control;
+        if (button != null) menu.Show(button, new Point(0, button.Height)); else BrowseFolder();
+    }
+    void BrowseFolder()
     {
         if (busy) return;
         using (var picker = new FolderBrowserDialog { Description = "Choose the folder you extracted the disc into with Dolphin (the one holding sys and files)", ShowNewFolderButton = false })
             if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.SelectedPath; Buttons(); }
     }
-    // The extracted disc: a folder holding sys and files, or the folder above them holding DATA (Dolphin's partition).
+    void BrowseImage()
+    {
+        if (busy) return;
+        using (var picker = new OpenFileDialog { Title = "Choose your disc image", Filter = "RVZ or WIA disc image (*.rvz;*.wia)|*.rvz;*.wia", CheckFileExists = true })
+            if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.FileName; Buttons(); }
+    }
+    // The extracted disc: a folder holding sys and files, or the folder above them holding DATA (Dolphin's partition);
+    // or an RVZ or WIA image (an ISO or WBFS keeps its game encrypted: only Dolphin reads it).
     static bool IsDisc(string folder)
     {
         try {
-            if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return false;
+            if (string.IsNullOrWhiteSpace(folder)) return false;
+            if (File.Exists(folder))
+            {
+                string extension = Path.GetExtension(folder).ToLowerInvariant();
+                return extension == ".rvz" || extension == ".wia";
+            }
+            if (!Directory.Exists(folder)) return false;
             return Directory.Exists(Path.Combine(folder, "sys")) || Directory.Exists(Path.Combine(folder, "DATA", "sys"));
         } catch (ArgumentException) { return false; }
     }
@@ -356,7 +380,10 @@ internal sealed class Builder : Form
     }
     void AppReady()
     {
-        result.Text = "Save BeatTheBeat-Android.apk. Copy it and your extracted disc's folder to your phone.\nTap the APK to install, then open Beat the Beat, choose that folder and tap Play.";
+        // Built from an image: the folder it was read into is the one to copy.
+        result.Text = string.IsNullOrEmpty(builtDisc)
+            ? "Save BeatTheBeat-Android.apk. Copy it and your extracted disc's folder to your phone.\nTap the APK to install, then open Beat the Beat, choose that folder and tap Play."
+            : "Save BeatTheBeat-Android.apk. Copy it and the disc folder " + builtDisc + " to your phone.\nTap the APK to install, then open Beat the Beat, choose that folder and tap Play.";
         status.Text = "Your Android app is ready. Continue with step 3.";
     }
 
@@ -583,6 +610,7 @@ internal sealed class Builder : Form
             string built = ProtocolField(item, "apk") as string;
             if (!File.Exists(built)) { Append("Ignored a build result without an existing app."); return; }
             apk = built;
+            builtDisc = ProtocolField(item, "disc") as string;
             sawBuilt = true;
             AppReady();
             SaveSettings();

@@ -241,7 +241,12 @@ class BuildTests(unittest.TestCase):
     def fake_run(self, args, **kwargs):
         self.calls.append([str(a) for a in args])
         exe = Path(args[0]).stem
-        if exe == "qilin" and args[1] == "symbols":
+        if exe == "qilin" and args[1] == "extract":
+            if getattr(self, "extract_code", 0):
+                raise subprocess.CalledProcessError(self.extract_code, [str(a) for a in args])
+            out = Path(args[args.index("--out") + 1]); (out / "sys").mkdir(parents=True); (out / "files").mkdir()
+            (out / "sys/main.dol").write_bytes(b"synthetic DOL from an image")
+        elif exe == "qilin" and args[1] == "symbols":
             self.assertEqual(Path(args[args.index("--decomp") + 1]).resolve(), (self.work / "rhf").resolve())
             Path(args[args.index("-o") + 1]).write_text("synthetic names")
         elif exe == "qilin" and args[1] == "lift":
@@ -361,6 +366,7 @@ class BuildTests(unittest.TestCase):
                 self.assertTrue(any(event["type"] == "check" and event["ready"] for event in events))
                 self.assertEqual(events[-1]["type"], "built")
                 self.assertEqual(Path(events[-1]["apk"]).name, "BeatTheBeat-Android.apk")
+                return events
 
     def test_create_sets_up_missing_tools_and_continues_without_another_click(self):
         self.create_app()
@@ -373,6 +379,32 @@ class BuildTests(unittest.TestCase):
 
     def test_wrong_game_does_not_download_tools(self):
         self.create_app(wrong_disc=True)
+
+    # An RVZ or WIA image needs no Dolphin: the desktop recompiler reads it into the project.
+    def test_an_rvz_image_is_read_by_the_recompiler_and_kept_for_a_retry(self):
+        image = self.root / "my disc & unicode-\u00e9.rvz"; image.write_bytes(b"synthetic RVZ"); self.disc = image
+        self.invoke()
+        self.assertEqual([c[1] for c in self.calls[:3]], ["extract", "symbols", "lift"])
+        extract = self.calls[0]
+        self.assertEqual(Path(extract[2]).resolve(), image.resolve())
+        self.assertEqual(Path(extract[extract.index("--out") + 1]).resolve(), (self.work / "disc").resolve())
+        lift = next(c for c in self.calls if c[1] == "lift")
+        self.assertEqual(Path(lift[2]).resolve(), (self.work / "disc/sys/main.dol").resolve())
+        self.calls.clear()
+        self.invoke(resume=True)
+        self.assertEqual(len(self.calls), 1)  # Gradle only: the disc and the recompilation are kept
+        self.assertEqual(Path(self.calls[0][0]).stem, "java")
+
+    def test_an_encrypted_image_says_what_to_do(self):
+        image = self.root / "renamed.rvz"; image.write_bytes(b"synthetic ISO"); self.disc = image; self.extract_code = 4
+        with self.assertRaises(RuntimeError) as raised: self.invoke()
+        self.assertIn("Convert File", str(raised.exception))
+        self.assertFalse((self.work / "disc").exists())
+
+    def test_create_takes_an_image_and_names_the_folder_to_copy(self):
+        image = self.root / "game.wia"; image.write_bytes(b"synthetic WIA"); self.disc = image
+        events = self.create_app(already_ready=True)
+        self.assertEqual(Path(events[-1]["disc"]).name, "disc")
 
 
 if __name__ == "__main__":

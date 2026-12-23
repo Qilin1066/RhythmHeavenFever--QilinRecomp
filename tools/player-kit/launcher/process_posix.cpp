@@ -13,6 +13,7 @@
 #include <sys/prctl.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdlib>
@@ -88,7 +89,15 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             if (entry.size() > name.size() && entry.starts_with(name) && entry[name.size()] == '=') replaced = true;
         if (!replaced) env_text.emplace_back(entry);
     }
-    for (const auto& [name, value] : command.environment) env_text.push_back(name + "=" + value);
+    // A name given twice takes its last value, as on Windows (process_win.cpp's map): with both
+    // in the block, getenv() found the first, so a later value meant to override an earlier one
+    // (prepare_shaders appends its environment after game_command's) didn't, here only.
+    for (std::size_t i = 0; i < command.environment.size(); ++i) {
+        const auto& [name, value] = command.environment[i];
+        const bool later = std::any_of(command.environment.begin() + static_cast<std::ptrdiff_t>(i) + 1, command.environment.end(),
+                                       [&](const auto& other) { return other.first == name; });
+        if (!later) env_text.push_back(name + "=" + value);
+    }
     std::vector<char*> envp;
     for (std::string& e : env_text) envp.push_back(e.data());
     envp.push_back(nullptr);

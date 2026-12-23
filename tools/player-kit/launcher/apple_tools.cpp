@@ -134,19 +134,19 @@ void AppleTools::start_check(const Kit& kit) {
     });
 }
 
-bool AppleTools::ready(const Kit& kit, std::function<void()> then) {
+bool AppleTools::ready(const Kit& kit, std::function<void()> then, std::function<void()> declined) {
     if (state_ == State::Done) {
         const std::lock_guard lock(mutex_);
         if (last_.result == AppleToolsCheck::Result::Ready) return true;
     }
-    then_ = std::move(then);
+    waiting_.wait(std::move(then), std::move(declined));
     start_check(kit);  // again: the player may have installed them since
     return false;
 }
 
 bool AppleTools::draw(const Kit& kit) {
     if (g_installer && !g_installer->running()) g_installer.reset();
-    if (!then_) return false;
+    if (!waiting_.waiting()) return false;
     const State state = state_;
     AppleToolsCheck last;
     if (state == State::Done) {
@@ -154,8 +154,7 @@ bool AppleTools::draw(const Kit& kit) {
         last = last_;
     }
     if (state == State::Done && last.result == AppleToolsCheck::Result::Ready) {
-        const auto next = std::exchange(then_, nullptr);
-        next();  // the build that waited
+        waiting_.resume();  // the build that waited
         return false;
     }
     if (state != State::Done) {
@@ -189,7 +188,12 @@ bool AppleTools::draw(const Kit& kit) {
     }
     if (button("Check again")) start_check(kit);
     ImGui::SameLine();
-    if (button("Not now")) then_ = nullptr;
+    // (It only forgot the build: the launcher went on showing it as building, refusing every
+    // other build and Play, until it was closed.)
+    if (button("Not now")) {
+        waiting_.decline();
+        return false;
+    }
     if (can_install) {
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);

@@ -85,6 +85,10 @@ std::expected<std::string, std::string> build_input_identity(const std::filesyst
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
 bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {});
+// Whether the game in work/ is the one built-with.txt records and was built from `input`,
+// whatever kit built it: the previous build, which can still be played from that input after a
+// rebuild failed (not from another disc chosen since, another region's or revision's).
+bool built_from(const Kit& kit, const std::filesystem::path& input);
 
 // Builds; the error is a plain message for the player (pointing to
 // build.log where there's more). `cancel` stops it between steps and during input hashing.

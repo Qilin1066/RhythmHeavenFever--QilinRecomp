@@ -60,6 +60,7 @@ struct Kit {
     std::filesystem::path user;      // the game's data folder (Windows, data_folder = beside: top/data/<game>)
     // From kit/game.txt.
     std::string game;          // toycommander: the data folder's and the tags' name
+    std::string save_env;      // BEATTHEBEAT_SAVE_DIR: the game's own name for its data folder's variable (optional)
     std::string title;         // Toy Commander
     std::string exe;           // ToyCommander.exe (ToyCommander on Linux and macOS)
     std::string boot;          // 1GUTH.BIN: what the recompiler reads, for the progress line (may be empty)

@@ -31,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <deque>
 #include <filesystem>
@@ -80,6 +81,9 @@ enum class Screen {
     Playing,     // the window is hidden while the game runs
     GameFailed,
 };
+
+// The game's exit status when it asks to be started again (recomp/runtime/restart.hpp).
+constexpr unsigned long kGameRestart = 5;
 
 enum class UpdateState { Idle, Checking, Known, Offered, Installing, Failed };
 
@@ -180,6 +184,16 @@ std::string one_protocol_line(std::string text) {
         if (c == '\n' || c == '\r') c = ' ';
     return text;
 }
+
+// A frontend's Stop (SIGTERM, or Ctrl+C in its console) during a RecompLauncher prepare:
+// noted here, acted on by the build's wait (a signal handler may only set a flag).
+volatile std::sig_atomic_t g_stop_requested = 0;
+extern "C" void on_stop_signal(int) { g_stop_requested = 1; }
+
+// The game asked to restart this many times, each within a few seconds of starting: it fails
+// at its start, and starting it again would go on for ever (with the launcher's window hidden).
+constexpr int kMostQuickRestarts = 3;
+constexpr auto kQuickRestart = std::chrono::seconds(5);
 
 // RecompLauncher invokes these modes with a managed data folder and no GUI.
 int recomplauncher_main(bool prepare, int argc, char** argv) {
@@ -301,13 +315,22 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
             auto command = game_command(kit, input);
             if (!command) return fail(command.error());
 #if defined(__APPLE__)
-            command->environment = apple_game_environment(kit);
+            // Added to what game_command set (the data folder, QILIN_LAUNCHED), not in its place:
+            // assigned, a game of a multi-game download or under QILIN_SAVE_DIR used another folder.
+            for (auto& variable : apple_game_environment(kit)) command->environment.push_back(std::move(variable));
 #endif
             std::erase_if(command->environment, [&](const auto& item) { return item.first == save_env; });
             command->environment.emplace_back(save_env, show(kit.user));
-            const auto result = run(*command);
-            if (!result) return fail("The game didn't start: " + result.error());
-            return static_cast<int>(*result);
+            // Exit status 5: the game asked to start again (the HOME Menu's Reset): started again.
+            for (int quick = 0;;) {
+                const auto started = std::chrono::steady_clock::now();
+                const auto result = run(*command);
+                if (!result) return fail("The game didn't start: " + result.error());
+                if (*result != kGameRestart) return static_cast<int>(*result);
+                quick = std::chrono::steady_clock::now() - started < kQuickRestart ? quick + 1 : 0;
+                if (quick >= kMostQuickRestarts) return fail("The game asked to restart " + std::to_string(quick) + " times as it started: it was stopped.");
+                std::fprintf(stderr, "The game restarts.\n");
+            }
         }
 
         std::printf("progress 0 Checking %s\n", kit.title.c_str());
@@ -351,16 +374,28 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
 #endif
             options.game_environment.emplace_back(save_env, show(kit.user));
             BuildProgress progress;
-            const std::atomic<bool> cancel{false};
+            std::atomic<bool> cancel{false};
+            // The frontend stopping the setup ends the build's tools with it: on macOS nothing
+            // else would (Linux ends a tool with the launcher, Windows with its job object), and
+            // the compilers went on for minutes after the frontend said it had stopped.
+            g_stop_requested = 0;
+            std::signal(SIGTERM, on_stop_signal);
+            std::signal(SIGINT, on_stop_signal);
             auto build = std::async(std::launch::async, [&] { return build_game(kit, input, progress, cancel, options); });
             std::pair<std::string, float> last;
             while (build.wait_for(std::chrono::milliseconds(250)) != std::future_status::ready) {
+                if (g_stop_requested && !cancel) {
+                    cancel = true;
+                    stop_build_tools();
+                }
                 const auto status = build_progress(kit, progress);
                 if (status == last || status.second >= 1.0f) continue;
                 last = status;
                 std::printf("progress %.3f %s\n", static_cast<double>(status.second), one_protocol_line(status.first).c_str());
                 std::fflush(stdout);
             }
+            std::signal(SIGTERM, SIG_DFL);
+            std::signal(SIGINT, SIG_DFL);
             if (const auto result = build.get(); !result) return fail(result.error());
         }
 
@@ -390,6 +425,7 @@ struct Game {
     fs::path crash_report;                   // the report saved for it
     std::string crash_message;               // what saving it said
     std::vector<fs::path> found;             // library_scan: its discs in the folder scanned
+    bool previous_playable = false;          // BuildFailed: the game in place was built from `disc` (built_from)
 };
 
 class App {
@@ -625,6 +661,8 @@ private:
 
     BuildProgress build_;
     std::optional<Process> game_;
+    std::chrono::steady_clock::time_point game_started_{};  // when game_ was started
+    int quick_restarts_ = 0;  // restarts asked for, in a row, each soon after the start before it
 
     UpdateState update_ = UpdateState::Idle;
     UpdateState drawn_update_ = UpdateState::Idle;
@@ -825,7 +863,8 @@ private:
         if (!g.disc) return;
         building_ = static_cast<int>(index);
 #if defined(__APPLE__)
-        if (!apple_tools_.ready(g.kit, [this, index, use_cache] { start_build(index, use_cache); })) return;
+        if (!apple_tools_.ready(g.kit, [this, index, use_cache] { start_build(index, use_cache); }, [this, index] { decline_build(index); }))
+            return;
 #endif
         g.screen = Screen::Building;
         cancel_ = false;
@@ -836,6 +875,7 @@ private:
                     building_ = -1;
                     games_[index].screen = Screen::BuildFailed;
                     games_[index].failure = why;
+                    games_[index].previous_playable = false;  // (it couldn't start either)
                 });
                 return;
             }
@@ -845,7 +885,9 @@ private:
             options.game_environment = apple_game_environment(kit);
 #endif
             const auto built = build_game(kit, disc, build_, cancel_, options);
-            post([this, index, built] {
+            // A failed rebuild leaves the last game in place: playable from the disc it was built from.
+            const bool previous = !built && built_from(kit, disc);
+            post([this, index, built, previous] {
                 building_ = -1;
                 Game& done = games_[index];
                 if (built) {
@@ -855,9 +897,20 @@ private:
                 } else {
                     done.screen = Screen::BuildFailed;
                     done.failure = built.error();
+                    done.previous_playable = previous;
                 }
             });
         });
+    }
+
+    // The player said not now to what a build waits for (Apple's compiler): the build isn't
+    // made, and the launcher is free again (it showed the build as running for good).
+    void decline_build(std::size_t index) {
+        if (building_ == static_cast<int>(index)) building_ = -1;
+        Game& g = games_[index];
+        g.screen = Screen::BuildFailed;
+        g.previous_playable = false;
+        g.failure = "The game isn't built yet: building it needs Apple's command line tools. Install them, then click Try again.";
     }
 
     // A list: the built game goes (work/<game>, its object cache, the
@@ -903,7 +956,8 @@ private:
         }
         Command c = std::move(*command);
 #if defined(__APPLE__)
-        c.environment = apple_game_environment(g.kit);
+        // (Added to game_command's data folder and QILIN_LAUNCHED, not in their place.)
+        for (auto& variable : apple_game_environment(g.kit)) c.environment.push_back(std::move(variable));
 #endif
         auto started = Process::start(c);
         if (!started) {
@@ -913,6 +967,7 @@ private:
             return;
         }
         game_ = std::move(*started);
+        game_started_ = std::chrono::steady_clock::now();
         g.screen = Screen::Playing;
         playing_ = static_cast<int>(index);
         SDL_HideWindow(window_);
@@ -923,7 +978,31 @@ private:
         const unsigned long code = game_->wait();
         game_.reset();
         Game& g = games_[static_cast<std::size_t>(playing_)];
+        const bool quick = std::chrono::steady_clock::now() - game_started_ < kQuickRestart;
+        quick_restarts_ = code == kGameRestart && quick ? quick_restarts_ + 1 : 0;
+        if (code == kGameRestart && quick_restarts_ < kMostQuickRestarts) {
+            // The game asked to start again (the HOME Menu's Reset, OSRestart): it did, with the
+            // window kept hidden, instead of the "game stopped" screen for an unknown status 5.
+            const auto index = static_cast<std::size_t>(playing_);
+            playing_ = -1;
+            play(index);
+            if (playing_ >= 0) return;
+            SDL_ShowWindow(window_);  // it didn't start: play() said why
+            SDL_RaiseWindow(window_);
+            return;
+        }
         playing_ = -1;
+        if (code == kGameRestart) {
+            // Asked again and again as it started: it fails there, and isn't started for ever.
+            quick_restarts_ = 0;
+            SDL_ShowWindow(window_);
+            SDL_RaiseWindow(window_);
+            g.screen = Screen::GameFailed;
+            g.failure = "The game asked to restart " + std::to_string(kMostQuickRestarts) + " times as it started, so it was stopped.";
+            g.errors = tail(g.kit.run_errors(), 20);
+            g.exit_code = code;
+            return;
+        }
         if (code == 0) {
             // The new build runs: the one kept in case it didn't can go.
             std::error_code ec;
@@ -1354,8 +1433,10 @@ void App::draw_one(bool focus_primary) {
             }
             if (big_button("Show build.log")) show_file(kit.build_log());
             // A failed rebuild (after an update, the disk full) leaves the last game in place
-            // (build_game swaps only on success): it can still be played.
-            if (std::error_code ec; g.disc && fs::exists(long_path(kit.game_exe()), ec) && built_with(kit)) {
+            // (build_game swaps only on success): it can still be played, from the disc it was
+            // built from. (Offered after any failed build before, and a build of one region's
+            // disc was started with another one chosen since, or another revision's.)
+            if (g.disc && g.previous_playable) {
                 same_line_if_fits("Play the previous build", true);
                 if (big_button("Play the previous build")) play(0);
             }

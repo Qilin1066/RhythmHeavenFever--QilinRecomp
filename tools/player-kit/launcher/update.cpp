@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "build.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -191,6 +192,18 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     std::error_code ec;
     if (kit.top.empty() || kit.top.parent_path() == kit.top)
         return std::unexpected(std::string("This download needs its own folder in order to update."));
+    // Room for the download and what it unpacks to, beside this folder, asked before it starts: a
+    // full drive was found only when a write failed, after the whole download ("is the drive full?").
+    // (A release's archive holds the compiler and the kit's library: about twice its size unpacked.)
+    if (release.asset_size > 0) {
+        const std::uint64_t size = static_cast<std::uint64_t>(release.asset_size);
+        const std::uint64_t need = size > (UINT64_MAX >> 2) ? UINT64_MAX : size * 3 + (std::uint64_t{64} << 20);
+        std::error_code space_ec;
+        const fs::space_info space = fs::space(long_path(kit.top.parent_path()), space_ec);
+        if (!space_ec && space.available != static_cast<std::uintmax_t>(-1) && space.available < need)
+            return std::unexpected("The update needs about " + show_bytes(need) + " free beside " + show(kit.top) + ", and the drive has " +
+                                   show_bytes(space.available) + ". Free some space there, then try again. Nothing was changed.");
+    }
     const auto reserved = staging_folder(kit);
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;

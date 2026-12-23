@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "kit.hpp"
+#include "waiting_build.hpp"
 
 namespace qilin::launcher {
 
@@ -53,8 +54,9 @@ public:
     ~AppleTools();
 
     // Whether the compiler is known to be ready. If not, `then` is kept and
-    // run by draw() (on the main thread) as soon as it is.
-    bool ready(const Kit& kit, std::function<void()> then);
+    // run by draw() (on the main thread) as soon as it is, or `declined` if
+    // the player clicks Not now.
+    bool ready(const Kit& kit, std::function<void()> then, std::function<void()> declined);
     // Draws what's missing and its buttons (Dear ImGui, in the current
     // window) while a build waits; true if it drew, false if nothing waits.
     bool draw(const Kit& kit);
@@ -64,7 +66,7 @@ private:
     std::atomic<State> state_{State::Unknown};
     std::mutex mutex_;
     AppleToolsCheck last_;              // the check's result (State::Done)
-    std::function<void()> then_;        // the build waiting for the compiler
+    WaitingBuild waiting_;              // the build waiting for the compiler
     std::thread worker_;
     std::string install_error_;
 

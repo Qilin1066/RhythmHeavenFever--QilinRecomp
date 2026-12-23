@@ -51,7 +51,7 @@ endfunction()
 # Apple's tools), tested everywhere.
 add_executable(qilin_launcher_test ${QILIN_LAUNCHER_DIR}/launcher_test.cpp)
 qilin_launcher_target(qilin_launcher_test)
-foreach(part IN ITEMS json version kit ios)
+foreach(part IN ITEMS json version kit ios waiting)
     add_test(NAME qilin_launcher_${part}_test COMMAND qilin_launcher_test ${part})
 endforeach()
 

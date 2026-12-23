@@ -244,8 +244,14 @@ void test_crash_report(Kit kit) {
     const std::string profile_path = "c:/USERS/report fixture";
     const std::string display_profile = "%USERPROFILE%";
 #else
+    // The home folder is taken out on Linux and macOS too (it names the player as Windows' profile does).
+    struct RestoreHome {
+        std::string previous = environment("HOME");
+        ~RestoreHome() { set_env("HOME", previous.empty() ? nullptr : previous.c_str()); }
+    } restore_home;
+    set_env("HOME", "/home/report fixture/");
     const std::string profile_path = "/home/report fixture";
-    const std::string display_profile = profile_path;
+    const std::string display_profile = "$HOME";
 #endif
     kit.work = kit.top / "report-work";
     kit.user = kit.top / "report-user";
@@ -305,6 +311,8 @@ void test_crash_report(Kit kit) {
     if (!unpacked) return;
     const auto metadata = read_file(extracted / "report.txt");
     CHECK(metadata && metadata->contains(file_hash(kit.game_exe())) && metadata->contains("Exit: exit code 3"));
+    // Which launcher and which system it came from, for the one reading the report.
+    CHECK(metadata && metadata->contains("\nLauncher: ") && metadata->contains("\nSystem: " + system_description() + "\n"));
     const auto output = read_file(extracted / "run.log");
     CHECK(output && output->size() == (1 << 20) && output->ends_with("retain this\n"));
     CHECK(read_file(extracted / "run-errors.log") == "fixture error \"" + display_profile + "\"\n");
@@ -389,6 +397,28 @@ void test_crash_report(Kit kit) {
     fs::remove_all(kit.user, ec);
 }
 
+// What the system says of itself: for the compile's parallelism and for a problem report.
+void test_system() {
+    const unsigned processors = usable_processors();
+    CHECK(processors >= 1 && processors <= std::max(1u, std::thread::hardware_concurrency()) * 64);
+    const std::string system = system_description();
+#if defined(_WIN32)
+    CHECK(system.starts_with("Windows ") && system.find('.') != std::string::npos);
+    // A crash's status is named, not only its number.
+    CHECK(describe_exit(0xC0000005ul) == "exit code 0xC0000005 (an access violation)");
+    CHECK(describe_exit(0xC000001Dul).find("instruction this processor doesn't have") != std::string::npos);
+    CHECK(describe_exit(0xC0000135ul).ends_with("(a DLL it needs is missing)"));
+    CHECK(describe_exit(0xE0000001ul) == "exit code 0xE0000001");
+    CHECK(describe_exit(3) == "exit code 3");
+#elif defined(__APPLE__)
+    CHECK(system.starts_with("macOS "));
+#else
+    CHECK(!system.empty() && system.find('\n') == std::string::npos);
+    // The memory a build counts on is known, inside a cgroup limit or not.
+    CHECK(available_memory() > 0);
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -422,6 +452,7 @@ int main(int argc, char** argv) {
     const std::string compiler_lines = "compiler=toolchain/zig/zig\ncompiler_args=c++\n";
 #endif
     const std::string suffix(executable_suffix());
+    test_system();
     std::error_code ec;
     fs::remove_all(top, ec);
     for (const char* dir : {"kit/lib", "kit/include", "user"}) fs::create_directories(top / dir);
@@ -593,6 +624,32 @@ int main(int argc, char** argv) {
         CHECK(error("crash_captures=../outside\n").starts_with("kit/game.txt says crash_captures = ../outside"));
         for (const char* bad : {"runner_lib=librunner.a\n", "runner_lib=lib/sub/librunner.a\n", "runner_lib=lib/librunner.so\n"})
             CHECK(error(bad).find("(an archive directly in lib/, lib/<name>.a)") != std::string::npos);
+        // save_env: the game's own data folder variable, which it reads first. Set by the player, the
+        // launcher's folder is that one (it kept its build elsewhere), handed to the game absolute.
+        CHECK(error("save_env=fixture_dir\n").starts_with("kit/game.txt says save_env = fixture_dir (an environment variable's name"));
+        {
+            const std::string old_own = environment("FIXTURE_SAVE_DIR");
+            put(top / "kit" / "game.txt", fixture_txt + "save_env=FIXTURE_SAVE_DIR\n");
+            set_env("FIXTURE_SAVE_DIR", show(top / "own saves").c_str());
+            const auto own = load_kit(launcher);
+            CHECK(own && own->save_env == "FIXTURE_SAVE_DIR" && own->user == top / "own saves" && fs::is_directory(top / "own saves"));
+            if (own) {
+                const auto command = game_command(*own, disc);
+                CHECK(command && std::ranges::any_of(command->environment, [&](const auto& v) {
+                          return v.first == "FIXTURE_SAVE_DIR" && v.second == show(fs::absolute(top / "own saves"));
+                      }));
+                CHECK(command && std::ranges::any_of(command->environment, [](const auto& v) { return v.first == "QILIN_LAUNCHED" && v.second == "1"; }));
+            }
+            set_env("FIXTURE_SAVE_DIR", "relative saves");  // taken from where the game starts: the download's folder
+            const auto relative = load_kit(launcher);
+            CHECK(relative && relative->user == top / "relative saves");
+            set_env("FIXTURE_SAVE_DIR", nullptr);
+            const auto unset = load_kit(launcher);
+            CHECK(unset && unset->user != top / "own saves");
+            set_env("FIXTURE_SAVE_DIR", old_own.empty() ? nullptr : old_own.c_str());
+            fs::remove_all(top / "own saves", ec);
+            fs::remove_all(top / "relative saves", ec);
+        }
         put(top / "kit" / "game.txt", fixture_txt + "data_folder=beside\r\n");
     }
     put(kit.user / "fixturegame.ini", "msaa = 4\n");
@@ -686,6 +743,8 @@ int main(int argc, char** argv) {
         fs::copy_file(disc, other, fs::copy_options::overwrite_existing);
         fs::last_write_time(other, fs::last_write_time(disc));
         CHECK(!up_to_date(kit, *identity, other));
+        // The previous build is playable from its own disc only (after a failed rebuild).
+        CHECK(built_from(kit, disc) && !built_from(kit, other) && !built_from(kit, {}));
         const auto original = read_file(disc);
         const auto time = fs::last_write_time(disc);
         CHECK(original.has_value());
@@ -1571,6 +1630,14 @@ int main(int argc, char** argv) {
         const std::atomic<bool> stopped{true};
         const auto cancelled = install_update(kit, release, download, stopped);
         CHECK(!cancelled && cancelled.error().find("stopped") != std::string::npos);
+        // A drive without room for it: said before anything is downloaded, and nothing made beside the folder.
+        release.asset_size = 1125899906842624.0;  // 1 PiB
+        const auto no_room = install_update(kit, release, download, cancel);
+        CHECK(!no_room && no_room.error().find("free beside") != std::string::npos && no_room.error().ends_with("Nothing was changed."));
+        bool staged = false;
+        for (const auto& entry : fs::directory_iterator(kit.top.parent_path(), ec))
+            staged = staged || show(entry.path().filename()).starts_with(show(kit.top.filename()) + ".qilin-update-");
+        CHECK(!staged);
     }
 
     // The real recompiler's identify (the contract every project's qilin

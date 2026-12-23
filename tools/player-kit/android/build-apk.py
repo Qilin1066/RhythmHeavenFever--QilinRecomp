@@ -19,6 +19,13 @@ import tempfile
 
 BUILD_TITLE = "Rhythm Heaven Fever"  # identify.cpp's downloads' name: either release
 APK_NAME = "BeatTheBeat-Android.apk"
+# Disc images the desktop recompiler reads itself (qilin extract): their game partition is kept
+# decrypted, so no Dolphin is needed. An ISO or WBFS is encrypted: Dolphin extracts that one.
+IMAGES = (".rvz", ".wia")
+
+
+def is_image(path):
+    return Path(path).suffix.lower() in IMAGES and Path(path).is_file()
 
 
 def run(args, **kwargs):
@@ -42,6 +49,7 @@ def disc_folder(path):
 
 
 def fingerprint(kit, disc, tools):
+    """What a build folder belongs to: the kit, the disc (an image: the file itself) and the tools."""
     kit = file_path(kit)
     h = hashlib.sha256()
     for name in ("app", "gradle", "lib", "include", "rhf"):
@@ -51,7 +59,7 @@ def fingerprint(kit, disc, tools):
                 h.update(path.read_bytes())
     for name in ("VERSION", "build.gradle", "settings.gradle", "gradle.properties"):
         h.update((kit / name).read_bytes())
-    stat = (disc / "sys" / "main.dol").stat()
+    stat = (disc if is_image(disc) else disc / "sys" / "main.dol").stat()
     return dict(schema=1, kit=h.hexdigest(), disc=str(disc), size=stat.st_size,
                 modified=stat.st_mtime_ns, tools=str(tools))
 
@@ -74,9 +82,40 @@ def remove_generated(folder, work):
     shutil.rmtree(folder)
 
 
+def extract_image(qilin, image, work):
+    """The image's disc as a folder in the project (work/disc), read once: again only when the image changes."""
+    folder, marker = work / "disc", work / ".qilin-disc.json"
+    stat = image.stat()
+    wanted = json.dumps(dict(image=str(image), size=stat.st_size, modified=stat.st_mtime_ns), sort_keys=True)
+    if (folder / "sys" / "main.dol").is_file() and marker.is_file() and marker.read_text(encoding="utf-8") == wanted:
+        return folder
+    if folder.exists():
+        # Only this builder's own folder, never a link out of the project.
+        if (folder.is_symlink() or (hasattr(folder, "is_junction") and folder.is_junction()) or
+                folder.resolve().parent != work.resolve()):
+            raise RuntimeError("Refusing to replace a disc folder outside this build.")
+        shutil.rmtree(file_path(folder))
+    # Claimed first: the folder appears only whole (the recompiler renames it into place).
+    marker.write_text(wanted, encoding="utf-8")
+    print("Reading your disc image (no upload)...", flush=True)
+    try:
+        run([qilin, "extract", image, "--out", folder])
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 4:
+            raise RuntimeError("This disc image keeps its game encrypted (an ISO or WBFS renamed?), which only Dolphin reads: "
+                               "convert it to RVZ in Dolphin (right-click the game, Convert File), or extract it there "
+                               "(Properties, Filesystem, Extract Entire Disc), and choose that.") from None
+        raise RuntimeError("Your disc image could not be read (qilin extract exit code " + str(error.returncode) +
+                           "). Make it again from your disc, or extract it with Dolphin.") from None
+    if not (folder / "sys" / "main.dol").is_file():
+        raise RuntimeError("Your disc image was read, but it gave no sys/main.dol.")
+    return folder
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("disc", type=Path, help="your extracted SOME01 or SOMP01 revision 0 disc: the folder holding sys and files")
+    p.add_argument("disc", type=Path, help="your SOME01 or SOMP01 revision 0 disc: the extracted folder holding sys and files, "
+                                           "or its RVZ or WIA image")
     p.add_argument("--tools", required=True, type=Path, help="kit/ from the matching desktop download (qilin)")
     p.add_argument("--work", required=True, type=Path, help="a new, writable folder for the Android project")
     p.add_argument("--jobs", type=int, default=2, help="parallel compiles (default 2)")
@@ -85,10 +124,11 @@ def main():
     a = p.parse_args()
     kit = Path(__file__).resolve().parent
     tools, work = a.tools.resolve(), a.work.resolve()
-    disc = disc_folder(a.disc.resolve())
+    image = a.disc.resolve() if is_image(a.disc) else None
+    disc = image or disc_folder(a.disc.resolve())
     dol = disc / "sys" / "main.dol"
-    if not dol.is_file():
-        p.error("choose your extracted disc: the folder holding sys and files (Dolphin: Extract Entire Disc)")
+    if not image and not dol.is_file():
+        p.error("choose your extracted disc (the folder holding sys and files) or its RVZ or WIA image")
     if a.jobs < 1:
         p.error("--jobs must be at least 1")
     if work.is_relative_to(kit):
@@ -137,6 +177,9 @@ def main():
         if not dst.resolve().is_relative_to(work):
             raise RuntimeError("A project folder points outside this build. Choose a new build folder.")
         shutil.copytree(file_path(src), file_path(dst), dirs_exist_ok=True) if src.is_dir() else shutil.copy2(src, dst)
+    if image:
+        disc = extract_image(qilin, image, work)
+        dol = disc / "sys" / "main.dol"
     generated = work / "generated"
     complete = work / ".qilin-generated.json"
     valid = (generated.is_dir() and complete.is_file() and
@@ -184,7 +227,7 @@ def main():
     shutil.copy2(apk, temporary)
     temporary.replace(destination)
     print(f"\nYour Android app: {destination}\nCopy this file to your phone and tap it to install.\n"
-          "Copy your extracted disc's folder to the phone too, open Beat the Beat, choose that folder, then tap Play.")
+          f"Copy the disc's folder ({disc}) to the phone too, open Beat the Beat, choose that folder, then tap Play.")
     print("Keep the APK and generated sources private: they contain code from your disc.")
 
 

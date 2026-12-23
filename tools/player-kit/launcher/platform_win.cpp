@@ -18,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <span>
+#include <thread>
 
 #include "kit.hpp"
 #include "process.hpp"
@@ -173,6 +174,41 @@ std::uint64_t available_memory() {
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof m;
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
+}
+
+unsigned usable_processors() {
+    // Every processor group's (a computer with more than 64 logical processors has several,
+    // and the compilers, each a process of its own, are spread over them), where the C++
+    // library may count only the group this process started in.
+    unsigned count = static_cast<unsigned>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    if (count == 0) count = std::max(1u, std::thread::hardware_concurrency());
+    // Started with fewer (start /affinity, a tool that limits it): the compilers inherit that.
+    DWORD_PTR process = 0, system = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process != 0) {
+        unsigned allowed = 0;
+        for (DWORD_PTR bits = process; bits; bits &= bits - 1) ++allowed;
+        count = std::min(count, allowed);
+    }
+    return std::max(1u, count);
+}
+
+std::string system_description() {
+    // RtlGetVersion: GetVersionEx says 6.2 to a program whose manifest doesn't list Windows 10.
+    using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof info;
+    std::string out = "Windows";
+    if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+        if (const auto get = reinterpret_cast<GetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))); get && get(&info) == 0)
+            out += " " + std::to_string(info.dwMajorVersion) + "." + std::to_string(info.dwMinorVersion) + "." + std::to_string(info.dwBuildNumber);
+    // The processor Windows runs on: an x64 launcher on an ARM PC runs emulated.
+    USHORT process_machine = 0, native_machine = 0;
+    using IsWow64Process2 = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    const auto wow = kernel ? reinterpret_cast<IsWow64Process2>(reinterpret_cast<void*>(GetProcAddress(kernel, "IsWow64Process2"))) : nullptr;
+    if (wow && wow(GetCurrentProcess(), &process_machine, &native_machine) && native_machine == IMAGE_FILE_MACHINE_ARM64) out += " ARM64 (x64 emulated)";
+    else out += " x64";
+    return out;
 }
 
 std::expected<void, std::string> open_with_system(const fs::path& path) {

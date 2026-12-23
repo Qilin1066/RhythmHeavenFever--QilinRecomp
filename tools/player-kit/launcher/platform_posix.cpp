@@ -10,6 +10,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <sched.h>
 #include <sys/syscall.h>
 #endif
 #if defined(__APPLE__)
@@ -26,8 +27,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <span>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "kit.hpp"
 #include "kit_text.hpp"
@@ -468,6 +472,115 @@ std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::
     return {};
 }
 
+#if defined(__linux__)
+namespace {
+
+// The first line of a cgroup file, trimmed ("" where there is none: no limit kept there).
+std::string cgroup_value(const fs::path& file) {
+    std::ifstream in(file);
+    std::string line;
+    std::getline(in, line);
+    return std::string(trim(line));
+}
+
+// A number from a cgroup file's text; nothing for "max", "-1" or anything that isn't one.
+std::optional<std::uint64_t> cgroup_number(std::string_view text) {
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string_view::npos) return std::nullopt;
+    errno = 0;
+    const unsigned long long value = std::strtoull(std::string(text).c_str(), nullptr, 10);
+    if (errno == ERANGE) return std::nullopt;
+    return static_cast<std::uint64_t>(value);
+}
+
+// The value of `key` in a cgroup's memory.stat ("inactive_file 123").
+std::uint64_t cgroup_stat(const fs::path& file, std::string_view key) {
+    std::ifstream in(file);
+    for (std::string line; std::getline(in, line);)
+        if (line.size() > key.size() && line.starts_with(key) && line[key.size()] == ' ')
+            return cgroup_number(trim(std::string_view(line).substr(key.size() + 1))).value_or(0);
+    return 0;
+}
+
+// The folders of the cgroup this process is in and of every cgroup above it, its own first:
+// each one's limit holds (a container's, a systemd slice's, a Flatpak's). cgroup v1's for
+// `controller` ("memory", "cpu") where that controller is mounted apart (a hybrid system
+// keeps it there), else v2's unified one. `v2` says which.
+std::vector<fs::path> cgroup_folders(std::string_view controller, bool& v2) {
+    std::ifstream in("/proc/self/cgroup");
+    std::string unified, own;
+    for (std::string line; std::getline(in, line);) {
+        const std::size_t first = line.find(':');
+        const std::size_t second = first == std::string::npos ? std::string::npos : line.find(':', first + 1);
+        if (second == std::string::npos) continue;
+        const std::string_view controllers = std::string_view(line).substr(first + 1, second - first - 1);
+        if (line.compare(0, first, "0") == 0 && controllers.empty()) {
+            unified = line.substr(second + 1);
+            continue;
+        }
+        for (std::string_view rest = controllers; !rest.empty();) {
+            const std::size_t comma = std::min(rest.find(','), rest.size());
+            if (rest.substr(0, comma) == controller) own = line.substr(second + 1);
+            rest.remove_prefix(std::min(comma + 1, rest.size()));
+        }
+    }
+    v2 = own.empty();
+    const std::string& relative = v2 ? unified : own;
+    if (relative.empty() || relative.front() != '/') return {};
+    const fs::path root = v2 ? fs::path("/sys/fs/cgroup") : fs::path("/sys/fs/cgroup") / std::string(controller);
+    std::vector<fs::path> out;
+    const fs::path below = fs::path(relative).relative_path();
+    for (fs::path at = below.empty() ? root : (root / below).lexically_normal();; at = at.parent_path()) {
+        if (at.native().size() < root.native().size()) break;
+        out.push_back(at);
+        if (at == root || !at.has_relative_path()) break;
+    }
+    return out;
+}
+
+// What the cgroups' memory limits leave for new programs (UINT64_MAX: no limit). The page
+// cache they count (inactive_file) is given back when a program needs it, so it isn't in use.
+std::uint64_t cgroup_memory_room() {
+    bool v2 = true;
+    std::uint64_t room = UINT64_MAX;
+    for (const fs::path& folder : cgroup_folders("memory", v2)) {
+        const auto limit = cgroup_number(cgroup_value(folder / (v2 ? "memory.max" : "memory.limit_in_bytes")));
+        const auto used = cgroup_number(cgroup_value(folder / (v2 ? "memory.current" : "memory.usage_in_bytes")));
+        // (cgroup v1 writes "no limit" as a number near 2^63.)
+        if (!limit || !used || *limit >= (std::uint64_t{1} << 62)) continue;
+        const std::uint64_t cache = cgroup_stat(folder / "memory.stat", v2 ? "inactive_file" : "total_inactive_file");
+        const std::uint64_t working = *used > cache ? *used - cache : 0;
+        room = std::min(room, *limit > working ? *limit - working : 0);
+    }
+    return room;
+}
+
+// The processors the cgroups' CPU quota allows (0: no quota).
+unsigned cgroup_processors() {
+    bool v2 = true;
+    unsigned most = 0;
+    for (const fs::path& folder : cgroup_folders("cpu", v2)) {
+        std::optional<std::uint64_t> quota, period;
+        if (v2) {
+            const std::string text = cgroup_value(folder / "cpu.max");  // "200000 100000", or "max 100000"
+            const std::size_t space = text.find(' ');
+            if (space == std::string::npos) continue;
+            quota = cgroup_number(std::string_view(text).substr(0, space));
+            period = cgroup_number(trim(std::string_view(text).substr(space + 1)));
+        } else {
+            quota = cgroup_number(cgroup_value(folder / "cpu.cfs_quota_us"));  // -1: none
+            period = cgroup_number(cgroup_value(folder / "cpu.cfs_period_us"));
+        }
+        if (!quota || !period || *quota == 0 || *period == 0) continue;
+        const std::uint64_t count = std::max<std::uint64_t>(1, (*quota + *period - 1) / *period);
+        const unsigned here = static_cast<unsigned>(std::min<std::uint64_t>(count, UINT_MAX));
+        most = most == 0 ? here : std::min(most, here);
+    }
+    return most;
+}
+
+}  // namespace
+#endif
+
 std::uint64_t available_memory() {
 #if defined(__APPLE__)
     // macOS keeps free memory low on purpose (its cache gives it back): half
@@ -476,10 +589,58 @@ std::uint64_t available_memory() {
     size_t size = sizeof total;
     return sysctlbyname("hw.memsize", &total, &size, nullptr, 0) == 0 ? total / 2 : 0;
 #else
+    std::uint64_t available = 0;
     std::ifstream info("/proc/meminfo");
     for (std::string line; std::getline(info, line);)
-        if (line.starts_with("MemAvailable:")) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;  // kB
-    return 0;
+        if (line.starts_with("MemAvailable:")) {
+            available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;  // kB
+            break;
+        }
+    // In a container or a systemd slice the computer's free memory isn't what this process may
+    // use: past its cgroup's limit the kernel ends a compiler, and the build fails as a crash.
+    const std::uint64_t room = cgroup_memory_room();
+    if (room == UINT64_MAX) return available;
+    if (available == 0) return std::max<std::uint64_t>(room, 1);
+    return std::max<std::uint64_t>(std::min(available, room), 1);
+#endif
+}
+
+unsigned usable_processors() {
+    unsigned count = std::max(1u, std::thread::hardware_concurrency());
+#if defined(__linux__)
+    // The CPUs this process may run on (taskset, a container's cpuset) and its cgroup's quota
+    // (docker --cpus): past them, more compilers at once only take turns, each holding its memory.
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0)
+        if (const int n = CPU_COUNT(&allowed); n > 0) count = std::min(count, static_cast<unsigned>(n));
+    if (const unsigned quota = cgroup_processors(); quota > 0) count = std::min(count, quota);
+#endif
+    return std::max(1u, count);
+}
+
+std::string system_description() {
+    struct utsname u{};
+    const bool named = uname(&u) == 0;
+#if defined(__APPLE__)
+    char version[64] = {};
+    size_t size = sizeof version - 1;
+    std::string out = "macOS";
+    if (sysctlbyname("kern.osproductversion", version, &size, nullptr, 0) == 0 && version[0]) out += std::string(" ") + version;
+    else if (named) out += std::string(" (Darwin ") + u.release + ")";
+    return out + " " + host_architecture();
+#else
+    std::string out = named ? std::string(u.sysname) + " " + u.release + " " + u.machine : std::string("Linux");
+    // The distribution, as it names itself.
+    std::ifstream release("/etc/os-release");
+    for (std::string line; std::getline(release, line);) {
+        if (!line.starts_with("PRETTY_NAME=")) continue;
+        std::string name(trim(std::string_view(line).substr(12)));
+        if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front()) name = name.substr(1, name.size() - 2);
+        if (!name.empty()) out += " (" + name + ")";
+        break;
+    }
+    return out;
 #endif
 }
 

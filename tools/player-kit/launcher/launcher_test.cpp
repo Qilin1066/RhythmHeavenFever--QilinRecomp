@@ -2,7 +2,7 @@
 // releases list, the kit's text files and what "Play on iPad" reads from
 // Apple's tools (ios_text.hpp). No network, no game data.
 //
-//   qilin_launcher_test json | version | kit | ios
+//   qilin_launcher_test json | version | kit | ios | waiting
 #include <cmath>
 #include <clocale>
 #include <cstdio>
@@ -16,6 +16,7 @@
 #include "json.hpp"
 #include "kit_text.hpp"
 #include "version.hpp"
+#include "waiting_build.hpp"
 
 using namespace qilin::launcher;
 
@@ -734,6 +735,37 @@ void test_ios() {
     }
 }
 
+// A build waiting for Apple's compiler (apple_tools.hpp's gate): Not now must give the launcher
+// back (it was left showing the build as running), and a ready compiler runs the build once.
+void test_waiting() {
+    WaitingBuild w;
+    CHECK(!w.waiting());
+    int built = 0, declined = 0;
+    w.wait([&] { ++built; }, [&] { ++declined; });
+    CHECK(w.waiting());
+    w.decline();
+    CHECK(!w.waiting() && built == 0 && declined == 1);
+    w.decline();  // nothing waits: nothing more to undo
+    CHECK(declined == 1);
+    w.wait([&] { ++built; }, [&] { ++declined; });
+    w.resume();
+    CHECK(!w.waiting() && built == 1 && declined == 1);
+    w.decline();  // after the build went on, a late Not now undoes nothing
+    CHECK(declined == 1);
+    // The build asking again from inside its own `then` (the compiler not ready after all) waits again.
+    w.wait([&] { w.wait([&] { ++built; }, [&] { ++declined; }); }, [&] { ++declined; });
+    w.resume();
+    CHECK(w.waiting() && declined == 1);
+    w.decline();
+    CHECK(!w.waiting() && declined == 2 && built == 1);
+    // A second wait replaces the first: only the latest is undone.
+    int first = 0;
+    w.wait([] {}, [&] { ++first; });
+    w.wait([] {}, [&] { ++declined; });
+    w.decline();
+    CHECK(first == 0 && declined == 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -742,6 +774,7 @@ int main(int argc, char** argv) {
     if (which.empty() || which == "version") test_version();
     if (which.empty() || which == "kit") test_kit();
     if (which.empty() || which == "ios") test_ios();
+    if (which.empty() || which == "waiting") test_waiting();
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

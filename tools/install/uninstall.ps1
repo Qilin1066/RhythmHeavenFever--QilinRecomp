@@ -54,6 +54,11 @@ if ($RemoveData) {
 foreach ($name in 'qilin_run.exe', 'Play.cmd', 'install-info.txt', 'shortcuts.txt', 'ROM-Font-LICENSE.txt') {
     Remove-Item -LiteralPath (Join-Path $InstallDir $name) -Force -ErrorAction SilentlyContinue
 }
+# The disc read from an RVZ or WIA image (gigabytes): only the one the installer marked as its own.
+if (Test-Path -LiteralPath (Join-Path $InstallDir 'disc-image.txt')) {
+    Remove-Item -LiteralPath (Join-Path $InstallDir 'disc') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $InstallDir 'disc-image.txt') -Force -ErrorAction SilentlyContinue
+}
 Set-Location $env:TEMP
 $self = Join-Path $InstallDir 'uninstall.ps1'
 Start-Process powershell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command',

@@ -16,6 +16,10 @@
 #include "process.hpp"
 #include "profile_redaction.hpp"
 
+#ifndef QILIN_LAUNCHER_VERSION
+#define QILIN_LAUNCHER_VERSION "unknown"
+#endif
+
 namespace qilin::launcher {
 namespace fs = std::filesystem;
 
@@ -255,7 +259,10 @@ std::expected<fs::path, std::string> save_crash_report(const Kit& kit, unsigned 
     const auto fingerprint = sha256_file(long_path(kit.game_exe()));
     const ProfileRedaction privacy;
     std::string metadata = "Game: " + kit.title + "\nBuild: " + kit.wanted() + "\nKit version: " + kit.version +
-                                 "\nHost: " + release_asset_suffix() + "\nArchitecture: " + host_architecture() +
+                                 "\nLauncher: " QILIN_LAUNCHER_VERSION "\nHost: " + release_asset_suffix() +
+                                 // The system's own version: a crash that only one Windows build or
+                                 // one distribution's drivers show is found by it.
+                                 "\nSystem: " + system_description() + "\nArchitecture: " + host_architecture() +
                                  "\nRunner SHA-256: " + (fingerprint ? *fingerprint : "unavailable") +
                                  "\nExit: " + describe_exit(exit_code) + "\n";
     for (const auto& log : {kit.run_log(), kit.run_errors(), kit.build_log()}) {

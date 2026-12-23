@@ -83,7 +83,27 @@ std::string describe_exit(unsigned long code) {
     if (code <= 0xFFFF) return "exit code " + std::to_string(code);
     char text[32];
     std::snprintf(text, sizeof text, "exit code 0x%08lX", code);
-    return text;
+    // A crash's NTSTATUS, named: "0xC000001D" alone tells a player nothing.
+    const char* what = nullptr;
+    switch (code) {
+        case 0xC0000005ul: what = "an access violation"; break;
+        case 0xC000001Dul: what = "an instruction this processor doesn't have"; break;
+        case 0xC0000096ul: what = "a privileged instruction"; break;
+        case 0xC00000FDul: what = "a stack overflow"; break;
+        case 0xC0000409ul: what = "a failed check or abort"; break;
+        case 0xC0000374ul: what = "heap corruption"; break;
+        case 0xC0000094ul: what = "an integer division by zero"; break;
+        case 0xC0000017ul:
+        case 0xC000012Dul: what = "out of memory"; break;
+        case 0xC0000135ul: what = "a DLL it needs is missing"; break;
+        case 0xC0000139ul: what = "a DLL it needs is the wrong version"; break;
+        case 0xC0000142ul: what = "a DLL failed to start"; break;
+        case 0xC000007Bul: what = "a DLL or program for another processor"; break;
+        case 0xC000013Aul: what = "stopped with Ctrl+C"; break;
+        case 0xC0000006ul: what = "a read error from the drive (in-page error)"; break;
+        default: break;
+    }
+    return what ? std::string(text) + " (" + what + ")" : std::string(text);
 }
 
 namespace {
@@ -108,7 +128,11 @@ std::expected<HANDLE, std::string> make_build_job() {
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // DIE_ON_UNHANDLED_EXCEPTION: a tool that crashes (a compiler out of memory, a damaged
+    // download's recompiler) ends with its exception code at once. Without it, Windows Error
+    // Reporting could hold the crashed process open behind a "stopped working" dialog that
+    // nobody sees (the tools have no window), and the build waited on it for good.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if (!SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
         return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
     return job.release();

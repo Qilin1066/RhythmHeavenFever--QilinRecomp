@@ -46,6 +46,7 @@ Every project's recompiler implements it. The launcher runs `game.txt`'s `identi
 | `package` | empty | the download's folder inside the zip and tarball (`ToyCommander--QilinRecomp`). |
 | `release` | — | not read by the launcher; the README's words. |
 | `data_folder` | `user` | `user`: the data folder is the per-user `qilin/<game>` (`%LOCALAPPDATA%\qilin\<game>` on Windows), where the runtimes keep their saves by default. `beside` (Windows only; ignored elsewhere): `data/<game>` beside the launcher, passed to the game as `QILIN_SAVE_DIR`, so a download folder carries its saves with it. The runtime must honour `QILIN_SAVE_DIR` (`QILIN_SAVE_DIR` set by the player wins either way). Switching to `beside` starts fresh once: the AppData files are left where they were. |
+| `save_env` | (none) | The game's own environment variable for its data folder, read before `QILIN_SAVE_DIR` (e.g. `BEATTHEBEAT_SAVE_DIR`; a name ending in `_SAVE_DIR`). When the player sets it, the launcher uses that folder too, as it is (no `<game>` under it), and passes it to the game absolute. |
 
 ### The data
 

@@ -5,12 +5,13 @@
 # builds it here, from your own disc:
 #
 #   1. checks the tools (CMake, Visual Studio's C++ compiler);
-#   2. takes the folder of your extracted disc (SOME01 or SOMP01) and checks it;
+#   2. takes the folder of your extracted disc (SOME01 or SOMP01), or its RVZ or
+#      WIA image (read by the recompiler itself: no Dolphin needed), and checks it;
 #   3. recompiles the game's code and builds the game (several minutes);
 #   4. puts it in its own folder, with shortcuts and an uninstaller.
 #
 # Run install.cmd (double-click), or:
-#   powershell -ExecutionPolicy Bypass -File tools\install\install.ps1 [-Disc FOLDER] [-InstallDir FOLDER]
+#   powershell -ExecutionPolicy Bypass -File tools\install\install.ps1 [-Disc FOLDER|IMAGE.rvz] [-InstallDir FOLDER]
 #       [-NoShortcuts] [-NoDesktop] [-Portable] [-Checked] [-Jobs N] [-KeepBuild]
 #
 # It needs the Internet once (CMake fetches SDL3, the Vulkan headers and
@@ -73,8 +74,22 @@ function Fail([string]$text) {
     exit 1
 }
 
-# Runs a program, its output into the log; stops with the log's end if it fails.
-function Run([string]$what, [string]$exe, [string[]]$arguments) {
+# One argument as the C runtime and CommandLineToArgvW read it back: quoted where it has a
+# space or a quote, with the backslashes before a quote (or before the closing one) doubled. A
+# folder given as "E:\" ended in \" before, which reads as a quote, not the end of the argument.
+function Quote-Argument([string]$arg) {
+    if ($arg -ne '' -and $arg -notmatch '[\s"]') { return $arg }
+    $out = '"'; $slashes = 0
+    foreach ($c in $arg.ToCharArray()) {
+        if ($c -eq '\') { $slashes++; continue }
+        if ($c -eq '"') { $out += ('\' * ($slashes * 2 + 1)) + '"' } else { $out += ('\' * $slashes) + $c }
+        $slashes = 0
+    }
+    return $out + ('\' * ($slashes * 2)) + '"'
+}
+
+# Runs a program, its output into the log: its exit code.
+function Invoke-Logged([string]$what, [string]$exe, [string[]]$arguments) {
     Add-Content -LiteralPath $Log -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
     # Start-Process, not the call operator: Windows PowerShell 5.1 turns a
     # native program's error output into errors of its own.
@@ -82,13 +97,19 @@ function Run([string]$what, [string]$exe, [string[]]$arguments) {
     # wildcards, so a repository folder with [ ] in its name, "RhythmHeavenFever [0.22.0]",
     # failed every step.)
     $out = Join-Path $StepDir 'step.out.txt'; $err = Join-Path $StepDir 'step.err.txt'
-    $quoted = $arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    $quoted = $arguments | ForEach-Object { Quote-Argument $_ }
     $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
     Get-Content -LiteralPath $out, $err -ErrorAction SilentlyContinue | Add-Content -LiteralPath $Log
-    if ($p.ExitCode -ne 0) {
+    return $p.ExitCode
+}
+
+# Runs a program, its output into the log; stops with the log's end if it fails.
+function Run([string]$what, [string]$exe, [string[]]$arguments) {
+    $code = Invoke-Logged $what $exe $arguments
+    if ($code -ne 0) {
         Write-Host ''
         Get-Content -LiteralPath $Log -Tail 30 | ForEach-Object { Write-Host "    $_" }
-        Fail "$what failed (exit code $($p.ExitCode))."
+        Fail "$what failed (exit code $code)."
     }
 }
 
@@ -129,8 +150,10 @@ if ($missing.Count) {
     $missing | ForEach-Object { Write-Host "  - $_" }
     Fail 'install them, open a new window and run this again.'
 }
+# (A repository on a network share, \\server\share, has no drive letter, and its drive says nothing
+# of its room: the check is left to the build there, where before it stopped every installation.)
 $drive = (Get-Item -LiteralPath $Repo).PSDrive
-if ($drive.Free -lt 6GB) { Fail ("the build needs about 6 GB free on drive {0}: (it has {1:N1} GB)." -f $drive.Name, ($drive.Free / 1GB)) }
+if ($drive -and $null -ne $drive.Free -and $drive.Free -lt 6GB) { Fail ("the build needs about 6 GB free on drive {0}: (it has {1:N1} GB)." -f $drive.Name, ($drive.Free / 1GB)) }
 
 # ---- 2. the disc ----
 Step 'Your disc'
@@ -144,14 +167,21 @@ if (-not $Disc) {
         $dialog.ShowNewFolderButton = $false
         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $Disc = $dialog.SelectedPath }
     } catch { }
-    if (-not $Disc) { $Disc = Read-Host '  The folder (or Enter to stop)' }
+    if (-not $Disc) { $Disc = Read-Host '  The folder, or an .rvz or .wia disc image (or Enter to stop)' }
     if (-not $Disc) { Fail 'no disc folder was given.' }
 }
 $Disc = $Disc.Trim('"')
+# An RVZ or WIA image keeps the game's partition decrypted: the recompiler reads it itself, after it
+# is built below, into the installation's own disc folder. Before, every image needed Dolphin first.
+$DiscImage = $null
 if (Test-Path -LiteralPath $Disc -PathType Leaf) {
-    Fail "$Disc is a file. The game is read from an extracted disc folder: a .wbfs, .iso or .rvz must be extracted first (Dolphin: Extract Entire Disc)."
-}
-if (-not (Test-Path -LiteralPath $Disc -PathType Container)) { Fail "$Disc isn't a folder." }
+    $extension = [System.IO.Path]::GetExtension($Disc).ToLowerInvariant()
+    if ($extension -ne '.rvz' -and $extension -ne '.wia') {
+        Fail "$Disc is a $extension file. This reads an RVZ or WIA disc image, or an extracted disc's folder: a .wbfs or .iso is encrypted, so Dolphin is needed for it (right-click the game, Convert File, RVZ; or Properties, Filesystem, Extract Entire Disc)."
+    }
+    $DiscImage = (Resolve-Path -LiteralPath $Disc).Path
+} elseif (-not (Test-Path -LiteralPath $Disc -PathType Container)) { Fail "$Disc isn't a folder." }
+if (-not $DiscImage) {
 $Disc = (Resolve-Path -LiteralPath $Disc).Path
 # Chosen one level too deep ("sys" or "files", or a partition folder above)?
 foreach ($candidate in @($Disc, (Split-Path $Disc -Parent), (Join-Path $Disc 'DATA'))) {
@@ -166,6 +196,10 @@ if (-not $DolSha256.ContainsKey($hash)) {
 }
 Say "  $Disc"
 Say "  The disc is a supported one ($($DolSha256[$hash]))."
+} else {
+    Say "  $DiscImage"
+    Say '  A disc image: it is read once the recompiler is built.'
+}
 
 # ---- 3. the build ----
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
@@ -178,6 +212,46 @@ Step 'Building the recompiler (1 of 4)'
 Run 'Configuring the recompiler' 'cmake' @('-S', $Repo, '-B', $tools, '-DCMAKE_BUILD_TYPE=Release')
 Run 'Building the recompiler' 'cmake' (@('--build', $tools, '--config', 'Release', '--target', 'qilin') + $parallel)
 $qilin = Find-Built $tools 'qilin.exe'
+
+if ($DiscImage) {
+    Step 'Reading your disc image'
+    # Into the installation's folder, where the game reads it from: kept while the image is the same.
+    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+    $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+    $extracted = Join-Path $InstallDir 'disc'
+    $marker = Join-Path $InstallDir 'disc-image.txt'
+    $image = Get-Item -LiteralPath $DiscImage
+    $stamp = "$DiscImage|$($image.Length)|$($image.LastWriteTimeUtc.Ticks)"
+    $kept = (Test-Path -LiteralPath $marker) -and (([string](Get-Content -LiteralPath $marker -Raw -Encoding UTF8)).Trim() -eq $stamp) -and
+            (Test-Path -LiteralPath (Join-Path $extracted 'sys\main.dol'))
+    if (-not $kept) {
+        if (Test-Path -LiteralPath $extracted) {
+            # Only a folder this installer read an image into (it wrote the marker beside it).
+            if (-not (Test-Path -LiteralPath $marker)) { Fail "$extracted is already there and isn't one this installer made: move it, or choose another -InstallDir." }
+            Remove-Item -LiteralPath $extracted -Recurse -Force
+        }
+        # Claimed first: the folder appears only whole (the recompiler renames it into place), so a
+        # run stopped halfway leaves the claim and no folder, and the next one reads it again.
+        [System.IO.File]::WriteAllText($marker, $stamp, (New-Object System.Text.UTF8Encoding $false))
+        $code = Invoke-Logged 'Reading the disc image' $qilin @('extract', $DiscImage, '--out', $extracted)
+        if ($code -eq 4) {
+            Fail "$DiscImage holds an encrypted game partition, which only Dolphin reads: convert it to RVZ in Dolphin (right-click the game, Convert File), or extract it there (Properties, Filesystem, Extract Entire Disc), and choose that."
+        }
+        if ($code -ne 0) {
+            Write-Host ''
+            Get-Content -LiteralPath $Log -Tail 10 | ForEach-Object { Write-Host "    $_" }
+            Fail "reading $DiscImage failed (exit code $code)."
+        }
+    }
+    $Disc = $extracted
+    $Dol = Join-Path $Disc 'sys\main.dol'
+    if (-not (Test-Path -LiteralPath $Dol)) { Fail "$DiscImage was read, but it gave no sys\main.dol." }
+    $hash = (Get-Sha256 $Dol).ToLower()
+    if (-not $DolSha256.ContainsKey($hash)) {
+        Fail "this isn't a supported disc. It must be Rhythm Heaven Fever (North America, SOME01) or Beat the Beat: Rhythm Paradise (Europe/Australia, SOMP01), revision 0; other regions and revisions aren't supported. (main.dol's SHA-256 is $hash.)"
+    }
+    Say "  The disc is a supported one ($($DolSha256[$hash]))."
+}
 
 Step "Reading the game's code (2 of 4)"
 # (qilin's own port of the decomp's names, as the downloads use: port_symbols.py writes the same
@@ -217,7 +291,7 @@ $play = "@echo off`r`nchcp 65001 >nul`r`nstart """" ""%~dp0qilin_run.exe"" ""$($
 Set-Content -LiteralPath (Join-Path $InstallDir 'install-info.txt') -Encoding UTF8 -Value @(
     "$GameName (Qilin recompilation) $version",
     "Installed $(Get-Date -Format 'yyyy-MM-dd HH:mm') from $Repo",
-    "Disc folder: $Disc",
+    "Disc folder: $Disc$(if ($DiscImage) { " (read from $DiscImage)" })",
     "Memory checks: $(if ($Checked) { 'on (-Checked)' } else { 'off' })",
     'Saves and settings: %LOCALAPPDATA%\qilin\beatthebeat (kept when uninstalling, unless asked)')
 

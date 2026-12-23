@@ -104,6 +104,15 @@ std::expected<void, std::string> pack_staged(const std::filesystem::path& archiv
 // how many compilers can run at once without running out (a Raspberry Pi
 // with 2 GB has room for one).
 std::uint64_t available_memory();
+// How many processors this launcher's programs may run on at once (at least
+// 1): the CPUs it is allowed (Linux: its affinity mask and its cgroup's CPU
+// quota, as a container or a systemd slice sets them; Windows: every
+// processor group, or the affinity it was started with), not only how many
+// the computer has.
+unsigned usable_processors();
+// The system and its version for a problem report ("Windows 10.0.26100 x64",
+// "Linux 6.8.0 x86_64", "macOS 15.1 arm64").
+std::string system_description();
 
 // Opens a file or folder with what the system opens it with; or why it
 // can't (no such file, nothing to open it with), for the window to say.

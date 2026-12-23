@@ -281,17 +281,23 @@ def managed_work(root, disc, tools):
     spec = importlib.util.spec_from_file_location("qilin_android_build", KIT / "build-apk.py")
     build = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build)
-    identity = build.fingerprint(KIT, build.disc_folder(disc.resolve()), tools.resolve())
+    identity = build.fingerprint(KIT, disc.resolve() if is_image(disc) else build.disc_folder(disc.resolve()), tools.resolve())
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
     return root / "builds" / key
 
 
 def disc_folder(disc):
-    """The extracted disc: the folder holding sys, or its DATA folder (Dolphin's partition) if that does."""
+    """The extracted disc: the folder holding sys, or its DATA folder (Dolphin's partition) if that does.
+    An RVZ or WIA image is itself (identify reads it as it is)."""
     spec = importlib.util.spec_from_file_location("qilin_android_build", KIT / "build-apk.py")
     build = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build)
-    return build.disc_folder(disc.resolve())
+    return disc.resolve() if is_image(disc) else build.disc_folder(disc.resolve())
+
+
+def is_image(disc):
+    """An RVZ or WIA disc image, which the desktop recompiler reads itself (no Dolphin)."""
+    return disc.suffix.lower() in (".rvz", ".wia") and disc.is_file()
 
 
 def validate_disc(disc, tools):
@@ -353,8 +359,8 @@ def main():
             raise RuntimeError("Build an APK first.")
         install_apk(root, args.apk.resolve())
     else:
-        if not args.disc or not args.disc.is_dir():
-            raise RuntimeError("Choose your extracted disc first: the folder holding sys and files (Dolphin: Extract Entire Disc).")
+        if not args.disc or not (args.disc.is_dir() or is_image(args.disc)):
+            raise RuntimeError("Choose your disc first: the folder you extracted it into (holding sys and files), or its RVZ or WIA image.")
         if args.action == "create":
             emit("status", message="Checking your game...")
             validate_disc(args.disc, tools)
@@ -375,7 +381,11 @@ def main():
         apk = work / "BeatTheBeat-Android.apk"
         if not apk.is_file():
             raise RuntimeError("The app file was not created. Open build details and try again.")
-        emit("built", apk=str(apk))
+        # From an image, the disc's folder to copy to the phone is the one read into the project.
+        if is_image(args.disc):
+            emit("built", apk=str(apk), disc=str(work / "disc"))
+        else:
+            emit("built", apk=str(apk))
 
 
 if __name__ == "__main__":

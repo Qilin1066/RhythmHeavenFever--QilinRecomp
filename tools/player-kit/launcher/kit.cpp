@@ -163,6 +163,14 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         return it == k.about.end() ? std::string(fallback) : it->second;
     };
     k.game = get("game");
+    // save_env: the game's own variable for its data folder, which it reads before QILIN_SAVE_DIR
+    // (Beat the Beat's BEATTHEBEAT_SAVE_DIR). Set, it is the launcher's folder too: before, the
+    // launcher kept its disc choice and build in the default folder while the game played (and
+    // saved) in the other, so a build was never found ready.
+    k.save_env = trim(get("save_env"));
+    if (!k.save_env.empty() &&
+        (!k.save_env.ends_with("_SAVE_DIR") || k.save_env.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos))
+        return bad("says save_env = " + k.save_env + " (an environment variable's name ending in _SAVE_DIR)");
     k.title = get("title");
     k.exe = get("exe");
     k.boot = get("boot");
@@ -300,6 +308,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
 
     if (!user.empty()) {
         k.user = definition.empty() ? user : user / from_utf8(k.game);
+    } else if (const std::string own = k.save_env.empty() ? std::string() : environment(k.save_env.c_str()); !own.empty()) {
+        k.user = from_utf8(own);  // as the game takes it: the folder itself, for this game alone
+        if (k.user.is_relative()) k.user = k.top / k.user;  // (the game starts in top: game_command)
     } else if (const std::string save = environment("QILIN_SAVE_DIR"); !save.empty()) {
         k.user = from_utf8(save);  // as the game has it
         if (!definition.empty()) k.user /= from_utf8(k.game);
