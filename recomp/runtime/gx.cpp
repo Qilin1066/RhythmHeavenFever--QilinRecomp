@@ -151,16 +151,23 @@ QILIN_NATIVE(GXPixModeSync) {}
 QILIN_NATIVE(GXClearVtxDesc) {
     g_state.desc.fill(kNone);
     g_state.desc[kPos] = kDirect;  // as the SDK's: position stays direct
-    g_state.nbt = false;
+    g_state.has_nrm = g_state.has_binrm = false;
+    g_state.nrm_type = kNone;
 }
+// GX_VA_NRM and GX_VA_NBT share the descriptor's normal field, and the SDK keeps a flag for each:
+// setting one with a type turns the other off; setting one to GX_NONE turns only it off, and the
+// field keeps the type while either is on. (Setting NBT to GX_NONE dropped a normal set with NRM,
+// and the reverse: every attribute after it was read from the wrong bytes.)
 QILIN_NATIVE(GXSetVtxDesc) {
     const uint32_t attr = c.r[3], type = check(c, c.r[4], 4, "vertex attribute type");
-    if (attr == kNbt) {
-        g_state.desc[kNrm] = static_cast<uint8_t>(type);
-        g_state.nbt = type != kNone;
+    if (attr == kNbt || attr == kNrm) {
+        bool& mine = attr == kNbt ? g_state.has_binrm : g_state.has_nrm;
+        bool& other = attr == kNbt ? g_state.has_nrm : g_state.has_binrm;
+        if (type != kNone) mine = true, other = false, g_state.nrm_type = static_cast<uint8_t>(type);
+        else mine = false;
+        g_state.desc[kNrm] = g_state.has_nrm || g_state.has_binrm ? g_state.nrm_type : kNone;
     } else {
         g_state.desc[check(c, attr, kNbt, "vertex attribute")] = static_cast<uint8_t>(type);
-        if (attr == kNrm) g_state.nbt = false;
     }
 }
 // The fraction is the format register's 5 bits (a byte was kept: 32 or more shifted out of range

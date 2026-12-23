@@ -232,6 +232,122 @@ int main() {
         check(!stopped && fits == 32 && overflowed == 0, "a display list past its buffer gives 0 from GXEndDisplayList, one that fits its size");
         check(!gx::g_rec.on && !qilin::rt::g_native_guard, "recording ends with GXEndDisplayList after an overflow");
     }
+    // Register loads in a display list (BP, CP, XF and indexed XF) set the state the SDK's setters
+    // would have; before, the first of them stopped the game.
+    {
+        std::vector<uint8_t> dl;
+        const auto u8 = [&](uint32_t v) { dl.push_back(static_cast<uint8_t>(v)); };
+        const auto u32 = [&](uint32_t v) {
+            for (int i = 3; i >= 0; --i) u8(v >> (8 * i));
+        };
+        const auto cp = [&](uint8_t reg, uint32_t v) { u8(0x08), u8(reg), u32(v); };
+        const auto bp = [&](uint32_t reg, uint32_t v) { u8(0x61), u32(reg << 24 | (v & 0xFFFFFF)); };
+        const auto f32 = [](float f) { uint32_t w; std::memcpy(&w, &f, 4); return w; };
+        cp(0x50, 1u << 9 | 2u << 13);                     // position direct, colour 0 indexed (8 bits)
+        cp(0x70, 1u | 4u << 1 | 1u << 9 | 3u << 10 | 1u << 31 | 1u << 13 | 5u << 14);  // XYZ F32, NBT3 S16, RGBA8
+        cp(0xA2, 0x00001800u), cp(0xB2, 4);               // colour 0's array
+        cp(0xAC, 0x00001C00u), cp(0xBC, 48);              // the position matrices' array
+        u8(0x10), u32(1u << 16 | 0x1020), u32(f32(1.5f)), u32(f32(-2.0f));  // projection p0, p1
+        u8(0x10), u32(0x1018), u32(3u | 30u << 6);       // matrix indices: position 3, texture 0 = GX_TEXMTX0
+        u8(0x10), u32(0x103F), u32(2);                   // two texgens
+        u8(0x10), u32(0x1040), u32(1u << 1 | 5u << 7);   // texgen 0: 3x4 from GX_TG_TEX0
+        u8(0x10), u32(0x100E), u32(1u << 1 | 1u << 2 | 2u << 7 | 1u << 9 | 1u << 10);  // COLOR0: lit, light 0, clamp, spot
+        u8(0x20), u32(1u << 16 | 11u << 12 | 0x000);     // 12 words from position-matrix element 1 to XF 0
+        bp(0x00, 1u | 1u << 4 | 1u << 10 | 1u << 14);    // 1 texgen, 1 channel, 2 stages, the hardware's cull 1
+        bp(0xC0, 10u | 8u << 4 | 15u << 8 | 15u << 12 | 1u << 19);  // stage 0 colour: d C0, c TEXC, clamp
+        bp(0xC2, 3u << 16 | 1u << 18 | 2u << 20);        // stage 1 colour: compare (bias 3), sub, scale 2: op 13
+        bp(0xFE, 0x00000F), bp(0xC0, 12);                // masked: only stage 0's d changes
+        bp(0x28, 1u | 2u << 3 | 1u << 6 | 7u << 19);     // stage 0: map 1, coord 2, COLOR0A0; stage 1 off, zero
+        bp(0xF3, 0x80u | 4u << 16 | 1u << 22);           // alpha compare: GREATER 0x80, OR
+        bp(0x88, 7u | 3u << 10 | 1u << 20), bp(0x94, 0x00001A00u >> 5);  // map 0: 8 x 4 I8 at 0x1A00
+        bp(0xE0, 0x11u | 0x22u << 12 | 1u << 23);        // konst 0: red 0x11, alpha 0x22
+        bp(0x41, 1u | 1u << 3 | 1u << 4 | 5u << 5 | 4u << 8);  // blend SRCALPHA, INVSRCALPHA, updates on
+        u8(0x90), u8(0x00), u8(0x01);                    // a triangle list of one vertex: 12 bytes + 1
+        for (int i = 0; i < 13; ++i) u8(0);
+        while (dl.size() & 31) u8(0);
+        std::memset(memory.data() + 0x1000, 0, 0x1000);
+        std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
+        for (unsigned i = 0; i < 12; ++i) {  // element 1 of the matrix array: 1, 2, 3 ...
+            const uint32_t w = f32(float(i + 1));
+            for (unsigned b = 0; b < 4; ++b) memory[0x1C00 + 48 + 4 * i + b] = static_cast<uint8_t>(w >> (24 - 8 * b));
+        }
+        gx::State& st = gx::state();
+        st = gx::State{};
+        sink.draws = 0;
+        const bool stopped = call_list(kList, static_cast<uint32_t>(dl.size()));
+        check(!stopped && sink.draws == 1, "a display list with BP, CP and XF loads draws instead of stopping");
+        check(st.desc[gx::kPos] == gx::kDirect && st.desc[gx::kClr0] == gx::kIndex8 && st.desc[gx::kNrm] == gx::kNone,
+              "CP's vertex descriptor sets how attributes arrive");
+        check(st.fmt[0][gx::kPos].cnt == 1 && st.fmt[0][gx::kPos].type == gx::kF32 && st.fmt[0][gx::kNrm].cnt == 2 &&
+                  st.fmt[0][gx::kClr0].type == gx::kRgba8,
+              "CP's vertex attribute format, NBT3 from its three-index bit");
+        check(st.arrays[gx::kClr0].base == 0x80001800u && st.arrays[gx::kClr0].stride == 4, "CP's array base and stride");
+        check(st.projection[0] == 1.5f && st.projection[1] == -2.0f, "XF's projection registers");
+        check(st.current_mtx == 3 && st.texgen[0].mtx == 30, "XF's matrix index register");
+        check(st.num_texgens == 1 && st.texgen[0].type == 0 && st.texgen[0].src == 4, "XF texgen registers (GenMode's count last)");
+        check(st.chan[0].enable && st.chan[0].light_mask == 1 && st.chan[0].diff_fn == 2 && st.chan[0].attn_fn == 1,
+              "XF's channel control");
+        check(st.mtx[0] == 1.0f && st.mtx[11] == 12.0f, "an indexed XF load reads the matrix array's element");
+        check(st.num_tev_stages == 2 && st.num_chans == 1 && st.cull == 2, "BP's gen mode (the hardware's cull mode swapped back)");
+        check(st.tev[0].color_in[3] == 12 && st.tev[0].color_in[2] == 8 && st.tev[0].color_in[0] == 15 && st.tev[0].color_clamp,
+              "BP's colour combiner, a masked write changing only its field");
+        check(st.tev[1].color_op == 13 && st.tev[1].color_bias == 0, "a compare op from bias 3");
+        check(st.tev[0].map == 1 && st.tev[0].coord == 2 && !st.tev[0].tex_disabled && st.tev[0].channel == 4 &&
+                  st.tev[1].tex_disabled && st.tev[1].channel == 6,
+              "BP's TEV order, raster channels as the API names them");
+        check(st.alpha_comp0 == 4 && st.alpha_ref0 == 0x80 && st.alpha_op == 1, "BP's alpha compare");
+        check(st.tex[0].loaded && st.tex[0].width == 8 && st.tex[0].height == 4 && st.tex[0].format == gx::kTexI8 &&
+                  st.tex[0].image == 0x80001A00u,
+              "BP's texture image registers");
+        check(st.kcolor[0].r == 0x11 && st.kcolor[0].a == 0x22 && st.tev_color[0].r == 0, "BP's konst colour (bit 23), not the register");
+        check(st.blend_type == 1 && st.blend_src == 4 && st.blend_dst == 5, "BP's blend mode");
+        // A register that isn't decoded (BP 0x52, an EFB copy) stops, naming it.
+        dl.clear();
+        bp(0x52, 0);
+        while (dl.size() & 31) u8(0);
+        std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
+        check(call_list(kList, 32), "an undecoded register load stops");
+        // A register load cut short by the list's end stops without reading past it.
+        dl.clear();
+        for (int i = 0; i < 29; ++i) u8(0);
+        u8(0x61), u8(0x40), u8(0x00);
+        std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
+        check(call_list(kList, 32), "a BP load in the list's last bytes stops");
+        st = gx::State{};
+    }
+    // GXSetVtxDesc: GX_VA_NRM and GX_VA_NBT share the normal field with a flag each (the SDK's).
+    {
+        const auto desc = [](uint32_t attr, uint32_t type) {
+            qilin::rt::Context dc;
+            dc.r[3] = attr, dc.r[4] = type;
+            qilin::rt::registered_native("GXSetVtxDesc")(dc);
+        };
+        qilin::rt::Context dc;
+        qilin::rt::registered_native("GXClearVtxDesc")(dc);
+        gx::State& st = gx::state();
+        desc(gx::kNrm, gx::kDirect), desc(gx::kNbt, gx::kNone);
+        check(st.desc[gx::kNrm] == gx::kDirect, "GX_VA_NBT set to GX_NONE keeps a normal GX_VA_NRM set");
+        desc(gx::kNbt, gx::kIndex8), desc(gx::kNrm, gx::kNone);
+        check(st.desc[gx::kNrm] == gx::kIndex8, "GX_VA_NRM set to GX_NONE keeps the GX_VA_NBT normal");
+        desc(gx::kNbt, gx::kNone);
+        check(st.desc[gx::kNrm] == gx::kNone, "both off: no normal");
+        qilin::rt::registered_native("GXClearVtxDesc")(dc);
+    }
+    // VIGetTvFormat answers the mode VIConfigure set (the debugger's formats as NTSC and PAL).
+    {
+        const auto format_after = [&](uint32_t tv_mode) {
+            std::memset(memory.data() + 0x1800, 0, 32);
+            for (unsigned b = 0; b < 4; ++b) memory[0x1800 + b] = static_cast<uint8_t>(tv_mode >> (24 - 8 * b));
+            qilin::rt::Context vc;
+            vc.r[3] = 0x80001800u;
+            qilin_native_VIConfigure(vc);
+            qilin_native_VIGetTvFormat(vc);
+            return vc.r[3];
+        };
+        check(format_after(4) == 1 && format_after(20) == 5 && format_after(8) == 2 && format_after(12) == 0 &&
+                  format_after(16) == 1 && format_after(1) == 0,
+              "VIGetTvFormat follows VIConfigure's mode: PAL, EuRGB60, MPAL, the debugger's as NTSC and PAL, NTSC");
+    }
     // gx.frag's variant with the depth test before the shader (GXSetZCompLoc(GX_TRUE)).
     {
         const uint32_t module[] = {0x07230203u, 0x00010600u, 0, 20, 0,

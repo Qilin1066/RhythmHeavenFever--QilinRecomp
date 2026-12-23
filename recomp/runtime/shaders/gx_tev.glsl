@@ -302,10 +302,13 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     } else if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) {
         tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
     }
+    // The bump alphas go through the stage's raster swap table as the colour channels do (they
+    // were put in after it: a table moving alpha to another channel was ignored for them).
     vec4 rc = chan == 4u ? v_col0 : chan == 5u ? v_col1 : vec4(0.0);
-    ras = swizzle(ivec4(round(clamp(rc, 0.0, 255.0))), (KW >> 16) & 3u);
-    if (chan == 7u) ras = ivec4(0, 0, 0, bump_alpha);                          // GX_ALPHA_BUMP
-    else if (chan == 8u) ras = ivec4(0, 0, 0, bump_alpha | (bump_alpha >> 5));  // GX_ALPHA_BUMPN
+    ivec4 rin = ivec4(round(clamp(rc, 0.0, 255.0)));
+    if (chan == 7u) rin = ivec4(0, 0, 0, bump_alpha);                          // GX_ALPHA_BUMP
+    else if (chan == 8u) rin = ivec4(0, 0, 0, bump_alpha | (bump_alpha >> 5));  // GX_ALPHA_BUMPN
+    ras = swizzle(rin, (KW >> 16) & 3u);
     k3 = kcolor(KW & 255u);
     ka = kalpha((KW >> 8) & 255u);
 
@@ -389,9 +392,12 @@ void main() {
     if (NUM_STAGES > 13u) stage(S13C, S13A, S13O, S13K, S13I);
     if (NUM_STAGES > 14u) stage(S14C, S14A, S14O, S14K, S14I);
     if (NUM_STAGES > 15u) stage(S15C, S15A, S15O, S15K, S15I);
-    ivec4 res = clamp(r[0], 0, 255);
+    // The last stage's result leaves the TEV in 8 bits: an unclamped one wraps (its register's
+    // low byte), as the hardware's output does; a clamped one is within 0-255 already. It was
+    // clamped, so an unclamped -1 came out 0 instead of 255.
+    ivec4 res = r[0] & 255;
     if (NUM_STAGES > 0u)
-        res = clamp(ivec4(reg_of((last_word(NUM_STAGES, false) >> 25) & 3u).rgb, reg_of((last_word(NUM_STAGES, true) >> 25) & 3u).a), 0, 255);
+        res = ivec4(reg_of((last_word(NUM_STAGES, false) >> 25) & 3u).rgb, reg_of((last_word(NUM_STAGES, true) >> 25) & 3u).a) & 255;
 
     uint comp0 = ACOMPARE & 7u, comp1 = (ACOMPARE >> 3) & 7u, aop = (ACOMPARE >> 6) & 3u;
     bool t0 = alpha_test(comp0, res.a, int(misc.x & 255u)), t1 = alpha_test(comp1, res.a, int((misc.x >> 8) & 255u));

@@ -66,6 +66,10 @@ public:
     NativeRegistration(Optional, const char* name, Fn fn);
 };
 
+// The native registered under `name` in this program, bound or not; null if none is (tests call
+// natives of other files through it: QILIN_NATIVE's functions are static).
+Fn registered_native(const char* name);
+
 // The address of a lifted function native code calls by name. A missing or
 // ambiguous name ends the run with a message: the runtime and the lift
 // don't fit together.

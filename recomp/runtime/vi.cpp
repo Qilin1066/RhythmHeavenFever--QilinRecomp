@@ -24,6 +24,7 @@ struct Vi {
     // width +4, EFB height +6, XFB height +8, origin and size +10..+16, XFB
     // mode +20, field rendering +24.
     uint32_t tv_mode = 0, xfb_mode = 0;
+    bool configured = false;  // VIConfigure has set tv_mode
     uint16_t fb_width = 0, efb_height = 0, xfb_height = 0, vi_y_origin = 0, vi_width = 0, vi_height = 0;
     uint32_t next_fb = 0, pending_fb = 0, shown_fb = 0;
     // VISetBlack's: the screen blanked from the next VIFlush. The SDK's VIInit starts blanked and
@@ -91,6 +92,7 @@ constexpr uint32_t kTvDebugPal = 4;
 QILIN_NATIVE(VIConfigure) {
     const uint32_t m = c.r[3];
     require_guest_range(m, 26, c.lr - 4, "VIConfigure's render mode");
+    vi.configured = true;
     vi.tv_mode = peek32(m), vi.fb_width = peek16(m + 4), vi.efb_height = peek16(m + 6), vi.xfb_height = peek16(m + 8);
     vi.vi_y_origin = peek16(m + 12);
     vi.vi_width = peek16(m + 14), vi.vi_height = peek16(m + 16), vi.xfb_mode = peek32(m + 20);
@@ -161,7 +163,17 @@ QILIN_NATIVE(VIWaitForRetrace) {
 // The format the console is showing: NTSC on an NTSC console (the build's
 // region, builds.hpp); a PAL console set to 60 Hz shows EuRGB60. The game
 // only asks whether it is NTSC (0) here.
-QILIN_NATIVE(VIGetTvFormat) { c.r[3] = console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal; }
+// Once VIConfigure has set a mode, it is that mode's format, as the SDK's (its current TV mode):
+// the debugger's formats read as NTSC and PAL, MPAL and EuRGB60 as themselves. (It answered the
+// console's setting whatever mode the game had set: EuRGB60 for a 50 Hz PAL mode.)
+QILIN_NATIVE(VIGetTvFormat) {
+    if (!vi.configured) {
+        c.r[3] = console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal;
+        return;
+    }
+    const uint32_t format = vi.tv_mode >> 2;
+    c.r[3] = format == 3 || format == 6 ? kTvNtsc : format == kTvDebugPal ? kTvPal : format;
+}
 // The retraces so far (the count the callbacks are given). Optional: a
 // two-instruction getter the symbol port may not name in every build.
 QILIN_NATIVE_OPTIONAL(VIGetRetraceCount) { c.r[3] = vi.retraces; }

@@ -105,7 +105,9 @@ struct Light {
 struct State {
     // vertices
     std::array<uint8_t, kAttrCount> desc{};  // how each attribute arrives
-    bool nbt = false;                        // normals with binormal and tangent
+    // GXSetVtxDesc's normal flags (GX_VA_NRM, GX_VA_NBT) and the type they share in desc[kNrm].
+    bool has_nrm = false, has_binrm = false;
+    uint8_t nrm_type = kNone;
     std::array<std::array<AttrFmt, kAttrCount>, 8> fmt{};
     struct Array {
         uint32_t base = 0;
@@ -305,6 +307,15 @@ public:
     virtual void copy_texture(const State& s, uint32_t dest, bool clear) = 0;
 };
 Sink& sink();
+
+// Register loads in a display list (GXCallDisplayList, gx_fifo.cpp), decoded back into the
+// API-level state as the SDK's setters would have set it: a BP word (its register in the top
+// byte; 0xFE masks the next write), a CP register, an XF address and its value, and an indexed XF
+// load from array 12 + `array`. False: a register not decoded (the list stops, naming it).
+bool load_bp(State& s, uint32_t word);
+bool load_cp(State& s, uint8_t reg, uint32_t value);
+bool load_xf(State& s, uint32_t addr, uint32_t value);
+bool load_xf_indexed(State& s, unsigned array, uint32_t word);
 
 // The size of one vertex in format `vtxfmt` with the current descriptors.
 uint32_t vertex_size(const State& s, unsigned vtxfmt);

@@ -59,6 +59,12 @@ NativeRegistration::NativeRegistration(Optional, const char* name, Fn fn) {
     pending().push_back(p);
 }
 
+Fn registered_native(const char* name) {
+    for (const Pending& p : pending())
+        if (std::strcmp(p.name, name) == 0) return p.fn;
+    return nullptr;
+}
+
 bool bind_natives() {
     g_slots.assign(g_native_count, nullptr);
     g_bound = 0;

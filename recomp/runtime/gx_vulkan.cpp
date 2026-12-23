@@ -2093,9 +2093,11 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
     const auto& f = s.fmt[d.vtxfmt];
     size_t off = 0;
     out.pn_idx = static_cast<uint8_t>(s.current_mtx & 63);
-    if (s.desc[kPnMtxIdx] != kNone) out.pn_idx = v[off++];
+    // Matrix index bytes: the loader keeps their low six bits (matrix memory's 64 rows); a byte with
+    // the top bits set stopped the game as a matrix past the memory.
+    if (s.desc[kPnMtxIdx] != kNone) out.pn_idx = v[off++] & 63;
     for (unsigned i = 0; i < 8; ++i)
-        if (s.desc[kTex0MtxIdx + i] != kNone) out.tex_idx[i] = v[off++], out.has_tex_idx[i] = true;
+        if (s.desc[kTex0MtxIdx + i] != kNone) out.tex_idx[i] = v[off++] & 63, out.has_tex_idx[i] = true;
     for (uint32_t a = kPos; a < kPosMtxArray; ++a) {
         const uint8_t desc = s.desc[a];
         if (desc == kNone) continue;
@@ -2116,7 +2118,10 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
                 for (unsigned k = 0; k < 3; ++k) {
                     const unsigned n = indices == 3 ? k : 0;
                     const uint32_t index = desc == kIndex8 ? v[off + n] : be16(v + off + 2 * n);
-                    const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride + (indices == 3 ? 0u : k * 3 * cs);
+                    // Vector k sits k * 3 components into its element with one index or three (the
+                    // loader's offset is the vector's, either way): NBT3 read the binormal and the
+                    // tangent from the start of their elements, the normal's place.
+                    const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride + k * 3 * cs;
                     if (!guest_range_ok(at, 3 * cs)) unsupported("an indexed vertex attribute outside MEM1 and MEM2", at);
                     part[k] = g_mem + at;
                 }
@@ -2195,7 +2200,9 @@ void lit_color(const State& s, unsigned which, const InVertex& in, const float v
                 }
                 float attn = 1.0f;
                 if (ch.attn_fn == 1) {  // GX_AF_SPOT
-                    const float cosv = d[0] * L.dir[0] + d[1] * L.dir[1] + d[2] * L.dir[2];
+                    // The angle's cosine is taken from 0 up before the polynomial: a vertex behind the
+                    // spot (cos < 0) was lit by a cos^2 term (GX_SP_COS2, GX_SP_SHARP).
+                    const float cosv = std::max(0.0f, d[0] * L.dir[0] + d[1] * L.dir[1] + d[2] * L.dir[2]);
                     const float ang = std::max(0.0f, L.a[0] + L.a[1] * cosv + L.a[2] * cosv * cosv);
                     const float den = L.k[0] + L.k[1] * dist + L.k[2] * dist * dist;
                     attn = den != 0 ? ang / den : 0.0f;
@@ -2306,7 +2313,10 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
         } else {
             unsupported("a texture coordinate generation type", tg.type);
         }
-        if (tg.normalize || tg.pt_mtx != 125) {  // the post-transform (dual texture) stage
+        // The post-transform (dual texture) stage serves the matrix texgens only: a colour (SRTG)
+        // coordinate goes past it, as emboss does (the SDK writes normalize and the post matrix for
+        // every texgen, and an SRTG one was normalised and transformed by them).
+        if (tg.type <= 1 && (tg.normalize || tg.pt_mtx != 125)) {
             if (tg.normalize) {
                 const float len = std::sqrt(stq[0] * stq[0] + stq[1] * stq[1] + stq[2] * stq[2]);
                 if (len > 0) stq[0] /= len, stq[1] /= len, stq[2] /= len;
