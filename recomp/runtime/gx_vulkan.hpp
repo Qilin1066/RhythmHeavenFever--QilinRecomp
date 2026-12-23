@@ -2,6 +2,7 @@
 // Runtime code: no std::format.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -103,5 +104,25 @@ bool fsr_available();
 // The texture packs' load folder read again (any thread; the game's next
 // frame takes it up): a pack changed while the game runs.
 void reload_texture_packs();
+
+// A fragment shader's SPIR-V (`words`) with the depth test, and its write, before the shader runs
+// (the EarlyFragmentTests execution mode, put after the module's first OpExecutionMode): GX with
+// GXSetZCompLoc(GX_TRUE) tests and updates depth before texturing, so a pixel the alpha compare
+// then drops has still written its depth. Empty if the module has no execution mode to follow.
+inline std::vector<uint32_t> spirv_with_early_fragment_tests(const uint32_t* words, size_t count) {
+    constexpr uint32_t kOpExecutionMode = 16, kEarlyFragmentTests = 9;
+    std::vector<uint32_t> out(words, words + count);
+    for (size_t i = 5; i < out.size();) {  // (after the five-word header)
+        const uint32_t op = out[i] & 0xFFFFu, n = out[i] >> 16;
+        if (n == 0 || n > out.size() - i) break;
+        if (op == kOpExecutionMode && n >= 3) {
+            const uint32_t mode[3] = {3u << 16 | kOpExecutionMode, out[i + 1], kEarlyFragmentTests};
+            out.insert(out.begin() + std::ptrdiff_t(i + n), mode, mode + 3);
+            return out;
+        }
+        i += n;
+    }
+    return {};
+}
 
 }  // namespace qilin::rt::gx

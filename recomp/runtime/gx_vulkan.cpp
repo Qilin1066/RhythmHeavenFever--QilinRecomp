@@ -214,7 +214,7 @@ struct DrawBlock {
     uint32_t misc[4];  // alpha refs, destination alpha, fog colour
     float fog_abc[4];
     float depth_range[4];
-    uint32_t tcscale[8][4];  // [n][1], [n][2]: manual scales; [n][0], [n][3]: indirect_draw's sizes
+    uint32_t tcscale[8][4];  // [n][1], [n][2]: coordinate n's scale (by hand or another map's); [n][0]: its scale, [n][3]: map n's size
     int32_t indmtx[3][4];    // the indirect matrices, packed (pack_draw)
     // Fog range adjustment: the ten GXFogAdjTable factors as fractions (k at 32, 64 ... 320 pixels
     // from the centre), then the centre in EFB texels and one 32-pixel step's inverse (draw()).
@@ -224,7 +224,7 @@ struct DrawBlock {
 // TEV configuration, constant ids 0-86.
 constexpr unsigned kSpecStages = 0, kSpecStage0 = 1, kSpecSwaps = 65, kSpecAlphaCompare = 66, kSpecFog = 67,
                    kSpecFlags = 68, kSpecIndOrder = 69, kSpecIndScale = 70, kSpecStageInd0 = 71, kSpecCount = 87;
-// FLAGS' bits (bit 8 + n: coordinate n scaled by hand).
+// FLAGS' bits (bit 8 + n: coordinate n scaled by hand or by another map's size).
 constexpr uint32_t kFlagDestAlpha = 1u, kFlagIndirect = 2u, kFlagFogRange = 4u;
 // A TEV stage's indirect word (gx.frag's S0I...): bits pack_draw and indirect_draw read back.
 constexpr uint32_t kIndAddPrev = 1u << 19, kIndLookup = 1u << 21, kIndHasCoord = 1u << 25, kIndActive = 1u << 31;
@@ -403,6 +403,7 @@ struct Vk {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    VkShaderModule frag_early = VK_NULL_HANDLE;  // gx.frag with the depth test first (pipeline_key's bit 15)
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // kept on disk (save_pipeline_cache)
     bool pipeline_cache_dirty = false, pipeline_keys_dirty = false;
@@ -776,7 +777,24 @@ bool efb_without_alpha(const State& s) { return s.pixel_fmt == 0 || s.pixel_fmt 
 // The fixed-function state a pipeline holds: blending (or a logic op) and
 // write masks. The rest (viewport, scissor, culling, depth) is dynamic state.
 // Bits: the blend type (0-1), source and destination factors (2-4, 5-7), the
-// colour and alpha writes (8, 9), the logic op (10-13).
+// colour and alpha writes (8, 9), the logic op (10-13), destination alpha under
+// blending (14, its value in 16-23: blend_dst_alpha), the depth test before the
+// shader (15: early_depth).
+// GXSetDstAlpha while blending (GX_BM_BLEND, GX_BM_SUBTRACT): the colour blends with the TEV's
+// alpha and the EFB's alpha is written with the constant. Under GX_BM_BLEND the constant was
+// ignored (the EFB kept the blended alpha, and a later copy or DSTALPHA blend read that); under
+// GX_BM_SUBTRACT the shader wrote it as its alpha and the EFB got its alpha less the constant.
+bool blend_dst_alpha(const State& s) {
+    return s.dst_alpha_enable && (s.blend_type == 1 || s.blend_type == 3) && !efb_without_alpha(s);
+}
+// GXSetZCompLoc(GX_TRUE) (GXInit's) with depth updates and an alpha compare that can fail: the
+// console tests and writes depth before texturing, so pixels the alpha compare drops still hide
+// what is drawn behind them later. The compare dropped them before the depth write (as with
+// GX_FALSE). Anything else draws the same either way, with the usual shader.
+bool early_depth(const State& s) {
+    const bool always = (s.alpha_comp0 & 7) == 7 && (s.alpha_comp1 & 7) == 7 && (s.alpha_op & 3) != 2;  // (ALWAYS XOR ALWAYS: never)
+    return s.z_comp_before_tex && s.z_enable && s.z_update && !always;
+}
 uint32_t pipeline_key(const State& s) {
     uint32_t type = s.blend_type, logic = 0;
     if (type > 3) unsupported("a blend mode", type);  // (it ran into the factors' bits: another pipeline's blending)
@@ -794,7 +812,9 @@ uint32_t pipeline_key(const State& s) {
         const auto fixed = [](uint32_t f) { return f == 6 ? 1u : f == 7 ? 0u : f; };
         src = fixed(src), dst = fixed(dst);
     }
-    return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update) << 9 | logic << 10;
+    const uint32_t dst_alpha = blend_dst_alpha(s) ? 1u << 14 | uint32_t(s.dst_alpha) << 16 : 0u;
+    return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update) << 9 | logic << 10 | dst_alpha |
+           uint32_t(early_depth(s)) << 15;
 }
 
 // The pipeline cache on disk (pipelines.bin in the per-user folder): what
@@ -858,7 +878,8 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = g.vert, stages[0].pName = "main";
-    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].module = g.frag, stages[1].pName = "main";
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].pName = "main";
+    stages[1].module = ((key >> 15) & 1) && g.frag_early ? g.frag_early : g.frag;
     stages[1].pSpecializationInfo = &spec;
 
     VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -897,6 +918,11 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
     }
     VkPipelineColorBlendStateCreateInfo cb = vk_struct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     cb.attachmentCount = 1, cb.pAttachments = &att;
+    if (((key >> 14) & 1) && att.blendEnable) {  // destination alpha: the constant written, not blended (blend_dst_alpha)
+        att.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA, att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        att.alphaBlendOp = VK_BLEND_OP_ADD;
+        cb.blendConstants[3] = float((key >> 16) & 0xFF) / 255.0f;
+    }
     if (type == 2) {  // GX_BM_LOGIC: on the EFB's 8-bit values (blending is off then, as on GX)
         if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", (key >> 10) & 15);
         cb.logicOpEnable = VK_TRUE, cb.logicOp = static_cast<VkLogicOp>((key >> 10) & 15);
@@ -2264,8 +2290,9 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
             out.tex[i][2] = out.tex[from][2];
             continue;
         }
-        if (tg.type == 10) {  // GX_TG_SRTG: colour 0's red and green
-            stq[0] = c0[0] / 255.0f, stq[1] = c0[1] / 255.0f, stq[2] = 1.0f;
+        if (tg.type == 10) {  // GX_TG_SRTG: the red and green of colour 0 (GX_TG_COLOR0), or of colour 1 (GX_TG_COLOR1, 20: it read colour 0's)
+            const float* c = tg.src == 20 ? c1 : c0;
+            stq[0] = c[0] / 255.0f, stq[1] = c[1] / 255.0f, stq[2] = 1.0f;
         } else if (tg.type <= 1) {
             const uint32_t id = in.has_tex_idx[i] ? in.tex_idx[i] : tg.mtx;
             if (id == 60) {  // GX_IDENTITY
@@ -2353,24 +2380,16 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
 }
 
 // What a configuration with indirect stages takes from the textures, which pack_draw doesn't see:
-// each coordinate's scale into texels, as GX's setup unit has it (the SDK sets it from the size of
-// the map each indirect stage, then each TEV stage, reads with it, or the game's own scale), and
+// each coordinate's scale into texels, as GX's setup unit has it (`scale`: setup_coord_scales), and
 // each map's size; and the indirect stages' textures, bound. A coordinate that isn't generated, or
-// whose scale comes from a map with nothing loaded, stops.
-void indirect_draw(const State& s, const Spec& k, DrawBlock& b, VkImageView (&views)[8], VkSampler (&samps)[8]) {
+// that no map with something loaded has scaled, stops.
+void indirect_draw(const State& s, const Spec& k, const std::array<uint32_t, 8>& scale, DrawBlock& b, VkImageView (&views)[8],
+                   VkSampler (&samps)[8]) {
     const auto size_of = [&](unsigned map) { return s.tex[map].loaded ? s.tex[map].width | uint32_t(s.tex[map].height) << 16 : 0u; };
-    uint32_t scale[8] = {};
-    for (unsigned i = 0; i < s.num_ind_stages && i < 4; ++i)
-        if (s.ind[i].coord < 8 && s.ind[i].map < 8) scale[s.ind[i].coord] = size_of(s.ind[i].map);
-    for (unsigned i = 0; i < s.num_tev_stages; ++i)
-        if (s.tev[i].coord < 8 && s.tev[i].map != 0xFF) scale[s.tev[i].coord] = size_of(s.tev[i].map & 7);
-    for (unsigned c = 0; c < 8; ++c) {
-        if (s.tex_scale_manual[c]) scale[c] = s.tex_scale_s[c] | uint32_t(s.tex_scale_t[c]) << 16;
-        b.tcscale[c][0] = scale[c], b.tcscale[c][3] = size_of(c);
-    }
+    for (unsigned c = 0; c < 8; ++c) b.tcscale[c][0] = scale[c], b.tcscale[c][3] = size_of(c);
     const auto needs = [&](unsigned coord, unsigned stage) {
         if (coord >= s.num_texgens) unsupported("an indirect stage's texture coordinate that isn't generated", stage);
-        if (!(scale[coord] & 0xFFFFu) || !(scale[coord] >> 16)) unsupported("an indirect stage's coordinate scaled by a map with nothing loaded", stage);
+        if (!(scale[coord] & 0xFFFFu) || !(scale[coord] >> 16)) unsupported("an indirect stage's coordinate no loaded map has scaled", stage);
     };
     for (unsigned i = 0; i < s.num_tev_stages; ++i) {
         const uint32_t w = k.v[kSpecStageInd0 + i];
@@ -2408,9 +2427,9 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     k.v[kSpecStages] = s.num_tev_stages;
     k.v[kSpecAlphaCompare] = uint32_t(s.alpha_comp0 & 7) | uint32_t(s.alpha_comp1 & 7) << 3 | uint32_t(s.alpha_op & 3) << 6;
     b.misc[0] = uint32_t(s.alpha_ref0) | uint32_t(s.alpha_ref1) << 8;
-    // APPROX: destination alpha only where blending doesn't read the source's.
-    // (None without alpha in the EFB: there is nothing for it to set.)
-    if (s.dst_alpha_enable && s.blend_type != 1 && !efb_without_alpha(s)) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
+    // Destination alpha: the shader's alpha where nothing blends; under blending the pipeline
+    // writes it (blend_dst_alpha). (None without alpha in the EFB: there is nothing for it to set.)
+    if (s.dst_alpha_enable && !blend_dst_alpha(s) && !efb_without_alpha(s)) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
     // Fog (GXSetFog's start, end, near and far): with the depth zs from 0
     // at near to 1 at far, the distance into the fog (eye distance - start) /
     // (end - start) is A / (B - zs) - C in perspective (A = far * near /
@@ -2766,27 +2785,33 @@ void Renderer::draw(const State& s, const Draw& d) {
     static std::vector<GpuVertex> v, wide;  // wide: lines and points become quads in screen space
     static std::vector<uint32_t> order;
     v.resize(d.count), wide.clear(), order.clear();
+    // A vertex whose position index is all ones never reaches primitive assembly (vertex_skipped):
+    // the primitive is made of the others, a strip going on with the next vertex.
+    uint32_t count = 0;
     for (uint32_t i = 0; i < d.count; ++i) {
+        const uint8_t* bytes = d.vertices.data() + size_t(i) * d.vertex_size;
+        if (vertex_skipped(s, bytes)) continue;
         InVertex in;
-        read_vertex(s, d, d.vertices.data() + size_t(i) * d.vertex_size, in);
-        transform(s, in, v[i]);
+        read_vertex(s, d, bytes, in);
+        transform(s, in, v[count++]);
     }
+    v.resize(count);
     switch (prim) {
     case kQuads:
     case kQuads2:
-        for (uint32_t q = 0; q + 3 < d.count; q += 4) order.insert(order.end(), {q, q + 1, q + 2, q, q + 2, q + 3});
+        for (uint32_t q = 0; q + 3 < count; q += 4) order.insert(order.end(), {q, q + 1, q + 2, q, q + 2, q + 3});
         break;
     case kTriangles:
-        for (uint32_t i = 0; i + 2 < d.count; i += 3) order.insert(order.end(), {i, i + 1, i + 2});
+        for (uint32_t i = 0; i + 2 < count; i += 3) order.insert(order.end(), {i, i + 1, i + 2});
         break;
     case kTriangleStrip:
-        for (uint32_t i = 2; i < d.count; ++i) {
+        for (uint32_t i = 2; i < count; ++i) {
             if (i & 1) order.insert(order.end(), {i - 1, i - 2, i});
             else order.insert(order.end(), {i - 2, i - 1, i});
         }
         break;
     case kTriangleFan:
-        for (uint32_t i = 2; i < d.count; ++i) order.insert(order.end(), {0u, i - 1, i});
+        for (uint32_t i = 2; i < count; ++i) order.insert(order.end(), {0u, i - 1, i});
         break;
     default: {
         // GX widens a line across its minor axis (vertically if it's more
@@ -2811,7 +2836,7 @@ void Renderer::draw(const State& s, const Draw& d) {
         }
         const float r = s.line_width / 2;
         const uint32_t step = prim == kLines ? 2 : 1;
-        for (uint32_t i = 0; i + 1 < d.count; i += step) {
+        for (uint32_t i = 0; i + 1 < count; i += step) {
             const GpuVertex& a = v[i];
             const GpuVertex& b = v[i + 1];
             if (a.pos[3] == 0 || b.pos[3] == 0) continue;
@@ -2833,10 +2858,20 @@ void Renderer::draw(const State& s, const Draw& d) {
     // Whole blocks, so two compare by their bytes; copied only to be changed.
     const DrawBlock* blockp = &translated.block;
     static DrawBlock scaled;  // (the game's thread's, as the vertex buffers above)
+    VkPipeline pipe = translated.pipeline;  // (pipelines are never destroyed while the game runs)
+    // The setup unit's coordinate scales as this draw leaves them (kept from draw to draw: a
+    // coordinate no stage scales keeps an earlier draw's, as the registers do).
+    static std::array<uint32_t, 8> su{};
+    setup_coord_scales(s, su);
     const VkSampler plain = sampler(0);  // looked up once (the menu remakes samplers: not kept across draws)
     VkImageView views[8];
     VkSampler samps[8];
     for (unsigned m = 0; m < 8; ++m) views[m] = g.blank.view, samps[m] = plain;
+    // Coordinates a direct stage samples with, scaled by another map's size than its own: one
+    // coordinate feeding stages whose maps differ in size is scaled by the last such map only
+    // (setup_coord_scales), so the others' textures are sampled at that map's scale, as on the
+    // console. They were each sampled whole, at their own size.
+    uint32_t rescaled = 0;
     for (unsigned i = 0; i < s.num_tev_stages; ++i) {
         const TevStage& t = s.tev[i];
         if (t.map == 0xFF || t.coord == 0xFF || t.tex_disabled) continue;
@@ -2846,21 +2881,31 @@ void Renderer::draw(const State& s, const Draw& d) {
         const Image& im = texture(s, tm);
         views[t.map & 7] = im.view;
         samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels, finer_levels(im, tm));
-        // An image of another size than the game's texture, under a scale the
-        // game set by hand (GXSetTexCoordScaleManually): the shader divides by
-        // the image's size, so the scale grows with it and is taken against the
-        // texture's size in the game's pixels (exact for whole multiples). Such
-        // an image is a texture pack's replacement, or an EFB copy made at an
-        // internal resolution above 1x (copy_texture: the scale times larger).
-        if (t.coord < 8 && s.tex_scale_manual[t.coord] && (im.w != tm.width || im.h != tm.height)) {
-            if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
-            scaled.tcscale[t.coord][1] = uint32_t(uint64_t(s.tex_scale_s[t.coord]) * im.w / tm.width);
-            scaled.tcscale[t.coord][2] = uint32_t(uint64_t(s.tex_scale_t[t.coord]) * im.h / tm.height);
+        const uint32_t own = tm.width | uint32_t(tm.height) << 16;
+        if (t.coord < 8 && !s.tex_scale_manual[t.coord] && !(translated.key.spec.v[kSpecStageInd0 + i] & kIndActive) && su[t.coord] &&
+            su[t.coord] != own)
+            rescaled |= 1u << t.coord;
+    }
+    // A coordinate scaled by hand or by another map: the shader takes it into texels and divides by
+    // each map's size in the game's texels (not its image's: a texture pack's replacement, or an
+    // EFB copy at an internal resolution above 1x, is larger; dividing by the image's size took one
+    // scale correction per coordinate, wrong for all but one of two maps of different sizes).
+    if (rescaled || ((translated.key.spec.v[kSpecFlags] >> 8) & 0xFFu)) {
+        if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
+        for (unsigned c = 0; c < 8; ++c) {
+            const TexMap& tm = s.tex[c];
+            scaled.tcscale[c][3] = tm.loaded ? tm.width | uint32_t(tm.height) << 16 : 0u;
+            if (rescaled & (1u << c)) scaled.tcscale[c][1] = su[c] & 0xFFFFu, scaled.tcscale[c][2] = su[c] >> 16;
         }
+    }
+    if (rescaled) {
+        PipelineKey key = translated.key;
+        key.spec.v[kSpecFlags] |= rescaled << 8;
+        pipe = pipeline(key);
     }
     if (translated.key.spec.v[kSpecFlags] & kFlagIndirect) {
         if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
-        indirect_draw(s, translated.key.spec, scaled, views, samps);
+        indirect_draw(s, translated.key.spec, su, scaled, views, samps);
     }
     if (translated.key.spec.v[kSpecFlags] & kFlagFogRange) {  // the centre column (screen pixels) in EFB texels
         if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
@@ -2871,7 +2916,6 @@ void Renderer::draw(const State& s, const Draw& d) {
 
     begin_rendering();
     Frame& f = cur();
-    const VkPipeline pipe = translated.pipeline;  // (pipelines are never destroyed while the game runs)
     // GX's viewport and scissor are in EFB pixels: times the internal scale.
     const float k = float(g.scale);
     VkViewport vp{placed[0] * k, placed[1] * k, placed[2] * k, placed[3] * k, placed[4], placed[5]};
@@ -3926,6 +3970,8 @@ bool create_resources() {
     vk_check(vkCreatePipelineLayout(g.device, &pl, nullptr, &g.layout), "vkCreatePipelineLayout");
     g.vert = shader(k_gx_vert, sizeof k_gx_vert);
     g.frag = shader(k_gx_frag, sizeof k_gx_frag);
+    if (const std::vector<uint32_t> early = spirv_with_early_fragment_tests(k_gx_frag, sizeof k_gx_frag / 4); !early.empty())
+        g.frag_early = shader(early.data(), early.size() * 4);
     create_pipeline_cache();
     start_precompiling();
     create_copy_pipeline();

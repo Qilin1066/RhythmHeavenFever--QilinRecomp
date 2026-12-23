@@ -68,7 +68,7 @@ layout(constant_id = 63) const uint S15O = 0u; layout(constant_id = 64) const ui
 layout(constant_id = 65) const uint SWAPS = 0u;     // table t, channel c: 2 bits at t * 8 + c * 2
 layout(constant_id = 66) const uint ACOMPARE = 0u;  // comp0 | comp1 << 3 | op << 6
 layout(constant_id = 67) const uint FOG_TYPE = 0u;  // GXFogType (0 none)
-layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 2 fog range adjustment; bit 8 + n manual scaling of coordinate n
+layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 2 fog range adjustment; bit 8 + n coordinate n scaled by hand or by another map
 // Indirect stage n (GXSetIndTexOrder, GXSetIndTexCoordScale): 8 bits at n * 8,
 // map | coord << 3 in IND_ORDER, the s shift | t shift << 4 in IND_SCALE.
 layout(constant_id = 69) const uint IND_ORDER = 0u;
@@ -96,8 +96,9 @@ layout(set = 0, binding = 0, std140) uniform Draw {
     uvec4 misc;        // x alpha refs (ref0 | ref1 << 8); y destination alpha; z fog colour (r | g << 8 | b << 16)
     vec4 fog_abc;      // A, B, C (gx_vulkan.cpp's pack_draw)
     vec4 depth_range;  // the viewport's near and far
-    uvec4 tcscale[8];  // per texture coordinate n: y s scale, z t scale (manual scaling); with indirect stages
-                       // also x coordinate n's scale into texels, w map n's size (each s | t << 16)
+    uvec4 tcscale[8];  // per texture coordinate n: y s scale, z t scale (FLAGS bit 8 + n: scaled by hand or by
+                       // another map's size); x coordinate n's scale into texels (indirect stages), w map n's
+                       // size in the game's texels (each s | t << 16; with indirect stages or bits 8-15)
     ivec4 indmtx[3];   // the indirect matrices: 16-bit fields m00 m01 | m02 m10 | m11 m12, then the scale exponent
     vec4 fog_range[3]; // GXFogAdjTable's ten factors (at 32 ... 320 pixels from the centre), then the centre column and 1 / 32 pixels
 };
@@ -115,19 +116,6 @@ vec4 sample_map(uint map, vec2 uv) {
     default: return texture(u_tex[7], uv);
     }
 }
-vec2 map_size(uint map) {
-    switch (map) {
-    case 0u: return vec2(textureSize(u_tex[0], 0));
-    case 1u: return vec2(textureSize(u_tex[1], 0));
-    case 2u: return vec2(textureSize(u_tex[2], 0));
-    case 3u: return vec2(textureSize(u_tex[3], 0));
-    case 4u: return vec2(textureSize(u_tex[4], 0));
-    case 5u: return vec2(textureSize(u_tex[5], 0));
-    case 6u: return vec2(textureSize(u_tex[6], 0));
-    default: return vec2(textureSize(u_tex[7], 0));
-    }
-}
-
 vec4 sample_map_grad(uint map, vec2 uv, vec2 dx, vec2 dy) {
     switch (map) {
     case 0u: return textureGrad(u_tex[0], uv, dx, dy);
@@ -285,9 +273,10 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     } else if (map != 255u) {
         if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
         vec2 uv = coord_uv(coord);
-        // GX scales coordinates by the texture's size, or by the game's own
-        // scale (GXSetTexCoordScaleManually).
-        if (((FLAGS >> (8u + coord)) & 1u) != 0u) uv = uv * vec2(tcscale[coord].yz) / map_size(map);
+        // GX scales a coordinate by one map's size (the setup unit's: the last stage's map on it) or
+        // by the game's own scale (GXSetTexCoordScaleManually); a stage whose map is another size
+        // reads it in that scale's texels. The map's size is the game's, whatever its image's.
+        if (((FLAGS >> (8u + coord)) & 1u) != 0u) uv = uv * vec2(tcscale[coord].yz) / halves(tcscale[map].w);
         tex = swizzle(ivec4(round(sample_map(map, uv) * 255.0)), (KW >> 18) & 3u);
     } else if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) {
         tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));

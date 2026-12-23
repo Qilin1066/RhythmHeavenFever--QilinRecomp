@@ -162,8 +162,11 @@ QILIN_NATIVE(GXSetVtxDesc) {
         if (attr == kNrm) g_state.nbt = false;
     }
 }
+// The fraction is the format register's 5 bits (a byte was kept: 32 or more shifted out of range
+// when the vertex was read, undefined behaviour).
 void set_attr_fmt(const Context& c, uint32_t vf, uint32_t attr, uint32_t cnt, uint32_t type, uint32_t frac) {
     check(c, vf, 8, "vertex format");
+    frac &= 31;
     if (attr == kNbt) attr = kNrm, cnt = cnt ? cnt : 1;
     g_state.fmt[vf][check(c, attr, kNbt, "vertex attribute")] =
         AttrFmt{static_cast<uint8_t>(cnt), static_cast<uint8_t>(type), static_cast<uint8_t>(frac)};
@@ -197,11 +200,13 @@ QILIN_NATIVE(GXLoadNrmMtxImm) {  // (mtx[3][4], id): the upper 3x3
     const uint32_t id = check(c, c.r[4], 30, "normal matrix");
     load_mtx(c.r[3], &g_state.nrm_mtx[id * 3], 3, 3);
 }
+// A 2x4 post-transform matrix loads two rows too (it loaded three: a row read from past the
+// game's matrix, over the third row a transform reads, which the console leaves as it was).
 QILIN_NATIVE(GXLoadTexMtxImm) {  // (mtx, id, type): 3x4, or 2x4 for GX_MTX2x4; ids from 64 are post-transform
     const uint32_t id = c.r[4], rows = c.r[5] == 1 ? 2 : 3;
     if (id >= 64) {
         check(c, id, 126, "post-transform matrix");
-        load_mtx(c.r[3], &g_state.post_mtx[(id - 64) * 4], 3, 4);
+        load_mtx(c.r[3], &g_state.post_mtx[(id - 64) * 4], rows, 4);
     } else {
         check(c, id, 64 - rows + 1, "texture matrix");
         load_mtx(c.r[3], &g_state.mtx[id * 4], rows, 4);
@@ -409,11 +414,12 @@ QILIN_NATIVE(GXSetTevColor) { g_state.tev_color[check(c, c.r[3], 4, "TEV registe
     const Color v = guest_color(c.r[4]);
     return ColorS10{v.r, v.g, v.b, v.a};
 }(); }
+// The registers are 11 bits, signed: the SDK writes each component's low 11 bits, so a value past
+// -1024..1023 wraps (it was kept whole, and a stage reading it saw a value the console never has).
+int16_t s11(uint16_t v) { return static_cast<int16_t>(((v & 0x7FF) ^ 0x400) - 0x400); }
 QILIN_NATIVE(GXSetTevColorS10) {
     const uint32_t p = c.r[4];
-    g_state.tev_color[check(c, c.r[3], 4, "TEV register")] =
-        ColorS10{static_cast<int16_t>(peek16(p)), static_cast<int16_t>(peek16(p + 2)), static_cast<int16_t>(peek16(p + 4)),
-                 static_cast<int16_t>(peek16(p + 6))};
+    g_state.tev_color[check(c, c.r[3], 4, "TEV register")] = ColorS10{s11(peek16(p)), s11(peek16(p + 2)), s11(peek16(p + 4)), s11(peek16(p + 6))};
 }
 QILIN_NATIVE(GXSetTevKColor) { g_state.kcolor[check(c, c.r[3], 4, "TEV constant colour")] = guest_color(c.r[4]); }
 QILIN_NATIVE(GXSetTevKColorSel) { stage(c, c.r[3]).kcolor_sel = static_cast<uint8_t>(c.r[4]); }

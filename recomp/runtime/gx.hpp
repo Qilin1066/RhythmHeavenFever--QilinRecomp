@@ -245,6 +245,39 @@ struct Draw {
     std::vector<uint8_t> vertices;
 };
 
+// Whether the vertex loader leaves vertex `v` (its bytes as they arrived) out of its primitive:
+// its position indexed (GX_INDEX8, GX_INDEX16) with the all-ones index, 0xFF or 0xFFFF, which
+// games use to drop a vertex from a strip or a list. The position comes right after the matrix
+// indices (a byte each). Such a vertex was drawn with array element 255 or 65535.
+inline bool vertex_skipped(const State& s, const uint8_t* v) {
+    const uint8_t desc = s.desc[kPos];
+    if (desc != kIndex8 && desc != kIndex16) return false;
+    size_t at = 0;
+    for (uint32_t a = kPnMtxIdx; a < kPos; ++a)
+        if (s.desc[a] != kNone) ++at;
+    return desc == kIndex8 ? v[at] == 0xFF : v[at] == 0xFF && v[at + 1] == 0xFF;
+}
+
+// GX's setup unit scales each texture coordinate into texels by the size of one map, as the SDK
+// sets it when a draw begins (__GXSetSUTexRegs): each indirect stage's map on its coordinate,
+// then each TEV stage that looks a texture up (not GX_TEX_DISABLE) its map on its coordinate, the
+// last written winning; a coordinate scaled by hand (GXSetTexCoordScaleManually) keeps the game's
+// scale. `su` is the registers (s | t << 16, texels): a coordinate this draw doesn't scale keeps
+// what an earlier draw left, as the hardware's do, and so does one scaled by a map with nothing
+// loaded.
+inline void setup_coord_scales(const State& s, std::array<uint32_t, 8>& su) {
+    const auto set = [&](unsigned coord, unsigned map) {
+        if (coord < 8 && map < 8 && s.tex[map].loaded) su[coord] = s.tex[map].width | uint32_t(s.tex[map].height) << 16;
+    };
+    for (unsigned i = 0; i < s.num_ind_stages && i < 4; ++i) set(s.ind[i].coord, s.ind[i].map);
+    for (unsigned i = 0; i < s.num_tev_stages && i < 16; ++i) {
+        const TevStage& t = s.tev[i];
+        if (t.map != 0xFF && !t.tex_disabled) set(t.coord, t.map);
+    }
+    for (unsigned c = 0; c < 8; ++c)
+        if (s.tex_scale_manual[c]) su[c] = s.tex_scale_s[c] | uint32_t(s.tex_scale_t[c]) << 16;
+}
+
 // What draws GX's output. The runtime has one; until the Vulkan renderer
 // exists it is a headless one that counts what it is given.
 class Sink {

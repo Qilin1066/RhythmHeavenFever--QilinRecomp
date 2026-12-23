@@ -73,13 +73,20 @@ struct Stream {
 // recording_guard), since it would have to be serialised as well.
 struct Recording {
     bool on = false;
+    bool overflowed = false;  // more was recorded than the buffer holds
     uint32_t start = 0, size = 0, pos = 0;
 } g_rec;
 
-void record8(uint32_t v, uint32_t pc) {
+// A list that outgrows its buffer goes on being recorded into nothing, and GXEndDisplayList
+// returns 0 for it, as the SDK's does (the FIFO wrapped): a game can make a larger buffer and
+// record it again. It stopped the game.
+void record8(uint32_t v) {
     if (g_rec.pos >= g_rec.size) {
-        std::fprintf(stderr, "qilin_run: GX: the display list at %08X overflows its %u bytes\n", g_rec.start, g_rec.size);
-        throw Stop{Stop::Unsupported, pc, g_rec.start};
+        if (!g_rec.overflowed)
+            std::fprintf(stderr, "qilin_run: GX: the display list at %08X overflows its %u bytes: GXEndDisplayList returns 0\n",
+                         g_rec.start, g_rec.size);
+        g_rec.overflowed = true;
+        return;
     }
     poke8(g_rec.start + g_rec.pos++, static_cast<uint8_t>(v));
 }
@@ -101,8 +108,8 @@ void begin(uint8_t primitive, uint8_t vtxfmt, uint16_t count, uint32_t pc) {
     d.vertices.clear();
     g_stream.expected = d.vertex_size * count;
     if (g_rec.on) {  // the draw command: primitive | format, then the count
-        record8(primitive | vtxfmt, pc);
-        record8(count >> 8, pc), record8(count & 0xFF, pc);
+        record8(primitive | vtxfmt);
+        record8(count >> 8), record8(count & 0xFF);
     }
     if (g_stream.expected == 0) {
         if (!g_rec.on) finish(d);
@@ -132,7 +139,7 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
     for (unsigned i = 0; i < bytes; ++i) out[i] = static_cast<uint8_t>(v >> (8 * (bytes - 1 - i)));
     g_stream.filled = at + bytes;
     if (g_rec.on)  // into the list, as the bytes arrive (big-endian, as the pipe writes them)
-        for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i), store_pc());
+        for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i));
     if (g_stream.filled == g_stream.expected) {
         g_stream.open = false;
         if (g_rec.on) d.vertices.clear();
@@ -204,13 +211,13 @@ QILIN_NATIVE(GXBeginDisplayList) {
         throw Stop{Stop::Unsupported, c.lr - 4, list};
     }
     require_guest_range(list, size, c.lr - 4, "GXBeginDisplayList's list");
-    g_rec = {true, list, size, 0};
+    g_rec = {true, false, list, size, 0};
     g_native_guard = recording_guard;
 }
 
 // GXEndDisplayList(): the list's length, padded with NOPs (zero bytes) to the
-// FIFO's 32-byte bursts. The bytes are memory the GPU wrote, so caches over
-// them are re-checked (coherence.hpp).
+// FIFO's 32-byte bursts, or 0 for a list that overflowed its buffer. The bytes
+// are memory the GPU wrote, so caches over them are re-checked (coherence.hpp).
 QILIN_NATIVE(GXEndDisplayList) {
     if (!g_rec.on) {
         std::fprintf(stderr, "qilin_run: GX: GXEndDisplayList without GXBeginDisplayList\n");
@@ -221,11 +228,11 @@ QILIN_NATIVE(GXEndDisplayList) {
                      g_stream.expected - g_stream.filled);
         throw Stop{Stop::Unsupported, c.lr - 4, g_rec.start};
     }
-    while (g_rec.pos & 31) record8(0, c.lr - 4);
+    while (!g_rec.overflowed && (g_rec.pos & 31)) record8(0);
     note_guest_write(g_rec.start, g_rec.pos);
     g_rec.on = false;
     g_native_guard = nullptr;
-    c.r[3] = g_rec.pos;
+    c.r[3] = g_rec.overflowed ? 0 : g_rec.pos;
 }
 
 // GXCallDisplayList(list, bytes): its draw commands; NOPs and vertex-cache

@@ -3,6 +3,8 @@
 #include "../runtime/gx_fifo.cpp"
 // VIFlush (vi.cpp): the frame is shown there, not at GXCopyDisp (#9).
 #include "../runtime/vi.cpp"
+// The renderer's SPIR-V variant (gx_vulkan.hpp: no Vulkan needed).
+#include "../runtime/gx_vulkan.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -19,6 +21,11 @@ void call(Context&, uint32_t target, uint32_t from) { bad_jump(from, target); }
 void report_profile() {}
 uint32_t guest_alloc(uint32_t, uint32_t) { return 0; }  // (GXInit's FIFO: not called)
 }  // namespace qilin::rt
+// GXSetVtxAttrFmt's setter (gx.cpp).
+namespace qilin::rt::gx {
+void set_attr_fmt(const Context& c, uint32_t vf, uint32_t attr, uint32_t cnt, uint32_t type, uint32_t frac);
+int16_t s11(uint16_t v);  // GXSetTevColorS10's components
+}
 
 namespace {
 namespace gx = qilin::rt::gx;
@@ -160,6 +167,83 @@ int main() {
           "a scissor box offset that is even and in range is kept");
     check(gx::scissor_box_offset(1) == 0 && gx::scissor_box_offset(static_cast<uint32_t>(-1)) == -2 && gx::scissor_box_offset(17) == 16,
           "an odd scissor box offset is the even one below it");
+
+    // A vertex whose position index is all ones is left out (the vertex loader skips it).
+    {
+        gx::State st{};
+        st.desc[gx::kPnMtxIdx] = gx::kDirect, st.desc[gx::kPos] = gx::kIndex16;
+        const uint8_t dropped[] = {3, 0xFF, 0xFF}, kept[] = {3, 0xFF, 0xFE};
+        check(gx::vertex_skipped(st, dropped) && !gx::vertex_skipped(st, kept), "a 16-bit position index of FFFF drops the vertex, after the matrix index");
+        st.desc[gx::kPnMtxIdx] = gx::kNone, st.desc[gx::kPos] = gx::kIndex8;
+        const uint8_t byte_dropped[] = {0xFF}, byte_kept[] = {0xFE};
+        check(gx::vertex_skipped(st, byte_dropped) && !gx::vertex_skipped(st, byte_kept), "an 8-bit position index of FF drops the vertex");
+        st.desc[gx::kPos] = gx::kDirect;
+        check(!gx::vertex_skipped(st, byte_dropped), "a direct position is never dropped");
+    }
+    // The setup unit's coordinate scales: the last map on a coordinate wins.
+    {
+        gx::State st{};
+        const auto load = [&](unsigned map, uint16_t w, uint16_t h) { st.tex[map].loaded = true, st.tex[map].width = w, st.tex[map].height = h; };
+        load(0, 64, 64), load(1, 128, 32), load(2, 16, 8);
+        st.num_tev_stages = 3, st.num_ind_stages = 1;
+        st.tev[0].coord = 0, st.tev[0].map = 0;
+        st.tev[1].coord = 0, st.tev[1].map = 1;
+        st.ind[0].coord = 1, st.ind[0].map = 2;
+        st.tev[2].coord = 1, st.tev[2].map = 0, st.tev[2].tex_disabled = true;
+        st.tex_scale_manual[3] = true, st.tex_scale_s[3] = 10, st.tex_scale_t[3] = 20;
+        std::array<uint32_t, 8> su{};
+        su[5] = 8u | 8u << 16;
+        gx::setup_coord_scales(st, su);
+        check(su[0] == (128u | 32u << 16), "a coordinate two stages share is scaled by the later stage's map");
+        check(su[1] == (16u | 8u << 16), "a stage with GX_TEX_DISABLE doesn't scale its coordinate; the indirect stage's map does");
+        check(su[3] == (10u | 20u << 16), "a coordinate scaled by hand keeps the game's scale");
+        check(su[5] == (8u | 8u << 16), "a coordinate no stage scales keeps the scale an earlier draw left");
+    }
+    // GXSetVtxAttrFmt's fraction: the register's 5 bits.
+    {
+        const qilin::rt::Context fc{};
+        gx::set_attr_fmt(fc, 0, gx::kPos, 1, gx::kS16, 0x25);
+        check(gx::state().fmt[0][gx::kPos].frac == 5, "a vertex fraction keeps its 5 bits");
+    }
+    check(gx::s11(1023) == 1023 && gx::s11(static_cast<uint16_t>(-1024)) == -1024 && gx::s11(1500) == -548 && gx::s11(0xFFFF) == -1,
+          "TEV colour registers keep 11 signed bits, wrapping past them");
+    // A display list that outgrows its buffer: GXEndDisplayList returns 0, as the SDK's does.
+    {
+        constexpr uint32_t kDl = 0x80001800u;
+        const auto record = [&](unsigned draws) {
+            qilin::rt::Context dc;
+            dc.lr = 0x80004000u;
+            dc.r[3] = kDl, dc.r[4] = 32;
+            gx::qilin_native_GXBeginDisplayList(dc);
+            for (unsigned i = 0; i < draws; ++i) {  // (no attributes described: three bytes each)
+                dc.r[3] = gx::kTriangleStrip, dc.r[4] = 0, dc.r[5] = 1;
+                gx::qilin_native_GXBegin(dc);
+            }
+            gx::qilin_native_GXEndDisplayList(dc);
+            return dc.r[3];
+        };
+        bool stopped = false;
+        uint32_t fits = 0, overflowed = 1;
+        try {
+            fits = record(10), overflowed = record(11);
+        } catch (const qilin::rt::Stop&) {
+            stopped = true;
+        }
+        check(!stopped && fits == 32 && overflowed == 0, "a display list past its buffer gives 0 from GXEndDisplayList, one that fits its size");
+        check(!gx::g_rec.on && !qilin::rt::g_native_guard, "recording ends with GXEndDisplayList after an overflow");
+    }
+    // gx.frag's variant with the depth test before the shader (GXSetZCompLoc(GX_TRUE)).
+    {
+        const uint32_t module[] = {0x07230203u, 0x00010600u, 0, 20, 0,
+                                   4u << 16 | 15u, 4, 4, 0x6E69616Du,  // OpEntryPoint Fragment %4 "main"
+                                   3u << 16 | 16u, 4, 7,               // OpExecutionMode %4 OriginUpperLeft
+                                   2u << 16 | 17u, 1};                 // OpCapability Shader
+        const std::vector<uint32_t> early = gx::spirv_with_early_fragment_tests(module, std::size(module));
+        const std::vector<uint32_t> want = {0x07230203u, 0x00010600u, 0, 20, 0, 4u << 16 | 15u, 4, 4, 0x6E69616Du, 3u << 16 | 16u, 4, 7,
+                                            3u << 16 | 16u, 4, 9, 2u << 16 | 17u, 1};
+        check(early == want, "EarlyFragmentTests goes right after the module's execution mode");
+        check(gx::spirv_with_early_fragment_tests(module, 9).empty(), "a module without an execution mode gives no variant");
+    }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
