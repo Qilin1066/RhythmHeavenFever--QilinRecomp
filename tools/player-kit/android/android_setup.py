@@ -45,7 +45,7 @@ def java17(home):
         return False
     try:
         result = subprocess.run([str(exe), "-version"], capture_output=True, text=True,
-                                timeout=15, creationflags=hidden())
+                                timeout=60, creationflags=hidden())
         return result.returncode == 0 and bool(re.search(r'version "17(?:\.|\")', result.stderr + result.stdout))
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -200,8 +200,14 @@ def install_archive(spec, cache_name, target, root, subfolder):
             raise RuntimeError("The download of " + target.name + " didn't hold the expected folder: it may be damaged. "
                                "Click Install dependencies again.")
         if target.exists():
-            raise RuntimeError("An incomplete tools folder exists: " + str(target) +
-                               ". Rename it and click Install dependencies again.")
+            # This builder's own folder (a download cut short, or a first start slowed past the
+            # check by a virus scan) is replaced; asking to rename it stopped every retry. A
+            # folder of the player's own, outside the builder's, is left alone.
+            if not target.is_symlink() and target.resolve().is_relative_to(root.resolve()):
+                shutil.rmtree(file_path(target))
+            else:
+                raise RuntimeError("An incomplete tools folder exists: " + str(target) +
+                                   ". Rename it and click Install dependencies again.")
         source.rename(target)
 
 
@@ -210,12 +216,13 @@ def license_answer(text):
     return sys.stdin.readline().strip() == "accept"
 
 
-def stream_command(command, env, *, consent=None, report=emit):
-    """Read prompts without newlines; never blanket-accept SDK licences."""
+def stream_command(command, env, *, consent=None, report=emit, name="The build tool"):
+    """Read prompts without newlines; never blanket-accept SDK licences.
+    A failure names the tool's last line, its own reason (build-apk.py ends with it)."""
     with subprocess.Popen([str(x) for x in command], env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True,
                           encoding="utf-8", errors="replace", creationflags=hidden()) as child:
-        line, terms = "", ""
+        line, terms, last = "", "", ""
         try:
             while char := child.stdout.read(1):
                 line += char
@@ -229,11 +236,16 @@ def stream_command(command, env, *, consent=None, report=emit):
                 elif char in "\n\r":
                     if line.strip():
                         report("log", message=line.strip())
+                        last = line.strip()
                     line = ""
             if line.strip():
                 report("log", message=line.strip())
+                last = line.strip()
             if child.wait():
-                raise RuntimeError("The build tool stopped. See the log above for its message.")
+                # The window shows only this: "stopped, see the log" hid the reason itself (a
+                # build folder of another disc, Java missing, the phone refusing the app).
+                raise RuntimeError(name + " stopped: " + last[-400:] if last else
+                                   name + " stopped. See the log above for its message.")
         except BaseException:
             child.kill()
             child.wait()
@@ -286,6 +298,23 @@ def managed_work(root, disc, tools):
     return root / "builds" / key
 
 
+def prune_builds(keep):
+    """The builder's other projects (another kit, disc or image date), a few GB each, once this one built:
+    they were never removed. Only folders this builder made (holding its marker), never a link."""
+    for other in keep.parent.iterdir():
+        if other == keep or other.is_symlink() or not other.is_dir():
+            continue
+        if hasattr(other, "is_junction") and other.is_junction():
+            continue
+        if not (other / ".qilin-android-build.json").is_file():
+            continue
+        try:
+            shutil.rmtree(file_path(other))
+            emit("log", message="Removed an older build: " + str(other))
+        except OSError as error:
+            emit("log", message="An older build couldn't be removed (" + str(error) + "): " + str(other))
+
+
 def disc_folder(disc):
     """The extracted disc: the folder holding sys, or its DATA folder (Dolphin's partition) if that does.
     An RVZ or WIA image is itself (identify reads it as it is)."""
@@ -310,9 +339,12 @@ def validate_disc(disc, tools):
     try:
         identified = json.loads(result.stdout)
     except ValueError:
-        raise RuntimeError("The folder could not be read. Choose the folder you extracted the disc into with Dolphin.") from None
+        raise RuntimeError(("The disc image could not be read. " if is_image(disc) else "The folder could not be read. ") +
+                           "Choose the folder holding the disc's sys and files, or its RVZ or WIA image. " +
+                           result.stderr.strip()[-300:]) from None
     if not isinstance(identified, dict):
-        raise RuntimeError("The disc-checking tool gave no answer. Choose the folder you extracted the disc into with Dolphin.")
+        raise RuntimeError("The disc-checking tool gave no answer. Choose the folder holding the disc's sys and files, "
+                           "or its RVZ or WIA image.")
     if result.returncode or not identified.get("ok"):
         raise RuntimeError(identified.get("message", "Choose the extracted disc: SOME01 or SOMP01, revision 0."))
 
@@ -332,8 +364,8 @@ def install_apk(root, apk):
     devices = [r[0] for r in rows if len(r) >= 2 and r[1] == "device"]
     if len(devices) != 1:
         raise RuntimeError("Connect one phone with USB debugging enabled. Disconnect other devices and emulators.")
-    stream_command([adb, "-s", devices[0], "install", "-r", apk], os.environ.copy())
-    emit("installed", message="Installed on your phone. Copy your extracted disc's folder to it, open Beat the Beat, choose that folder, then tap Play.")
+    stream_command([adb, "-s", devices[0], "install", "-r", apk], os.environ.copy(), name="Installing on the phone")
+    emit("installed", message="Installed on your phone.")
 
 
 def main():
@@ -381,6 +413,8 @@ def main():
         apk = work / "BeatTheBeat-Android.apk"
         if not apk.is_file():
             raise RuntimeError("The app file was not created. Open build details and try again.")
+        if not args.work:
+            prune_builds(work)
         # From an image, the disc's folder to copy to the phone is the one read into the project.
         if is_image(args.disc):
             emit("built", apk=str(apk), disc=str(work / "disc"))

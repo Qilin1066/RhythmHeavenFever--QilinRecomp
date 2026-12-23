@@ -57,6 +57,43 @@ class InstallerTests(unittest.TestCase):
                 setup.download(spec, target, lambda *a, **k: None)
             self.assertEqual(target.read_bytes(), data)
 
+    def test_a_builder_owned_partial_tools_folder_is_replaced(self):
+        # A Java folder left by a download cut short (or failed only its first, scanned start):
+        # replaced, where before every retry asked the player to rename it.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            archive = root / "jdk.zip"
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("jdk-17/bin/java", "new")
+            (root / "jdk/bin").mkdir(parents=True); (root / "jdk/bin/old").write_text("partial")
+            with patch.object(setup, "download", return_value=archive):
+                setup.install_archive({}, "jdk.zip", root / "jdk", root, None)
+            self.assertEqual((root / "jdk/bin/java").read_text(), "new")
+            self.assertFalse((root / "jdk/bin/old").exists())
+            # Outside the builder's folder: left alone, as before.
+            outside = root / "elsewhere/jdk"; (outside / "bin").mkdir(parents=True); (root / "managed").mkdir()
+            with patch.object(setup, "download", return_value=archive):
+                with self.assertRaisesRegex(RuntimeError, "incomplete tools folder"):
+                    setup.install_archive({}, "jdk.zip", outside, root / "managed", None)
+
+    def test_a_failed_tool_names_its_own_reason(self):
+        quiet = lambda *a, **k: None
+        command = [sys.executable, "-u", "-c", "import sys; print('working'); sys.exit('this build folder belongs to a different disc')"]
+        with self.assertRaisesRegex(RuntimeError, "^The build tool stopped: this build folder belongs to a different disc$"):
+            setup.stream_command(command, os.environ.copy(), report=quiet)
+        with self.assertRaisesRegex(RuntimeError, "^Installing on the phone stopped: "):
+            setup.stream_command(command, os.environ.copy(), report=quiet, name="Installing on the phone")
+
+    def test_older_builds_are_removed_once_one_is_built(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            builds = Path(temporary) / "builds"
+            for name in ("old", "current"):
+                (builds / name).mkdir(parents=True); (builds / name / ".qilin-android-build.json").write_text("{}")
+            (builds / "not ours").mkdir(); (builds / "not ours/keep.txt").write_text("keep")
+            with patch.object(setup, "emit"):
+                setup.prune_builds(builds / "current")
+            self.assertEqual(sorted(p.name for p in builds.iterdir()), ["current", "not ours"])
+
     def test_archive_without_a_folder_is_a_clear_error(self):
         # A tool's zip holding only files (a damaged or changed download): a message the window
         # shows, not a StopIteration traceback.
@@ -261,7 +298,7 @@ class BuildTests(unittest.TestCase):
 
     def invoke(self, resume=False):
         args = ["build-apk.py", str(self.disc), "--tools", str(self.tools), "--work", str(self.work)] + (["--resume"] if resume else [])
-        result = subprocess.CompletedProcess([], 0, '{"ok":true}', "")
+        result = subprocess.CompletedProcess([], 0, getattr(self, "identified", '{"ok":true}'), "")
         with patch.object(build, "__file__", str(self.kit / "build-apk.py")), patch.object(sys, "argv", args), \
                 patch.dict(os.environ, {"JAVA_HOME": str(self.root / "Java 17"), "ANDROID_HOME": str(self.root / "sdk")}), \
                 patch.object(build.subprocess, "run", return_value=result), patch.object(build, "run", side_effect=self.fake_run), \
@@ -279,6 +316,22 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(Path(self.calls[0][0]).stem, "java")
         self.assertEqual(Path(self.calls[0][self.calls[0].index("-classpath") + 1]).resolve(),
                          (self.work / "gradle/wrapper/gradle-wrapper.jar").resolve())
+
+    def test_a_damaged_build_record_starts_over(self):
+        # A record cut short (killed as it was written): every retry stopped at "Expecting value".
+        self.invoke(); (self.work / ".qilin-android-build.json").write_text(""); self.calls.clear()
+        self.invoke(resume=True)
+        self.assertEqual([c[1] for c in self.calls[:2]], ["symbols", "lift"])
+        self.assertEqual(json.loads((self.work / ".qilin-android-build.json").read_text(encoding="utf-8"))["schema"], 1)
+
+    def test_the_disc_id_reaches_the_app(self):
+        # The app then takes only that disc's folder (LauncherActivity, BuildConfig.DISC_ID).
+        self.identified = '{"ok":true,"id":"SOMP01"}'
+        self.invoke()
+        self.assertIn("-PqilinDiscId=SOMP01", self.calls[-1])
+        self.identified = '{"ok":true,"id":"-Pinjected=1"}'; self.calls.clear()
+        self.invoke(resume=True)
+        self.assertFalse(any(str(a).startswith("-PqilinDiscId") for a in self.calls[-1]))
 
     def test_empty_folder_from_the_folder_picker_is_accepted(self):
         self.work.mkdir(); self.invoke(resume=True)

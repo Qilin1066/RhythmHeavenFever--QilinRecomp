@@ -84,7 +84,10 @@ std::optional<DolphinTool> flatpak_dolphin() {
     for (auto it = fs::directory_iterator(long_path(base), fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::directory_iterator() && looked < 512; it.increment(ec), ++looked) {
         const fs::path name = it->path().filename();
-        if (lower(show(name)).starts_with("dolphin") && it->is_directory(ec)) found.push_back(base / name);
+        // Its own error code: one unreadable entry ended the whole search (the loop's ec), and the
+        // Dolphin folders after it weren't found.
+        std::error_code entry_ec;
+        if (lower(show(name)).starts_with("dolphin") && it->is_directory(entry_ec)) found.push_back(base / name);
     }
     std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) { return show(a.filename()) > show(b.filename()); });
     for (const fs::path& folder : found) {
@@ -174,16 +177,22 @@ bool stopped(const std::atomic<bool>* cancel) { return cancel && cancel->load();
 
 std::unexpected<std::string> stopped_message() { return std::unexpected(std::string(kPreparationStopped)); }
 
-std::expected<std::string, std::string> extraction_input(const ImageInfo& info, const std::atomic<bool>* cancel) {
-    auto identity = build_input_identity(info.path, cancel);
+// The image's identity through the remembered digests (input-hashes.txt, as the build's): each
+// choice of an image, and each RecompLauncher prepare, read the whole image (gigabytes) to find the
+// folder it was already unpacked into, and a new unpack read it three times. A changed image has
+// a new stamp, so it is read again.
+std::expected<std::string, std::string> extraction_input(const Kit& kit, const ImageInfo& info, const std::atomic<bool>* cancel) {
+    FileDigests digests(kit.user / "input-hashes.txt");
+    auto identity = build_input_identity(info.path, cancel, &digests);
+    if (identity) digests.save();
     if (stopped(cancel)) return stopped_message();
     if (!identity) return identity;
     if (!unchanged(info)) return std::unexpected(std::string("The disc image changed while it was being read. Choose it again."));
     return identity;
 }
 
-bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel) {
-    const auto current = extraction_input(info, cancel);
+bool same_input(const Kit& kit, const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel) {
+    const auto current = extraction_input(kit, info, cancel);
     return current && *current == expected;
 }
 
@@ -425,8 +434,17 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
         fs::rename(long_path(data), long_path(folder), ec);
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
     }
-    (void)write_file(marker, source);  // Without metadata, this cache entry will not be reused.
-    (void)write_file(discs / (show(folder.filename()) + ".image.txt"), image);
+    // Without its notes the folder is never reused nor forgotten: each retry (a full drive) left
+    // another unpacked disc of gigabytes behind. It goes, and the reason is said.
+    const auto noted = write_file(marker, source);
+    const auto named = noted ? write_file(discs / (show(folder.filename()) + ".image.txt"), image) : noted;
+    if (!noted || !named) {
+        remove_quietly(folder);
+        std::error_code removed;
+        fs::remove(long_path(marker), removed);
+        return std::unexpected("Can't note the unpacked disc in " + show(discs) + " (" + (!noted ? noted.error() : named.error()) +
+                               "). Is the drive full?");
+    }
     forget_replaced(places, folder, image);
     return folder;
 }
@@ -437,7 +455,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
 std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs::path& image, const std::atomic<bool>* cancel) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info, cancel);
+    const auto input_identity = extraction_input(kit, *info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
@@ -467,7 +485,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
                                (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(kit, *info, *input_identity, cancel)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
     }
@@ -484,7 +502,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     declined = false;
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info, cancel);
+    const auto input_identity = extraction_input(kit, *info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
@@ -517,7 +535,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
                                " If Dolphin can't start it either, the image is damaged: make it again from your disc.");
     if (const auto whole = check_unpacked(staging); !whole)
         return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(kit, *info, *input_identity, cancel)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being read. Choose it again.");
     }
@@ -572,7 +590,9 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
     const std::string path = environment("PATH");
     for (std::string_view rest = path; !rest.empty();) {
         const std::size_t end = rest.find(kSeparator);
-        const std::string_view dir = trim(rest.substr(0, end));
+        std::string_view dir = trim(rest.substr(0, end));
+        // Windows allows a quoted entry ("C:\Program Files\Dolphin-x64"): the quotes aren't the name's.
+        if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') dir = trim(dir.substr(1, dir.size() - 2));
         rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
         if (!dir.empty())
             if (auto t = tool_in(from_utf8(dir))) return t;
@@ -653,7 +673,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                                        const fs::path& image, bool frontend, const std::atomic<bool>* cancel) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info, cancel);
+    const auto input_identity = extraction_input(kit, *info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -728,7 +748,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                    "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
                                    "\"Choose an extracted disc's folder\".");
     }
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(kit, *info, *input_identity, cancel)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
     }

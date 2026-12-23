@@ -224,7 +224,7 @@ internal sealed class Builder : Form
     void BrowseFolder()
     {
         if (busy) return;
-        using (var picker = new FolderBrowserDialog { Description = "Choose the folder you extracted the disc into with Dolphin (the one holding sys and files)", ShowNewFolderButton = false })
+        using (var picker = new FolderBrowserDialog { Description = "Choose the folder holding your disc's sys and files (or the folder above them holding DATA)", ShowNewFolderButton = false })
             if (picker.ShowDialog(this) == DialogResult.OK) { disc.Text = picker.SelectedPath; Buttons(); }
     }
     void BrowseImage()
@@ -364,6 +364,10 @@ internal sealed class Builder : Form
             if (values.ContainsKey("jobs")) jobs.Value = Math.Max(1, Math.Min(8, Convert.ToInt32(values["jobs"])));
             if (values.ContainsKey("version") && Convert.ToString(values["version"]) == Version && values.ContainsKey("apk")) {
                 string previous = Convert.ToString(values["apk"]);
+                // The folder read from an image too: after a restart the app said to copy "your extracted
+                // disc's folder", which a player who chose an image doesn't have.
+                if (values.ContainsKey("builtDisc")) builtDisc = Convert.ToString(values["builtDisc"]);
+                if (!string.IsNullOrEmpty(builtDisc) && !Directory.Exists(builtDisc)) builtDisc = null;
                 if (File.Exists(previous)) { apk = previous; AppReady(); }
             }
         } catch (Exception error) { Append("Could not restore setup choices: " + error.Message); }
@@ -374,7 +378,7 @@ internal sealed class Builder : Form
         try {
             Directory.CreateDirectory(root);
             string file = Path.Combine(root, "settings.json"), temporary = file + ".new";
-            File.WriteAllText(temporary, json.Serialize(new { disc = disc.Text, work = work.Text, jobs = (int)jobs.Value, apk = apk, version = Version, project = lastProject }), Encoding.UTF8);
+            File.WriteAllText(temporary, json.Serialize(new { disc = disc.Text, work = work.Text, jobs = (int)jobs.Value, apk = apk, builtDisc = builtDisc ?? "", version = Version, project = lastProject }), Encoding.UTF8);
             if (File.Exists(file)) File.Replace(temporary, file, null); else File.Move(temporary, file);
         } catch (Exception error) { Append("Could not save setup choices: " + error.Message); }
     }
@@ -615,7 +619,13 @@ internal sealed class Builder : Form
             AppReady();
             SaveSettings();
         }
-        else if (type == "installed" && message != null) { status.Text = message; result.Text = "Installed. Copy your extracted disc's folder to the phone.\nOpen Beat the Beat, choose that folder, then tap Play."; }
+        else if (type == "installed" && message != null)
+        {
+            status.Text = message;
+            result.Text = string.IsNullOrEmpty(builtDisc)
+                ? "Installed. Copy your extracted disc's folder to the phone.\nOpen Beat the Beat, choose that folder, then tap Play."
+                : "Installed. Copy the disc folder " + builtDisc + " to the phone.\nOpen Beat the Beat, choose that folder, then tap Play.";
+        }
         else if (type == "license")
         {
             string terms = ProtocolField(item, "text") as string;

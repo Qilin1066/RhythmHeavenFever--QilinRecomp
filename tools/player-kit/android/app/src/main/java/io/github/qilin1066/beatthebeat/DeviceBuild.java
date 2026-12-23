@@ -55,12 +55,33 @@ final class DeviceBuild {
         return apk.getPath() + ":" + apk.length() + ":" + apk.lastModified();
     }
 
+    // What a finished build was made from: this APK and the disc's main.dol, by its contents. Each
+    // import copies into a new folder, so the copy's own name, size and time changed with every
+    // import and choosing the same disc again rebuilt the game for many minutes.
     private static String inputId(Context context) throws IOException {
-        String selection = imageSelection(context);
-        String apk = kitId(context);
-        if (!selection.isEmpty()) apk += ":" + selection;
-        File disc = DeviceRecipe.identityFile(context);
-        return apk + ":" + disc.length() + ":" + disc.lastModified();
+        return kitId(context) + ":" + mainDolHash(DeviceRecipe.identityFile(context));
+    }
+
+    private static String hashedKey = "", hashedValue = "";  // main.dol's last hash, by path, size and time
+
+    private static synchronized String mainDolHash(File dol) throws IOException {
+        String key = dol.getPath() + ":" + dol.length() + ":" + dol.lastModified();
+        if (key.equals(hashedKey)) return hashedValue;
+        java.security.MessageDigest sha;
+        try {
+            sha = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException("SHA-256 isn't available", e);
+        }
+        try (java.io.InputStream in = new BufferedInputStream(new java.io.FileInputStream(dol))) {
+            byte[] buffer = new byte[65536];
+            for (int n; (n = in.read(buffer)) > 0;) sha.update(buffer, 0, n);
+        }
+        StringBuilder hex = new StringBuilder();
+        for (byte b : sha.digest()) hex.append(String.format("%02x", b & 0xff));
+        hashedKey = key;
+        hashedValue = hex.toString();
+        return hashedValue;
     }
 
     private static String readText(Path file) throws IOException {
@@ -69,6 +90,17 @@ final class DeviceBuild {
 
     private static void writeText(Path file, String contents) throws IOException {
         Files.write(file, contents.getBytes(StandardCharsets.UTF_8));
+    }
+
+    // Written through to the storage before it is renamed into place: a power cut after the rename
+    // could otherwise leave the new name with no contents.
+    private static void writeTextDurably(Path file, String contents) throws IOException {
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING)) {
+            java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(contents.getBytes(StandardCharsets.UTF_8));
+            while (bytes.hasRemaining()) channel.write(bytes);
+            channel.force(true);
+        }
     }
 
     static boolean ready(Context context) {
@@ -215,7 +247,15 @@ final class DeviceBuild {
             throws IOException, InterruptedException {
         Path root = work(context);
         withBuildLock(root, () -> {
-            String selection = imageSelection(context);
+            String selection;
+            try {
+                selection = imageSelection(context);
+            } catch (IOException damaged) {
+                // A damaged record of which copy is in use (cut short by a power loss) blocked every
+                // import, for good: the new copy goes in the second place, the first one is cleared.
+                Log.w("QilinImport", "The imported game selection is damaged: importing afresh", damaged);
+                selection = "";
+            }
             Path active = imagePath(original, selection);
             String nextSelection = (selection.startsWith("1:") ? "0:" : "1:") + UUID.randomUUID();
             Path next = imagePath(original, nextSelection);
@@ -232,7 +272,7 @@ final class DeviceBuild {
                     throw new IOException("The game copy is empty or missing.");
                 Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
                 copied = true;
-                writeText(receipt, nextSelection);
+                writeTextDurably(receipt, nextSelection);
                 Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException | InterruptedException | RuntimeException error) {
                 discardFailedImport(staged, error);
@@ -360,6 +400,21 @@ final class DeviceBuild {
     }
 
     private static final long kBuildSpace = 2L << 30;
+
+    // The room a build needs free on this device (buildLocked's check), beyond the copied disc: 0
+    // for a PC-built app.
+    static long buildSpace(Context context) { return installed(context) ? kBuildSpace : 0; }
+
+    // The bytes the files under `root` take (0 when it isn't there).
+    static long treeSize(File root) {
+        if (root.isFile()) return root.length();
+        long total = 0;
+        File[] entries = root.listFiles();
+        if (entries != null)
+            for (File entry : entries)
+                if (!Files.isSymbolicLink(entry.toPath())) total += treeSize(entry);
+        return total;
+    }
 
     private static void buildLocked(Context context, Path root, Consumer<String> progress)
             throws IOException, InterruptedException {

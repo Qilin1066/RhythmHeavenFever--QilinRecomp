@@ -61,6 +61,10 @@ if (Test-Path -LiteralPath (Join-Path $InstallDir 'disc-image.txt')) {
 }
 Set-Location $env:TEMP
 $self = Join-Path $InstallDir 'uninstall.ps1'
-Start-Process powershell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command',
-    "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$($self -replace "'", "''")' -Force; Remove-Item -LiteralPath '$((Join-Path $InstallDir 'Uninstall.cmd') -replace "'", "''")' -Force -ErrorAction SilentlyContinue; if (-not (Get-ChildItem -LiteralPath '$($InstallDir -replace "'", "''")' -Force)) { Remove-Item -LiteralPath '$($InstallDir -replace "'", "''")' -Force }")
+# Encoded: Windows PowerShell joins -ArgumentList with single spaces and quotes nothing, so the
+# command reached the new powershell as many words, joined again with one space each: a folder
+# name with two spaces in a row was changed, and the folder was left behind.
+$cleanup = "Start-Sleep -Seconds 2; Remove-Item -LiteralPath '$($self -replace "'", "''")' -Force; Remove-Item -LiteralPath '$((Join-Path $InstallDir 'Uninstall.cmd') -replace "'", "''")' -Force -ErrorAction SilentlyContinue; if (-not (Get-ChildItem -LiteralPath '$($InstallDir -replace "'", "''")' -Force)) { Remove-Item -LiteralPath '$($InstallDir -replace "'", "''")' -Force }"
+Start-Process powershell -WindowStyle Hidden -ArgumentList @('-NoProfile', '-EncodedCommand',
+    [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($cleanup)))
 Write-Host 'Beat the Beat: Rhythm Paradise is removed.' -ForegroundColor Green

@@ -83,8 +83,13 @@ struct StagingRelease {
 };
 
 // A download folder that must stay: why, for the player who finds it.
-void keep_staging(const fs::path& staging, std::string_view why) {
-    (void)write_file(staging / from_utf8(kKeptFile), std::string(why) + "\n");
+// Empty if the note was written; else what to tell the player: without the note the next start's
+// cleanup removes the folder, which holds the only copy of what was moved out (and the note fails
+// most often on a full drive, when such an update fails).
+std::string keep_staging(const fs::path& staging, std::string_view why) {
+    if (write_file(staging / from_utf8(kKeptFile), std::string(why) + "\n")) return {};
+    return " Copy that folder somewhere else before starting the launcher again: it couldn't be marked as kept, and the "
+           "launcher would remove it.";
 }
 
 struct ProgressStage {
@@ -268,7 +273,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         std::string state = std::move(message) + " Undoing it failed too (";
         for (std::size_t i = 0; i < undo_failures.size(); ++i) state += (i ? "; " : "") + undo_failures[i];
         state += "). The download is kept in " + show(staging) + ": put back what is missing beside this folder, or unpack a new download.";
-        keep_staging(staging, state);
+        state += keep_staging(staging, state);
         return std::unexpected(state);
     };
     const auto undo = [&](std::vector<std::string>& failures, const fs::path& from, const fs::path& to) {
@@ -423,7 +428,10 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                 if (const auto restored = move(previous, licences); !restored) {
                     note_update(kit, release, "Couldn't restore the licence files (" + restored.error() +
                                              "). They are kept at " + show(previous) + ".");
-                    keep_staging(staging, "The previous licence files couldn't be put back: they are in previous-licenses.");
+                    if (const std::string unmarked =
+                            keep_staging(staging, "The previous licence files couldn't be put back: they are in previous-licenses.");
+                        !unmarked.empty())
+                        note_update(kit, release, show(staging) + ":" + unmarked);
                     return target;
                 }
             }

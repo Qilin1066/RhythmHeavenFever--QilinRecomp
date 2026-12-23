@@ -71,6 +71,8 @@ function Fail([string]$text) {
     Write-Host ''
     Write-Host "The installation stopped: $text" -ForegroundColor Red
     if (Test-Path -LiteralPath $Log) { Write-Host "The full log is $Log" }
+    # The step's output files (copied into the log) were left in the temporary folder by every failure.
+    Remove-Item -LiteralPath $StepDir -Recurse -Force -ErrorAction SilentlyContinue
     exit 1
 }
 
@@ -90,7 +92,9 @@ function Quote-Argument([string]$arg) {
 
 # Runs a program, its output into the log: its exit code.
 function Invoke-Logged([string]$what, [string]$exe, [string[]]$arguments) {
-    Add-Content -LiteralPath $Log -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
+    # UTF-8 (Windows PowerShell's own default is the ANSI code page: a folder or a compiler message
+    # outside it became '?' in the log).
+    Add-Content -LiteralPath $Log -Encoding UTF8 -Value "`r`n>>> $what`r`n>>> $exe $($arguments -join ' ')"
     # Start-Process, not the call operator: Windows PowerShell 5.1 turns a
     # native program's error output into errors of its own.
     # (In the temporary folder: Windows PowerShell reads Start-Process's redirect paths as
@@ -98,8 +102,13 @@ function Invoke-Logged([string]$what, [string]$exe, [string[]]$arguments) {
     # failed every step.)
     $out = Join-Path $StepDir 'step.out.txt'; $err = Join-Path $StepDir 'step.err.txt'
     $quoted = $arguments | ForEach-Object { Quote-Argument $_ }
-    $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-    Get-Content -LiteralPath $out, $err -ErrorAction SilentlyContinue | Add-Content -LiteralPath $Log
+    # Waited for by the process itself, not -Wait: Windows PowerShell's -Wait waits for every process
+    # the step started too, and MSBuild's build nodes stay on for minutes after a build, so a
+    # finished step seemed to hang. (The handle is taken at once, or 5.1 gives no exit code.)
+    $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+    $null = $p.Handle
+    $p.WaitForExit()
+    Get-Content -LiteralPath $out, $err -Encoding UTF8 -ErrorAction SilentlyContinue | Add-Content -LiteralPath $Log -Encoding UTF8
     return $p.ExitCode
 }
 
@@ -204,7 +213,7 @@ Say "  The disc is a supported one ($($DolSha256[$hash]))."
 # ---- 3. the build ----
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $StepDir | Out-Null
-Set-Content -LiteralPath $Log -Value "$GameName installation, $(Get-Date -Format s)"
+Set-Content -LiteralPath $Log -Encoding UTF8 -Value "$GameName installation, $(Get-Date -Format s)"
 $parallel = @('--parallel'); if ($Jobs -gt 0) { $parallel = @('--parallel', "$Jobs") }
 $tools = Join-Path $Work 'tools'; $game = Join-Path $Work 'game'; $gen = Join-Path $Work 'gen-rt'; $symbols = Join-Path $Work 'pal_symbols.txt'
 
@@ -219,6 +228,14 @@ if ($DiscImage) {
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
     $extracted = Join-Path $InstallDir 'disc'
+    # The disc is read onto the installation's drive, which may not be the repository's (checked
+    # above): a full drive failed partway with the recompiler's raw error. The read disc is at
+    # least as large as its compressed image.
+    $installDrive = (Get-Item -LiteralPath $InstallDir).PSDrive
+    $imageBytes = (Get-Item -LiteralPath $DiscImage).Length
+    if ($installDrive -and $null -ne $installDrive.Free -and -not (Test-Path -LiteralPath $extracted) -and $installDrive.Free -lt $imageBytes) {
+        Fail ("reading the disc image needs at least {0:N1} GB free on drive {1}: (it has {2:N1} GB)." -f ($imageBytes / 1GB), $installDrive.Name, ($installDrive.Free / 1GB))
+    }
     $marker = Join-Path $InstallDir 'disc-image.txt'
     $image = Get-Item -LiteralPath $DiscImage
     $stamp = "$DiscImage|$($image.Length)|$($image.LastWriteTimeUtc.Ticks)"
@@ -322,7 +339,9 @@ if (-not $Portable) {
     Set-ItemProperty $UninstallKey -Name DisplayVersion -Value $version
     Set-ItemProperty $UninstallKey -Name Publisher -Value 'Qilin'
     Set-ItemProperty $UninstallKey -Name InstallLocation -Value $InstallDir
-    Set-ItemProperty $UninstallKey -Name UninstallString -Value ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $InstallDir 'uninstall.ps1') + '"')
+    # Uninstall.cmd, which waits for a key: run from "Installed apps", the script's own window
+    # closed at once, so "The game is running: close it first." flashed by and nothing was removed.
+    Set-ItemProperty $UninstallKey -Name UninstallString -Value ('"' + (Join-Path $InstallDir 'Uninstall.cmd') + '"')
     Set-ItemProperty $UninstallKey -Name NoModify -Value 1 -Type DWord
     Set-ItemProperty $UninstallKey -Name NoRepair -Value 1 -Type DWord
     Set-ItemProperty $UninstallKey -Name EstimatedSize -Value ([int]((Get-Item -LiteralPath $exe).Length / 1KB)) -Type DWord

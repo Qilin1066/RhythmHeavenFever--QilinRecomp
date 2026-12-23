@@ -12,6 +12,7 @@ import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -64,6 +65,13 @@ def fingerprint(kit, disc, tools):
                 modified=stat.st_mtime_ns, tools=str(tools))
 
 
+def write_atomically(path, text):
+    """A file that appears only whole: a run killed (or a disk full) mid-write leaves the old one."""
+    temporary = path.with_name(path.name + ".new")
+    temporary.write_text(text, encoding="utf-8")
+    temporary.replace(path)
+
+
 def generated_hash(folder):
     h = hashlib.sha256()
     for path in sorted(folder.rglob("*")):
@@ -96,7 +104,7 @@ def extract_image(qilin, image, work):
             raise RuntimeError("Refusing to replace a disc folder outside this build.")
         shutil.rmtree(file_path(folder))
     # Claimed first: the folder appears only whole (the recompiler renames it into place).
-    marker.write_text(wanted, encoding="utf-8")
+    write_atomically(marker, wanted)
     print("Reading your disc image (no upload)...", flush=True)
     try:
         run([qilin, "extract", image, "--out", folder])
@@ -165,11 +173,26 @@ def main():
     if work.exists() and any(work.iterdir()):
         if not a.resume or not marker.is_file():
             p.error("choose a new build folder, or use --resume with a folder created by this builder")
-        if json.loads(marker.read_text(encoding="utf-8")) != identity:
+        try:
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+        except ValueError:
+            # Cut short (the run was killed as it wrote it, or the disk was full): every retry
+            # stopped at "Expecting value". Whose build this was isn't known, so nothing made from
+            # the disc in it is reused: it is all made again from this disc.
+            print("This build folder's record is damaged: recompiling from the start...", flush=True)
+            for name in ("generated", ".qilin-generated.json", ".qilin-disc.json"):
+                stale = work / name
+                if stale.is_dir() and not stale.is_symlink():
+                    shutil.rmtree(file_path(stale))
+                elif stale.exists() or stale.is_symlink():
+                    stale.unlink()
+            recorded = identity
+            write_atomically(marker, json.dumps(identity, sort_keys=True))
+        if recorded != identity:
             p.error("this build folder belongs to a different disc or kit; choose a new folder")
     else:
         work.mkdir(parents=True, exist_ok=True)
-        marker.write_text(json.dumps(identity, sort_keys=True), encoding="utf-8")
+        write_atomically(marker, json.dumps(identity, sort_keys=True))
     # Retry repairs a cancelled copy, without overwriting another kit's build.
     for name in ("app", "gradle", "lib", "include", "rhf", "VERSION", "build.gradle",
                  "settings.gradle", "gradle.properties"):
@@ -198,7 +221,7 @@ def main():
                 remove_generated(generated, work)
             # TemporaryDirectory removes its old, now absent name on exit.
             stage.rename(generated)
-            complete.write_text(digest, encoding="utf-8")
+            write_atomically(complete, digest)
     else:
         print("Reusing the completed recompilation; resuming the Android build...", flush=True)
     version = (work / "VERSION").read_text(encoding="utf-8").strip()
@@ -216,6 +239,11 @@ def main():
                work / "gradle/wrapper/gradle-wrapper.jar", "org.gradle.wrapper.GradleWrapperMain",
                "--no-daemon", "--max-workers", str(a.jobs), "-PqilinJobs=" + str(a.jobs),
                "-PqilinVersion=" + version, "-PqilinVersionCode=" + str(version_code)]
+    # The disc the code is from: the app then takes only that disc's folder on the phone (the other
+    # release's main.dol under this one's code doesn't start).
+    disc_id = result.get("id")
+    if isinstance(disc_id, str) and re.fullmatch(r"[A-Z0-9]{6}", disc_id):
+        command.append("-PqilinDiscId=" + disc_id)
     if a.ndk:
         command.append("-PqilinNdk=" + str(a.ndk.resolve()))
     run(command + ["assembleRelease"], cwd=work, env=env)

@@ -2,8 +2,11 @@
 // to start again from the disc. There is no console to reset, so the process
 // starts itself again: the player kit's launcher (which started it) is told
 // by the exit status and starts the game again, else the program replaces
-// itself (exec on Linux and macOS, a new process on Windows). An app (iOS,
-// Android) ends as a quit does. Runtime code: no std::format.
+// itself (exec on Linux and macOS, a new process on Windows). On Android the
+// app's activity starts the game again in a new process once this one has
+// ended (RestartActivity, with the launcher's guard against a restart at
+// every start); iOS lets no app start itself, so the player is told to open
+// it again. Runtime code: no std::format.
 #pragma once
 
 namespace qilin::rt {

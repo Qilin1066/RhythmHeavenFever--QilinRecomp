@@ -22,6 +22,7 @@ with zipfile.ZipFile(a.kit) as z:
                 'rhf/symbols.txt', 'rhf/splits.txt',
                 'app/src/main/java/org/libsdl/app/SDLActivity.java', 'app/src/main/java/io/github/qilin1066/beatthebeat/GameActivity.java',
                 'app/src/main/java/io/github/qilin1066/beatthebeat/TouchLayout.java',
+                'app/src/main/java/io/github/qilin1066/beatthebeat/RestartActivity.java',
                 'gradlew', 'gradlew.bat', 'gradle/wrapper/gradle-wrapper.jar', 'build-apk.py', 'VERSION',
                 'README.txt', 'android_setup.py', 'dependencies.json', 'LICENSE.txt',
                 'LICENSES/rhf-decomp/LICENSE.txt', 'LICENSES/romfont/LICENSE.txt', 'LICENSES/SDL3/LICENSE.txt']
@@ -37,6 +38,15 @@ with zipfile.ZipFile(a.kit) as z:
     vulkan = next(x for x in manifest.findall('uses-feature') if x.get(ns + 'name') == 'android.hardware.vulkan.version')
     assert int(vulkan.get(ns + 'version'), 0) == (1 << 22) | (3 << 12)
     assert vulkan.get(ns + 'required') == 'true'
+    # OSRestart: recomp/runtime/restart.cpp calls GameActivity's restartGame() (an int), and
+    # RestartActivity starts the game again from a process of its own, which outlives the game's.
+    restart = next((x for x in manifest.iter('activity') if x.get(ns + 'name') == '.RestartActivity'), None)
+    assert restart is not None, 'RestartActivity is not declared'
+    assert restart.get(ns + 'process') == ':restart' and restart.get(ns + 'exported') == 'false', restart.attrib
+    game = next(x for x in manifest.iter('activity') if x.get(ns + 'name') == '.GameActivity')
+    assert game.get(ns + 'process') != restart.get(ns + 'process')
+    activity = z.read(top + 'app/src/main/java/io/github/qilin1066/beatthebeat/GameActivity.java').decode()
+    assert re.search(r'\bint restartGame\(\)', activity), 'GameActivity.restartGame() is missing'
     gradle = z.read(top + 'app/build.gradle').decode()
     assert "getOrElse('arm64-v8a') }" in gradle and 'minSdk 33' in gradle  # arm64-v8a unless -PqilinAbi says
     assert "applicationId 'io.github.qilin1066.beatthebeat'" in gradle

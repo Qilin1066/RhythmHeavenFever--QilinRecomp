@@ -601,6 +601,13 @@ public:
     void offer_disc(fs::path path, int game = -1) {
         // A folder as some dialogs and drops give it, "C:\Games\X\": without the separator.
         if (!path.has_filename() && path.has_relative_path()) path = path.parent_path();
+        // A typed relative path, made whole here: it was checked against the launcher's folder but
+        // given to the tools, which run in work/, as relative to that (and remembered as typed, so
+        // a start from another folder lost it). A name starting with "-" is no longer an option.
+        if (path.is_relative()) {
+            std::error_code ec;
+            if (fs::path whole = fs::absolute(path, ec); !ec) path = std::move(whole);
+        }
         const std::lock_guard lock(mutex_);
         // Several files dropped at once (a .cue with its .bin tracks) arrive one by one, before
         // the next frame takes any: the one this download reads is kept, whichever came last.
@@ -1378,6 +1385,9 @@ void App::draw() {
         // a primary action even when no mouse has been used.
         Game& g = games_.front();
         const bool focus_primary = !busy_ && std::exchange(g.drawn, g.screen) != g.screen;
+        // "Can't open it" belongs to the screen whose button failed: it stayed under every later
+        // screen, a finished build's too, until another button was clicked.
+        if (focus_primary) open_failure_.clear();
         draw_one(focus_primary);
         draw_stop_preparing();
         if (g.kit.game == "beatthebeat" && g.screen != Screen::Starting) draw_texture_packs(g.kit);

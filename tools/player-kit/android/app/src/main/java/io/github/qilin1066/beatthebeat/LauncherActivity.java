@@ -194,12 +194,22 @@ public final class LauncherActivity extends Activity {
         if (!(game.equals("SOME01") || game.equals("SOMP01")) || id[7] != 0)
             throw new IOException("This is " + game + " revision " + id[7] + ". The app needs the North American disc SOME01 "
                 + "(Rhythm Heaven Fever) or the Europe/Australia disc SOMP01 (Beat the Beat: Rhythm Paradise), revision 0.");
+        // An app built on the PC holds the code recompiled from one disc's main.dol: the other
+        // release's folder was taken, and that game started under code lifted from another program.
+        if (!DeviceBuild.installed(this) && !BuildConfig.DISC_ID.isEmpty() && !game.equals(BuildConfig.DISC_ID))
+            throw new IOException("This app was built on your PC from the disc " + BuildConfig.DISC_ID + ", and this folder holds "
+                + game + ". Choose the folder of the disc you built the app from, or build the app again from this one.");
         // Room for the copy, said before it starts rather than as a full phone partway through.
-        long need = DocumentTree.size(getContentResolver(), tree, sys.id) + DocumentTree.size(getContentResolver(), tree, files.id);
+        long copy = DocumentTree.size(getContentResolver(), tree, sys.id) + DocumentTree.size(getContentResolver(), tree, files.id);
         long free = temporary.getParentFile() != null ? temporary.getParentFile().getUsableSpace() : 0;
+        // The app that builds the game here needs its 2 GB next, on the same storage: an import that
+        // left less was taken, and Build game then asked for room after gigabytes were copied. The
+        // copy in use now is removed once this one is in place.
+        long build = DeviceBuild.buildSpace(this);
+        long need = copy + Math.max(0, build - (build > 0 ? DeviceBuild.treeSize(discFolder(this)) : 0));
         if (free > 0 && need > free)
-            throw new IOException("Copying the game needs " + ((need >> 20) + 1) + " MB free on this phone, and " + (free >> 20)
-                + " MB are. Free some space and choose the folder again.");
+            throw new IOException((build > 0 ? "Copying the game and building it need " : "Copying the game needs ") + ((need >> 20) + 1)
+                + " MB free on this phone, and " + (free >> 20) + " MB are. Free some space and choose the folder again.");
         java.nio.file.Files.createDirectory(temporary.toPath());
         java.util.function.LongConsumer progress =
             total -> runOnUiThread(() -> status.setText("Copying your game… " + (total >> 20) + " MB"));

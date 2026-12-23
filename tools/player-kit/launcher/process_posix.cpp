@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -112,23 +113,49 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(e));
         }
     }
-    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_TRUNC);
+    // A log to be replaced is written as a new file beside it, which takes the log's name only
+    // once the program has started: emptied at open, the last run's logs were lost when exec
+    // itself failed (a program for another processor, a missing interpreter), which access()
+    // doesn't see.
+    const int flags = O_WRONLY | O_CREAT | O_CLOEXEC | (command.append ? O_APPEND : O_EXCL);
+    static std::atomic<unsigned> g_log_serial{0};
+    const auto fresh = [&](const std::filesystem::path& log) {
+        if (command.append) return log;
+        std::filesystem::path name = log;
+        name += ".starting-" + std::to_string(getpid()) + "-" + std::to_string(g_log_serial++);
+        return name;
+    };
+    // stderr named as stdout by another spelling (a link, "./run.log") shares its file: two
+    // descriptors with their own offsets wrote over each other.
+    bool err_is_out = command.err.empty() || command.err == command.out;
+    if (!err_is_out && !command.out.empty()) {
+        std::error_code same_ec;
+        err_is_out = std::filesystem::equivalent(command.out, command.err, same_ec) && !same_ec;
+    }
+    const std::filesystem::path out_file = command.out.empty() ? std::filesystem::path() : fresh(command.out);
+    const std::filesystem::path err_file = err_is_out ? std::filesystem::path() : fresh(command.err);
+    const auto discard_new_logs = [&] {
+        if (command.append) return;
+        if (!out_file.empty()) unlink(out_file.c_str());
+        if (!err_file.empty()) unlink(err_file.c_str());
+    };
     // Standard input is /dev/null, never the launcher's own (as on Windows).
     const int in = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (in < 0) return std::unexpected(std::string("can't open /dev/null: ") + std::strerror(errno));
-    const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(command.out.c_str(), flags, 0644);
+    const int out = command.out.empty() ? open("/dev/null", O_WRONLY | O_CLOEXEC) : open(out_file.c_str(), flags, 0644);
     if (out < 0) {
         const int e = errno;
         close(in);
         return std::unexpected("can't write " + (command.out.empty() ? std::string("/dev/null") : command.out.string()) + ": " + std::strerror(e));
     }
     int err = out;
-    if (!command.err.empty() && command.err != command.out) {
-        err = open(command.err.c_str(), flags, 0644);
+    if (!err_is_out) {
+        err = open(err_file.c_str(), flags, 0644);
         if (err < 0) {
             const int e = errno;
             close(out);
             close(in);
+            if (!command.append && !out_file.empty()) unlink(out_file.c_str());
             return std::unexpected("can't write " + command.err.string() + ": " + std::strerror(e));
         }
     }
@@ -147,6 +174,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         close(in);
         close(out);
         if (err != out) close(err);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
     }
 #else
@@ -156,6 +184,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         close(in);
         close(out);
         if (err != out) close(err);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(e));
     }
     fcntl(report[0], F_SETFD, FD_CLOEXEC);
@@ -199,6 +228,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     if (err != out) close(err);
     if (pid < 0) {
         close(report[0]);
+        discard_new_logs();
         return std::unexpected(std::string("can't start a program: ") + std::strerror(fork_errno));
     }
     if (command.build_tool) {
@@ -215,7 +245,14 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     Process p(pid);
     if (got == static_cast<ssize_t>(sizeof child_errno)) {
         p.wait();
+        discard_new_logs();  // the last run's logs stay as they were
         return std::unexpected("can't start " + command.exe.filename().string() + ": " + std::strerror(child_errno));
+    }
+    // Started: its new logs take the old ones' names (it goes on writing to them under the new name).
+    if (!command.append) {
+        // (A rename refused leaves the new log under its own name rather than lose what it gets.)
+        if (!out_file.empty()) (void)std::rename(out_file.c_str(), command.out.c_str());
+        if (!err_file.empty()) (void)std::rename(err_file.c_str(), command.err.c_str());
     }
     return p;
 }

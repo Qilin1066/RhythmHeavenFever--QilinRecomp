@@ -29,6 +29,14 @@ public final class GameActivity extends SDLActivity {
     static native void nativeResumed(boolean resumed);
     static native int nativeUiState();
     static native void nativeSettings();
+    // Set on the intent RestartActivity starts the game with (OSRestart).
+    static final String RESTARTED = "qilin.restarted";
+    // OSRestart asked this many times in a row, each within a few seconds of the start before:
+    // the game fails as it starts, and starting it again would go on for ever (as the desktop
+    // launcher's guard).
+    private static final int MOST_QUICK_RESTARTS = 3;
+    private static final long QUICK_RESTART_MS = 5000;
+    private long startedAt;
     private TouchControls controls;
     private Button settings;
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -47,6 +55,10 @@ public final class GameActivity extends SDLActivity {
     // takes BEATTHEBEAT_SAVE_DIR as it is. LauncherActivity reads the log there.
     static File dataFolder(android.content.Context c) { return new File(c.getFilesDir(), "qilin/beatthebeat"); }
     @Override protected void onCreate(Bundle state) {
+        startedAt = android.os.SystemClock.elapsedRealtime();
+        // Started from the start screen (not by a restart): the count of quick restarts begins again.
+        if (!getIntent().getBooleanExtra(RESTARTED, false))
+            getSharedPreferences("restart", MODE_PRIVATE).edit().putInt("quick", 0).commit();
         try {
             Os.setenv("BEATTHEBEAT_SAVE_DIR", dataFolder(this).getAbsolutePath(), true);
         } catch (ErrnoException e) {
@@ -86,6 +98,30 @@ public final class GameActivity extends SDLActivity {
     @Override protected void onDestroy() {
         super.onDestroy();
         if (isFinishing() && DeviceBuild.installed(this)) android.os.Process.killProcess(android.os.Process.myPid());
+    }
+    // Called by the runtime (recomp/runtime/restart.cpp) on its own thread when the game asks to
+    // start again (OSRestart): 0 when RestartActivity will start it again once this process has
+    // ended (the runtime ends it next), 1 when it restarted too often as it started, 2 when the
+    // restart couldn't be asked for. The count is kept in a file: each start is a new process.
+    int restartGame() {
+        android.content.SharedPreferences restarts = getSharedPreferences("restart", MODE_PRIVATE);
+        boolean quick = android.os.SystemClock.elapsedRealtime() - startedAt < QUICK_RESTART_MS;
+        int count = quick ? restarts.getInt("quick", 0) + 1 : 0;
+        if (count >= MOST_QUICK_RESTARTS) {
+            restarts.edit().putInt("quick", 0).commit();
+            return 1;
+        }
+        // commit, not apply: the process ends straight after this returns.
+        if (!restarts.edit().putInt("quick", count).commit()) return 2;
+        try {
+            startActivity(new android.content.Intent(this, RestartActivity.class)
+                .putExtra(RestartActivity.GAME_PID, android.os.Process.myPid())
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NO_ANIMATION));
+            return 0;
+        } catch (RuntimeException e) {
+            android.util.Log.w("BeatTheBeat", "The game can't be started again: " + e);
+            return 2;
+        }
     }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
     @Override public void loadLibraries() {

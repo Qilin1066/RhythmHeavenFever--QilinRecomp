@@ -18,7 +18,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+#elif defined(QILIN_ANDROID)
+#include <SDL3/SDL.h>
+#include <jni.h>
+#elif defined(QILIN_IOS)
+#include "ios.hpp"
+#else
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -29,6 +34,34 @@ namespace qilin::rt {
 
 namespace {
 std::vector<std::string> g_args;  // qilin_run's arguments, as main had them
+
+#if defined(QILIN_ANDROID)
+// What GameActivity.restartGame answers (tools/player-kit/android).
+enum class AppRestart { Started, TooOften, Failed };
+
+// Asks the game's activity to start the game again once this process has ended: a process of its
+// own (RestartActivity) waits for this one to go, then starts the game. Any thread: SDL attaches
+// it to Java. The activity's own class is looked up through the object, since a thread started
+// in C++ sees only the system's classes by name.
+AppRestart ask_activity() {
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    if (!env) return AppRestart::Failed;
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!activity) return AppRestart::Failed;
+    jint answer = 2;
+    if (jclass type = env->GetObjectClass(activity)) {
+        if (jmethodID restart = env->GetMethodID(type, "restartGame", "()I")) answer = env->CallIntMethod(activity, restart);
+        env->DeleteLocalRef(type);
+    }
+    if (env->ExceptionCheck()) {  // (no such method in an older app, or it threw)
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        answer = 2;
+    }
+    env->DeleteLocalRef(activity);
+    return answer == 0 ? AppRestart::Started : answer == 1 ? AppRestart::TooOften : AppRestart::Failed;
+}
+#endif
 }  // namespace
 
 void remember_command_line(int argc, char** argv) {
@@ -42,9 +75,32 @@ bool started_by_launcher() {
 }
 
 void restart_process() {
-#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-    // An app is started by the system: the run ends as a quit, and the player opens it again.
-    std::fprintf(stderr, "qilin_run: an app can't start itself again: the run ends\n");
+#if defined(QILIN_ANDROID)
+    // The process can't replace itself (the system started it, with Java in it): the activity
+    // has the game started again in a new process, and this one ends.
+    switch (ask_activity()) {
+    case AppRestart::Started:
+        std::fprintf(stderr, "qilin_run: the game starts again in a new process\n");
+        std::fflush(nullptr);
+        std::_Exit(0);
+    case AppRestart::TooOften: {
+        constexpr const char* kText = "The game asked to restart 3 times as it started, so it was stopped.\n\n"
+                                      "On the start screen, Save troubleshooting log keeps the log (qilin_run.log) where you choose.";
+        std::fprintf(stderr, "qilin_run: the game asked to restart 3 times as it started: it was stopped\n");
+        if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Beat the Beat stopped", kText, nullptr))
+            std::fprintf(stderr, "qilin_run: can't show the message: %s\n", SDL_GetError());
+        return;
+    }
+    case AppRestart::Failed: break;
+    }
+    std::fprintf(stderr, "qilin_run: can't start the game again: the app didn't take the restart (%s)\n", SDL_GetError());
+#elif defined(QILIN_IOS)
+    // iOS lets no app start itself, nor a process of its own: the run ends, and the player is told
+    // to open the game again, instead of it vanishing to the Home Screen at the HOME Menu's Reset.
+    std::fprintf(stderr, "qilin_run: iOS doesn't let an app start itself again: the run ends\n");
+    ios::tell("Beat the Beat",
+              "The game was reset (the HOME Menu's Reset). iPadOS doesn't let an app start itself again: "
+              "open Beat the Beat again from the Home Screen to play from the start.");
 #else
     if (started_by_launcher()) std::_Exit(kExitRestart);  // the launcher starts the game again
 #if defined(_WIN32)

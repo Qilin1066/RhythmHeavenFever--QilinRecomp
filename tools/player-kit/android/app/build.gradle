@@ -14,6 +14,8 @@ android {
         // installs over the one before it.
         versionCode providers.gradleProperty('qilinVersionCode').getOrElse('1').toInteger()
         versionName providers.gradleProperty('qilinVersion').getOrElse('development')
+        // The disc the PC built the app's code from (build-apk.py): the app takes only that disc's folder.
+        buildConfigField 'String', 'DISC_ID', "\"${providers.gradleProperty('qilinDiscId').getOrElse('')}\""
         manifestPlaceholders = [qilinGameProcess: deviceBuilder == null ? 'io.github.qilin1066.beatthebeat' : ':game']
         // arm64-v8a for phones; x86_64 only for CI's self-test APK (the on-device builder's),
         // which the emulator runs natively
