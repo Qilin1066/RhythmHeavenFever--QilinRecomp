@@ -102,17 +102,24 @@ void rename_file(const fs::path& from, const fs::path& to, std::error_code& ec) 
     ec.clear();
     if (!move_data_file(from, to, true, &ec) && !ec) ec = std::make_error_code(std::errc::io_error);
 }
+// The system's error behind the last failure (keep_before_change_error): the callers tell a full
+// disk from the rest by it.
+thread_local std::error_code g_cause;
 bool fail(std::string& error, const std::string& text, const std::error_code& ec = {}) {
+    g_cause = ec;
     error = text + (ec ? ": " + ec.message() : ""); return false;
 }
+std::error_code errno_code() { return errno ? std::error_code(errno, std::generic_category()) : std::error_code{}; }
 bool relative_safe(const fs::path& path) {
     if (path.empty() || path.is_absolute() || path.has_root_name()) return false;
     for (const auto& part : path)
         if (part == "." || part == ".." || qilin::utf8_path(part).find_first_of("\\:") != std::string::npos) return false;
     return true;
 }
-// Reject symlinks in either the history or the destination, not just '..'.
-bool plain_path(const fs::path& root, const fs::path& relative) {
+// Reject symlinks in either the history or the destination, not just '..'. On the flash's side a
+// link below the root is the player's own (a title's folder moved to another drive), and is
+// followed (`links`): refusing it failed every save and delete there (ACCESS).
+bool plain_path(const fs::path& root, const fs::path& relative, bool links = false) {
     if (!relative_safe(relative)) return false;
     std::error_code ec;
     fs::path at = root;
@@ -122,7 +129,7 @@ bool plain_path(const fs::path& root, const fs::path& relative) {
         at /= part;
         ec.clear();
         const auto status = fs::symlink_status(at, ec);
-        if (fs::is_symlink(status)) return false;
+        if (fs::is_symlink(status) && !links) return false;
         if (ec && ec != std::errc::no_such_file_or_directory) return false;
     }
     return true;
@@ -135,11 +142,12 @@ bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) 
     // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
     // then deleted by the game) nor restored.
     fs::permissions(to, fs::perms::owner_write, fs::perm_options::add, ec);
+    errno = 0;
     FILE* f = open_file(to, "r+b");
-    if (!f) { fs::remove(to, ec); return fail(error, "cannot flush save copy"); }
+    if (!f) { const std::error_code why = errno_code(); fs::remove(to, ec); return fail(error, "cannot flush save copy", why); }
     bool ok = sync_file(f);
     ok = std::fclose(f) == 0 && ok;
-    if (!ok) { fs::remove(to, ec); return fail(error, "save copy flush/close failed"); }
+    if (!ok) { const std::error_code why = errno_code(); fs::remove(to, ec); return fail(error, "save copy flush/close failed", why); }
     return true;
 }
 bool backup_paths(const fs::path& nand, const fs::path& backup, fs::path& relative, fs::path& target, std::string& error, bool require_file = true) {
@@ -150,7 +158,7 @@ bool backup_paths(const fs::path& nand, const fs::path& backup, fs::path& relati
     if (!parent.ends_with(kSuffix)) return fail(error, "invalid backup directory");
     parent.resize(parent.size() - std::char_traits<char>::length(kSuffix));
     const fs::path destination = relative.parent_path().parent_path() / qilin::native_path(parent);
-    if (!plain_path(nand, destination)) return fail(error, "invalid save destination");
+    if (!plain_path(nand, destination, true)) return fail(error, "invalid save destination");
     target = nand / destination;
     std::error_code ec;
     if (require_file && !fs::is_regular_file(backup, ec)) return fail(error, "backup is missing", ec);
@@ -366,7 +374,7 @@ struct Snapshot {
 
 bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapshot, std::string& error) {
     const fs::path relative = file.lexically_relative(nand);
-    if (!plain_path(nand, relative)) return fail(error, "invalid save path");
+    if (!plain_path(nand, relative, true)) return fail(error, "invalid save path");
     std::error_code ec;
     if (!fs::is_regular_file(file, ec)) return fail(error, "save is not a regular file", ec);
     const fs::path history_root = nand.parent_path() / "save-backups";
@@ -423,8 +431,11 @@ bool backup_save(const fs::path& nand, const fs::path& file, std::string& error)
     return make_snapshot(nand, file, snapshot, error) && prune(nand.parent_path(), snapshot.directory, error);
 }
 
+std::error_code keep_before_change_error() { return g_cause; }
+
 bool keep_before_change(const fs::path& nand, const fs::path& path, std::string& error) {
     error.clear();
+    g_cause.clear();
     std::error_code ec;
     std::vector<fs::path> files;
     const fs::file_status status = fs::status(path, ec);

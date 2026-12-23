@@ -49,6 +49,19 @@ int main() {
     }
 #endif
     {
+        // A folder under the flash's root that is a link (the player's: a title moved to another
+        // drive) is followed: its save is kept like any other (it was refused, and the save with it).
+        const fs::path elsewhere = folder / "moved", link = nand / "title/linked";
+        fs::create_directories(elsewhere);
+        std::error_code link_error;
+        fs::create_directory_symlink(elsewhere, link, link_error);
+        if (!link_error) {  // (Windows without developer mode can't make one: nothing to check there)
+            { std::ofstream(elsewhere / "save.dat", std::ios::binary) << "linked save"; }
+            check(qilin::rt::keep_before_change(nand, link / "save.dat", error), "a save in a linked folder is kept before a change");
+            fs::remove(link, link_error);
+        }
+    }
+    {
         // A read-only save is kept (its copy made writable to flush it), not refused, so the game can
         // still delete it and a backup of it can be restored.
         write("read-only save");

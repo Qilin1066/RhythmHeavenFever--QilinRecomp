@@ -7,6 +7,7 @@
 #pragma once
 #include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace qilin::rt {
@@ -21,6 +22,9 @@ bool backup_save(const std::filesystem::path& nand, const std::filesystem::path&
 // (not /tmp's, the game's staging, nor an empty one). False, with the reason, if one can't be:
 // then the change isn't made.
 bool keep_before_change(const std::filesystem::path& nand, const std::filesystem::path& path, std::string& error);
+// The system's error behind keep_before_change's last failure on this thread (none for one of its
+// own checks): a full disk is no_space_on_device.
+std::error_code keep_before_change_error();
 // Every backup, newest first.
 std::vector<SaveBackup> save_backups(const std::filesystem::path& nand);
 // A restore is asked for now (restore-save.txt beside the flash's folder) and

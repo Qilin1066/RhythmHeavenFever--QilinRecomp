@@ -248,7 +248,10 @@ QILIN_NATIVE(NANDCheck) {
     constexpr uint32_t kSystemFull = 0x4;        // NAND_CHECK_SYS_INSSPACE
     std::error_code ec;
     const std::filesystem::space_info room = std::filesystem::space(nand.root, ec);
-    poke32(c.r[5], !ec && room.available / kBlockBytes < c.r[3] ? kSystemFull : 0);
+    // Writing a save here takes twice its room for a while: the copy written beside it (committed
+    // at the close) and the save as it was, kept in the history, before the old file goes. A save
+    // that fit only once was said to fit, then failed partway (MAXBLOCKS at a write).
+    poke32(c.r[5], !ec && room.available / kBlockBytes < 2ull * c.r[3] ? kSystemFull : 0);
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 
@@ -291,9 +294,11 @@ QILIN_NATIVE(NANDCreate) {
         c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kExists);
         return;
     }
-    std::filesystem::create_directories(p.parent_path(), ec);  // the title's directory exists on a console
-    if (ec) {
-        c.r[3] = static_cast<uint32_t>(host_error(ec));
+    // The file's folder must be there, as IOS's create needs it (NOEXISTS): every missing folder
+    // on the way was made, however deep, where NANDCreateDir already refused one. The title's own
+    // folders are there from the start (init_nand), as on a console.
+    if (const Kind parent = kind_of(p.parent_path()); parent != Kind::dir) {
+        c.r[3] = static_cast<uint32_t>(parent == Kind::error ? kUnknown : kNoExists);
         return;
     }
 #if defined(_WIN32)
@@ -301,9 +306,20 @@ QILIN_NATIVE(NANDCreate) {
 #else
     std::FILE* file = std::fopen(p.c_str(), "wbx");
 #endif
-    if (!file) c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : errno == ENOSPC ? kMaxBlocks : kAccess);
-    else c.r[3] = static_cast<uint32_t>(std::fclose(file) == 0 ? kOk : kAccess);
-    if (file) sync_parent(p);
+    // Other failures as the other calls map them (a disk error or a read-only disk is UNKNOWN, not
+    // ACCESS); a close that fails (a full disk found late) leaves no file behind.
+    if (!file) {
+        c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : host_error(std::error_code(errno, std::generic_category())));
+        return;
+    }
+    if (std::fclose(file) != 0) {
+        const std::error_code why(errno, std::generic_category());
+        std::filesystem::remove(p, ec);
+        c.r[3] = static_cast<uint32_t>(host_error(why));
+        return;
+    }
+    c.r[3] = static_cast<uint32_t>(kOk);
+    sync_parent(p);
 }
 
 int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode);
@@ -345,6 +361,9 @@ QILIN_NATIVE(NANDRead) {
         return;
     }
     const int32_t result = nand_read(f->stream, reinterpret_cast<char*>(g_mem + c.r[4]), c.r[5]);
+    // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
+    // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
+    if (result < 0) f->stream.clear();
     // A hard failure may have changed part of the buffer without reporting
     // its size. Invalidate conservatively then; EOF reports an exact count.
     note_guest_write(c.r[4], result < 0 ? c.r[5] : static_cast<uint32_t>(result));
@@ -366,8 +385,10 @@ QILIN_NATIVE(NANDWrite) {
     if (!f->written) {
         std::string error;
         if (!keep_before_change(nand.root, f->path, error)) {
+            // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
+            const std::error_code why = keep_before_change_error();
             std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
-            c.r[3] = static_cast<uint32_t>(kAccess);
+            c.r[3] = static_cast<uint32_t>(why && host_error(why) == kMaxBlocks ? kMaxBlocks : kAccess);
             return;
         }
     }
@@ -657,11 +678,16 @@ QILIN_NATIVE(NANDDelete) {
     else if (kind == Kind::error) c.r[3] = static_cast<uint32_t>(kUnknown);
     else if (kind == Kind::missing) c.r[3] = static_cast<uint32_t>(kNoExists);
     else if (holds_open_file(p)) c.r[3] = static_cast<uint32_t>(kOpenFd);
-    else if (std::string error; !keep_before_change(nand.root, p, error)) {
-        // What is deleted goes to the save history first; what can't be kept isn't deleted.
+    else if (std::string error; !keep_before_change(nand.root, p, error) && host_error(keep_before_change_error()) != kMaxBlocks) {
+        // What is deleted goes to the save history first; what can't be kept isn't deleted. On a
+        // full disk it is deleted all the same, said (a delete frees room on the console, and the
+        // game deletes to make room: refusing it left a full disk with no way out).
         std::fprintf(stderr, "qilin_run: saves: %s: %s isn't deleted\n", error.c_str(), qilin::utf8_path(p).c_str());
         c.r[3] = static_cast<uint32_t>(kAccess);
     } else {
+        if (!error.empty())
+            std::fprintf(stderr, "qilin_run: saves: %s: %s is deleted without a backup (the disk is full)\n", error.c_str(),
+                         qilin::utf8_path(p).c_str());
         std::filesystem::remove_all(p, ec);
         if (!ec) sync_parent(p);
         c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);

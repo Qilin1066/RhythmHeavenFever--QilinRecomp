@@ -219,6 +219,9 @@ int main() {
     check(call(create_dir, name) == 0 && fs::is_directory(home / "newdir") && call(create_dir, name) == -6, "a directory is made, once");
     poke_string(name, "nodir/sub");
     check(call(create_dir, name) == -12 && !fs::exists(home / "nodir"), "a directory in one that isn't there: NOEXISTS");
+    poke_string(name, "nodir/x.dat");
+    check(call(qilin_native_NANDCreate, name) == -12 && !fs::exists(home / "nodir"),
+          "a file in a folder that isn't there: NOEXISTS, no folder made");
     poke_string(name, "thirteen.char");
     check(call(create_dir, name) == -8, "a directory name over 12 characters: INVALID");
     fs::remove(home / "newdir");
