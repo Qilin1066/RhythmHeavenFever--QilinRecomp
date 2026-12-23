@@ -2615,7 +2615,7 @@ void test_settings() {
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40;
-    w.keyboard_remote = 2;
+    w.keyboard_remote = 2, w.copy_filter = false, w.speaker_volume = 30;
     for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it

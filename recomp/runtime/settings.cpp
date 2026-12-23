@@ -17,6 +17,8 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <system_error>
 #include <thread>
 #if defined(_WIN32)
 #include <io.h>
@@ -240,6 +242,7 @@ void set_original_display(Settings& s, bool original) {
         s.smooth = false;
         s.internal_scale = 1;
         s.texture_packs = false;
+        s.copy_filter = true;  // (the console's picture has it)
         s.look = Settings{}.look;
         return;
     }
@@ -251,6 +254,7 @@ void set_original_display(Settings& s, bool original) {
     s.smooth = enhanced->smooth;
     s.internal_scale = enhanced->internal_scale;
     s.texture_packs = enhanced->texture_packs;
+    s.copy_filter = enhanced->copy_filter;
     s.look = enhanced->look;
 }
 
@@ -329,6 +333,9 @@ std::string settings_text(const Settings& s) {
     line("# size. dump_textures: every texture drawn is saved there, so named, to textures/dump, once.");
     line(std::string("texture_packs = ") + b(s.texture_packs));
     line(std::string("dump_textures = ") + b(s.dump_textures));
+    line("# EFB copies through the game's copy filter, as the console's (its deflicker: a little softer, one");
+    line("# line up and down). false: sharper.");
+    line(std::string("copy_filter = ") + b(s.copy_filter));
     line("# Present at the display's refresh (no tearing). false: the lowest latency.");
     line(std::string("vsync = ") + b(s.vsync));
     line("# With vsync: when the display's refresh is within 0.5% of the game's 59.94 Hz (or 50 Hz),");
@@ -397,6 +404,8 @@ std::string settings_text(const Settings& s) {
     line(std::string("sensor_bar_above = ") + b(s.sensor_bar_above));
     line("# Pointer sensitivity, 1-5.");
     line("dpd_sensitivity = " + std::to_string(s.dpd_sensitivity));
+    line("# The Wii Remote speaker's volume, 0-127 (the HOME Menu's Wii Remote settings change it).");
+    line("speaker_volume = " + std::to_string(s.speaker_volume));
     return t;
 }
 
@@ -418,6 +427,8 @@ unsigned control_of(const std::string& name) {
 // its line); or, with `problems`, is noted there and left out, and the rest
 // still reads (Mario Kart's keep_going).
 bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& line_number, std::vector<std::string>* problems) {
+    // Each key once a section: a second (a block pasted in, an old line left) silently won before.
+    std::set<std::string> seen;
     std::string line, section;
     // The settings under a section that doesn't read ([dispaly]): skipped, and counted, so its
     // problem says how many went back to their defaults, not only that the name is wrong.
@@ -482,6 +493,7 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         // Names and the words a setting takes in any case (VSync = True, as editors and people
         // write them); free text (a display's, a device's name) and key names stay as written.
         const std::string key = lower(trim(line.substr(0, eq)));
+        if (section != "?" && !seen.insert(section + "\n" + key).second) return bad(key + " is set again: the first is kept");
         const std::string word = lower(value);
         bool ok = true;
         auto boolean = [&](bool& out) {
@@ -519,6 +531,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.texture_packs);
         } else if (section == "display" && key == "dump_textures") {
             boolean(s.dump_textures);
+        } else if (section == "display" && key == "copy_filter") {
+            boolean(s.copy_filter);
         } else if (section == "display" && key == "anisotropy") {
             uint32_t a = 0;
             number(a, 1, 16);
@@ -605,6 +619,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.sensor_bar_above);
         } else if (section == "console" && key == "dpd_sensitivity") {
             number(s.dpd_sensitivity, 1, 5);
+        } else if (section == "console" && key == "speaker_volume") {
+            number(s.speaker_volume, 0, 127);
         } else {
             return bad("no setting " + (section.empty() ? key : "[" + section + "] " + key));
         }
@@ -792,6 +808,9 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
             std::error_code ec;
             std::filesystem::remove(bad, ec);
         }
+        // With no copy left of the file, a later save (the menu's, F3's, F11's) would write over
+        // the lines that didn't read (a newer version's settings) for good: none is made.
+        s.save_allowed = false;
     }
     std::fprintf(stderr, "qilin_run: settings: %zu line%s of %s didn't read%s\n", errors.size(), errors.size() == 1 ? "" : "s", name.c_str(),
                  kept ? " (the file as it was is kept beside it, the rest is kept)" : "");
@@ -1042,8 +1061,15 @@ void save_settings_later() {
         g_later_failed.store(true);
         return;
     }
-    // Created after its shared state, and joined before that state is destroyed.
-    static SettingsWriter writer;
+    // Created after its shared state, and joined before that state is destroyed. A thread the
+    // system won't start (std::system_error) ended the program from the main loop: the settings
+    // are written here instead, then.
+    try {
+        static SettingsWriter writer;
+    } catch (const std::system_error&) {
+        if (!save_settings()) g_later_failed.store(true);
+        return;
+    }
     std::lock_guard lock(g_later_lock);
     g_later = PendingSave{std::move(path), settings()};
     ++g_save_number;

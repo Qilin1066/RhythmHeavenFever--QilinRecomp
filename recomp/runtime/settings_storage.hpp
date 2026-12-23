@@ -108,7 +108,15 @@ namespace detail {
 
 inline bool publish_backup(const std::filesystem::path& stage, const std::filesystem::path& backup) {
 #if defined(_WIN32)
-    return MoveFileExW(stage.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+    // A virus scanner or the search indexer opening the stage just written holds it for a moment:
+    // tried again for up to a second, as the other renames are (no .bad copy was made, so the
+    // file counted as unreadable and nothing in the menu was saved for the whole session).
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(stage.c_str(), backup.c_str(), MOVEFILE_WRITE_THROUGH) != 0) return true;
+        const DWORD e = GetLastError();
+        if (tries >= 100 || (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED && e != ERROR_LOCK_VIOLATION)) return false;
+        Sleep(10);
+    }
 #else
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned no_replace = 1;
@@ -119,7 +127,17 @@ inline bool publish_backup(const std::filesystem::path& stage, const std::filesy
     if (renamex_np(stage.c_str(), backup.c_str(), RENAME_EXCL) == 0) return true;
     if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
 #endif
-    return link(stage.c_str(), backup.c_str()) == 0;
+    if (link(stage.c_str(), backup.c_str()) == 0) {
+        unlink(stage.c_str());  // (the copy is published: a stage left behind is swept later)
+        return true;
+    }
+    // A file system without hard links (exFAT, FAT, some network and FUSE ones): a plain rename
+    // where nothing is there yet (the data folder's lock keeps other writers out). Every
+    // exclusive publish failed there before.
+    if (errno != EPERM && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EXDEV && errno != EMLINK) return false;
+    std::error_code ec;
+    if (std::filesystem::exists(backup, ec) || ec) return false;
+    return std::rename(stage.c_str(), backup.c_str()) == 0;
 #endif
 }
 

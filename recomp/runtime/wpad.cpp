@@ -15,6 +15,7 @@
 // played with buttons. Functions are added as bring-up reaches them, each
 // checked against how its callers use the result. Runtime code: no
 // std::format.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -23,6 +24,7 @@
 #include "input.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
+#include "settings.hpp"
 
 namespace {
 
@@ -79,6 +81,13 @@ void connect(Context& c, unsigned ch) {
     ++stats().remotes_connected;
     const uint32_t cb = wpad.connect_cb[ch];
     if (cb) call_back(c, cb, ch, 0);
+    // Then WPAD reads the remote's status and tells the extension callback what is attached: a
+    // core remote, nothing in its port. KPAD keeps the device type from it; it was never told, so
+    // a remote that joined after start (Dual Play's second player, #4) kept an unknown type.
+    if (wpad.extension_cb[ch])
+        post_interrupt([ch](Context& ctx) {
+            if (wpad.connected[ch] && wpad.extension_cb[ch]) call_back(ctx, wpad.extension_cb[ch], ch, kDevCore);
+        }, kIoLatency);
     std::fprintf(stderr, "qilin_run: Wii Remote %u connected (connect callback %s, sampling callback %s)\n", ch + 1,
                  name_of(cb), name_of(wpad.sampling_cb[ch]));
 }
@@ -142,6 +151,9 @@ QILIN_NATIVE(WPADRegisterAllocator) { wpad.alloc = c.r[3], wpad.free = c.r[4]; }
 QILIN_NATIVE(WPADInit) {
     if (wpad.initialised) return;
     wpad.initialised = true;
+    // The console's rumble setting (SC's BT.MOT): the settings' rumble, which the HOME Menu's switch
+    // saves (WPADSaveConfig). It started on whatever the settings said.
+    wpad.motor_enabled = settings().rumble;
     if (input_source()) post_interrupt([](Context& ctx) {
         report(ctx);
         add_periodic(kReportPeriod, report);
@@ -212,7 +224,14 @@ QILIN_NATIVE(WPADGetAccGravityUnit) {
 // isn't played yet: the host has no remote speaker (a gap, until host audio
 // exists).
 constexpr uint32_t kSpeakerOff = 0, kSpeakerOn = 1;
-uint8_t g_speaker_volume[kChannels] = {};
+// The speaker's volume, one for every remote as the console keeps it (SC's BT.SPKV, 0-127): from the
+// settings, set by the HOME Menu and saved by WPADSaveConfig. It read 0 (the HOME Menu showed the
+// speaker silenced) and its changes were lost at the next start.
+int g_speaker_volume = -1;
+uint8_t speaker_volume() {
+    if (g_speaker_volume < 0) g_speaker_volume = std::min<int>(settings().speaker_volume, 127);
+    return static_cast<uint8_t>(g_speaker_volume);
+}
 
 QILIN_NATIVE(WPADControlSpeaker) {
     const uint32_t ch = channel(c), cmd = c.r[4], cb = c.r[5];
@@ -232,8 +251,8 @@ QILIN_NATIVE(WPADSendStreamData) {
     const uint32_t ch = channel(c);
     c.r[3] = wpad.speaker_on[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
 }
-QILIN_NATIVE(WPADGetSpeakerVolume) { c.r[3] = g_speaker_volume[0]; }
-QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume[0] = static_cast<uint8_t>(c.r[3]); }
+QILIN_NATIVE(WPADGetSpeakerVolume) { c.r[3] = speaker_volume(); }
+QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume = std::min<int>(c.r[3] & 0xFF, 127); }
 
 // WPADGetInfoAsync(chan, WPADInfo*, callback): the remote's state, as the
 // Home Button menu reads it (24-byte records, the battery at +20): five
@@ -341,10 +360,16 @@ QILIN_NATIVE(WPADSetSimpleSyncCallback) {
 // volume and rumble setting go into the console's settings (SC), which are
 // written out asynchronously; the callback gets SC's result (0: done) when
 // they are. Here the settings live in the runtime (the HOME menu's rumble
-// switch is WPADEnableMotor's), so the write always succeeds; it returns 1,
+// switch is WPADEnableMotor's), written to the settings file (they weren't kept: the HOME Menu's
+// rumble switch and speaker volume were back as they were at the next start); it returns 1,
 // as WPAD does when both settings were taken. SC busy (SCCheckStatus not 0)
 // can't happen: the runtime's SC is always ready.
 QILIN_NATIVE(WPADSaveConfig) {
+    Settings& s = settings();
+    if (s.rumble != wpad.motor_enabled || s.speaker_volume != speaker_volume()) {
+        s.rumble = wpad.motor_enabled, s.speaker_volume = speaker_volume();
+        save_settings_later();
+    }
     if (const uint32_t cb = c.r[3]) post_interrupt([cb](Context& ctx) { call_back(ctx, cb, 0, 0); }, kIoLatency);
     c.r[3] = 1;
 }

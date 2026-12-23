@@ -1024,6 +1024,8 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Save the textures drawn", &s.dump_textures);
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <hash>_<format>_<width>x<height>.png)");
+    ImGui::Checkbox("Copy filter (the console's deflicker)", &s.copy_filter);
+    ImGui::TextDisabled("The game's own filter on its frame and effect copies, as on the console; off: a little sharper.");
 
     ImGui::SeparatorText("Graphics device");
     const std::string in_use = gx::gpu_in_use();
@@ -1070,6 +1072,8 @@ void Menu::game_page() {
     ImGui::Checkbox("Sensor bar above the TV", &s.sensor_bar_above);
     int dpd = std::clamp(int(s.dpd_sensitivity), 1, 5);
     if (ImGui::SliderInt("Pointer sensitivity", &dpd, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) s.dpd_sensitivity = uint8_t(dpd);
+    int speaker = std::clamp(int(s.speaker_volume), 0, 127);
+    if (ImGui::SliderInt("Wii Remote speaker volume", &speaker, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speaker_volume = uint8_t(speaker);
 
     ImGui::SeparatorText("Save recovery");
     // The save as it was before each of the last five changes (save_history.hpp).

@@ -46,6 +46,8 @@ Settings& settings() {
     static Settings defaults{};
     return defaults;
 }
+unsigned settings_saves = 0;
+void save_settings_later() { ++settings_saves; }
 uint64_t time_base() { return 0; }
 
 void post_interrupt(std::function<void(Context&)> handler, uint64_t) { pending = std::move(handler); }
@@ -245,5 +247,30 @@ int main() {
     check(c.r[3] == absent && events == std::vector<Event>{{info_cb, 1, absent}},
           "a missing remote reports failure in the callback before returning");
     check(peek32(status) == 0x12345678u && !pending, "a failed request leaves the info buffer and interrupt queue alone");
+
+    // A remote joining tells the extension callback it is a core remote, after the connect callback.
+    constexpr uint32_t extension_cb = 5;
+    c.r[3] = 1, c.r[4] = extension_cb;
+    qilin_native_WPADSetExtensionCallback(c);
+    events.clear();
+    plugged[1] = true;
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    deliver(c);
+    check(!events.empty() && events.back() == Event{extension_cb, 1, kDevCore}, "a joining remote reports a core remote to the extension callback");
+
+    // The speaker volume and the rumble switch: the console's settings, kept by WPADSaveConfig.
+    qilin_native_WPADGetSpeakerVolume(c);
+    check(c.r[3] == settings().speaker_volume, "the speaker volume starts at the settings'");
+    c.r[3] = 40;
+    qilin_native_WPADSetSpeakerVolume(c);
+    c.r[3] = 0;
+    qilin_native_WPADEnableMotor(c);
+    c.r[3] = 0;
+    qilin_native_WPADSaveConfig(c);
+    check(settings().speaker_volume == 40 && !settings().rumble && settings_saves == 1, "WPADSaveConfig keeps the volume and rumble switch");
+    c.r[3] = 0;
+    qilin_native_WPADSaveConfig(c);
+    check(settings_saves == 1, "an unchanged config isn't written again");
     return failures != 0;
 }
