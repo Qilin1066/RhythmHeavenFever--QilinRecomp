@@ -606,20 +606,29 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code) {
                 std::filesystem::create_directories(aside, e);
                 std::filesystem::path to = aside / p.filename();
                 for (unsigned n = 1; std::filesystem::exists(to, e) && n < 1000; ++n) (to = aside / p.filename()) += "." + std::to_string(n);
-                std::filesystem::rename(p, to, e);
+                // The only copy of the newest progress is never deleted: one that can't be moved
+                // aside (a scanner holding it, every name taken) stays in /tmp, said. Before, a
+                // failed move fell through to the removal below, and a full set of names renamed
+                // over an earlier kept save.
+                if (!std::filesystem::exists(to, e) && !e) std::filesystem::rename(p, to, e);
+                else if (!e) e = std::make_error_code(std::errc::file_exists);
                 if (!e) {
                     ++kept;
                     std::fprintf(stderr, "qilin_run: NAND: /tmp/%s is a save that wasn't moved home (the run ended first), and home has none: "
                                          "kept as %s\n", qilin::utf8_path(p.filename()).c_str(), qilin::utf8_path(to).c_str());
-                    continue;
+                } else {
+                    ++stuck;
+                    std::fprintf(stderr, "qilin_run: NAND: /tmp/%s is a save that wasn't moved home, and home has none; it can't be "
+                                         "kept aside (%s), so it is left in /tmp\n", qilin::utf8_path(p.filename()).c_str(), e.message().c_str());
                 }
+                continue;
             }
             std::filesystem::remove_all(p, e);
             if (e) ++stuck;
         }
         if (!left.empty())
             std::fprintf(stderr, "qilin_run: NAND: /tmp held %zu file%s left by a run cut short: %s, as a console does at its start%s\n",
-                         left.size(), left.size() == 1 ? "" : "s", kept ? "emptied (one kept aside, above)" : "emptied",
+                         left.size(), left.size() == 1 ? "" : "s", kept == 1 ? "emptied (one kept aside, above)" : kept ? "emptied (some kept aside, above)" : "emptied",
                          stuck ? " (some couldn't be removed: the game may find their names taken)" : "");
     }
 }

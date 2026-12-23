@@ -138,6 +138,7 @@ void on_signal(int sig, siginfo_t* info, void* context) {
                        : sig == SIGBUS ? "a bus error"
                        : sig == SIGILL ? "an illegal instruction"
                        : sig == SIGFPE ? "an arithmetic fault"
+                       : sig == SIGTRAP ? "a trap (a failed check in the program)"
                                        : "an abort";
     // What kind of fault, where the system says (an unmapped address, or one the program may not
     // touch; an integer division by zero).
@@ -196,7 +197,15 @@ void install_crash_handler() {
     sa.sa_sigaction = on_signal;
     sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;  // (on prepare_crash_stack's stack where the thread has one)
     sigemptyset(&sa.sa_mask);
-    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sig, &sa, nullptr);
+    // SIGTRAP too: on ARM64 a trap instruction (a hardening check, __builtin_trap) raises it,
+    // and the program ended with no report.
+    for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP}) sigaction(sig, &sa, nullptr);
+#if !defined(QILIN_IOS)
+    // A launcher that closed (or crashed) while the game runs closes the pipe its
+    // log goes to: the next write killed the game with SIGPIPE, mid-save perhaps.
+    // Ignored, the write fails, which the log's console copy handles.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 #endif
     prepare_crash_stack();
 }

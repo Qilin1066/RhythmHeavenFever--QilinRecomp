@@ -21,6 +21,7 @@
 #include <io.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -144,7 +145,11 @@ bool publish_tar(const std::filesystem::path& stage, const std::filesystem::path
 #endif
     // Older systems can publish a new name with a hard link. The caller
     // removes the staging name after publication.
-    return link(stage.c_str(), destination.c_str()) == 0;
+    if (link(stage.c_str(), destination.c_str()) == 0) return true;
+    // No hard links (exFAT, FAT32): a plain rename where the name is free.
+    if (errno != EPERM && errno != ENOTSUP && errno != EOPNOTSUPP && errno != EMLINK && errno != ENOSYS) return false;
+    struct stat st {};
+    return lstat(destination.c_str(), &st) != 0 && errno == ENOENT && rename(stage.c_str(), destination.c_str()) == 0;
 #endif
 }
 #if !defined(_WIN32)

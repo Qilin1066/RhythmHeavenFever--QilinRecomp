@@ -172,7 +172,7 @@ void report_stack(const Context& c) {
     uint32_t sp = c.r[1];
     for (unsigned depth = 0; depth < 24 && in_mem1(sp) && (sp & 7) == 0; ++depth) {
         const uint32_t back = peek32(sp);
-        if (!in_mem1(back) || back <= sp) break;
+        if (!in_mem1(back) || back <= sp || (back & 7) != 0 || !in_mem1(back + 7)) break;  // its +4 word mapped too
         const uint32_t lr = peek32(back + 4);
         if (!in_mem1(lr)) break;
         char where[400];

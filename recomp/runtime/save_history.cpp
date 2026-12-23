@@ -29,6 +29,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -115,7 +116,8 @@ bool plain_path(const fs::path& root, const fs::path& relative) {
     if (!relative_safe(relative)) return false;
     std::error_code ec;
     fs::path at = root;
-    if (fs::is_symlink(fs::symlink_status(root, ec))) return false;
+    // The root itself may be a link (a save folder moved elsewhere, or QILIN_NAND set to
+    // one): it is the player's choice. Only what lies below it must not be.
     for (const auto& part : relative) {
         at /= part;
         ec.clear();
@@ -290,7 +292,30 @@ void rename_save_exclusively(const fs::path& from, const fs::path& to, std::erro
         return;
     }
 #endif
-    if (!moved && (link(from.c_str(), to.c_str()) != 0 || unlink(from.c_str()) != 0)) {
+    if (!moved && link(from.c_str(), to.c_str()) != 0) {
+        // No hard links either (exFAT, FAT32: an SD card or a USB drive): a plain rename
+        // where the name is free; the data folder's lock keeps other writers out.
+        const int error = errno;
+        if (error != EPERM && error != ENOTSUP && error != EOPNOTSUPP && error != EMLINK && error != ENOSYS) {
+            ec.assign(error, std::generic_category());
+            return;
+        }
+        struct stat st {};
+        if (lstat(to.c_str(), &st) == 0) {
+            ec.assign(EEXIST, std::generic_category());
+            return;
+        }
+        if (errno != ENOENT) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        if (rename(from.c_str(), to.c_str()) != 0) {
+            ec.assign(errno, std::generic_category());
+            return;
+        }
+        moved = true;
+    }
+    if (!moved && unlink(from.c_str()) != 0) {
         ec.assign(errno, std::generic_category());
         return;
     }

@@ -74,9 +74,14 @@ inline std::string plain_text(const std::string& text) {
     return out;
 }
 
-inline bool read_text(const std::filesystem::path& file, std::string& bytes, bool& missing) {
+// `why`, if given, says what was wrong when the file is there and isn't read.
+inline bool read_text(const std::filesystem::path& file, std::string& bytes, bool& missing, std::string* why = nullptr) {
     namespace fs = std::filesystem;
     missing = false;
+    const auto said = [why](const char* reason) {
+        if (why) *why = reason;
+        return false;
+    };
     if (file.empty() || file.native().find(fs::path::value_type{}) != fs::path::string_type::npos) return false;
     std::error_code ec;
     const auto entry = fs::symlink_status(file, ec);
@@ -85,10 +90,12 @@ inline bool read_text(const std::filesystem::path& file, std::string& bytes, boo
         missing = true;
         return false;
     }
-    if (ec || !fs::is_regular_file(file, ec) || ec || fs::file_size(file, ec) > max_settings_bytes || ec)
-        return false;
+    if (ec) return said("its folder can't be looked at");
+    if (entry.type() == fs::file_type::symlink && !fs::exists(file, ec)) return said("it is a link to a file that isn't there");
+    if (!fs::is_regular_file(file, ec) || ec) return said("it isn't a plain file");
+    if (fs::file_size(file, ec) > max_settings_bytes || ec) return said("it is too large to be a settings file (over 1 MiB)");
     std::ifstream input(file, std::ios::binary);
-    if (!input) return false;
+    if (!input) return said("it can't be opened (another program has it, or no permission)");
     std::string candidate;
     char chunk[4096];
     while (input.read(chunk, sizeof chunk) || input.gcount() != 0) {

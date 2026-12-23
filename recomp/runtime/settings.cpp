@@ -667,8 +667,16 @@ bool write_data_file_atomically(const std::filesystem::path& path, std::string_v
     };
     if (!valid_data_path(path)) return finish(std::make_error_code(std::errc::invalid_argument));
     std::error_code ec;
-    const auto destination = std::filesystem::absolute(path, ec);
+    auto destination = std::filesystem::absolute(path, ec);
     if (ec) return finish(ec);
+    // A link (a settings file kept with the player's other dotfiles) is written through: the
+    // staged file replaced the link itself, and the file it points at never changed again.
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(destination, ec)) && !ec) {
+        const auto target = std::filesystem::weakly_canonical(destination, ec);
+        if (ec) return finish(ec);
+        destination = target;
+    }
+    ec.clear();
     std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec) return finish(ec);
     remove_stale_staged_outputs(destination.parent_path());
@@ -764,15 +772,18 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     if (unreadable) *unreadable = false;
     std::string text;
     bool missing = false;
-    if (!qilin::settings_io::read_text(path, text, missing)) {
+    std::string why;
+    if (!qilin::settings_io::read_text(path, text, missing, &why)) {
         if (!missing) {
             // There, and it can't be read (locked by another program, no
             // permission): the defaults for this run, and the file is left
             // alone. Before, the defaults were written over it without a word.
-            std::fprintf(stderr, "qilin_run: settings: %s can't be read: playing with the defaults, and the file is left as it is\n",
-                         name.c_str());
+            // Why is said: a file too large or a broken link needs the player to remove it.
+            if (why.empty()) why = "reading it failed";
+            std::fprintf(stderr, "qilin_run: settings: %s can't be read (%s): playing with the defaults, and the file is left as it is\n",
+                         name.c_str(), why.c_str());
             if (unreadable) *unreadable = true;
-            if (problems) problems->push_back(leaf + " can't be read: the defaults are used, and changes aren't saved.");
+            if (problems) problems->push_back(leaf + " can't be read (" + why + "): the defaults are used, and changes aren't saved.");
             Settings defaults;
             defaults.save_allowed = false;
             return defaults;

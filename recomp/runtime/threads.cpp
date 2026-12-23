@@ -24,6 +24,7 @@
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "settings.hpp"
 #include "threads.hpp"
 
 namespace qilin::rt {
@@ -81,6 +82,9 @@ void wait_turn() {
 }
 
 [[noreturn]] void end_process(int code) {
+    // As run.cpp's end(): a settings save asked for just before (F3, F11, the
+    // remote's speaker volume from WPADSaveConfig) is written first.
+    finish_settings_saves(2000);
     std::fflush(stdout);
     std::fflush(stderr);
     flush_log();
