@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
         std::fprintf(stderr,
-                     "usage: qilin_crash_report_test overflow|fault|guest-fault|two-faults|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
+                     "usage: qilin_crash_report_test overflow|fault|guest-fault|two-faults|stuck-report|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
@@ -199,6 +199,21 @@ int main(int argc, char** argv) {
     rt::install_crash_handler();
     rt::g_build = "the test's build 1.2.3";  // (named in the report)
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
+    // A report that can't finish (here its details wait for ever, as on a lock the crash left
+    // held): the program ends all the same, with a line saying so, rather than hanging.
+    if (std::strcmp(argv[1], "stuck-report") == 0) {
+        rt::g_crash_details = [] {
+            std::fprintf(stderr, "qilin_run: (the details)\n");
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+        };
+        std::thread([] {
+            rt::set_thread_role("the test's thread");
+            rt::prepare_crash_stack();
+            *g_nowhere = 1;
+        }).join();
+        std::printf("FAIL the fault was not taken\n");
+        return 1;
+    }
     if (std::strcmp(argv[1], "guest-fault") == 0) {
         if (!rt::map_guest_memory()) {
             std::printf("FAIL guest memory can't be mapped\n");

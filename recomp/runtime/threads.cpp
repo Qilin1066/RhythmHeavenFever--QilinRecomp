@@ -151,16 +151,33 @@ bool dead(uint32_t t) {
 // it writes OS_THREAD_STACK_MAGIC, which the SDK's OSCheckActiveThreads looks for.
 constexpr uint32_t kStackBase = 772, kStackEnd = 776, kStackMagic = 0xDEADBABEu;
 
+// Whether a thread's end marker, seen in place before at this same stack end, is gone. A stack the
+// game set up itself (the default thread's, or one made without OSCreateThread) may never have had
+// the marker: a missing marker only means an overflow once it has been seen there.
+std::mutex g_marker_lock;
+std::map<uint32_t, uint32_t> g_marker_seen;  // thread -> the stack end its marker was seen at
+
+bool marker_lost(uint32_t t, uint32_t end) {
+    std::lock_guard l(g_marker_lock);
+    if (ld(end) == kStackMagic) {
+        g_marker_seen[t] = end;
+        return false;
+    }
+    const auto it = g_marker_seen.find(t);
+    return it != g_marker_seen.end() && it->second == end;
+}
+
 // A thread that has run past the end of its stack has overwritten whatever lies below it (often
 // another thread's stack or a heap block), and the game goes wrong somewhere else, later: said
-// once per thread, at the switch away from it, where it is seen first.
+// once per thread and stack, at the switch away from it, where it is seen first.
 void check_stack(uint32_t t, uint32_t sp) {
-    static std::map<uint32_t, bool> told;  // (one guest thread runs at a time)
+    static std::map<uint32_t, uint32_t> told;  // thread -> the stack end it was told for (one guest thread runs at a time)
     const uint32_t base = ld(t + kStackBase), end = ld(t + kStackEnd);
     if (!end || end % 4 || !guest_range_ok(end, 4) || base <= end) return;
-    const bool marker = ld(end) != kStackMagic, below = sp && sp < end;
-    if ((!marker && !below) || told[t]) return;
-    told[t] = true;
+    const bool marker = marker_lost(t, end), below = sp && sp < end;
+    if (!marker && !below) return;
+    if (const auto it = told.find(t); it != told.end() && it->second == end) return;
+    told[t] = end;
     std::fprintf(stderr,
                  "qilin_run: guest thread %08X has run past the end of its stack (%08X-%08X%s): what lies below it is "
                  "overwritten\n",
@@ -330,6 +347,7 @@ bool init_threads(const Context& boot) {
     g.hint = r13 + static_cast<uint32_t>(d[4]);
     g.callback = r13 + static_cast<uint32_t>(d[5]);
     g.idle = static_cast<uint32_t>(d[6]) * 0x10000u + static_cast<uint32_t>(d[7]);
+    g_report_threads = report_threads;
     return true;
 }
 
@@ -423,8 +441,13 @@ void report_thread(uint32_t t, const Host* h, const std::map<uint32_t, bool>& th
     }
     const uint16_t state = peek16(t + kState);
     const uint32_t mutex = ld(t + kMutexWaited), queue = ld(t + kQueue);
-    std::fprintf(stderr, "qilin_run: guest thread %08X: %s (state %u), priority %u (base %u), suspended %d time(s)", t, state_name(state),
-                 state, ld(t + kPriority), ld(t + kBasePriority), static_cast<int32_t>(ld(t + kSuspend)));
+    // A ready thread with a suspend count isn't in any run queue (OSSuspendThread takes it out, and
+    // OSCreateThread makes a thread so): it never runs until OSResumeThread. It read as "ready",
+    // where a stuck game is often waiting on just such a thread.
+    const int32_t suspended = static_cast<int32_t>(ld(t + kSuspend));
+    const char* name = state == kReady && suspended > 0 ? "suspended (ready once resumed: OSResumeThread)" : state_name(state);
+    std::fprintf(stderr, "qilin_run: guest thread %08X: %s (state %u), priority %u (base %u), suspended %d time(s)", t, name, state,
+                 ld(t + kPriority), ld(t + kBasePriority), suspended);
     if (state == kWaiting && queue && queue != mutex) say_wait(t, queue, threads);  // (a mutex's queue: said below)
     else if (queue) std::fprintf(stderr, ", in queue %08X", queue);
     if (mutex) say_mutex(t, mutex);
@@ -433,7 +456,7 @@ void report_thread(uint32_t t, const Host* h, const std::map<uint32_t, bool>& th
     const uint32_t base = ld(t + kStackBase), end = ld(t + kStackEnd);
     if (end && end % 4 == 0 && base > end && guest_range_ok(end, 4)) {
         std::fprintf(stderr, ", stack %08X-%08X", end, base);
-        if (ld(end) != kStackMagic) std::fprintf(stderr, " (its end marker is overwritten: it has overflowed)");
+        if (marker_lost(t, end)) std::fprintf(stderr, " (its end marker is overwritten: it has overflowed)");
         else if (h && h->ctx && (h->ctx->r[1] < end || h->ctx->r[1] > base))
             std::fprintf(stderr, " (its stack pointer %08X is outside it)", h->ctx->r[1]);
     }

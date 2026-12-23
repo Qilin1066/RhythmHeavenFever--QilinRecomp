@@ -123,6 +123,9 @@ void report_stats();
 // More for the report from parts not in every build (the host: the vblank
 // lock); null if none.
 inline std::string (*g_report_extra)() = nullptr;
+// Every guest thread with what it waits for (threads.cpp's report_threads, set by init_threads):
+// with a stop's report; null where there are no threads (the unit tests).
+inline void (*g_report_threads)() = nullptr;
 
 // Joins registrations to g_natives. False, with the reason on stderr, if a
 // registered name isn't a replaced function of this game, is ambiguous, is

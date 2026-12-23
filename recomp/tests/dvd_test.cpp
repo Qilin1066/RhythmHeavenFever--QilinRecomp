@@ -272,7 +272,7 @@ int main() {
               "a read of a higher priority goes ahead of a waiting one of a lower priority, not of the running one");
         c.r[3] = fi3;
         qilin::rt::qilin_native_DVDGetCommandBlockStatus(c);
-        check(c.r[3] == rt::kStateBusy, "DVDGetCommandBlockStatus: a waiting read's block is busy");
+        check(c.r[3] == rt::kStateWaiting, "DVDGetCommandBlockStatus: a read waiting for the drive reads WAITING, as the SDK's queue leaves it");
         deliver_all();
         check(rt::g_calls == std::vector<Called>{{read1, 4, fi, false}, {read3, 4, fi3, false}, {read2, 4, fi2, false}} && rt::g_slots.empty(),
               "the reads complete in the drive's order, each once");
@@ -284,6 +284,48 @@ int main() {
         qilin::rt::qilin_native_DVDGetCommandBlockStatus(c);
         check(c.r[3] == rt::kStateBusy, "a block waiting for the cover reads as busy");
         rt::poke32(fi3 + rt::kCbState, rt::kStateEnd);
+    }
+
+    // An asynchronous read's bytes reach the buffer at the drive's interrupt, as its DMA puts them
+    // there, not at the call; one waiting behind another reads WAITING until the drive takes it,
+    // then BUSY; a cancelled one leaves its buffer as it was.
+    {
+        rt::g_calls.clear();
+        constexpr uint32_t buffer2 = 0x80001100u;
+        const auto untouched = [&](uint32_t at, size_t n) {
+            return std::all_of(memory.begin() + (at - 0x80000000u), memory.begin() + (at - 0x80000000u) + n, [](uint8_t b) { return b == 0xEE; });
+        };
+        const auto async_read = [&](uint32_t block, uint32_t entry, uint32_t to, uint32_t length, uint32_t callback) {
+            c.r[3] = entry, c.r[4] = block;
+            qilin::rt::qilin_native_DVDFastOpen(c);
+            c.r[3] = block, c.r[4] = to, c.r[5] = length, c.r[6] = 0, c.r[7] = callback, c.r[8] = 2;
+            qilin::rt::qilin_native_DVDReadAsyncPrio(c);
+        };
+        std::memset(memory.data() + 0x1000, 0xEE, 0x200);
+        async_read(fi, 1, buffer, 5, read1);
+        check(untouched(buffer, 5) && rt::peek32(fi + rt::kCbState) == rt::kStateBusy,
+              "an asynchronous read: nothing in the buffer at the call, the block busy (the drive was free)");
+        async_read(fi2, 2, buffer2, 8, read2);
+        check(rt::peek32(fi2 + rt::kCbState) == rt::kStateWaiting, "a second one waits behind it (WAITING)");
+        qilin::rt::wait_and_deliver(c);
+        check(std::memcmp(memory.data() + 0x1000, "AAAAA", 5) == 0 && rt::peek32(fi + rt::kCbState) == rt::kStateEnd &&
+                  rt::peek32(fi + rt::kCbTransferred) == 5 && !rt::g_calls.empty() && rt::g_calls.front() == Called{read1, 5, fi, false},
+              "at the drive's interrupt: the bytes in the buffer, the block ended, then the callback");
+        if (rt::g_slots.contains(fi2))
+            check(rt::peek32(fi2 + rt::kCbState) == rt::kStateBusy && untouched(buffer2, 8),
+                  "the drive takes the waiting one as the first ends: BUSY, its buffer not yet written");
+        deliver_all();
+        check(std::memcmp(memory.data() + 0x1100, "BBBBBBBB", 8) == 0 && rt::peek32(fi2 + rt::kCbState) == rt::kStateEnd,
+              "and its bytes arrive at its own interrupt");
+        std::memset(memory.data() + 0x1000, 0xEE, 0x200);
+        async_read(fi, 1, buffer, 5, read1);
+        async_read(fi2, 2, buffer2, 8, read2);
+        check(cancel_async(fi2, 0) == 1, "the waiting read cancelled");
+        c.r[3] = fi;
+        qilin::rt::qilin_native_DVDCancel(c);
+        deliver_all();
+        check(untouched(buffer, 5) && untouched(buffer2, 8) && rt::g_slots.empty(),
+              "cancelled reads, the running one and a waiting one, leave their buffers as they were");
     }
 
     // A file shorter than the table says (a copy that stopped): fails at once too, not after retries.

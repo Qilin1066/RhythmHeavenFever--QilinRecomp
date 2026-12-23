@@ -1,20 +1,25 @@
 // revolution/dvd, native: the game's files from an extracted disc
 // (docs/runtime.md). The disc's own file table (sys/fst.bin) gives the
 // entry numbers and directories, so they are the console's; the contents
-// come from files/. Reads complete at once; an asynchronous read's callback
-// arrives as an interrupt, after the call has returned, as on the console.
+// come from files/. Synchronous reads complete at once; an asynchronous one
+// is read by a host thread of its own meanwhile, and its bytes and callback
+// arrive as the drive's interrupt, after the drive's time, as on the console.
 // Runtime code: no std::format.
 #include "dvd.hpp"
 #include "env_flag.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <system_error>
@@ -35,7 +40,7 @@ namespace {
 // +0x34): a command block, then the file's place and the user's callback.
 constexpr uint32_t kCbState = 0x0C, kCbTransferred = 0x20, kStart = 0x30, kLength = 0x34, kCallback = 0x38;
 // Command block states and results (the SDK's values).
-constexpr uint32_t kStateEnd = 0, kStateBusy = 1, kStateCanceled = 10, kStateFatal = 0xFFFFFFFFu;  // FATAL_ERROR is -1
+constexpr uint32_t kStateEnd = 0, kStateBusy = 1, kStateWaiting = 2, kStateCanceled = 10, kStateFatal = 0xFFFFFFFFu;  // FATAL_ERROR is -1
 constexpr int32_t kResultCanceled = -3, kResultFatal = -1;
 
 struct Entry {
@@ -155,12 +160,29 @@ bool fast_open(const Context& c, int32_t entry, uint32_t fi) {
     return true;
 }
 
-// Disc bytes [at, at + count) after a file's end, into out: the next files'
-// bytes where they lie (the disc packs files 4 bytes apart, so a read
-// rounded up to the drive's 32 bytes reaches into the next one), zeros
-// between them. A file that can't be read leaves its part zero.
-void read_following(uint64_t at, uint8_t* out, uint32_t count) {
-    std::memset(out, 0, count);
+// A read, worked out on the guest's thread from the disc's table and carried out with host file
+// reads only (run_plan): so it can be carried out on another thread, while the drive's time runs,
+// and the table be replaced meanwhile (a disc opened again) without a race.
+struct Piece {
+    std::filesystem::path host;  // the file on the host
+    uint64_t from = 0;           // where in it
+    uint32_t at = 0, count = 0;  // where in the read's bytes, and how many
+};
+struct Plan {
+    uint32_t length = 0;
+    // The file the read is of, and its part of the bytes (none if the read starts past its end).
+    std::string path;
+    uint32_t size = 0, offset = 0;
+    Piece main;
+    bool has_main = false;
+    // Bytes past its end (the game rounds lengths up to 32): what follows it on the disc, as the
+    // console's drive returns them, the next files' bytes where they lie (the disc packs files 4
+    // bytes apart), zeros between them. A file that can't be read there leaves its part zero.
+    std::vector<Piece> following;
+    std::filesystem::path assets;
+};
+
+void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {
     auto it = disc.by_offset.upper_bound(static_cast<uint32_t>(at >> 2));
     if (it != disc.by_offset.begin()) --it;
     for (; it != disc.by_offset.end() && (uint64_t{it->first} << 2) < at + count; ++it) {
@@ -168,18 +190,15 @@ void read_following(uint64_t at, uint8_t* out, uint32_t count) {
         const uint64_t start = uint64_t{f.disc_offset} << 2;
         const uint64_t lo = std::max(at, start), hi = std::min(at + count, start + f.size);
         if (lo >= hi) continue;
-        std::ifstream in(disc.assets / std::filesystem::path(f.path), std::ios::binary);
-        if (!in.seekg(static_cast<std::streamoff>(lo - start)) || !in.read(reinterpret_cast<char*>(out + (lo - at)), static_cast<std::streamsize>(hi - lo)))
-            std::memset(out + (lo - at), 0, static_cast<size_t>(hi - lo));
+        p.following.push_back(Piece{disc.assets / std::filesystem::path(f.path), lo - start, into + static_cast<uint32_t>(lo - at),
+                                    static_cast<uint32_t>(hi - lo)});
     }
 }
 
-// Reads a file's bytes into guest memory. The file is found as the SDK
-// finds it, by the disc offset (in words) its open stored in the file info.
-// Bytes past the file's end (the game rounds lengths up to 32) are what
-// follows it on the disc, as the console's drive returns them.
-bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
-    const uint32_t start = peek32(fi + kStart);
+// The read of `length` bytes at `offset` in the file whose disc offset (in words) is `start`, as
+// the SDK finds the file: by the place its open stored in the file info. False, said, if no file
+// of the disc starts at or holds that place.
+bool plan_read(uint32_t fi, uint32_t start, uint32_t addr, uint32_t length, uint32_t offset, Plan& plan) {
     auto it = disc.by_offset.find(start);
     Entry empty;  // an empty file: no bytes of its own
     if (it == disc.by_offset.end()) {
@@ -210,19 +229,36 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
         std::fprintf(stderr, "qilin_run: a read of %u bytes to %08X, outside guest memory\n", length, addr);
         return false;
     }
-    std::memset(g_mem + addr, 0, length);
-    note_guest_write(addr, length);  // DMA: the GPU sees it without a flush
+    plan = Plan{};
+    plan.length = length, plan.path = e.path, plan.size = e.size, plan.offset = offset, plan.assets = disc.assets;
     if (uint64_t{offset} + length > e.size) {
         const uint32_t from = std::max(offset, e.size);
-        read_following((uint64_t{e.disc_offset} << 2) + from, g_mem + addr + (from - offset), static_cast<uint32_t>(uint64_t{offset} + length - from));
+        plan_following(plan, (uint64_t{e.disc_offset} << 2) + from, from - offset, static_cast<uint32_t>(uint64_t{offset} + length - from));
     }
-    if (offset >= e.size) return true;
-    const uint32_t n = std::min(length, e.size - offset);
-    const std::filesystem::path host = disc.assets / std::filesystem::path(e.path);
+    if (offset < e.size) {
+        plan.has_main = true;
+        plan.main = Piece{disc.assets / std::filesystem::path(e.path), offset, 0, std::min(length, e.size - offset)};
+    }
+    return true;
+}
+
+// Carries out a read into `out` (its length bytes): host file reads only, no guest state, so any
+// thread may. False, said, if the file's own part can't be read.
+bool run_plan(const Plan& plan, uint8_t* out) {
+    std::memset(out, 0, plan.length);
+    for (const Piece& f : plan.following) {
+        std::ifstream in(f.host, std::ios::binary);
+        if (!in.seekg(static_cast<std::streamoff>(f.from)) || !in.read(reinterpret_cast<char*>(out + f.at), static_cast<std::streamsize>(f.count)))
+            std::memset(out + f.at, 0, f.count);
+    }
+    if (!plan.has_main) return true;
+    const uint32_t n = plan.main.count, offset = plan.offset;
+    const std::filesystem::path& host = plan.main.host;
+    const char* const name = plan.path.c_str();
     // One try at the read (the file is opened for each, as before).
     const auto once = [&] {
         std::ifstream f(host, std::ios::binary);
-        return f.seekg(offset) && f.read(reinterpret_cast<char*>(g_mem + addr), n);
+        return f.seekg(offset) && f.read(reinterpret_cast<char*>(out), n);
     };
     bool ok = once();
     // A file shorter than the disc's table says (an extraction cut short, a copy that stopped)
@@ -233,7 +269,7 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
         if (!size_ec && have < uint64_t{offset} + n) {
             std::fprintf(stderr, "qilin_run: cannot read %s: it is %ju bytes, and the disc's table says %u: the disc's extraction is "
                                  "incomplete or damaged, extract the whole disc again (Dolphin: Extract Entire Disc)\n",
-                         e.path.c_str(), static_cast<uintmax_t>(have), e.size);
+                         name, static_cast<uintmax_t>(have), plan.size);
             return false;
         }
     }
@@ -245,23 +281,103 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     // that isn't there stops at once, as before.
     std::error_code ec;
     for (unsigned attempt = 0; !ok && attempt < 6 && std::filesystem::exists(host, ec); ++attempt) {
-        std::fprintf(stderr, "qilin_run: the read of %u bytes at %u from %s failed: trying again\n", n, offset, e.path.c_str());
+        std::fprintf(stderr, "qilin_run: the read of %u bytes at %u from %s failed: trying again\n", n, offset, name);
         std::this_thread::sleep_for(std::chrono::milliseconds(100u << attempt));  // 0.1 s, then twice as long: 6.3 s in all
         ok = once();
     }
     if (!ok) {
         // A file the disc's table lists but the folder doesn't hold (an extraction cut short, or
         // files deleted from it) is told apart from a drive that stopped answering.
-        if (std::error_code missing; !std::filesystem::exists(host, missing) && std::filesystem::is_directory(disc.assets, missing))
+        if (std::error_code missing; !std::filesystem::exists(host, missing) && std::filesystem::is_directory(plan.assets, missing))
             std::fprintf(stderr, "qilin_run: cannot read %s: it is missing from %s: the disc's extraction is incomplete, extract the whole disc again "
-                                 "(Dolphin: Extract Entire Disc)\n", e.path.c_str(), qilin::utf8_path(disc.assets).c_str());
+                                 "(Dolphin: Extract Entire Disc)\n", name, qilin::utf8_path(plan.assets).c_str());
         else
             std::fprintf(stderr, "qilin_run: cannot read %s (%u bytes at %u): the folder was removed, or the drive it is on stopped answering\n",
-                         e.path.c_str(), n, offset);
+                         name, n, offset);
         return false;
     }
-    stats().bytes_read += n;
     return true;
+}
+
+// A synchronous read: the file's bytes straight into guest memory (DMA: the GPU sees them without
+// a flush). Its thread would wait for the drive either way.
+bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
+    Plan plan;
+    if (!plan_read(fi, peek32(fi + kStart), addr, length, offset, plan)) return false;
+    const bool ok = run_plan(plan, g_mem + addr);
+    note_guest_write(addr, length);
+    if (ok && plan.has_main) stats().bytes_read += plan.main.count;
+    return ok;
+}
+
+// The reads the drive carries out for asynchronous requests, on a host thread of their own. They
+// were made on the game's thread at the call, into guest memory at once: the host's file reads
+// (a large archive from a slow or sleeping drive, tens of milliseconds and more) held up every
+// guest thread and the interrupts with them, the audio's and the retrace's; and the bytes were in
+// the game's buffer before the console's drive would even have started, and in it even when the
+// request was cancelled. Now the bytes are read meanwhile into a buffer of the request's own and
+// copied to the game's at the drive's interrupt (complete), as its DMA puts them there; a
+// cancelled request leaves the game's buffer as it was.
+struct Job {
+    Plan plan;
+    std::vector<uint8_t> bytes;
+    bool done = false, ok = false;  // (under the reader's lock)
+};
+struct Reader {
+    std::mutex lock;
+    std::condition_variable work, finished;
+    std::deque<std::shared_ptr<Job>> queue;
+    bool started = false;
+};
+// Never destroyed: its thread may still wait on it as the program ends.
+Reader& reader() {
+    static Reader* const r = new Reader;
+    return *r;
+}
+
+void reader_main() {
+    Reader& r = reader();
+    for (;;) {
+        std::shared_ptr<Job> job;
+        {
+            std::unique_lock l(r.lock);
+            r.work.wait(l, [&] { return !r.queue.empty(); });
+            job = std::move(r.queue.front());
+            r.queue.pop_front();
+        }
+        std::vector<uint8_t> bytes(job->plan.length);
+        const bool ok = run_plan(job->plan, bytes.data());
+        {
+            std::lock_guard l(r.lock);
+            job->bytes = std::move(bytes);
+            job->ok = ok, job->done = true;
+        }
+        r.finished.notify_all();
+    }
+}
+
+std::shared_ptr<Job> start_job(Plan plan) {
+    auto job = std::make_shared<Job>();
+    job->plan = std::move(plan);
+    Reader& r = reader();
+    {
+        std::lock_guard l(r.lock);
+        if (!r.started) {
+            r.started = true;
+            std::thread(reader_main).detach();
+        }
+        r.queue.push_back(job);
+    }
+    r.work.notify_one();
+    return job;
+}
+
+// The job's bytes, waited for if the host hasn't read them yet (rare: the drive's time is longer).
+bool finish_job(Job& job) {
+    Reader& r = reader();
+    std::unique_lock l(r.lock);
+    r.finished.wait(l, [&] { return job.done; });
+    return job.ok;
 }
 
 // Asynchronous requests not yet completed, by command block, each with its
@@ -336,32 +452,63 @@ uint64_t g_drive_free = 0;                                       // when the dri
 // Each pending request's place in the drive's time, by block: when it was asked for, starts and ends.
 struct Slot {
     uint64_t asked, start, end;
-    int32_t result;
+    int32_t result;  // a request refused at once (no file there, a buffer outside memory): FATAL_ERROR
     uint32_t callback;
     uint32_t prio = 2;  // the request's priority: 0 the highest, 3 the lowest (DVDReadAsyncPrio's)
+    uint32_t addr = 0, length = 0;  // where its bytes go
+    std::shared_ptr<Job> job;       // its bytes being read (none for one refused at once)
 };
 std::map<uint32_t, Slot> g_slots;
 
-void post_completion(uint32_t fi, uint64_t request, int32_t result, uint32_t callback, uint64_t delay) {
-    post_interrupt([fi, result, callback, request](Context& c) {
+// The drive's interrupt at a request's end: its bytes into the game's buffer (the DMA's), then
+// the block ended (or FATAL_ERROR) and its callback.
+void deliver_read(Context& c, uint32_t fi, Slot slot) {
+    int32_t result = slot.result;
+    if (slot.job) {
+        if (finish_job(*slot.job)) {
+            std::memcpy(g_mem + slot.addr, slot.job->bytes.data(), slot.length);
+            if (slot.job->plan.has_main) stats().bytes_read += slot.job->plan.main.count;
+            result = static_cast<int32_t>(slot.length);
+        } else {
+            // (What a failed read reached is in the buffer too, as the synchronous read leaves it.)
+            std::memcpy(g_mem + slot.addr, slot.job->bytes.data(), slot.length);
+            result = kResultFatal;
+        }
+        note_guest_write(slot.addr, slot.length);  // DMA: the GPU sees it without a flush
+    }
+    poke32(fi + kCbState, result >= 0 ? kStateEnd : kStateFatal);
+    if (result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
+    else g_fatal = true;
+    if (!slot.callback) return;
+    c.r[3] = static_cast<uint32_t>(result);
+    c.r[4] = fi;
+    call_guest(c, slot.callback);
+}
+
+// A request's drive interrupt at its end, and the moment the drive takes it (a block waiting
+// behind another reads as waiting until then, as the SDK's stateBusy makes it busy only once the
+// drive starts it). Posted again, under a new number, whenever its place on the drive moves.
+void schedule(uint32_t fi, uint64_t request, uint64_t now) {
+    const Slot& s = g_slots.at(fi);
+    if (s.start > now)
+        post_interrupt([fi, request](Context&) {
+            const auto it = g_pending.find(fi);
+            if (it != g_pending.end() && it->second == request && peek32(fi + kCbState) == kStateWaiting) poke32(fi + kCbState, kStateBusy);
+        }, s.start - now);
+    post_interrupt([fi, request](Context& c) {
         const auto it = g_pending.find(fi);
         if (tracing())
-            std::fprintf(stderr, "[dvd %.3f] completion of block %08X: %s, callback %08X\n", double(time_base()) / kTimeBaseHz, fi,
-                         it == g_pending.end() || it->second != request ? "nothing pending (cancelled or reused)" : "delivered",
-                         callback);
+            std::fprintf(stderr, "[dvd %.3f] completion of block %08X: %s\n", double(time_base()) / kTimeBaseHz, fi,
+                         it == g_pending.end() || it->second != request ? "nothing pending (cancelled or reused)" : "delivered");
         if (it == g_pending.end() || it->second != request) return;
         if (g_canceling && g_canceling_block == fi) return end_cancelled(c, fi);  // done as the drive stopped
         g_pending.erase(it);
-        g_slots.erase(fi);
+        const auto slot = g_slots.find(fi);
+        Slot done = std::move(slot->second);
+        g_slots.erase(slot);
         stats().dvd_pending = g_pending.size();
-        poke32(fi + kCbState, result >= 0 ? kStateEnd : kStateFatal);
-        if (result >= 0) poke32(fi + kCbTransferred, static_cast<uint32_t>(result));
-        else g_fatal = true;
-        if (!callback) return;
-        c.r[3] = static_cast<uint32_t>(result);
-        c.r[4] = fi;
-        call_guest(c, callback);
-    }, delay);
+        deliver_read(c, fi, std::move(done));
+    }, s.end > now ? s.end - now : 0);
 }
 
 // The SDK's drive queue has a waiting list for each of four priorities (0 the highest): the drive
@@ -371,7 +518,8 @@ void post_completion(uint32_t fi, uint64_t request, int32_t result, uint32_t cal
 // read queued before it. A new request goes ahead of the waiting ones of a lower priority, which
 // move back (their completions posted again for their new times, under new numbers in the new
 // order); the running one is never stopped for it.
-void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes, uint32_t prio = 2) {
+void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes, uint32_t prio = 2, uint32_t addr = 0,
+              std::shared_ptr<Job> job = nullptr) {
     const uint32_t running = executing();
     const uint64_t request = g_next_request++;
     if (g_canceling && g_canceling_block == fi)  // read again before its cancel ended: that cancel is dropped
@@ -386,8 +534,9 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes, ui
     const uint64_t now = time_base(), ticks = kDriveAccess + uint64_t(bytes) * kTimeBaseHz / kDriveBytesPerSecond;
     const uint64_t start = std::max(now, behind.empty() ? g_drive_free : g_slots.at(behind.front().second).start);
     uint64_t free = start + ticks;
-    g_slots[fi] = {now, start, free, result, callback, prio};
-    post_completion(fi, request, result, callback, free - now);
+    g_slots[fi] = {now, start, free, result, callback, prio, addr, bytes, std::move(job)};
+    poke32(fi + kCbState, start > now ? kStateWaiting : kStateBusy);
+    schedule(fi, request, now);
     for (const auto& [r, b] : behind) {
         Slot& s = g_slots.at(b);
         const uint64_t length = s.end - s.start;
@@ -396,7 +545,8 @@ void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes, ui
         free = s.end;
         const uint64_t again = g_next_request++;
         g_pending[b] = again;
-        post_completion(b, again, s.result, s.callback, s.end > now ? s.end - now : 0);
+        if (s.start > now && peek32(b + kCbState) == kStateBusy) poke32(b + kCbState, kStateWaiting);  // (moved back: it waits again)
+        schedule(b, again, now);
     }
     g_drive_free = behind.empty() ? std::max(g_drive_free, start + ticks) : free;
 }
@@ -425,7 +575,8 @@ void release_drive(uint32_t block) {
         free = s.end;
         const uint64_t again = g_next_request++;
         g_pending[b] = again;
-        post_completion(b, again, s.result, s.callback, s.end > now ? s.end - now : 0);
+        if (s.start <= now && peek32(b + kCbState) == kStateWaiting) poke32(b + kCbState, kStateBusy);  // the drive takes it now
+        schedule(b, again, now);
     }
     g_drive_free = free;
 }
@@ -526,11 +677,15 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
         c.r[3] = 0;
         return;
     }
-    const bool ok = read(fi, c.r[4], c.r[5], c.r[6]);
+    // The read is worked out now (the file the block names, the buffer) and carried out by the
+    // reader meanwhile; its bytes reach the buffer at the drive's interrupt (Job).
+    const uint32_t addr = c.r[4], length = c.r[5];
+    Plan plan;
+    std::shared_ptr<Job> job;
+    if (plan_read(fi, peek32(fi + kStart), addr, length, c.r[6], plan)) job = start_job(std::move(plan));
     poke32(fi + kCallback, callback);
     poke32(fi + kCbTransferred, 0);
-    poke32(fi + kCbState, kStateBusy);
-    complete(fi, ok ? static_cast<int32_t>(c.r[5]) : kResultFatal, callback, c.r[5], c.r[8]);
+    complete(fi, job ? static_cast<int32_t>(length) : kResultFatal, callback, length, c.r[8], addr, std::move(job));
     c.r[3] = 1;
 }
 

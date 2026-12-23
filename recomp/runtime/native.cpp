@@ -208,6 +208,14 @@ void report_crash_context() {
         return;
     }
     report_context();
+    // Every guest thread as well, as a stop's report has them: a crash in one thread is often the
+    // end of what another did, and the report had only the crashed thread's registers and stack.
+    // (Last: should the crash have left the threads' lock held, the watchdog ends a report stuck
+    // here, with everything above already written.)
+    if (g_report_threads) {
+        std::fflush(stderr);
+        g_report_threads();
+    }
 }
 
 void report_stop(const Stop& s) {
@@ -245,6 +253,10 @@ void report_stop(const Stop& s) {
                      s.value);
         break;
     }
+    // The other threads too: a stop is often the end of something another thread did (filled the
+    // queue this one sends to, freed what this one reads), and the report showed only the thread
+    // that stopped. (An idle stop has listed them already, before it was thrown.)
+    if (g_report_threads && s.kind != Stop::Idle) g_report_threads();
     if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
 #if defined(QILIN_IOS)
     // Nobody sees an app's log: the stop is shown before the app ends.

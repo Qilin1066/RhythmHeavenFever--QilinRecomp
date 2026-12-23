@@ -27,10 +27,12 @@
 #endif
 #include <windows.h>
 #include <csignal>
+#include <io.h>
 #else
 #include <csignal>
 #include <cstring>
 #include <time.h>
+#include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/ucontext.h>  // (ucontext.h itself wants _XOPEN_SOURCE there, for routines not used here)
 #else
@@ -77,25 +79,26 @@ void pause_a_moment() {
 
 [[noreturn]] void on_terminate() {
     const char* what = "an error nothing caught (std::terminate)";
-    std::string text;
+    // The message is made in a buffer of its own, not on the heap: a terminate often comes from an
+    // allocation that failed (std::bad_alloc) or a heap gone bad, where building it with
+    // std::string allocated again and the report crashed or hung in its place.
+    static char text[512];
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
-            text = std::string("an exception nothing caught: ") + x.what();
-            what = text.c_str();
+            std::snprintf(text, sizeof text, "an exception nothing caught: %s", x.what());
+            what = text;
         } catch (const Stop& s) {
             // The runtime's own: a stop, the game's end or a guest thread's end thrown on a thread
             // that has nothing to catch it (one the runtime started for itself, or a destructor's
             // way out). It was "an exception nothing caught", with nothing to say which.
-            char buf[160];
-            std::snprintf(buf, sizeof buf, "a stop nothing caught (kind %u, at %08X, value %08X)", static_cast<unsigned>(s.kind), s.pc,
+            std::snprintf(text, sizeof text, "a stop nothing caught (kind %u, at %08X, value %08X)", static_cast<unsigned>(s.kind), s.pc,
                           s.value);
-            text = buf;
-            what = text.c_str();
+            what = text;
         } catch (const Exit& e) {
-            text = "the game's end (status " + std::to_string(e.code) + ") where nothing could end the program";
-            what = text.c_str();
+            std::snprintf(text, sizeof text, "the game's end (status %d) where nothing could end the program", e.code);
+            what = text;
         } catch (const ThreadEnd&) {
             what = "a guest thread's end outside its host thread";
         } catch (...) {
@@ -221,6 +224,16 @@ void on_signal(int sig, siginfo_t* info, void* context) {
                          : sig == SIGBUS && code == BUS_OBJERR   ? ", past the end of a mapped file"
                          : sig == SIGFPE && code == FPE_INTDIV   ? ", an integer division by zero"
                          : sig == SIGFPE && code == FPE_INTOVF   ? ", an integer overflow"
+                         // A floating-point trap (only where the program turned traps on) and an
+                         // illegal instruction's kind, which were said with no word of which.
+                         : sig == SIGFPE && code == FPE_FLTDIV   ? ", a floating-point division by zero"
+                         : sig == SIGFPE && code == FPE_FLTOVF   ? ", a floating-point overflow"
+                         : sig == SIGFPE && code == FPE_FLTUND   ? ", a floating-point underflow"
+                         : sig == SIGFPE && code == FPE_FLTRES   ? ", an inexact floating-point result"
+                         : sig == SIGFPE && code == FPE_FLTINV   ? ", an invalid floating-point operation"
+                         : sig == SIGILL && code == ILL_ILLOPC   ? ", an instruction this processor doesn't have"
+                         : sig == SIGILL && code == ILL_PRVOPC   ? ", a privileged instruction"
+                         : sig == SIGILL && code == ILL_ILLTRP   ? ", an illegal trap"
                                                                  : "";
     char guest[128] = "";
     if (sig == SIGSEGV || sig == SIGBUS) guest_address(guest, sizeof guest, info ? info->si_addr : nullptr);
@@ -251,6 +264,67 @@ void set_thread_role(const char* role) {
 namespace {
 std::atomic_flag g_reporting = ATOMIC_FLAG_INIT;  // a report is being written
 thread_local bool t_reporting = false;           // by this thread
+
+// A report that doesn't finish: the handler isn't async-signal-safe, and a lock the crashed thread
+// held (the C library's, the heap's, the log copy's) can stop it for good. The game then hung
+// instead of ending, with the window up and no report, and a second thread that crashed waited for
+// the first's report for ever. A report not done in kReportSeconds ends the program with a line
+// written straight to the log's descriptor (no lock, no formatting): exit status 70.
+constexpr unsigned kReportSeconds = 10;
+constexpr char kReportStuck[] = "\nqilin_run: the crash report didn't finish (it is stuck on something the crash left held): the program ends\n";
+#if defined(_WIN32)
+HANDLE g_watchdog = nullptr, g_report_done = nullptr;  // set as a report begins, and as it ends
+DWORD WINAPI watchdog_main(void*) {
+    for (;;) {
+        WaitForSingleObject(g_watchdog, INFINITE);
+        if (WaitForSingleObject(g_report_done, kReportSeconds * 1000) != WAIT_TIMEOUT) continue;  // it finished
+        break;
+    }
+    const intptr_t h = _get_osfhandle(2);
+    DWORD written = 0;
+    if (h != -1 && h != -2) WriteFile(reinterpret_cast<HANDLE>(h), kReportStuck, DWORD(sizeof kReportStuck - 1), &written, nullptr);
+    TerminateProcess(GetCurrentProcess(), 70);
+    return 0;
+}
+void arm_watchdog() {
+    if (g_watchdog) SetEvent(g_watchdog);
+}
+void disarm_watchdog() {
+    if (g_report_done) SetEvent(g_report_done);
+}
+void make_watchdog() {
+    if (g_watchdog) return;
+    // Made at start: a thread can't safely be started inside the handler (the system's loader lock
+    // may be what the crash left held).
+    g_watchdog = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_report_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const HANDLE t = g_watchdog && g_report_done
+                         ? CreateThread(nullptr, 64u << 10, watchdog_main, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)
+                         : nullptr;
+    if (t) {
+        CloseHandle(t);
+        return;
+    }
+    if (g_watchdog) CloseHandle(g_watchdog);
+    if (g_report_done) CloseHandle(g_report_done);
+    g_watchdog = g_report_done = nullptr;
+}
+#else
+void on_report_stuck(int) {
+    const ssize_t written = write(2, kReportStuck, sizeof kReportStuck - 1);
+    (void)written;
+    _exit(70);
+}
+void arm_watchdog() { alarm(kReportSeconds); }  // (async-signal-safe; SIGALRM's handler: make_watchdog)
+void disarm_watchdog() { alarm(0); }
+void make_watchdog() {
+    struct sigaction sa;
+    std::memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_report_stuck;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGALRM, &sa, nullptr);
+}
+#endif
 }  // namespace
 
 void report_crash(const char* what) {
@@ -267,17 +341,20 @@ void report_crash(const char* what) {
     }
     t_reporting = true;
     while (g_reporting.test_and_set(std::memory_order_acquire)) pause_a_moment();
+    arm_watchdog();
     if (g_last_words) g_last_words();
     std::fprintf(stderr, "qilin_run: crashed: %s\n", what);
     if (t_role) std::fprintf(stderr, "qilin_run: on %s\n", t_role);
     if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
+    disarm_watchdog();
     g_reporting.clear(std::memory_order_release);
     t_reporting = false;
 }
 
 void install_crash_handler() {
+    make_watchdog();
 #if defined(_WIN32)
     if (LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(on_exception); previous != on_exception)
         g_previous_filter = previous;
