@@ -13,8 +13,9 @@
 namespace qilin::rt {
 extern const NativeEntry g_natives[] = {{0, "", ""}};
 extern const size_t g_native_count = 0;
-extern const Symbol g_symbols[] = {{0, ""}};
-extern const size_t g_symbol_count = 0;
+// The SDK's default power and reset callbacks (OSSetPowerCallback's and OSSetResetCallback's first answers).
+extern const Symbol g_symbols[] = {{0x800E4AB0u, "__OSDefaultResetCallback"}, {0x800E4AC0u, "__OSDefaultPowerCallback"}};
+extern const size_t g_symbol_count = 2;
 void call(Context&, uint32_t target, uint32_t from) { bad_jump(from, target); }
 void report_profile() {}
 uint32_t disc_fst_size() { return 0; }
@@ -104,6 +105,24 @@ int main() {
         stopped = s.kind == rt::Stop::Trap && s.value == 12;
     }
     check(stopped, "OSPanic stops the run, as a trap at its line");
+
+    // The power and reset callbacks start as the SDK's defaults, which NULL puts back.
+    {
+        rt::Context k;
+        k.r[3] = 0x80005000u;
+        qilin_native_OSSetResetCallback(k);
+        const uint32_t first = k.r[3];
+        k.r[3] = 0;
+        qilin_native_OSSetResetCallback(k);
+        const uint32_t mine = k.r[3];
+        k.r[3] = 0x80005100u;
+        qilin_native_OSSetResetCallback(k);
+        check(first == 0x800E4AB0u && mine == 0x80005000u && k.r[3] == 0x800E4AB0u,
+              "OSSetResetCallback: the default first, the game's next, NULL putting the default back");
+        k.r[3] = 0x80005200u;
+        qilin_native_OSSetPowerCallback(k);
+        check(k.r[3] == 0x800E4AC0u, "OSSetPowerCallback answers the default power callback first");
+    }
 
     return failures ? 1 : 0;
 }

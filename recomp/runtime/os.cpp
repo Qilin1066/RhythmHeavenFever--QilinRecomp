@@ -90,17 +90,17 @@ QILIN_NATIVE(OSRegisterShutdownFunction) { os.shutdown_functions.push_back(c.r[3
 // The console's power and reset buttons: the game's callbacks, kept for when
 // the host maps a "power" or "reset" action to them. Each setter returns the
 // previous callback.
+// As the SDK's, each starts as its default callback (__OSDefaultPowerCallback,
+// __OSDefaultResetCallback), which NULL puts back: the first setter returned 0, which a game
+// keeping the old callback to call or to test took for none. (0 below: the default.)
 uint32_t g_power_cb = 0, g_reset_cb = 0;
-QILIN_NATIVE(OSSetPowerCallback) {
-    const uint32_t old = g_power_cb;
-    g_power_cb = c.r[3];
-    c.r[3] = old;
+uint32_t set_callback(uint32_t& slot, uint32_t to, const char* fallback) {
+    const uint32_t old = slot ? slot : symbol_address(fallback);
+    slot = to;
+    return old;
 }
-QILIN_NATIVE(OSSetResetCallback) {
-    const uint32_t old = g_reset_cb;
-    g_reset_cb = c.r[3];
-    c.r[3] = old;
-}
+QILIN_NATIVE(OSSetPowerCallback) { c.r[3] = set_callback(g_power_cb, c.r[3], "__OSDefaultPowerCallback"); }
+QILIN_NATIVE(OSSetResetCallback) { c.r[3] = set_callback(g_reset_cb, c.r[3], "__OSDefaultResetCallback"); }
 
 // base: where exit ends after the static destructors (sync; nop; li r3,0).
 QILIN_NATIVE_CODE(PPCHalt, 0x7C0004ACu, 0x60000000u, 0x38600000u) { throw Exit{0}; }

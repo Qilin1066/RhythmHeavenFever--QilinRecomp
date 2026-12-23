@@ -510,6 +510,9 @@ QILIN_NATIVE(PADInit) { c.r[3] = 1; }
 // port reports PAD_ERR_NO_CONTROLLER (-1), with no buttons or sticks; the
 // game then calls PADReset for those ports, as games probe empty ports.
 QILIN_NATIVE(PADRead) {
+    // Four 12-byte statuses: a pointer outside guest memory stops, naming it, as WPADRead's does
+    // (they were written through it into the host's memory).
+    require_guest_range(c.r[3], 48, c.lr - 4, "PADRead's statuses");
     for (uint32_t p = 0; p < 4; ++p) {
         const uint32_t st = c.r[3] + 12 * p;
         for (uint32_t i = 0; i < 12; ++i) poke8(st + i, 0);
