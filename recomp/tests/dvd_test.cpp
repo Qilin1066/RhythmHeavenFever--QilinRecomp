@@ -117,6 +117,33 @@ int main() {
     fs::rename(root / "files-gone", root / "files", rename_error);
     check(!rename_error && qilin::rt::open_disc(root), "the disc opens again with its files folder back");
 
+    // The SDK's path lookup: a '/' after a '/' goes back to the root; a component before a '/'
+    // names a directory (a file of that name is passed over).
+    {
+        const auto saved = qilin::rt::disc;
+        auto& en = qilin::rt::disc.entries;
+        en.clear();
+        en.resize(5);
+        en[0].dir = true, en[0].next = 5;
+        en[1].dir = true, en[1].name = "d", en[1].parent = 0, en[1].next = 3;
+        en[2].name = "f.dat";
+        en[3].name = "f2.dat";
+        en[4].dir = false, en[4].name = "e";  // a file "e" before a directory "e" would be passed over
+        check(qilin::rt::entry_of("d//f2.dat") == 3 && qilin::rt::entry_of("d//f.dat") == -1, "\"d//x\" is looked up from the root");
+        check(qilin::rt::entry_of("d/f.dat") == 2 && qilin::rt::entry_of("D/F.DAT") == 2 && qilin::rt::entry_of("/d/../d/f.dat") == 2 &&
+                  qilin::rt::entry_of("d/") == 1 && qilin::rt::entry_of("../f2.dat") == 3,
+              "paths: case, '..', a trailing '/'");
+        check(qilin::rt::entry_of("d/f.dat/") == -1 && qilin::rt::entry_of("e/x") == -1, "a file isn't a directory");
+        qilin::rt::disc = saved;
+    }
+    // A Shift-JIS name (a Japanese disc's) is found as the extraction writes it, its bytes as %XX;
+    // another tool's raw name is still the fallback.
+    { std::ofstream(root / "files" / "%83e.dat", std::ios::binary) << "J"; }
+    check(qilin::rt::host_file(root / "files", "\x83" "e.dat") == root / "files" / "%83e.dat",
+          "a Shift-JIS name is read from its escaped file");
+    check(qilin::rt::host_file(root / "files", "a.dat") == root / "files" / "a.dat", "an ASCII name is as it is");
+    fs::remove(root / "files" / "%83e.dat", ec);
+
     std::vector<uint8_t> memory(0x2000, 0xEE);
     qilin::rt::g_mem = memory.data() - 0x80000000u;
     constexpr uint32_t fi = 0x80000100u, buffer = 0x80001000u;
@@ -307,7 +334,9 @@ int main() {
               "an asynchronous read: nothing in the buffer at the call, the block busy (the drive was free)");
         async_read(fi2, 2, buffer2, 8, read2);
         check(rt::peek32(fi2 + rt::kCbState) == rt::kStateWaiting, "a second one waits behind it (WAITING)");
+        c.reserve = 1, c.reserve_addr = 0x80001F00u;  // an lwarx the interrupt comes between
         qilin::rt::wait_and_deliver(c);
+        check(c.reserve == 0, "an interrupt delivered clears the interrupted code's reservation (its stwcx. retries)");
         check(std::memcmp(memory.data() + 0x1000, "AAAAA", 5) == 0 && rt::peek32(fi + rt::kCbState) == rt::kStateEnd &&
                   rt::peek32(fi + rt::kCbTransferred) == 5 && !rt::g_calls.empty() && rt::g_calls.front() == Called{read1, 5, fi, false},
               "at the drive's interrupt: the bytes in the buffer, the block ended, then the callback");

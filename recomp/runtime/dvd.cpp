@@ -112,6 +112,12 @@ int32_t entry_of(const std::string& path) {
         const std::string part = path.substr(i, slash == std::string::npos ? std::string::npos : slash - i);
         const bool last = slash == std::string::npos;
         i = last ? path.size() + 1 : slash + 1;
+        // A '/' that starts a component (the path's first, or one right after another '/') goes
+        // back to the root, as the SDK's lookup does: "d//f" is "/f". It was read as "d/f".
+        if (part.empty() && !last) {
+            dir = 0;
+            continue;
+        }
         if (part.empty() || part == ".") {
             if (last) return static_cast<int32_t>(dir);
             continue;
@@ -123,7 +129,8 @@ int32_t entry_of(const std::string& path) {
         }
         uint32_t found = 0;
         for (uint32_t k = dir + 1; k < disc.entries[dir].next;) {
-            if (same_name(disc.entries[k].name, part)) {
+            // A component before a '/' names a directory: files of that name are passed over.
+            if (same_name(disc.entries[k].name, part) && (last || disc.entries[k].dir)) {
                 found = k;
                 break;
             }
@@ -182,6 +189,18 @@ struct Plan {
     std::filesystem::path assets;
 };
 
+// The host file of a disc path: as extracted (fst_host_path: a Shift-JIS name's bytes as %XX);
+// for a name with such bytes that isn't there, as the path's bytes (a folder another tool
+// extracted, in the system's code page), as before.
+std::filesystem::path host_file(const std::filesystem::path& assets, const std::string& path) {
+    const std::string escaped = qilin::fst_host_path(path);
+    if (escaped == path) return assets / std::filesystem::path(path);
+    std::error_code ec;
+    std::filesystem::path p = assets / std::filesystem::path(escaped);
+    if (std::filesystem::exists(p, ec)) return p;
+    return assets / std::filesystem::path(path);
+}
+
 void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {
     auto it = disc.by_offset.upper_bound(static_cast<uint32_t>(at >> 2));
     if (it != disc.by_offset.begin()) --it;
@@ -190,7 +209,7 @@ void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {
         const uint64_t start = uint64_t{f.disc_offset} << 2;
         const uint64_t lo = std::max(at, start), hi = std::min(at + count, start + f.size);
         if (lo >= hi) continue;
-        p.following.push_back(Piece{disc.assets / std::filesystem::path(f.path), lo - start, into + static_cast<uint32_t>(lo - at),
+        p.following.push_back(Piece{host_file(disc.assets, f.path), lo - start, into + static_cast<uint32_t>(lo - at),
                                     static_cast<uint32_t>(hi - lo)});
     }
 }
@@ -237,7 +256,7 @@ bool plan_read(uint32_t fi, uint32_t start, uint32_t addr, uint32_t length, uint
     }
     if (offset < e.size) {
         plan.has_main = true;
-        plan.main = Piece{disc.assets / std::filesystem::path(e.path), offset, 0, std::min(length, e.size - offset)};
+        plan.main = Piece{host_file(disc.assets, e.path), offset, 0, std::min(length, e.size - offset)};
     }
     return true;
 }

@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "compressed_disc.hpp"
+#include "disc_assets.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -193,7 +194,8 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
         const char* text = reinterpret_cast<const char*>(names.data()) + name_at;
         const void* end = std::memchr(text, 0, names.size() - name_at);
         if (!end) return fail(std::format("its file system table's entry {} has no name", i));
-        const std::string name(text, static_cast<const char*>(end));
+        // (A Japanese disc's Shift-JIS bytes as %XX: disc_assets.hpp. They stopped the extraction.)
+        const std::string name = fst_host_component(std::string_view(text, static_cast<const char*>(end)));
         if (!host_safe(name)) return fail(std::format("its file system table names a file \"{}\", which can't be a file's name here", name));
         if (!seen.back().insert(lower(name)).second)
             return fail(std::format("its file system table has two entries called \"{}\" in one folder", name));

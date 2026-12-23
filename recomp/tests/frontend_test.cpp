@@ -90,20 +90,21 @@ Cube make_cube() {
     for (size_t i = 0x9000; i < 0x9000 + 0x2345; ++i) d[i] = static_cast<uint8_t>(i * 13 + (i >> 8));
     // The FST at 0x6000: root, opening.bnr, dir1/, dir1/dir2/, dir1/dir2/file. GameCube offsets
     // are as they are (a Wii disc's are >> 2).
-    Bytes fst(5 * 12, 0), names;
+    Bytes fst(6 * 12, 0), names;
     const auto entry = [&](size_t i, bool dir, const char* name, uint32_t a, uint32_t b) {
         put32(fst, i * 12, (dir ? 0x01000000u : 0) | static_cast<uint32_t>(names.size()));
         put32(fst, i * 12 + 4, a);
         put32(fst, i * 12 + 8, b);
         names.insert(names.end(), name, name + std::strlen(name) + 1);
     };
-    entry(0, true, "", 0, 5);
+    entry(0, true, "", 0, 6);
     names.clear();
     put32(fst, 0, 0x01000000u);
     entry(1, false, "opening.bnr", 0x8000, 0x40);
     entry(2, true, Cube::kDeepDir1, 0, 5);
     entry(3, true, Cube::kDeepDir2, 2, 5);
     entry(4, false, Cube::kDeepFile, 0x9000, 0x2345);
+    entry(5, false, "\x83\x65\x83\x58\x83\x67.bin", 0x8000, 0x20);  // a Shift-JIS name (a Japanese disc's)
     fst.insert(fst.end(), names.begin(), names.end());
     while (fst.size() % 4) fst.push_back(0);
     std::memcpy(d.data() + 0x6000, fst.data(), fst.size());
@@ -142,6 +143,7 @@ void test_gamecube_images(const fs::path& root) {
         check(slurp(out / "sys" / "apploader.img") == cube.file_bytes(0x2440, 0x230), ext + ": apploader.img");
         check(slurp(out / "sys" / "main.dol") == cube.file_bytes(0x4000, 0x500), ext + ": main.dol");
         check(slurp(out / "files" / "opening.bnr") == cube.file_bytes(0x8000, 0x40), ext + ": opening.bnr");
+        check(slurp(out / "files" / "%83e%83X%83g.bin") == cube.file_bytes(0x8000, 0x20), ext + ": a Shift-JIS name, its bytes as %XX");
         check(slurp(out / "files" / Cube::kDeepDir1 / Cube::kDeepDir2 / Cube::kDeepFile) == cube.file_bytes(0x9000, 0x2345),
               ext + ": the deep file");
     }

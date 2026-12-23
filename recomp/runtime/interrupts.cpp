@@ -275,6 +275,11 @@ void deliver(Context& c) {
     t_delivering = false;
     g_enabled = level;
     c = saved;
+    // An exception clears the processor's reservation (the handlers' own lwarx/stwcx. pairs did,
+    // and the interrupted pair must not succeed over what they stored): the interrupted code's
+    // stwcx. fails and its loop tries again, as on the console. Restoring the context brought the
+    // reservation back, a lost update for a word both sides change.
+    c.reserve = 0;
 }
 
 }  // namespace
