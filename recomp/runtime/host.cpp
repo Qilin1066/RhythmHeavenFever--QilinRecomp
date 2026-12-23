@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -42,6 +43,7 @@
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "restart.hpp"
 #include "pause.hpp"
 #include "settings.hpp"
 
@@ -85,6 +87,12 @@ std::atomic<int> g_floor_ms{0};  // the least latency the open device can be hel
 // The output is on the settings' sound device by name (main thread; open_audio): false while it
 // is on the default because that device wasn't there, so its return can be followed.
 bool g_on_chosen_device = false;
+// What the open output was asked for (main thread; open_audio): the settings' device by name, the
+// short device buffer, exclusive mode. The menu's changes to them are compared with these as it
+// closes (audio_settings_changed), and the output opened again if one differs.
+std::string g_opened_device;
+bool g_opened_short = false, g_opened_exclusive = false;
+bool g_settings_reopen = false;  // the output is being opened again for the settings (its log says so)
 #if !defined(QILIN_IOS)  // (iOS follows its audio session's routes instead: g_ios_device_ms)
 double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
 #endif
@@ -365,7 +373,7 @@ void update_pad() {
         if (slot != g_pads.end()) by_channel[size_t(slot - g_pads.begin())] = bits & ~idle;
     }
     for (unsigned ch = 0; ch < g_pads.size(); ++ch)
-        g_pad_state[ch].store(g_pads[ch] ? kPadConnected | remote_buttons(by_channel[ch]) : 0, std::memory_order_relaxed);
+        g_pad_state[ch].store(g_pads[ch] ? kPadConnected | remote_buttons(by_channel[ch]) : 0, std::memory_order_release);
     g_pad_bits.store(all_bits, std::memory_order_relaxed);
     // A pad taking a channel whose motor the game has on already: it rumbles now, not from the
     // game's next change of it.
@@ -404,10 +412,19 @@ void pad_event(const SDL_Event& e) {
             pressed_on = open.pad;
             break;
         }
+    // The tap before the held state, as the keyboard's: a remote report between the two saw the
+    // press held without its tap, and the tap arriving at the next report read as a second press.
+    // A pad's first press takes its channel in update_pad, so its tap comes after that.
+    const auto tap = [&] {
+        if (!bits || !pressed_on) return false;
+        const auto slot = std::find(g_pads.begin(), g_pads.end(), pressed_on);
+        if (slot == g_pads.end()) return false;
+        g_pad_taps[size_t(slot - g_pads.begin())].fetch_or(remote_buttons(bits), std::memory_order_release);
+        return true;
+    };
+    const bool tapped = tap();
     update_pad();  // (a first press takes a channel here)
-    if (!bits || !pressed_on) return;
-    if (const auto slot = std::find(g_pads.begin(), g_pads.end(), pressed_on); slot != g_pads.end())
-        g_pad_taps[size_t(slot - g_pads.begin())].fetch_or(remote_buttons(bits), std::memory_order_relaxed);
+    if (!tapped) tap();
 }
 // While the menu is up it takes the controllers' and the mouse's events (the
 // game is paused and doesn't see them), but what is held is still followed
@@ -466,9 +483,12 @@ void detach_pad(SDL_JoystickID id) {
     for (auto it = g_open.begin(); it != g_open.end(); ++it)
         if (SDL_GetGamepadID(it->pad) == id) {
             std::fprintf(stderr, "qilin_run: controller: %s disconnected\n", SDL_GetGamepadName(it->pad));
+            // The channel's motor stays as the game set it: the keyboard's Wii Remote stays
+            // connected without the pad, and a pad taking it over while the game holds the rumble
+            // on rumbles at once (clearing it here left that pad still until the game's next
+            // change). A remote that does disconnect has its motor stopped by WPAD itself.
             if (const auto slot = std::find(g_pads.begin(), g_pads.end(), it->pad); slot != g_pads.end()) {
                 *slot = nullptr;
-                g_rumble[static_cast<size_t>(slot - g_pads.begin())] = false;
                 g_pad_taps[static_cast<size_t>(slot - g_pads.begin())].store(0, std::memory_order_relaxed);
             }
             SDL_CloseGamepad(it->pad);
@@ -657,6 +677,14 @@ void ios_audio_tick() {
 #endif
 
 bool open_audio(bool retry = false) {
+    // An output opened again because the menu changed its settings says what it does as the
+    // first one did (a device not there, exclusive mode refused): a retry after a loss is quiet.
+    const bool reopening = std::exchange(g_settings_reopen, false);
+    const bool quiet = retry && !reopening;
+    const char* const again = reopening ? " (the sound settings changed)" : retry ? " (the device is back)" : "";
+    g_opened_device = settings().sound_device;
+    g_opened_short = settings().audio_latency_ms < 30;
+    g_opened_exclusive = settings().exclusive_audio;
 #if defined(_WIN32)
     // Exclusive mode first (settings: [audio] exclusive): the device's
     // shortest period (3 ms on a USB interface, against 10 shared).
@@ -667,14 +695,15 @@ bool open_audio(bool retry = false) {
         if (wasapi::open(o, why)) {
             g_exclusive.store(true, std::memory_order_relaxed);
             std::fprintf(stderr, "qilin_run: audio%s: exclusive, %d Hz, %d channels, %s, a %.2f ms period\n",
-                         retry ? " (the device is back)" : "", o.rate, o.channels, o.sample, o.period_ms);
+                         again, o.rate, o.channels, o.sample, o.period_ms);
             set_audio_floor(o.period_ms);
             g_device_period_ms = o.period_ms;  // for the F3 readout (the device's buffer after the queue)
+            g_on_chosen_device = false;
             g_audio_serial.fetch_add(1);
             g_audio.store(o.stream);
             return true;
         }
-        if (!retry) std::fprintf(stderr, "qilin_run: audio: no exclusive mode (%s); sharing the device\n", why);
+        if (!quiet) std::fprintf(stderr, "qilin_run: audio: no exclusive mode (%s); sharing the device\n", why);
     }
     g_exclusive.store(false, std::memory_order_relaxed);
 #endif
@@ -706,7 +735,7 @@ bool open_audio(bool retry = false) {
                 if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && want == name) device = ids[i];
             SDL_free(ids);
         }
-        if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !retry)
+        if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !quiet)
             std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" isn't connected: the system's default\n", want.c_str());
     }
     SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
@@ -722,7 +751,7 @@ bool open_audio(bool retry = false) {
         stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     }
     if (!stream) {
-        if (!retry)
+        if (!quiet)
             std::fprintf(stderr, "qilin_run: no audio output (%s): the system or the driver can't open the default device; "
                                  "trying again every 2 s\n", SDL_GetError());
         return false;
@@ -731,17 +760,21 @@ bool open_audio(bool retry = false) {
     // target (play_audio).
     SDL_AudioSpec out{};
     int frames = 0;
-    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &out, &frames) && out.freq > 0)
-        std::fprintf(stderr, "qilin_run: audio%s: %d Hz, a %d-sample device buffer (%.1f ms), %u ms queued ahead\n",
-                     retry ? " (the device is back)" : "", out.freq, frames, 1000.0 * frames / out.freq, settings().audio_latency_ms);
+    const bool known = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &out, &frames) && out.freq > 0;
 #if defined(QILIN_IOS)
-    g_ios_device_ms = out.freq > 0 && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    g_ios_device_ms = known && frames > 0 ? 1000.0 * frames / out.freq : 0;
     g_ios_routes_seen = qilin_ios_audio_route_changes();
     ios_audio_output("");
 #else
-    g_device_period_ms = out.freq > 0 && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    g_device_period_ms = known && frames > 0 ? 1000.0 * frames / out.freq : 0;
     if (g_device_period_ms > 0) set_audio_floor(g_device_period_ms);
 #endif
+    // What is queued ahead as play_audio holds it: the setting, or the device's floor where that
+    // is higher (the log said the setting, a lag the device couldn't be held at).
+    if (known)
+        std::fprintf(stderr, "qilin_run: audio%s: %d Hz, a %d-sample device buffer (%.1f ms), %d ms queued ahead\n", again, out.freq,
+                     frames, 1000.0 * frames / out.freq,
+                     std::max(int(settings().audio_latency_ms), g_floor_ms.load(std::memory_order_relaxed)));
     g_on_chosen_device = on_chosen;
     g_audio_serial.fetch_add(1);
     g_audio.store(stream);
@@ -908,6 +941,11 @@ void apply_display_mode() {
                                              "(it must be on in the graphics driver).", hz, field_hz());
         else if (!settings().vsync)
             std::snprintf(note, sizeof note, "No vsync: frames are shown as soon as they're drawn (tearing).");
+        else if (!(hz > 0))
+            // (Some drivers and Wayland compositors give no refresh rate: "0.000 Hz: not a whole
+            // multiple" blamed the display for frames it may well show evenly.)
+            std::snprintf(note, sizeof note, "The display doesn't say its refresh rate: the game runs at its own %.2f Hz, not locked.",
+                          field_hz());
         else
             std::snprintf(note, sizeof note, "%.3f Hz: not a whole multiple of the game's %.2f Hz, so frames are shown unevenly%s.", hz,
                           field_hz(), full ? "" : g_have_fullscreen_mode ? " (full screen switches to a mode that suits)" : "");
@@ -926,21 +964,38 @@ bool hidden() {
 // The window: the largest whole multiple of the picture (640x480 at 4:3,
 // 854x480 at 16:9) that fits nine tenths of the settings' display's usable
 // area, centred on it.
-SDL_Window* open_window() {
+// On a display whose usable area is smaller than the picture itself (a small panel, a large
+// scale setting: 854 points wide doesn't fit 800), the largest size in the picture's shape that
+// fits: the window opened at 1x reached past the screen's edges, its title bar or its bottom
+// out of reach.
+void window_size_for(SDL_DisplayID display, int& w, int& h) {
     const uint32_t width = console().widescreen ? 854 : 640, height = 480;
-    uint32_t scale = 1;
+    w = int(width), h = int(height);
     SDL_Rect usable{};
+    if (!SDL_GetDisplayUsableBounds(display, &usable) || usable.w <= 0 || usable.h <= 0) return;
+    const uint32_t room_w = uint32_t(usable.w) * 9 / 10, room_h = uint32_t(usable.h) * 9 / 10;
+    if (width > room_w || height > room_h) {
+        const double f = std::min(double(room_w) / width, double(room_h) / height);
+        w = std::max(160, int(width * f)), h = std::max(120, int(height * f));
+        return;
+    }
+    uint32_t scale = 1;
+    while (width * (scale + 1) <= room_w && height * (scale + 1) <= room_h) ++scale;
+    w = int(width * scale), h = int(height * scale);
+}
+
+SDL_Window* open_window() {
     const SDL_DisplayID display = chosen_display();
-    if (SDL_GetDisplayUsableBounds(display, &usable))
-        while (width * (scale + 1) <= uint32_t(usable.w) * 9 / 10 && height * (scale + 1) <= uint32_t(usable.h) * 9 / 10) ++scale;
+    int size_w = 0, size_h = 0;
+    window_size_for(display, size_w, size_h);
 #if defined(QILIN_IOS)
     // The whole screen, always (the status bar hidden with it), its surface
     // from a Metal layer (gx_vulkan.cpp's init_vulkan).
-    return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
+    return SDL_CreateWindow(kGameName, size_w, size_h, SDL_WINDOW_METAL | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
 #elif defined(QILIN_ANDROID)
     // The whole screen, always (the activity's, landscape: run.cpp's hints),
     // its surface from SDL's Vulkan support as on the desktops.
-    return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
+    return SDL_CreateWindow(kGameName, size_w, size_h, SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
 #endif
     // Made on its display, then full screen: a full-screen window moved afterwards stays on the
     // display it was made full screen on (the main one), and the chosen monitor was ignored.
@@ -951,12 +1006,12 @@ SDL_Window* open_window() {
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kGameName);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, at);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, at);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, int(width * scale));
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, int(height * scale));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, size_w);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, size_h);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, Sint64(flags));
     SDL_Window* w = props ? SDL_CreateWindowWithProperties(props) : nullptr;
     if (props) SDL_DestroyProperties(props);
-    if (!w) w = SDL_CreateWindow(kGameName, int(width * scale), int(height * scale), flags);
+    if (!w) w = SDL_CreateWindow(kGameName, size_w, size_h, flags);
     if (w) {
         SDL_SetWindowMinimumSize(w, 160, 120);
         if (!hidden() && settings().fullscreen && !SDL_SetWindowFullscreen(w, true))  // borderless, at the desktop's mode
@@ -1029,7 +1084,7 @@ bool controller_connected(unsigned channel) {
 }
 
 uint16_t controller_buttons(unsigned channel) {
-    return static_cast<uint16_t>(g_pad_state[channel].load(std::memory_order_relaxed));
+    return static_cast<uint16_t>(g_pad_state[channel].load(std::memory_order_acquire));
 }
 
 uint16_t take_key_taps() {
@@ -1199,16 +1254,116 @@ int sound_path_ms() { return g_ios_path_ms.load(std::memory_order_relaxed); }
 const std::string& mode_note() { return g_mode_note; }
 void display_settings_changed() { apply_display_mode(); }
 
-#if defined(QILIN_ANDROID)
+int controller_channel(uint32_t id) {
+    if (SDL_Gamepad* pad = SDL_GetGamepadFromID(SDL_JoystickID(id)))
+        for (unsigned ch = 0; ch < g_pads.size(); ++ch)
+            if (g_pads[ch] == pad) return int(ch);
+    return -1;
+}
+
+AudioOutput audio_output() {
+    AudioOutput o;
+    o.open = g_audio.load(std::memory_order_relaxed) != nullptr;
+#if defined(_WIN32)
+    o.exclusive = g_exclusive.load(std::memory_order_relaxed);
+#endif
+    o.short_buffer = g_opened_short;
+    o.on_chosen_device = g_on_chosen_device;
+    o.device = g_opened_device;
+    o.floor_ms = g_floor_ms.load(std::memory_order_relaxed);
+    return o;
+}
+
+void audio_settings_changed() {
+    if (hidden()) return;
+    const Settings& s = settings();
+    const bool changed = s.sound_device != g_opened_device || (s.audio_latency_ms < 30) != g_opened_short ||
+                         s.exclusive_audio != g_opened_exclusive;
+    if (!changed) return;
+#if defined(_WIN32)
+    // The exclusive output's own thread pulls from its stream until the program ends (wasapi.cpp
+    // has no way to stop it): kept, and the menu says the change waits for the next start.
+    if (g_exclusive.load(std::memory_order_relaxed)) return;
+#endif
+    // The menu's choice of device, the short device buffer for a latency under 30 ms, or
+    // exclusive mode took effect only at the next start (SDL takes them only as the output
+    // opens). Let go of now, while the game is parked, and the main loop opens it again as
+    // the settings say.
+    SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed);
+    if (!stream) return;  // (none open: the main loop's next try opens it so)
+    if (!g_audio.compare_exchange_strong(stream, nullptr)) return;
+    std::fprintf(stderr, "qilin_run: audio: the sound settings changed: opening the output again\n");
+    retire_audio(stream);
+    reap_audio();  // gone before the new one opens (exclusive mode is refused while it's open)
+    g_settings_reopen = true;
+}
+
+void place_window(uint32_t display) {
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+    (void)display;  // (the whole screen, always)
+#else
+    if (!g_window) return;
+    const bool full = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
+    // SDL changes a window's state as the system gets to it: left full screen without waiting,
+    // the move below was dropped by some systems, and the window went back to full screen on
+    // the display it had (the menu's choice of display then did nothing to a full-screen one).
+    if (full) {
+        SDL_SetWindowFullscreen(g_window, false);
+        SDL_SyncWindow(g_window);
+    }
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MAXIMIZED) {
+        SDL_RestoreWindow(g_window);
+        SDL_SyncWindow(g_window);
+    }
+    // Its size kept where it fits the new display; otherwise (a 4x window from a 4K display on a
+    // 1080p one, past its edges) the size the game would open at there.
+    int w = 0, h = 0, fit_w = 0, fit_h = 0;
+    SDL_GetWindowSize(g_window, &w, &h);
+    window_size_for(SDL_DisplayID(display), fit_w, fit_h);
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_DisplayID(display), &usable) && (w > usable.w || h > usable.h))
+        SDL_SetWindowSize(g_window, fit_w, fit_h);
+    const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(SDL_DisplayID(display)));
+    SDL_SetWindowPosition(g_window, at, at);
+    SDL_SyncWindow(g_window);
+    if (full && !SDL_SetWindowFullscreen(g_window, true))
+        std::fprintf(stderr, "qilin_run: can't go full screen on the display chosen: %s\n", SDL_GetError());
+#endif
+}
+
 void show_fatal(const char* message) {
     static std::atomic<bool> shown{false};  // a stop while showing one: the first is enough
     if (shown.exchange(true)) return;
+#if defined(QILIN_IOS)
+    ios::show_fatal(message);
+#elif defined(QILIN_ANDROID)
     const std::string text = std::string(message) +
                              "\n\nOn the start screen, Save troubleshooting log keeps the log (qilin_run.log) where you choose.";
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Beat the Beat stopped", text.c_str(), nullptr))
         std::fprintf(stderr, "qilin_run: can't show the message: %s\n", SDL_GetError());
-}
+#else
+    // A desktop started from a shortcut or by double-clicking the program: the window went away
+    // with no word of why. The player kit's launcher shows the stop and the log itself, and a
+    // scripted run has nobody to click the box.
+    if (!windowed() || bot::active() || env_flag("QILIN_HIDDEN") || started_by_launcher()) return;
+    std::string text = message;
+    if (const std::filesystem::path dir = game_data_dir(); !dir.empty())
+        text += "\n\nWhat happened is in the log: " + qilin::utf8_path(dir / "qilin_run.log") + "\nIt is kept until the next start.";
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Beat the Beat stopped", text.c_str(), g_window))
+        std::fprintf(stderr, "qilin_run: can't show the message: %s\n", SDL_GetError());
 #endif
+}
+
+void stop_rumble() {
+    // Through SDL's own list of opened pads (it locks them): any thread, while the main
+    // thread may be attaching or dropping one.
+    int n = 0;
+    if (SDL_JoystickID* ids = SDL_GetGamepads(&n)) {
+        for (int i = 0; i < n; ++i)
+            if (SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i])) SDL_RumbleGamepad(pad, 0, 0, 0);
+        SDL_free(ids);
+    }
+}
 
 void rumble(unsigned channel, bool on) {
     if (g_rumble[channel].exchange(on) == on || !g_wake_event) return;
@@ -1289,6 +1444,11 @@ bool run(const std::function<void()>& game) {
         std::fprintf(stderr, "qilin_run: no window: %s\n", SDL_GetError());
         return false;
     }
+    g_show_stop = show_fatal;  // a stop is said in a box from here (show_fatal says when not)
+    // The focus as the window opens: its events only say a change, so a window that opened behind
+    // another (started from the launcher, or the player went elsewhere while it loaded) played
+    // its sound with "mute when not in front" on until it had been in front once.
+    g_unfocused.store((SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !hidden(), std::memory_order_relaxed);
     if (!gx::init_vulkan(g_window)) return false;
     if (!hidden()) open_audio();
     rebuild_controls();
@@ -1382,6 +1542,10 @@ bool run(const std::function<void()>& game) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+            // Android and iPadOS ending the app (its activity destroyed, the system's terminate):
+            // as a quit, the game parked first so a save in hand isn't cut in half, and the
+            // settings written. It went unhandled, and the process was simply ended.
+            case SDL_EVENT_TERMINATING:
                 if (menu.is_open()) save_settings();
                 menu.finish_pending_capture();
                 quit();
@@ -1555,6 +1719,10 @@ bool run(const std::function<void()>& game) {
             g_mouse_held = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0;
             update_keys();
             update_pad();
+            // The axes' press crossings start from where they are now: the menu takes their
+            // events, so a trigger or stick held as it opened stayed "pressed" in them, and the
+            // first press after it closed was no press (RT is the Wii Remote's B by default).
+            for (OpenPad& open : g_open) open.axis_taps = open.axes;
             g_menu_open = menu.is_open();
             apply_rumble();
         }

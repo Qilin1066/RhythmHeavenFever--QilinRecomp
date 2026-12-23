@@ -13,6 +13,10 @@ namespace qilin::rt::host {
 
 inline constexpr unsigned kRemoteChannels = 4;
 
+// Set by run() once the window is up: how report_stop shows what stopped the
+// game (show_fatal, below). Unset in the tests and windowless runs.
+inline void (*g_show_stop)(const char* message) = nullptr;
+
 #ifdef QILIN_HEADLESS_ONLY
 inline bool windowed() { return false; }
 inline uint16_t keyboard_buttons() { return 0; }
@@ -23,7 +27,12 @@ inline void play_audio(const int16_t*, uint32_t) {}
 inline bool controller_connected(unsigned) { return false; }
 inline uint16_t controller_buttons(unsigned) { return 0; }
 inline void rumble(unsigned, bool) {}
+inline void stop_rumble() {}
+inline void show_fatal(const char*) {}
 #else
+// Every controller's motors off now, from any thread: as the program ends
+// (no teardown runs), so none goes on buzzing after the game has gone.
+void stop_rumble();
 // The Wii Remote's rumble, on the controller playing it (if it can).
 void rumble(unsigned channel, bool on);
 // Whether this run has a window, audio and the keyboard.
@@ -41,11 +50,12 @@ bool run(const std::function<void()>& game);
 // if it gets through, else returns false.
 bool self_test_display();
 #endif
-#if defined(QILIN_ANDROID)
-// Android: nobody sees the app's log, so what stopped the game is shown
-// before the app ends (with how to save the log); once, from any thread.
+// What stopped the game, shown before the program ends; once, from any
+// thread. Android: nobody sees the app's log (said with how to save it). The
+// desktops: in a message box naming the log, unless the player kit's
+// launcher started the game (it shows the stop itself) or the run is
+// scripted (no window, a hidden one, the bot).
 void show_fatal(const char* message);
-#endif
 // qilin_run --controllers: lists the game devices SDL sees and shows the
 // Wii Remote buttons the controllers make as they're pressed, for `seconds`.
 bool test_controllers(unsigned seconds);
@@ -87,6 +97,25 @@ int sound_path_ms();
 // menu's refresh settings changed: the mode and the lock are worked out again.
 const std::string& mode_note();
 void display_settings_changed();
+// The Wii Remote channel a controller (an SDL_JoystickID) plays, for the menu; -1 while it has
+// none (no press yet, or every one taken).
+int controller_channel(uint32_t id);
+// The sound output as it is now, for the menu (main thread): open, Windows' exclusive mode, the
+// short device buffer asked for, on the settings' device by name, the device name it was opened
+// for (empty: the system's default), and the least latency it can be held at (ms).
+struct AudioOutput {
+    bool open = false, exclusive = false, short_buffer = false, on_chosen_device = false;
+    std::string device;
+    int floor_ms = 0;
+};
+AudioOutput audio_output();
+// The menu closing (the game still parked): the output is opened again if its device, the short
+// device buffer (a latency under 30 ms) or exclusive mode changed. An exclusive output open now
+// is kept until the next start.
+void audio_settings_changed();
+// The window moved to a display (an SDL_DisplayID), centred there, full screen again there if it
+// was, and made smaller where it wouldn't fit it.
+void place_window(uint32_t display);
 #endif
 
 }  // namespace qilin::rt::host

@@ -19,11 +19,15 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
+#include "host.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "restart.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
 
@@ -83,11 +87,17 @@ void wait_turn() {
 
 [[noreturn]] void end_process(int code) {
     // As run.cpp's end(): a settings save asked for just before (F3, F11, the
-    // remote's speaker volume from WPADSaveConfig) is written first.
+    // remote's speaker volume from WPADSaveConfig) is written first; a controller left rumbling
+    // stops; OSRestart's status starts the game again (restart.hpp).
+    host::stop_rumble();
     finish_settings_saves(2000);
     std::fflush(stdout);
     std::fflush(stderr);
     flush_log();
+    if (code == kExitRestart) {
+        restart_process();  // (comes back only if it couldn't: the run ends as a quit)
+        code = 0;
+    }
     std::_Exit(code);
 }
 
@@ -137,6 +147,26 @@ bool dead(uint32_t t) {
     return state == 0 || state == kMoribund;
 }
 
+// The stack OSCreateThread gave a thread: its base (the top) and its end (the lowest word), where
+// it writes OS_THREAD_STACK_MAGIC, which the SDK's OSCheckActiveThreads looks for.
+constexpr uint32_t kStackBase = 772, kStackEnd = 776, kStackMagic = 0xDEADBABEu;
+
+// A thread that has run past the end of its stack has overwritten whatever lies below it (often
+// another thread's stack or a heap block), and the game goes wrong somewhere else, later: said
+// once per thread, at the switch away from it, where it is seen first.
+void check_stack(uint32_t t, uint32_t sp) {
+    static std::map<uint32_t, bool> told;  // (one guest thread runs at a time)
+    const uint32_t base = ld(t + kStackBase), end = ld(t + kStackEnd);
+    if (!end || end % 4 || !guest_range_ok(end, 4) || base <= end) return;
+    const bool marker = ld(end) != kStackMagic, below = sp && sp < end;
+    if ((!marker && !below) || told[t]) return;
+    told[t] = true;
+    std::fprintf(stderr,
+                 "qilin_run: guest thread %08X has run past the end of its stack (%08X-%08X%s): what lies below it is "
+                 "overwritten\n",
+                 t, end, base, below ? ", its stack pointer below it" : ", its end marker overwritten");
+}
+
 // OSLoadContext's part: run `next`, and come back when this thread is chosen
 // again (as OSSaveContext returning 1 in the original).
 void switch_to(uint32_t next) {
@@ -149,6 +179,20 @@ void switch_to(uint32_t next) {
         // after, the next thread may already be rewriting its OSThread.
         self_dead = dead(t_self);
         if (self_dead) g_hosts.erase(t_self);
+        // Any other thread that has ended meanwhile (cancelled or exited by another thread:
+        // OSCancelThread) will never run again, but its host thread waited for its turn for the
+        // rest of the run, with its stack, until the OSThread was used for a new thread: told to
+        // end now, as OSInitContext tells one.
+        for (auto it = g_hosts.begin(); it != g_hosts.end();) {
+            const uint32_t t = it->first;
+            if (t != t_self && t != next && guest_range_ok(t, kState + 2) && dead(t)) {
+                ++g_gen[t];
+                g_turn[t].notify_all();
+                it = g_hosts.erase(it);
+            } else {
+                ++it;
+            }
+        }
         const uint32_t gen = g_gen[next];
         auto it = g_hosts.find(next);
         if (it == g_hosts.end() || it->second.gen != gen) {
@@ -209,17 +253,23 @@ uint32_t select_thread(Context& c, bool yield) {
         // exception, in which case it never comes back here. Interrupts
         // aren't delivered that way by this runtime.
         if (peek16(cur + kCtxState) & kCtxStateExc) throw Stop{Stop::Unsupported, g.select, cur};
+        check_stack(cur, c.r[1]);
     }
     if (ld(g.bits) == 0) {
         // Idle, as the original: no current thread, the idle context, and
         // interrupts on until one makes a thread ready. If nothing could
-        // ever do that, the game is stuck: stop and say so.
+        // ever do that, the game is stuck: stop and say so, with what each
+        // thread waits for (the stop's own report has only this one's).
         guest_call(c, ld(g.callback), cur, 0);
         poke32(kCurrentThread, 0);
         set_current_context(g.idle);
         set_interrupts_enabled(true);
         while (ld(g.bits) == 0)
-            if (!wait_and_deliver(c)) throw Stop{Stop::Idle, g.select, cur};
+            if (!wait_and_deliver(c)) {
+                std::fprintf(stderr, "qilin_run: no guest thread can run, and nothing is due that could make one ready:\n");
+                report_threads();
+                throw Stop{Stop::Idle, g.select, cur};
+            }
         set_interrupts_enabled(false);
         static uint32_t clear = 0;
         if (!clear) clear = require_function("OSClearContext");
@@ -312,8 +362,62 @@ const char* state_name(uint16_t state) {
 
 bool guest_word_ok(uint32_t a) { return a % 4 == 0 && guest_range_ok(a, 4); }
 
-void report_thread(uint32_t t, const Host* h) {
-    if (!guest_range_ok(t, kActiveNext + 8)) {
+// What a waiting thread waits for, from what it sleeps on: VI's retrace queue, another thread's
+// join queue (OSJoinThread), or a message queue's send or receive queue (OSMessageQueue: the
+// send queue, the receive queue, the array, its size, the first and the count used). A queue in
+// a structure of the game's own is only named.
+constexpr uint32_t kJoinQueue = 744;
+bool message_queue(uint32_t mq, uint32_t& count, uint32_t& used) {
+    if (mq % 4 || !guest_range_ok(mq, 32)) return false;
+    count = ld(mq + 20), used = ld(mq + 28);
+    const uint32_t array = ld(mq + 16), first = ld(mq + 24);
+    return count >= 1 && count <= 65536 && used <= count && first < count && guest_range_ok(array, 4 * count);
+}
+
+void say_wait(uint32_t t, uint32_t queue, const std::map<uint32_t, bool>& threads) {
+    uint32_t count = 0, used = 0;
+    if (queue == retrace_queue()) {
+        std::fprintf(stderr, ", waiting for the next retrace (VIWaitForRetrace)");
+    } else if (queue >= kJoinQueue && threads.contains(queue - kJoinQueue) && queue - kJoinQueue != t) {
+        std::fprintf(stderr, ", waiting for thread %08X to end (OSJoinThread)", queue - kJoinQueue);
+    } else if (message_queue(queue - 8, count, used) && used == 0) {
+        std::fprintf(stderr, ", waiting to receive from message queue %08X (empty, room for %u)", queue - 8, count);
+    } else if (message_queue(queue, count, used) && used == count) {
+        std::fprintf(stderr, ", waiting to send to message queue %08X (full, %u messages)", queue, count);
+    } else {
+        std::fprintf(stderr, ", sleeping on queue %08X", queue);
+    }
+}
+
+// The mutex a thread waits for (OSMutex: its queue, the thread holding it, how many times it is
+// locked), and whether the threads holding it wait in turn for one the first holds: a deadlock,
+// which on the console as here leaves them waiting for good.
+void say_mutex(uint32_t t, uint32_t mutex) {
+    if (mutex % 4 || !guest_range_ok(mutex, 16)) {
+        std::fprintf(stderr, ", waiting for mutex %08X", mutex);
+        return;
+    }
+    std::fprintf(stderr, ", waiting for mutex %08X (held by thread %08X, locked %d time(s))", mutex, ld(mutex + 8),
+                 static_cast<int32_t>(ld(mutex + 12)));
+    std::string cycle;
+    uint32_t m = mutex;
+    for (unsigned n = 0; n < 64; ++n) {
+        const uint32_t owner = ld(m + 8);
+        if (!owner || owner % 4 || !guest_range_ok(owner, kMutexWaited + 4)) return;
+        char step[40];
+        std::snprintf(step, sizeof step, " -> %08X -> %08X", m, owner);
+        cycle += step;
+        if (owner == t) {
+            std::fprintf(stderr, ", in a deadlock: %08X%s", t, cycle.c_str());
+            return;
+        }
+        m = ld(owner + kMutexWaited);
+        if (!m || m % 4 || !guest_range_ok(m, 16)) return;
+    }
+}
+
+void report_thread(uint32_t t, const Host* h, const std::map<uint32_t, bool>& threads) {
+    if (!guest_range_ok(t, kStackEnd + 4)) {
         std::fprintf(stderr, "qilin_run: guest thread %08X: outside guest memory\n", t);
         return;
     }
@@ -321,9 +425,18 @@ void report_thread(uint32_t t, const Host* h) {
     const uint32_t mutex = ld(t + kMutexWaited), queue = ld(t + kQueue);
     std::fprintf(stderr, "qilin_run: guest thread %08X: %s (state %u), priority %u (base %u), suspended %d time(s)", t, state_name(state),
                  state, ld(t + kPriority), ld(t + kBasePriority), static_cast<int32_t>(ld(t + kSuspend)));
-    if (state == kWaiting && queue) std::fprintf(stderr, ", sleeping on queue %08X", queue);
+    if (state == kWaiting && queue && queue != mutex) say_wait(t, queue, threads);  // (a mutex's queue: said below)
     else if (queue) std::fprintf(stderr, ", in queue %08X", queue);
-    if (mutex) std::fprintf(stderr, ", waiting for mutex %08X", mutex);
+    if (mutex) say_mutex(t, mutex);
+    // Its stack, and whether it has run past the end (the end marker OSCreateThread wrote is gone,
+    // or the stack pointer, as last synced, is outside it).
+    const uint32_t base = ld(t + kStackBase), end = ld(t + kStackEnd);
+    if (end && end % 4 == 0 && base > end && guest_range_ok(end, 4)) {
+        std::fprintf(stderr, ", stack %08X-%08X", end, base);
+        if (ld(end) != kStackMagic) std::fprintf(stderr, " (its end marker is overwritten: it has overflowed)");
+        else if (h && h->ctx && (h->ctx->r[1] < end || h->ctx->r[1] > base))
+            std::fprintf(stderr, " (its stack pointer %08X is outside it)", h->ctx->r[1]);
+    }
     // (A host thread goes when its guest thread ends: one without, not ended, hasn't run yet.)
     const bool ended = state == 0 || state == kMoribund;
     std::fprintf(stderr, "%s\n", !h && !ended      ? " (it hasn't run yet)"
@@ -340,15 +453,19 @@ void report_threads() {
     // Every thread on the OS's active list, the ones that never ran (created and still suspended,
     // often what a stuck game waits on) included, then any host thread's that isn't on it.
     std::map<uint32_t, bool> told;
+    std::vector<uint32_t> order;
     uint32_t t = guest_word_ok(kActiveHead) ? ld(kActiveHead) : 0;
     for (unsigned n = 0; t && n < 256 && !told.contains(t); ++n) {
         told[t] = true;
-        const auto it = g_hosts.find(t);
-        report_thread(t, it == g_hosts.end() ? nullptr : &it->second);
+        order.push_back(t);
         t = guest_range_ok(t + kActiveNext, 4) ? ld(t + kActiveNext) : 0;
     }
-    for (const auto& [ht, h] : g_hosts)
-        if (!told.contains(ht)) report_thread(ht, &h);
+    for (const auto& entry : g_hosts)
+        if (!told.contains(entry.first)) told[entry.first] = true, order.push_back(entry.first);
+    for (const uint32_t each : order) {
+        const auto it = g_hosts.find(each);
+        report_thread(each, it == g_hosts.end() ? nullptr : &it->second, told);
+    }
 }
 
 void wait_forever() {

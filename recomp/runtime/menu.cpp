@@ -93,17 +93,6 @@ std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
     return out;
 }
 
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: one display, the whole screen
-// Centres the window on a display; full screen moves with it.
-void move_to_display(SDL_Window* w, SDL_DisplayID id) {
-    const bool full = (SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN) != 0;
-    if (full) SDL_SetWindowFullscreen(w, false);
-    const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(id));
-    SDL_SetWindowPosition(w, at, at);
-    if (full) SDL_SetWindowFullscreen(w, true);
-}
-#endif
-
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
 // Escape, or a controller's B (its "back"), in a question the menu asks: ImGui closes an ordinary
@@ -167,11 +156,41 @@ std::string input_label(const Binding& b) {
     if (b.kind != Binding::kKey) return binding_label(b);
     const SDL_Scancode place = SDL_GetScancodeFromName(b.key.c_str());
     const char* label = place == SDL_SCANCODE_UNKNOWN ? nullptr : SDL_GetKeyName(SDL_GetKeyFromScancode(place, SDL_KMOD_NONE, false));
+    // A key the settings file names that SDL doesn't know (a typing slip, another program's
+    // name for it) presses nothing (host.cpp's rebuild_controls): said on it, where it showed
+    // as if it worked.
+    if (place == SDL_SCANCODE_UNKNOWN) return binding_label(b) + " (no such key: does nothing)";
     if (!label || !*label) return binding_label(b);
     for (const char* at = label; *at;)
         if (SDL_StepUTF8(&at, nullptr) > 0xFF) return binding_label(b);
     return label;
 }
+
+// A key the system takes for itself as it is let go: the Windows key (Super on Linux) opens the
+// Start menu or the desktop's overview, and the game's window loses the focus in the middle of
+// a song at every press. Not taken for a control. (A Mac's Command key does nothing alone.)
+bool system_key(SDL_Scancode code) {
+#if defined(__APPLE__)
+    (void)code;
+    return false;
+#else
+    return code == SDL_SCANCODE_LGUI || code == SDL_SCANCODE_RGUI;
+#endif
+}
+
+#if !defined(QILIN_IOS)  // (iPadOS: the system's own output, chosen in Control Centre)
+// Whether SDL lists a playback device of this name now.
+bool sound_device_connected(const std::string& want) {
+    bool found = false;
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n && !found; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && want == name) found = true;
+        SDL_free(ids);
+    }
+    return found;
+}
+#endif
 
 }  // namespace
 
@@ -324,6 +343,8 @@ bool Menu::handle(const SDL_Event& e) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 capture_ = -1, wait_release_ = true, note_ = "Cancelled: unchanged.";
+            } else if (name && *name && system_key(e.key.scancode)) {
+                note_ = std::string(name) + " is the system's (letting it go opens its menu, and the game loses the window): press another.";
             } else if (name && *name && !key_reserved(name)) {
                 bind(capture_, Binding::kKey, 0, name);
             } else if (name && *name) {
@@ -403,6 +424,7 @@ void Menu::close() {
     if (open_) {
         save();
         gx::apply_display_settings();  // the game is still parked: the renderer is ours
+        host::audio_settings_changed();  // and the sound: its device, buffer or exclusive mode, now
     }
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = opening_ = peek_ = false;
@@ -770,9 +792,14 @@ void Menu::controls_page() {
 #else
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard and mouse play the Wii Remote.");
 #endif
+    // Which Wii Remote each plays (each takes one at its first press): with two controllers, or a
+    // virtual pad beside the real one, nothing said which was player one's.
     for (int i = 0; i < n; ++i) {
         const char* name = SDL_GetGamepadNameForID(ids[i]);
-        ImGui::BulletText("%s", name ? name : "A controller");  // each takes a Wii Remote at its first press
+        if (const int channel = host::controller_channel(ids[i]); channel >= 0)
+            ImGui::BulletText("%s: Wii Remote %d", name ? name : "A controller", channel + 1);
+        else
+            ImGui::BulletText("%s: no Wii Remote yet (its first button press takes a free one)", name ? name : "A controller");
     }
     SDL_free(ids);
     // Dual Play with the keyboard and one controller: the keyboard on Wii Remote 2 (settings.hpp's
@@ -878,27 +905,40 @@ void Menu::display_page() {
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        SDL_SetWindowFullscreen(window_, full);
-        s.fullscreen = full;
+        // As F11's: kept only if it happened, and a refusal said (the box ticked and the setting
+        // saved full screen while the window stayed as it was, with no word of why).
+        if (SDL_SetWindowFullscreen(window_, full)) {
+            s.fullscreen = full;
+        } else {
+            banner_ = std::string("Full screen couldn't be switched: ") + SDL_GetError();
+            banner_until_ = SDL_GetTicks() + kBannerMs;
+            std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+        }
     }
     {
         const std::string current = s.monitor.empty() ? "The main display" : s.monitor;
+        const auto displays = named_displays();
         if (ImGui::BeginCombo("Display", current.c_str())) {
             if (ImGui::Selectable("The main display", s.monitor.empty())) {
                 s.monitor.clear();
-                move_to_display(window_, SDL_GetPrimaryDisplay());
+                host::place_window(SDL_GetPrimaryDisplay());
             }
             int i = 0;
-            for (const auto& [id, name] : named_displays()) {
+            for (const auto& [id, name] : displays) {
                 ImGui::PushID(i++);
                 if (ImGui::Selectable(name.c_str(), name == s.monitor)) {
                     s.monitor = name;
-                    move_to_display(window_, id);
+                    host::place_window(id);
                 }
                 ImGui::PopID();
             }
             ImGui::EndCombo();
         }
+        // The settings' display unplugged (a laptop away from its monitor): named above as if the
+        // window were on it.
+        if (!s.monitor.empty() &&
+            std::none_of(displays.begin(), displays.end(), [&](const auto& d) { return d.second == s.monitor; }))
+            ImGui::TextDisabled("Not connected: the game opens on the main display until it is.");
     }
 #endif
 
@@ -968,13 +1008,26 @@ void Menu::display_page() {
     if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s.audio_latency_ms = uint32_t(latency);
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
+    const host::AudioOutput output = host::audio_output();
+    // The lag used, where the device can't be held as low as the setting (the slider said 5 ms
+    // while the sound was 14 behind).
+    if (output.open && output.floor_ms > int(s.audio_latency_ms))
+        ImGui::TextDisabled("This sound device can't be held under %d ms: %d ms is used.", output.floor_ms, output.floor_ms);
 #if !defined(QILIN_IOS)
-    // (SDL takes the device's buffer size only as it opens the output: said, as the setting
-    // otherwise looked to give a lag the device's longer buffer still held it above.)
-    if (s.audio_latency_ms < 30) ImGui::TextDisabled("Under 30 ms the device's short buffer is asked for at the next start.");
+    // (SDL takes the device's buffer size only as it opens the output: the output opens again as
+    // the menu closes, with the short buffer under 30 ms and the device's own above.)
+    if (output.open && !output.exclusive && (s.audio_latency_ms < 30) != output.short_buffer)
+        ImGui::TextDisabled(s.audio_latency_ms < 30 ? "The device's short buffer is asked for as this menu closes."
+                                                    : "The device's own buffer is used again as this menu closes.");
 #endif
 #if defined(_WIN32)
-    ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s.exclusive_audio);
+    ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag", &s.exclusive_audio);
+    if (output.exclusive && (!s.exclusive_audio || !s.sound_device.empty()))
+        ImGui::TextDisabled("The device stays the game's alone until the next start.");
+    else if (s.exclusive_audio && !s.sound_device.empty())
+        ImGui::TextDisabled("Exclusive sound is the system's default device's: the device chosen below is shared.");
+    else if (s.exclusive_audio && !output.exclusive)
+        ImGui::TextDisabled("Taken as this menu closes, unless another program has the device to itself.");
 #endif
     ImGui::Checkbox("Mute when the game isn't in front", &s.mute_unfocused);
 #if !defined(QILIN_IOS)  // iPadOS: the system's own output, chosen in Control Centre
@@ -995,7 +1048,15 @@ void Menu::display_page() {
             }
             ImGui::EndCombo();
         }
-        ImGui::TextDisabled("From the next start. The default follows the system's when it changes; exclusive sound is the default device's.");
+        // It took effect only at the next start, as the line here said: the output moves as the
+        // menu closes now (host.cpp's audio_settings_changed).
+        if (!s.sound_device.empty() && !sound_device_connected(s.sound_device))
+            ImGui::TextDisabled("Not connected: the system's default plays, and the sound moves to it when it is plugged in.");
+        else if (s.sound_device != output.device && !output.exclusive)
+            ImGui::TextDisabled("The sound moves to it as this menu closes.");
+        else if (s.sound_device != output.device)
+            ImGui::TextDisabled("From the next start (the device is the game's alone until then).");
+        ImGui::TextDisabled("The default follows the system's when it changes; exclusive sound is the default device's.");
     }
 #endif
 #if defined(QILIN_IOS)

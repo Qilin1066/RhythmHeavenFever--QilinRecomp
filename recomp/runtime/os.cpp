@@ -14,6 +14,7 @@
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "restart.hpp"
 
 namespace {
 
@@ -269,13 +270,28 @@ std::string guest_text(uint32_t addr, size_t most) {
     return out;
 }
 
+// One conversion, at whatever length it comes to: a 512-byte piece cut a padded or long one
+// ("%-600s", a long string with a width) short.
+template <class T>
+void append_formatted(std::string& out, const std::string& spec, T value) {
+    char piece[512];
+    const int n = std::snprintf(piece, sizeof piece, spec.c_str(), value);
+    if (n < 0) return;
+    if (size_t(n) < sizeof piece) {
+        out.append(piece, size_t(n));
+        return;
+    }
+    std::string big(size_t(n) + 1, '\0');
+    std::snprintf(big.data(), big.size(), spec.c_str(), value);
+    out.append(big.data(), size_t(n));
+}
+
 // printf's formatting of `format` with a variadic call's arguments from
 // register `first_gpr` on (C99's conversions and lengths, as MSL's vprintf
 // takes them). For a message the game shows as it ends: at most 4 KB.
 std::string format_guest(const std::string& format, const Context& c, unsigned first_gpr) {
     GuestArgs args(c, first_gpr);
     std::string out;
-    char piece[512];
     for (size_t i = 0; i < format.size() && out.size() < 4096;) {
         if (format[i] != '%') {
             out += format[i++];
@@ -330,8 +346,7 @@ std::string format_guest(const std::string& format, const Context& c, unsigned f
                               : longs == 2 ? static_cast<int8_t>(args.word())
                               : longs == 1 ? static_cast<int16_t>(args.word())
                                            : static_cast<int32_t>(args.word());
-            std::snprintf(piece, sizeof piece, (spec + "lld").c_str(), static_cast<long long>(v));
-            out += piece;
+            append_formatted(out, spec + "lld", static_cast<long long>(v));
             break;
         }
         case 'u':
@@ -339,27 +354,23 @@ std::string format_guest(const std::string& format, const Context& c, unsigned f
         case 'x':
         case 'X': {
             const uint64_t v = longs == 4 ? args.dword() : longs == 2 ? uint8_t(args.word()) : longs == 1 ? uint16_t(args.word()) : args.word();
-            std::snprintf(piece, sizeof piece, (spec + "ll" + conv).c_str(), static_cast<unsigned long long>(v));
-            out += piece;
+            append_formatted(out, spec + "ll" + conv, static_cast<unsigned long long>(v));
             break;
         }
         case 'c':
-            std::snprintf(piece, sizeof piece, (spec + "c").c_str(), static_cast<int>(static_cast<unsigned char>(args.word())));
-            out += piece;
+            append_formatted(out, spec + "c", static_cast<int>(static_cast<unsigned char>(args.word())));
             break;
         case 's': {
             const std::string text = guest_text(args.word(), precision >= 0 ? size_t(precision) : 1024);
             if (spec == "%" || spec.size() == 1) {
                 out += text;  // (whole: a piece's buffer would cut a long one)
             } else {
-                std::snprintf(piece, sizeof piece, (spec + "s").c_str(), text.c_str());
-                out += piece;
+                append_formatted(out, spec + "s", text.c_str());
             }
             break;
         }
         case 'p':
-            std::snprintf(piece, sizeof piece, "0x%08X", args.word());
-            out += piece;
+            append_formatted(out, "0x%08X", args.word());
             break;
         case 'f':
         case 'F':
@@ -369,8 +380,7 @@ std::string format_guest(const std::string& format, const Context& c, unsigned f
         case 'G':
         case 'a':
         case 'A':
-            std::snprintf(piece, sizeof piece, (spec + conv).c_str(), args.fp());
-            out += piece;
+            append_formatted(out, spec + conv, args.fp());
             break;
         case 'n': args.word(); break;  // where to store the count: nothing is stored
         case '%': out += '%'; break;
@@ -383,9 +393,12 @@ std::string format_guest(const std::string& format, const Context& c, unsigned f
 // OSPanic(file, line, format, ...): the SDK prints and halts. The message is
 // formatted with its arguments, as the console prints it, with where it came
 // from, and the run stops.
+// Its file name and format are read as %s reads a string: a pointer outside memory, or text
+// running on past the limit, is named or cut rather than stopping the run over it (which put a
+// stop about the string in place of the panic's own message).
 QILIN_NATIVE(OSPanic) {
-    const std::string file = guest_cstring(c.r[3], 256, c.lr - 4, "OSPanic's file name");
-    const std::string message = format_guest(guest_cstring(c.r[5], 1024, c.lr - 4, "OSPanic's message"), c, 6);
+    const std::string file = guest_text(c.r[3], 256);
+    const std::string message = format_guest(guest_text(c.r[5], 2048), c, 6);
     std::fprintf(stderr, "qilin_run: OSPanic in %s line %u: %s\n", file.c_str(), c.r[4], message.c_str());
     throw Stop{Stop::Trap, c.lr - 4, c.r[4]};
 }
@@ -398,13 +411,18 @@ QILIN_NATIVE(OSPanic) {
 }
 QILIN_NATIVE(OSReturnToMenu) { leave("returns to the Wii Menu"); }
 QILIN_NATIVE(OSReturnToDataManager) { leave("returns to Data Management"); }
-QILIN_NATIVE(OSRestart) { leave("restarts"); }
+// OSRestart(resetCode): the HOME Menu's Reset, or the game starting itself again. It ended the
+// run as a quit, so Reset closed the game: the game starts again from the disc (restart.hpp).
+QILIN_NATIVE(OSRestart) {
+    std::fprintf(stderr, "qilin_run: the game restarts (OSRestart, reset code %08X): it starts again\n", c.r[3]);
+    throw Exit{kExitRestart};
+}
 QILIN_NATIVE(OSShutdownSystem) { leave("turns the console off"); }
 
 // ---- reports ----
 // OSRegisterVersion(const char* id) reports the library's version string.
-QILIN_NATIVE(OSRegisterVersion) {
-    std::fprintf(stderr, "[game] %s\n", guest_cstring(c.r[3], 256, c.lr - 4, "OSRegisterVersion's text").c_str());
-}
+// Only shown: a string the runtime can't read whole (longer than 256 characters, outside
+// memory) is shown as far as it goes, where it stopped the game, which the console never does.
+QILIN_NATIVE(OSRegisterVersion) { std::fprintf(stderr, "[game] %s\n", guest_text(c.r[3], 256).c_str()); }
 
 }  // namespace

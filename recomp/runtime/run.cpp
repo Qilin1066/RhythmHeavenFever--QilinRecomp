@@ -8,7 +8,8 @@
 // replaced function, the hardware address or the instruction, and where it
 // was reached from. Exit status: 0 the game ended itself, 1 it stopped,
 // 2 the runtime couldn't start, 3 the time limit (QILIN_RUN_SECONDS) ended
-// it, 4 another copy of the game has the data folder, 70 it crashed
+// it, 4 another copy of the game has the data folder, 5 the game asked to start again
+// (OSRestart: restart.hpp), 70 it crashed
 // (report.hpp: the report is in the log). Runtime code:
 // no std::format.
 #include <cctype>
@@ -36,6 +37,7 @@
 #include "path.hpp"
 #include "profile.hpp"
 #include "report.hpp"
+#include "restart.hpp"
 #include "save_history.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
@@ -106,10 +108,17 @@ std::string folder_advice(const std::filesystem::path& folder) {
 // Once guest threads exist on host threads, the process ends without
 // running static destructors under them.
 [[noreturn]] void end(int code) {
+    // A controller the game left rumbling stops: SDL ends a request's time from its own updates,
+    // which a process that has gone never runs (a stop or the game's own end buzzed on).
+    rt::host::stop_rumble();
     rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
     std::fflush(stdout);
     std::fflush(stderr);
     rt::flush_log();
+    if (code == rt::kExitRestart) {
+        rt::restart_process();  // (comes back only if it couldn't: the run ends as a quit)
+        code = 0;
+    }
     std::_Exit(code);
 }
 
@@ -167,6 +176,7 @@ static int qilin_run_main(int argc, char** argv) {  // Android's main (below) ru
 int main(int argc, char** argv) {
 #endif
     // UTF-8 on Windows too (not the ANSI code page): a disc folder may have any name.
+    rt::remember_command_line(argc, argv);  // (as given: OSRestart starts the program again with it)
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count();
     argv = command_line.values();

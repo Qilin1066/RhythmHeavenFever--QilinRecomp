@@ -283,6 +283,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/settings.cpp
     recomp/runtime/bot.cpp
     recomp/runtime/report.cpp
+    recomp/runtime/restart.cpp
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
@@ -812,6 +813,12 @@ add_executable(qilin_wpad_test recomp/tests/wpad_test.cpp recomp/runtime/input.c
 target_link_libraries(qilin_wpad_test PRIVATE qilin_runtime qilin_warnings)
 qilin_tool(qilin_wpad_test)
 add_test(NAME qilin_wpad_test COMMAND qilin_wpad_test)
+# The DSP mixer and AI (audio.cpp) on synthetic guest memory: ADPCM, loops, SRC, mixing, the command list's checks.
+add_executable(qilin_audio_test recomp/tests/audio_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
+    recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp)
+target_link_libraries(qilin_audio_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_audio_test)
+add_test(NAME qilin_audio_test COMMAND qilin_audio_test)
 # OS font metrics and texture materialization on synthetic guest memory.
 add_executable(qilin_os_font_test recomp/tests/os_font_test.cpp recomp/runtime/coherence.cpp)
 target_include_directories(qilin_os_font_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -863,6 +870,13 @@ set_tests_properties(qilin_crash_report_test_old_log_stuck PROPERTIES TIMEOUT 30
 # Their folders (the 80 MiB log's) removed after them, however they ended (it can't itself: the log is open until it exits).
 add_test(NAME qilin_crash_report_test_log_cleanup COMMAND qilin_crash_report_test log-cleanup)
 set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLEANUP qilin_log_cap)
+add_test(NAME qilin_crash_report_test_guest_fault COMMAND qilin_crash_report_test guest-fault)
+set_tests_properties(qilin_crash_report_test_guest_fault PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*guest address C0001234: MEM1's uncached mirror[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_two_faults COMMAND qilin_crash_report_test two-faults)
+set_tests_properties(qilin_crash_report_test_two_faults PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details"
+    FAIL_REGULAR_EXPRESSION "crashed:.*crashed:")
 endif()
 # A capture's files (F9: capture.cpp's PNG and tar writers), read back by an
 # independent reading of each format (Ridge Racer 7's, Mario Kart: Double
@@ -876,7 +890,7 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher settings lock move move-held xdg-relative)
+foreach(mode game launcher settings lock move move-held move-into-launcher xdg-relative)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
@@ -915,6 +929,12 @@ find_package(Java QUIET COMPONENTS Runtime Development)
 if(Python3_FOUND AND Java_FOUND)
     add_test(NAME qilin_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
              --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+endif()
+# guest.hpp's floating-point and quantisation helpers against the differential test's own model
+# (tools/difftest/paired.py), on seeded random operands: no disc needed.
+if(Python3_FOUND)
+    add_test(NAME qilin_paired_model_test COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/paired_model_test.py
+             --tests $<TARGET_FILE:qilin_tests>)
 endif()
 
 

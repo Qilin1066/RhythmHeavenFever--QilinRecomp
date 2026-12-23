@@ -20,6 +20,7 @@
 #include <set>
 #include <system_error>
 #include <thread>
+#include <vector>
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
@@ -493,7 +494,12 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         // Names and the words a setting takes in any case (VSync = True, as editors and people
         // write them); free text (a display's, a device's name) and key names stay as written.
         const std::string key = lower(trim(line.substr(0, eq)));
-        if (section != "?" && !seen.insert(section + "\n" + key).second) return bad(key + " is set again: the first is kept");
+        // Counted once it has read: a first line refused (left at the default) let no later
+        // line of the same key set it, and the message said "the first is kept" of a value
+        // that never was.
+        const std::string id = section + "\n" + key;
+        if (section != "?" && seen.contains(id)) return bad(key + " is set again: the first is kept");
+        const auto read = [&]() -> bool {
         const std::string word = lower(value);
         bool ok = true;
         auto boolean = [&](bool& out) {
@@ -625,6 +631,10 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             return bad("no setting " + (section.empty() ? key : "[" + section + "] " + key));
         }
         return ok;
+        };
+        if (!read()) return false;
+        if (section != "?") seen.insert(id);
+        return true;
         };
         if (one()) continue;
         if (!problems) return false;
@@ -893,6 +903,49 @@ std::filesystem::path game_data_dir() {
                 return before;
             }
             std::fprintf(stderr, "qilin_run: moved %s to %s\n", qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str());
+        } else if (std::filesystem::is_directory(before, ec) && std::filesystem::is_directory(now, ec) &&
+                   !std::filesystem::exists(now / "nand", ec) && !std::filesystem::exists(now / "beatthebeat.ini", ec)) {
+            // The new place exists, but holds none of the game's own (no saves, no settings): the
+            // player kit's launcher makes it first, for its disc choice and build. Its being there
+            // stopped the move above for good, so a player who took the launcher kept playing from
+            // an empty save. What the old folder holds moves in beside the launcher's files, one
+            // entry at a time; a name in both stays where it is. If one can't move (held open),
+            // those moved go back and this run plays from the old place, to try again next start.
+            std::vector<std::filesystem::path> moved;
+            bool failed = false;
+            std::vector<std::filesystem::path> names;  // (listed first: not renamed while the listing runs)
+            // (Stepped with an error code: a range-for's step throws on a read error, out of the
+            // data folder's lookup at start.)
+            for (std::filesystem::directory_iterator it(before, ec), end; !ec && it != end; it.increment(ec))
+                names.push_back(it->path().filename());
+            if (ec) {
+                std::fprintf(stderr, "qilin_run: can't list %s (%s): playing from the old place; the move is tried again at the next start\n",
+                             qilin::utf8_path(before).c_str(), ec.message().c_str());
+                names.clear(), failed = true;
+            }
+            for (const auto& name : names) {
+                const std::filesystem::path to = now / name;
+                if (std::filesystem::exists(to, ec)) continue;
+                std::filesystem::rename(before / name, to, ec);
+                if (ec) {
+                    std::fprintf(stderr, "qilin_run: can't move %s to %s (%s): playing from the old place; the move is tried again at the next start\n",
+                                 qilin::utf8_path(before / name).c_str(), qilin::utf8_path(to).c_str(), ec.message().c_str());
+                    failed = true;
+                    break;
+                }
+                moved.push_back(name);
+            }
+            if (failed) {
+                for (const auto& name : moved) {
+                    std::error_code back;
+                    std::filesystem::rename(now / name, before / name, back);
+                }
+                return before;
+            }
+            if (!moved.empty())
+                std::fprintf(stderr, "qilin_run: moved what %s held into %s\n", qilin::utf8_path(before).c_str(), qilin::utf8_path(now).c_str());
+            std::error_code gone;
+            std::filesystem::remove(before, gone);  // (only if nothing is left in it)
         }
         return now;
     }();

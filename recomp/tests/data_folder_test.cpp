@@ -95,6 +95,31 @@ int main(int argc, char** argv) {
 #endif
         check(qilin::rt::lock_data_folder(0), "once let go, it can be taken again");
         qilin::rt::unlock_data_folder();
+    } else if (mode == "move-into-launcher") {
+        // The launcher made the new folder first (its disc choice and build): the old folder's saves
+        // still move in, beside its files, and a name in both stays as it is.
+#if defined(_WIN32)
+        const char* per_user = "LOCALAPPDATA";
+#elif defined(__APPLE__)
+        const char* per_user = "HOME";
+#else
+        const char* per_user = "XDG_DATA_HOME";
+#endif
+        if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", {}) || !set_env(per_user, chosen)) return 2;
+        namespace fs = std::filesystem;
+        const fs::path data = qilin::rt::user_data_base(), before = data / "BeatTheBeat-QilinComp", now = data / "qilin" / "beatthebeat";
+        fs::create_directories(before / "nand", ec);
+        std::ofstream(before / "nand" / "save.bin") << "the save";
+        std::ofstream(before / "launcher-disc.txt") << "old";
+        fs::create_directories(now, ec);
+        std::ofstream(now / "launcher-disc.txt") << "the launcher's";
+        check(qilin::rt::game_data_dir() == now, "the run is in the new place");
+        check(fs::exists(now / "nand" / "save.bin", ec), "with the old folder's saves");
+        std::ifstream kept(now / "launcher-disc.txt");
+        std::string text;
+        std::getline(kept, text);
+        check(text == "the launcher's", "a name in both stays as the new place has it");
+        check(fs::exists(before / "launcher-disc.txt", ec) && !fs::exists(before / "nand", ec), "the old copy of it stays behind, the rest moved");
     } else if (mode == "move" || mode == "move-held") {
 #if defined(_WIN32)
         const char* per_user = "LOCALAPPDATA";
@@ -136,7 +161,7 @@ int main(int argc, char** argv) {
         check(qilin::rt::user_data_base() == base / "absolute", "an absolute one is used");
 #endif
     } else {
-        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held | xdg-relative\n");
+        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held | move-into-launcher | xdg-relative\n");
         return 2;
     }
     std::filesystem::remove_all(base, ec);

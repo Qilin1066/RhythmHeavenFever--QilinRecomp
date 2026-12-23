@@ -7,9 +7,7 @@
 #if defined(QILIN_IOS)
 #include "ios.hpp"
 #endif
-#if defined(QILIN_ANDROID)
 #include "host.hpp"
-#endif
 
 #include <algorithm>
 #include <cinttypes>
@@ -126,6 +124,9 @@ uint32_t require_function(const char* name) {
     if (!a) {
         std::fprintf(stderr, "qilin_run: the lift has no (or more than one) function named %s\n", name);
         std::fflush(stderr);
+        // Onto the console (the launcher's pipe) too: ended at once, the line reached only the
+        // log file, and the launcher showed the game stopping with no reason.
+        if (g_flush_log) g_flush_log();
         std::_Exit(2);
     }
     return a;
@@ -158,6 +159,11 @@ bool in_mem1(uint32_t a) {
 void report_context() {
     if (!t_context) return;
     const Context& c = *t_context;
+    // The guest thread this host thread runs: the OS's current thread (low memory), which is it
+    // while it has the run token, as when it stops or crashes. A report sent on its own then
+    // says which of the game's threads it was (the thread report names them by the same address).
+    if (const uint32_t current = g_mem ? peek32(0x800000E4u) : 0) std::fprintf(stderr, "qilin_run: guest thread %08" PRIX32 " (the OS's current thread)\n", current);
+    else if (g_mem) std::fprintf(stderr, "qilin_run: no current guest thread (the scheduler is idle)\n");
     std::fprintf(stderr, "qilin_run: registers (as last synced): r1 %08" PRIX32 " r3 %08" PRIX32 " r4 %08" PRIX32
                          " r5 %08" PRIX32 " r6 %08" PRIX32 " r7 %08" PRIX32 " r8 %08" PRIX32 " lr %08" PRIX32 "\n",
                  c.r[1], c.r[3], c.r[4], c.r[5], c.r[6], c.r[7], c.r[8], c.lr);
@@ -169,13 +175,25 @@ void report_stack(const Context& c) {
     // The back chain: each frame's first word is the caller's stack
     // pointer, and the caller's frame keeps the return address at +4.
     std::fprintf(stderr, "qilin_run: guest call stack:\n");
+    char where[400];
+    // First the link register: where the function running now (the one whose frame r1 is) was
+    // called from, or what it last called. The walk below starts at its caller's frame, so
+    // without it a waiting thread's report left out the function it waits in.
+    if (in_mem1(c.lr)) {
+        describe(where, sizeof where, c.lr);
+        std::fprintf(stderr, "    %s (the link register)\n", where);
+    }
     uint32_t sp = c.r[1];
-    for (unsigned depth = 0; depth < 24 && in_mem1(sp) && (sp & 7) == 0; ++depth) {
+    constexpr unsigned kMostFrames = 48;
+    for (unsigned depth = 0; in_mem1(sp) && (sp & 7) == 0; ++depth) {
         const uint32_t back = peek32(sp);
         if (!in_mem1(back) || back <= sp || (back & 7) != 0 || !in_mem1(back + 7)) break;  // its +4 word mapped too
         const uint32_t lr = peek32(back + 4);
         if (!in_mem1(lr)) break;
-        char where[400];
+        if (depth == kMostFrames) {  // (said, not cut without a word)
+            std::fprintf(stderr, "    ... (more frames)\n");
+            break;
+        }
         describe(where, sizeof where, lr);
         std::fprintf(stderr, "    %s\n", where);
         sp = back;
@@ -232,9 +250,10 @@ void report_stop(const Stop& s) {
     // Nobody sees an app's log: the stop is shown before the app ends.
     std::fflush(stderr);
     ios::show_fatal("The game stopped: it reached something the recompilation can't do yet.");
-#elif defined(QILIN_ANDROID) && !defined(QILIN_HEADLESS_ONLY)  // (the tests have no window)
+#else
+    // Android, and the desktops when no launcher shows it (host::show_fatal); unset in the tests.
     std::fflush(stderr);
-    host::show_fatal("The game stopped: it reached something the recompilation can't do yet.");
+    if (host::g_show_stop) host::g_show_stop("The game stopped: it reached something the recompilation can't do yet.");
 #endif
 }
 
