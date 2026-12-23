@@ -48,7 +48,9 @@ void prepare_crash_stack();
 // What this host thread is, for a crash on it ("the render thread"): a
 // string that lives as long as the program. Guest threads need none.
 void set_thread_role(const char* role);
-// Report a crash: `what`, this thread's role, then g_crash_details.
+// Report a crash: `what`, this thread's role, then g_crash_details. The
+// program's last report: the caller ends the program after it, and another
+// thread's crash waits (unreported) for that end.
 void report_crash(const char* what);
 // More for the report, from the part that knows the guest (native.cpp's
 // report_crash_context: this thread's guest registers and call stack);

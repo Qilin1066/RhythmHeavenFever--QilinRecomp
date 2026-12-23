@@ -349,8 +349,11 @@ void report_crash(const char* what) {
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
     disarm_watchdog();
-    g_reporting.clear(std::memory_order_release);
-    t_reporting = false;
+    // The lock stays held: every caller ends the program next. Released here, a second thread
+    // that faulted with this one (waiting above) took it in the moment before the process ended
+    // and wrote a second report after the first (CI saw it on macOS arm64);
+    // it now waits until the end. (t_reporting stays set too: this thread faulting again on its
+    // way out is said in a line rather than waiting on its own lock.)
 }
 
 void install_crash_handler() {
