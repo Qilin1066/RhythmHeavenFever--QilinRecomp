@@ -2339,9 +2339,8 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
 // GXSetIndTexMtx's matrix as GX holds it: each element in 11 bits with 10 of fraction, the
 // float's 1024 times truncated and wrapped (the SDK's conversion: 1.0 becomes -1.0; the
 // PowerPC's fctiwz saturates out of range and gives 0x80000000 for a NaN, so both wrap to 0).
-// The scale exponent: the SDK writes it biased by 17 in 6 bits, of which the hardware reads
-// the low 5 (bits 22-23 of the first two registers, bit 22 of the third: the other Qilin
-// recomps' BP decoders, recorder.cpp's "Indirect matrices"), pack_indirect below.
+// The scale exponent: the SDK writes it biased by 17 in 6 bits, two at bits 22-23 of each of
+// the three registers, and the hardware reads all six (gx.hpp's indirect_scale_exp), pack_indirect below.
 int32_t indirect_element(float v) {
     const float x = v * 1024.0f;
     const int32_t i = !(x == x) || x <= -2147483648.0f ? std::numeric_limits<int32_t>::min()
@@ -2386,7 +2385,7 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
                 return static_cast<int32_t>((uint32_t(indirect_element(lo)) & 0xFFFFu) | uint32_t(indirect_element(hi)) << 16);
             };
             out[0] = pair(m.m[0], m.m[1]), out[1] = pair(m.m[2], m.m[3]), out[2] = pair(m.m[4], m.m[5]);
-            out[3] = ((m.scale_exp + 17) & 31) - 17;  // the 5 bits the hardware reads (indirect_element)
+            out[3] = indirect_scale_exp(m.scale_exp);  // the 6 bits the hardware reads (-17 to 46)
         }
         w |= kIndLookup;
     }

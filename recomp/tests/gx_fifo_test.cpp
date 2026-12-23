@@ -171,6 +171,20 @@ int main() {
     check(gx::scissor_box_offset(1) == 0 && gx::scissor_box_offset(static_cast<uint32_t>(-1)) == -2 && gx::scissor_box_offset(17) == 16,
           "an odd scissor box offset is the even one below it");
 
+    // GXSetIndTexMtx's scale exponent: biased by 17 in six bits, two in each of matrix 0's registers
+    // (BP 0x06-0x08), the top two in the third; the renderer keeps all six (it kept five: 2^15 drew as 2^-17).
+    {
+        gx::State ind{};
+        const auto exp_of = [&](uint32_t biased) {
+            gx::load_bp(ind, 0x06u << 24 | (biased & 3u) << 22);
+            gx::load_bp(ind, 0x07u << 24 | ((biased >> 2) & 3u) << 22);
+            gx::load_bp(ind, 0x08u << 24 | ((biased >> 4) & 3u) << 22);
+            return gx::indirect_scale_exp(ind.ind_mtx[0].scale_exp);
+        };
+        check(exp_of(17) == 0 && exp_of(0) == -17 && exp_of(31) == 14 && exp_of(32) == 15 && exp_of(63) == 46,
+              "an indirect matrix's scale exponent from its three registers: six bits, -17 to 46");
+        check(gx::indirect_scale_exp(20) == 20 && gx::indirect_scale_exp(47) == -17, "GXSetIndTexMtx's exponent kept to its six bits");
+    }
     // A vertex whose position index is all ones is left out (the vertex loader skips it).
     {
         gx::State st{};

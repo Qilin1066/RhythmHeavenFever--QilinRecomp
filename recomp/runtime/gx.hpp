@@ -215,6 +215,9 @@ std::array<uint32_t, 4> fog_registers(uint8_t type, float start, float end, floa
 std::array<float, 3> fog_constants(const State& s);
 // The fog type the registers name (0: none).
 uint8_t fog_type_of(uint32_t c_reg);
+// An indirect matrix's scale exponent as the hardware holds it (GXSetIndTexMtx): biased by 17 in six
+// bits, two at bits 22-23 of each of the matrix's three registers, so -17 to 46, wrapping past them.
+inline int indirect_scale_exp(int scale_exp) { return ((scale_exp + 17) & 63) - 17; }
 
 // GXLoadTlut's copy of TLUT `name` into TMEM: s.tlut[name]'s entries from its data address,
 // snapshotted (Tlut::bytes, hash). A table's format changed after the copy (a display list's
