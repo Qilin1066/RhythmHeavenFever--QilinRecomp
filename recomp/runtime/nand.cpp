@@ -47,6 +47,9 @@ namespace {
 // NAND results, as the game's callers test them (CBackupManager: 0 is fine,
 // -12 means "not there yet", anything else is an error).
 constexpr int32_t kOk = 0, kAccess = -1, kExists = -6, kInvalid = -8, kMaxFd = -10, kNoExists = -12, kOpenFd = -14, kUnknown = -64;
+// The NAND's blocks used up (a full disk here): the result a game says "not enough space" for,
+// where it said a corrupt NAND (UNKNOWN) or a refused one (ACCESS).
+constexpr int32_t kMaxBlocks = -9;
 // The flash's file system keeps a name in 12 bytes (its table's entries hold no more): a longer
 // component is refused by IOS (as invalid), however roomy the host's folder.
 constexpr size_t kMaxName = 12;
@@ -158,6 +161,7 @@ Kind kind_of(const std::filesystem::path& p) {
 }
 // A host failure as IOS would give it: ACCESS for a permission refused, else UNKNOWN.
 int32_t host_error(const std::error_code& ec) {
+    if (ec == std::errc::no_space_on_device || ec == std::errc::file_too_large) return kMaxBlocks;
     return ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted ? kAccess : kUnknown;
 }
 
@@ -243,7 +247,7 @@ QILIN_NATIVE(NANDCreate) {
 #else
     std::FILE* file = std::fopen(p.c_str(), "wbx");
 #endif
-    if (!file) c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : kAccess);
+    if (!file) c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : errno == ENOSPC ? kMaxBlocks : kAccess);
     else c.r[3] = static_cast<uint32_t>(std::fclose(file) == 0 ? kOk : kAccess);
 }
 
@@ -317,12 +321,15 @@ QILIN_NATIVE(NANDWrite) {
     // library's rule, which a file stream's buffer keeps): put where the read
     // left it, or the write may land elsewhere (Punch-Out's fix).
     f->stream.seekp(f->stream.tellg());
+    errno = 0;
     f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
+    f->stream.flush();  // (a full disk shows here, not at the close, and is said as one)
+    const bool full = !f->stream && (errno == ENOSPC || errno == EFBIG);
     f->written = true;
     // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
     // write after a failed one could otherwise leave a file with a hole that closes as saved.
     if (!f->stream) f->failed = true;
-    c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(kUnknown);
+    c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(full ? kMaxBlocks : kUnknown);
 }
 
 struct FileBounds {

@@ -70,8 +70,15 @@ void on_purecall() {
     std::_Exit(70);
 }
 #endif
+LPTOP_LEVEL_EXCEPTION_FILTER g_previous_filter = nullptr;  // the C runtime's (install_crash_handler)
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
+#if defined(_MSC_VER)
+    // Microsoft's C++ throw nothing caught (0xE06D7363): its runtime's own filter, replaced here,
+    // is what makes it the current exception and calls std::terminate, whose report then says the
+    // exception's message (on_terminate). Without it the report said only its code.
+    if (r.ExceptionCode == 0xE06D7363u && g_previous_filter) return g_previous_filter(e);
+#endif
     // A C++ throw under GCC's or LLVM's runtime on Windows (MinGW, zig) is an SEH exception
     // whose code is 0x20474343 ("GCC" with bit 29: thrown, unwinding or forced unwinding in
     // the top byte). One that reaches this filter has no catch: the unwinder expects the
@@ -175,7 +182,8 @@ void report_crash(const char* what) {
 
 void install_crash_handler() {
 #if defined(_WIN32)
-    SetUnhandledExceptionFilter(on_exception);
+    if (LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(on_exception); previous != on_exception)
+        g_previous_filter = previous;
     std::signal(SIGABRT, on_abort);
 #if defined(_MSC_VER)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);

@@ -192,6 +192,9 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
         if (end == std::string::npos) break;
         at = end + 1;
     }
+    // Dolphin's marker for a replacement whose mipmaps are drawn by hand (..._14_arb.png): the
+    // same texture, its levels made here. Such files were passed over without a word.
+    if (parts.size() > 1 && parts.front() == "tex1" && parts.back() == "arb") parts.pop_back();
     const auto hex = [](std::string_view v, uint64_t& out) {
         if (v.size() != 16) return false;
         out = 0;
@@ -452,10 +455,18 @@ void TexturePacks::run() {
             continue;
         }
         auto image = std::make_unique<PackImage>();
-        if (load_png(job.file, image->width, image->height, image->pixels, error)) {
-            image->levels = job.mipmapped ? std::bit_width(std::max(image->width, image->height)) : 1u;
-            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
-        } else {
+        bool loaded = false;
+        try {  // (out of memory here ended the program with no word, and left wait_idle waiting)
+            loaded = load_png(job.file, image->width, image->height, image->pixels, error);
+            if (loaded) {
+                image->levels = job.mipmapped ? std::bit_width(std::max(image->width, image->height)) : 1u;
+                if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
+            }
+        } catch (const std::bad_alloc&) {
+            loaded = false, error = "not enough memory for it";
+            std::vector<uint32_t>().swap(image->pixels);
+        }
+        if (!loaded) {
             // (Null: the game's own texture stays.)
             std::fprintf(stderr, "qilin_run: texture packs: %s can't be read: %s; the game's own texture is drawn\n", qilin::utf8_path(job.file).c_str(),
                          error.c_str());

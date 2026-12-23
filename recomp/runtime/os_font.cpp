@@ -15,7 +15,10 @@ constexpr uint8_t kCompressedFont[] = {
 };
 
 constexpr uint32_t kFirstGlyph = 0x20, kColumns = 21;
-constexpr uint32_t kCellWidth = 24, kCellHeight = 28;
+// OSFontHeader's cell (cellWidth, cellHeight at 0x10 and 0x12), which glyphs are cut from: 24 x 24.
+// The row step was the font's leading (28, at 0x0e), so every glyph past the sheet's first row
+// was cut from the wrong place (and the last rows from past the 512-line sheet).
+constexpr uint32_t kCellWidth = 24, kCellHeight = 24;
 constexpr size_t kWidthOffset = 0x30, kImageOffset = 0x110;
 constexpr size_t kPackedBytes = 512 * 512 / 4;
 constexpr size_t kSheetBytes = kPackedBytes * 2;
@@ -69,7 +72,7 @@ const auto& font() {
     static const auto bytes = [] {
         std::array<uint8_t, kImageOffset + kPackedBytes> out{};
         if (!unpack_font(kCompressedFont, out) || font_u32(out, 2) != 0x002000ffu ||
-            font_u16(out, 0x0c) != kCellWidth || font_u16(out, 0x0e) != kCellHeight ||
+            font_u16(out, 0x10) != kCellWidth || font_u16(out, 0x12) != kCellHeight ||
             font_u16(out, 0x1a) != kColumns || font_u16(out, 0x22) != kWidthOffset ||
             font_u32(out, 0x24) != kImageOffset || font_u32(out, 0x28) != kSheetBytes)
             throw Stop{Stop::Unsupported, 0, 0};

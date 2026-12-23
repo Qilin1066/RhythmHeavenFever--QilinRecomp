@@ -117,7 +117,9 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
         return uint32_t{header[i]} << 24 | uint32_t{header[i + 1]} << 16 | uint32_t{header[i + 2]} << 8 | header[i + 3];
     };
     const auto w = be32(16), h = be32(20);
-    if (!w || !h || w > 16384 || h > 16384) return error = "an empty or too large picture", false;
+    // At most 8192 a side: one of 16384 took about 5 GB on its way to the GPU (the surface, a
+    // converted copy, the pixels and the mipmap chain), enough to end the game on an 8 GB machine.
+    if (!w || !h || w > 8192 || h > 8192) return error = "an empty or too large picture (at most 8192 pixels a side)", false;
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;

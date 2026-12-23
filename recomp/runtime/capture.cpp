@@ -76,7 +76,7 @@ std::FILE* open_staged_tar(const std::filesystem::path& file, std::filesystem::p
         stage = file.parent_path() /
                 (".qilin-capture-" + std::to_string(tick) + "-" + std::to_string(next.fetch_add(1, std::memory_order_relaxed)) + ".part");
 #if defined(_WIN32)
-        auto* out = _wfopen(stage.c_str(), L"wbx");
+        auto* out = _wfopen(stage.c_str(), L"wbxN");  // (N: not inherited by a program started meanwhile, which held it open)
 #else
         auto* out = std::fopen(stage.c_str(), "wbx");
 #endif

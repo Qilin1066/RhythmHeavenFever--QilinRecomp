@@ -174,8 +174,11 @@ void sample_forever() {
             // is kept for when it is caught running (a moment independent of what it runs, so
             // the place is a fair sample), up to kHold ms; past that it goes to the system call.
             if (got && !(in_system_call(pc) && n < kHold)) {
-                t.credit -= n * per_ms;
-                found.emplace_back((pc & 0x00FFFFFFFFFFFFFFull) | t.slot << 56, std::min<ULONG64>(n, kHold));
+                // Only what is booked leaves the credit (all of it went: a thread caught after a
+                // long burst lost everything past kHold ms, and read as less busy than it was).
+                const ULONG64 booked = std::min<ULONG64>(n, kHold);
+                t.credit -= booked * per_ms;
+                found.emplace_back((pc & 0x00FFFFFFFFFFFFFFull) | t.slot << 56, booked);
             }
             ++it;
         }

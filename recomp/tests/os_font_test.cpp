@@ -104,7 +104,7 @@ int main() {
     c = texture_args(kInput + 3);
     qilin_native_OSGetFontTexture(c);
     expect(c.r[3] == kInput + 4 && peek32(c.r[4]) == kSheetAddress &&
-           peek32(c.r[5]) == 312 && peek32(c.r[6]) == 280 && peek32(c.r[7]) == 10,
+           peek32(c.r[5]) == 312 && peek32(c.r[6]) == 240 && peek32(c.r[7]) == 10,
            "last Western glyph coordinates and width");
     expect(sheet_hash() == 0xde9d1880u, "complete GX I4 sheet matches the open font");
     const uint64_t installed = newest_write(kSheetAddress, static_cast<uint32_t>(kSheetBytes));
