@@ -399,7 +399,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # The shaders: GLSL in recomp/runtime/shaders, SPIR-V headers
     # (uint32_t arrays) in its spirv folder, and the GLSL's SHA-256
     # (line endings normalised) in spirv/sources.sha256.
-    set(QILIN_SHADERS gx.vert gx.frag copy.vert copy.frag clear.frag present.vert crt.frag)
+    set(QILIN_SHADERS gx.vert gx.frag gx_ztex.frag copy.vert copy.frag clear.frag present.vert crt.frag)
     set(QILIN_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime/shaders")
     set(QILIN_SHADER_DIR "${QILIN_SHADER_SRC}/spirv")
     # The passes before the picture is shown (settings: smaa, fsr): SMAA 1x's
@@ -418,7 +418,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     set(QILIN_POST_SOURCES "${CMAKE_BINARY_DIR}/_deps/qilin_post")
     qilin_fetch_pinned_sources("${QILIN_SHADER_SRC}/post/third_party.txt" "${QILIN_POST_SOURCES}")
     set(stamp "")
-    foreach(shader ${QILIN_SHADERS} post/smaa.glsl post/fsr.comp)
+    foreach(shader ${QILIN_SHADERS} gx_tev.glsl post/smaa.glsl post/fsr.comp)
         file(READ "${QILIN_SHADER_SRC}/${shader}" text)
         string(REPLACE "\r" "" text "${text}")
         string(SHA256 hash "${text}")
@@ -444,7 +444,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
             set(out "${QILIN_SHADER_DIR}/${name}.h")
             add_custom_command(OUTPUT "${out}"
                 COMMAND glslang-standalone -V --target-env vulkan1.3 --vn "k_${name}" -o "${out}" "${QILIN_SHADER_SRC}/${shader}"
-                DEPENDS "${QILIN_SHADER_SRC}/${shader}" glslang-standalone
+                DEPENDS "${QILIN_SHADER_SRC}/${shader}" "${QILIN_SHADER_SRC}/gx_tev.glsl" glslang-standalone
                 VERBATIM)
             list(APPEND QILIN_SHADER_HEADERS "${out}")
         endforeach()
@@ -781,6 +781,7 @@ if(QILIN_PLAYER_KIT)
 endif()
 
 # ---- Tests (no game files needed) ----
+find_package(Threads REQUIRED)  # (dvd.cpp reads on a thread of its own)
 add_executable(qilin_nand_io_test recomp/tests/nand_io_test.cpp)
 target_include_directories(qilin_nand_io_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_nand_io_test PRIVATE qilin_warnings)
@@ -797,6 +798,12 @@ qilin_tool(qilin_tests)
 add_test(NAME qilin_tests COMMAND qilin_tests)
 # The builds' descriptions (builds.hpp): choosing one by main.dol, the PAL build's values, and the
 # USA build's table against the decomp's own files.
+# The recompiler's front end without a disc: a GameCube disc extracted from ISO, CISO and GCZ
+# images, Unicode and deep folders, a Wii CISO, a damaged RVZ header, jump tables past dcbz_l.
+add_executable(qilin_frontend_test recomp/tests/frontend_test.cpp)
+target_link_libraries(qilin_frontend_test PRIVATE qilin_core qilin_bzip2 qilin_warnings)
+qilin_tool(qilin_frontend_test)
+add_test(NAME qilin_frontend_test COMMAND qilin_frontend_test)
 add_executable(qilin_build_test recomp/tests/build_test.cpp)
 target_link_libraries(qilin_build_test PRIVATE qilin_core qilin_warnings)
 target_compile_definitions(qilin_build_test PRIVATE QILIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -805,7 +812,7 @@ add_test(NAME qilin_build_test COMMAND qilin_build_test)
 # The disc's reads (dvd.cpp) on a synthetic extracted disc.
 add_executable(qilin_dvd_test recomp/tests/dvd_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
     recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
-target_link_libraries(qilin_dvd_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+target_link_libraries(qilin_dvd_test PRIVATE qilin_core qilin_runtime qilin_warnings Threads::Threads)
 qilin_tool(qilin_dvd_test)
 add_test(NAME qilin_dvd_test COMMAND qilin_dvd_test)
 # WPAD's guest API with simulated host gamepads.
@@ -831,6 +838,23 @@ add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp recomp/runtime/g
 target_link_libraries(qilin_gx_fifo_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_gx_fifo_test)
 add_test(NAME qilin_gx_fifo_test COMMAND qilin_gx_fifo_test)
+add_executable(qilin_fifo_store_test recomp/tests/fifo_store_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
+    recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp)
+target_link_libraries(qilin_fifo_store_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_fifo_store_test)
+add_test(NAME qilin_fifo_store_test COMMAND qilin_fifo_store_test)
+add_executable(qilin_gx_texture_test recomp/tests/gx_texture_test.cpp recomp/runtime/gx.cpp recomp/runtime/gx_texture.cpp
+    recomp/runtime/native.cpp recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp
+    recomp/runtime/settings.cpp)
+target_link_libraries(qilin_gx_texture_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+qilin_tool(qilin_gx_texture_test)
+add_test(NAME qilin_gx_texture_test COMMAND qilin_gx_texture_test)
+# The OS's natives (os.cpp): OSPanic's formatting with its arguments as the EABI passes them.
+add_executable(qilin_os_test recomp/tests/os_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
+    recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp)
+target_link_libraries(qilin_os_test PRIVATE qilin_core qilin_runtime qilin_warnings Threads::Threads)
+qilin_tool(qilin_os_test)
+add_test(NAME qilin_os_test COMMAND qilin_os_test)
 # The crash handler (recomp/runtime/report.cpp), run once for each kind of
 # end and judged by the report it writes: a bad access on a named host
 # thread, a stack overflow (which needs the handler's own stack) and an
@@ -873,6 +897,8 @@ set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLE
 add_test(NAME qilin_crash_report_test_guest_fault COMMAND qilin_crash_report_test guest-fault)
 set_tests_properties(qilin_crash_report_test_guest_fault PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*guest address C0001234: MEM1's uncached mirror[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
+add_test(NAME qilin_crash_report_test_stuck COMMAND qilin_crash_report_test stuck-report)
+set_tests_properties(qilin_crash_report_test_stuck PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "the crash report didn't finish")
 add_test(NAME qilin_crash_report_test_two_faults COMMAND qilin_crash_report_test two-faults)
 set_tests_properties(qilin_crash_report_test_two_faults PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details"
@@ -890,10 +916,16 @@ add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_data_folder_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_data_folder_test PRIVATE qilin_runtime qilin_warnings)
-foreach(mode game launcher settings lock move move-held move-into-launcher xdg-relative)
+foreach(mode game launcher settings lock move move-held move-into-launcher xdg-relative no-folder)
     add_test(NAME qilin_data_folder_test_${mode} COMMAND qilin_data_folder_test ${mode})
 endforeach()
 # The save history (save_history.cpp) and what the NAND keeps before a change: Wii Sports/Play's test.
+# The host side's parsing and conversions without a window: paths both ways, Windows' quoted arguments,
+# the menu's toggle times, pad layouts, settings under the wrong section, the profile's counters.
+add_executable(qilin_settings_test recomp/tests/settings_test.cpp recomp/runtime/settings.cpp)
+target_include_directories(qilin_settings_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_settings_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
+add_test(NAME qilin_settings_test COMMAND qilin_settings_test)
 add_executable(qilin_save_history_test recomp/tests/save_history_test.cpp recomp/runtime/save_history.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_save_history_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_save_history_test PRIVATE qilin_runtime qilin_warnings)
