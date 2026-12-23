@@ -191,33 +191,66 @@ void drain_immediate(Context& c) {
     }
 }
 
-void deliver(Context& c, bool decrementer) {
+// Takes the queued handler that fell due first, if one has by `t`, and before `before` (what else
+// is due next; kNever: nothing): earliest due first, in the order they were posted among equals.
+bool take_queued(uint64_t t, uint64_t before, std::function<void(Context&)>& handler) {
+    std::lock_guard l(g_mutex);
+    auto first = g_queue.end();
+    for (auto it = g_queue.begin(); it != g_queue.end(); ++it)
+        if (it->due <= t && (first == g_queue.end() || it->due < first->due)) first = it;
+    if (first == g_queue.end() || (before != kNever && first->due >= before)) {
+        update_next_due();
+        return false;
+    }
+    handler = std::move(first->handler);
+    g_queue.erase(first);
+    update_next_due();
+    return true;
+}
+
+void deliver(Context& c) {
     const Context saved = c;
     const bool level = g_enabled;
     g_enabled = false;
     t_delivering = true;
     try {
-        if (decrementer) {
-            g_dec_armed = false;
-            ++stats().interrupts, ++stats().decrementer;
-            run_decrementer(c);
-        }
-        // Each period that has come runs, in turn: on the console every one
-        // arrives on time (the audio DMA, the retrace), so a late wake-up
-        // here catches up rather than losing them. They run in the order
-        // they fell due, whichever source each is from, as the console took
-        // them: all of one source's and then all of the other's put a whole
-        // stall's retraces before its audio frames (or after). Only a stall
-        // longer than kMaxCatchUp periods of one source drops the rest of
-        // that source's, and counts them; the next stays on its beat (a
-        // whole number of periods on), not a period from whenever the
-        // delivery came.
+        // Everything that has come due runs, in the order it fell due, whichever source it is
+        // from, as the console took each interrupt as it came: the decrementer (the alarms), each
+        // period of the periodic sources (the audio DMA, the retrace), and the queued handlers
+        // (I/O completions). A late wake-up catches up rather than losing any. Before, a stall's
+        // alarm always ran first, ahead of retraces and audio frames that fell due before it, and
+        // its disc completions last, after every period, later ones included: a game timing a load
+        // against the retrace count saw it finish frames late. Only a stall longer than
+        // kMaxCatchUp periods of one source drops the rest of that source's, and counts them; the
+        // next stays on its beat (a whole number of periods on), not a period from whenever the
+        // delivery came. The periods and the decrementer are taken up to the time the delivery
+        // began (a handler slower than its period can't keep it going); queued handlers up to the
+        // moment each is looked for, as they were.
         const uint64_t now = time_base();
         std::vector<unsigned> ran;  // periods run here, by source (a handler may add a source)
+        unsigned decrementers = 0;  // the alarm code re-arms at once for an alarm already late
         for (;;) {
             size_t next = g_periodic.size();
             for (size_t i = 0; i < g_periodic.size(); ++i)
                 if (now >= g_periodic[i].due && (next == g_periodic.size() || g_periodic[i].due < g_periodic[next].due)) next = i;
+            const bool dec = g_dec_armed && g_dec_deadline <= now && decrementers < kMaxCatchUp;
+            // The earliest of the decrementer and the periods (the decrementer first at a tie).
+            const bool dec_first = dec && (next == g_periodic.size() || g_dec_deadline <= g_periodic[next].due);
+            const uint64_t first_due = dec_first ? g_dec_deadline : next != g_periodic.size() ? g_periodic[next].due : kNever;
+            // A queued handler due before that runs first.
+            if (std::function<void(Context&)> handler; take_queued(time_base(), first_due, handler)) {
+                ++stats().interrupts;
+                run_posted(c, handler);
+                continue;
+            }
+            if (dec_first) {
+                ++decrementers;
+                g_dec_armed = false;
+                ++stats().interrupts, ++stats().decrementer;
+                run_decrementer(c);
+                drain_immediate(c);
+                continue;
+            }
             if (next == g_periodic.size()) break;
             if (ran.size() < g_periodic.size()) ran.resize(g_periodic.size(), 0);
             Periodic& p = g_periodic[next];
@@ -235,24 +268,6 @@ void deliver(Context& c, bool decrementer) {
             run_posted(c, handler);
             drain_immediate(c);
         }
-        // The queued handlers that are due, in the order they were posted.
-        for (;;) {
-            std::function<void(Context&)> handler;
-            {
-                std::lock_guard l(g_mutex);
-                const uint64_t t = time_base();
-                const auto it = std::find_if(g_queue.begin(), g_queue.end(), [t](const Queued& q) { return q.due <= t; });
-                if (it == g_queue.end()) {
-                    update_next_due();
-                    break;
-                }
-                handler = std::move(it->handler);
-                g_queue.erase(it);
-                update_next_due();
-            }
-            ++stats().interrupts;
-            run_posted(c, handler);
-        }
     } catch (...) {
         t_delivering = false;
         throw;
@@ -261,8 +276,6 @@ void deliver(Context& c, bool decrementer) {
     g_enabled = level;
     c = saved;
 }
-
-bool decrementer_due() { return g_dec_armed && time_base() >= g_dec_deadline; }
 
 }  // namespace
 
@@ -326,7 +339,7 @@ void deliver_due(Context& c) {
     const bool dec = g_dec_armed && now >= g_dec_deadline;
     if (dec || now >= g_next_due.load(std::memory_order_acquire) || (!g_periodic.empty() && periodic_due(now))) {
         ++stats().running_deliveries;
-        deliver(c, dec);
+        deliver(c);
     }
 }
 
@@ -348,7 +361,7 @@ bool wait_and_deliver(Context& c) {
         }
     }
     ++stats().idle_deliveries;
-    deliver(c, decrementer_due());
+    deliver(c);
     return true;
 }
 

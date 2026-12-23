@@ -329,6 +329,7 @@ std::string log_to_file() {
         if (append) std::fputs("qilin_run: the run before's log couldn't be kept as qilin_run.old.log (held by another program): it is above\n", stderr);
         if (console >= 0 && read_fd >= 0) {
             g_console = console, g_log_read = read_fd;
+            g_flush_log = flush_log;
             std::atexit(flush_log);  // a return from main; the program's own ends call flush_log
             std::thread([] {
                 for (;;) {

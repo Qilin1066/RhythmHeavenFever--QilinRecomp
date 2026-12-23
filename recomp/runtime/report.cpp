@@ -1,15 +1,22 @@
 // The crash handler (report.hpp): signals on POSIX, the unhandled-exception
 // filter on Windows, and std::terminate; Punch-Out's and Mario Kart's
 // report.cpp for this runtime. What it does isn't async-signal-safe
-// (formatting, stdio), but the program is ending either way; SA_RESETHAND
-// means a second fault inside the handler just ends it. It takes no lock:
-// the thread that crashed may hold any of them. Runtime code: no std::format.
+// (formatting, stdio), but the program is ending either way; a second fault
+// inside the handler just ends it. It takes no lock the program uses (the
+// thread that crashed may hold any of them), only its own, so two crashes'
+// reports don't mix. Runtime code: no std::format.
 #include "report.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <string>
+
+#include "guest.hpp"
+#include "machine.hpp"
+#include "threads.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -23,6 +30,7 @@
 #else
 #include <csignal>
 #include <cstring>
+#include <time.h>
 #if defined(__APPLE__)
 #include <sys/ucontext.h>  // (ucontext.h itself wants _XOPEN_SOURCE there, for routines not used here)
 #else
@@ -35,6 +43,38 @@ namespace qilin::rt {
 namespace {
 thread_local const char* t_role = nullptr;
 
+// An address in the guest's 4 GB (and the guard after it, machine.cpp's map_guest_memory) as the
+// guest address it is: a lifted load or store gone outside the memory the console has (an
+// unchecked build stops at no such access itself) faults there, and the host address alone said
+// nothing of which guest address it was. Empty for any other address.
+void guest_address(char* out, size_t n, const void* host) {
+    out[0] = '\0';
+    if (!g_mem || !host) return;
+    const auto a = reinterpret_cast<uintptr_t>(host), base = reinterpret_cast<uintptr_t>(g_mem);
+    if (a < base || a - base >= (uint64_t(1) << 32) + (64u << 10)) return;
+    const uint64_t guest = a - base;
+    if (guest >> 32) {
+        std::snprintf(out, n, ", past the top of the guest's address space");
+        return;
+    }
+    const auto g = static_cast<uint32_t>(guest);
+    // Only MEM1 and MEM2 at their cached addresses are mapped; the console has more there.
+    const char* place = g >= 0xC0000000u && g < 0xC1800000u   ? "MEM1's uncached mirror, which the runtime doesn't map"
+                        : g >= 0xD0000000u && g < 0xD4000000u ? "MEM2's uncached mirror, which the runtime doesn't map"
+                        : g >= 0xCC000000u && g < 0xCE000000u ? "the hardware registers, which lifted code doesn't reach"
+                                                              : "not memory on the console";
+    std::snprintf(out, n, ", guest address %08X: %s", static_cast<unsigned>(g), place);
+}
+
+void pause_a_moment() {
+#if defined(_WIN32)
+    Sleep(10);
+#else
+    timespec ts{0, 10'000'000L};
+    nanosleep(&ts, nullptr);
+#endif
+}
+
 [[noreturn]] void on_terminate() {
     const char* what = "an error nothing caught (std::terminate)";
     std::string text;
@@ -44,6 +84,20 @@ thread_local const char* t_role = nullptr;
         } catch (const std::exception& x) {
             text = std::string("an exception nothing caught: ") + x.what();
             what = text.c_str();
+        } catch (const Stop& s) {
+            // The runtime's own: a stop, the game's end or a guest thread's end thrown on a thread
+            // that has nothing to catch it (one the runtime started for itself, or a destructor's
+            // way out). It was "an exception nothing caught", with nothing to say which.
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "a stop nothing caught (kind %u, at %08X, value %08X)", static_cast<unsigned>(s.kind), s.pc,
+                          s.value);
+            text = buf;
+            what = text.c_str();
+        } catch (const Exit& e) {
+            text = "the game's end (status " + std::to_string(e.code) + ") where nothing could end the program";
+            what = text.c_str();
+        } catch (const ThreadEnd&) {
+            what = "a guest thread's end outside its host thread";
         } catch (...) {
             what = "an exception nothing caught";
         }
@@ -98,17 +152,32 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
                        : r.ExceptionCode == 0xC0000374u                     ? "a corrupted heap"
                        : r.ExceptionCode == 0xC0000409u                     ? "a corrupted stack (a buffer overrun found)"
                        : r.ExceptionCode == 0xE06D7363u                     ? "a C++ exception nothing caught"
+                       // A breakpoint instruction or a failed assertion (__debugbreak, int 3, int 2c) with no
+                       // debugger attached: a check in the program (or a library) gave up.
+                       : r.ExceptionCode == EXCEPTION_BREAKPOINT            ? "a breakpoint (a failed check in the program)"
+                       : r.ExceptionCode == 0xC0000420u                     ? "a failed assertion"
+                       : r.ExceptionCode == EXCEPTION_ARRAY_BOUNDS_EXCEEDED ? "an index out of bounds"
+                       : r.ExceptionCode == EXCEPTION_FLT_DIVIDE_BY_ZERO    ? "a floating-point division by zero"
+                       : r.ExceptionCode == EXCEPTION_FLT_INVALID_OPERATION ? "an invalid floating-point operation"
+                       : r.ExceptionCode == EXCEPTION_FLT_OVERFLOW          ? "a floating-point overflow"
+                       : r.ExceptionCode == EXCEPTION_FLT_UNDERFLOW         ? "a floating-point underflow"
+                       : r.ExceptionCode == EXCEPTION_FLT_INEXACT_RESULT    ? "an inexact floating-point result"
+                       : r.ExceptionCode == EXCEPTION_FLT_DENORMAL_OPERAND  ? "a denormal floating-point operand"
+                       : r.ExceptionCode == EXCEPTION_FLT_STACK_CHECK       ? "a floating-point stack fault"
                                                                             : "an exception";
-    char what[200];
+    char what[300];
     // The access's kind: 0 a read, 1 a write, 8 running code there (a call through a pointer gone
     // wrong: data execution prevention), which was said as a read. A page that couldn't be read
     // in (a disc file or the program on a drive that went away) has the address too.
-    if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2)
-        std::snprintf(what, sizeof what, "%s (%s address %p) at %p", kind,
+    if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2) {
+        char guest[128];
+        guest_address(guest, sizeof guest, reinterpret_cast<void*>(r.ExceptionInformation[1]));
+        std::snprintf(what, sizeof what, "%s (%s address %p%s) at %p", kind,
                       r.ExceptionInformation[0] == 1   ? "writing"
                       : r.ExceptionInformation[0] == 8 ? "running code at"
                                                        : "reading",
-                      reinterpret_cast<void*>(r.ExceptionInformation[1]), r.ExceptionAddress);
+                      reinterpret_cast<void*>(r.ExceptionInformation[1]), guest, r.ExceptionAddress);
+    }
     else
         std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);
     report_crash(what);
@@ -143,16 +212,23 @@ void on_signal(int sig, siginfo_t* info, void* context) {
     // What kind of fault, where the system says (an unmapped address, or one the program may not
     // touch; an integer division by zero).
     const int code = info ? info->si_code : 0;
+    // A bus error's too: a misaligned access, an address with nothing behind it, or a mapped file
+    // whose end the access is past (a file cut short, or on a drive that went away).
     const char* detail = sig == SIGSEGV && code == SEGV_MAPERR   ? ", nothing mapped there"
                          : sig == SIGSEGV && code == SEGV_ACCERR ? ", not allowed there"
+                         : sig == SIGBUS && code == BUS_ADRALN   ? ", misaligned"
+                         : sig == SIGBUS && code == BUS_ADRERR   ? ", no such address"
+                         : sig == SIGBUS && code == BUS_OBJERR   ? ", past the end of a mapped file"
                          : sig == SIGFPE && code == FPE_INTDIV   ? ", an integer division by zero"
                          : sig == SIGFPE && code == FPE_INTOVF   ? ", an integer overflow"
                                                                  : "";
-    char what[192];
+    char guest[128] = "";
+    if (sig == SIGSEGV || sig == SIGBUS) guest_address(guest, sizeof guest, info ? info->si_addr : nullptr);
+    char what[300];
     if (const void* pc = sig == SIGABRT ? nullptr : fault_pc(context))
-        std::snprintf(what, sizeof what, "%s (address %p%s) at %p", kind, info ? info->si_addr : nullptr, detail, pc);
+        std::snprintf(what, sizeof what, "%s (address %p%s%s) at %p", kind, info ? info->si_addr : nullptr, detail, guest, pc);
     else
-        std::snprintf(what, sizeof what, "%s (address %p%s)", kind, info ? info->si_addr : nullptr, detail);
+        std::snprintf(what, sizeof what, "%s (address %p%s%s)", kind, info ? info->si_addr : nullptr, detail, guest);
     report_crash(what);
     std::_Exit(70);
 }
@@ -172,13 +248,33 @@ void set_thread_role(const char* role) {
 #endif
 }
 
+namespace {
+std::atomic_flag g_reporting = ATOMIC_FLAG_INIT;  // a report is being written
+thread_local bool t_reporting = false;           // by this thread
+}  // namespace
+
 void report_crash(const char* what) {
+    // One report at a time. Two threads that fault together (both reading a pointer gone bad)
+    // wrote their reports into each other, line by line: the second waits, and the first ends
+    // the program. A fault inside the report itself (the details reading memory that's gone)
+    // ran the handler again on top of it, without end or with a garbled second report: it is
+    // said in a line and the program ends.
+    if (t_reporting) {
+        std::fprintf(stderr, "qilin_run: crashed again while reporting it: %s\n", what);
+        std::fflush(stderr);
+        if (g_flush_log) g_flush_log();
+        std::_Exit(70);
+    }
+    t_reporting = true;
+    while (g_reporting.test_and_set(std::memory_order_acquire)) pause_a_moment();
     if (g_last_words) g_last_words();
     std::fprintf(stderr, "qilin_run: crashed: %s\n", what);
     if (t_role) std::fprintf(stderr, "qilin_run: on %s\n", t_role);
     if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
+    g_reporting.clear(std::memory_order_release);
+    t_reporting = false;
 }
 
 void install_crash_handler() {
@@ -195,7 +291,12 @@ void install_crash_handler() {
     struct sigaction sa;
     std::memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = on_signal;
-    sa.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;  // (on prepare_crash_stack's stack where the thread has one)
+    // Not SA_RESETHAND: it put the default action back for the whole process as the first fault's
+    // report began, so a second thread faulting a moment later (both reading the same pointer gone
+    // bad) killed the program in the middle of the first report. Now the second waits for the first
+    // (report_crash), and a fault inside the report (SA_NODEFER: the same signal too, as
+    // SA_RESETHAND's own default action took it) is said and ends the program.
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;  // (on prepare_crash_stack's stack where the thread has one)
     sigemptyset(&sa.sa_mask);
     // SIGTRAP too: on ARM64 a trap instruction (a hardening check, __builtin_trap) raises it,
     // and the program ended with no report.

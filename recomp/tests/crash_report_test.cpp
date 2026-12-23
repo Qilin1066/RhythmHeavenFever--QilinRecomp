@@ -7,9 +7,13 @@
 // qilin_run.old.log while another program holds it for a moment.
 // "old-log-stuck": one that can't be kept (qilin_run.old.log can't be
 // replaced) is added to, not emptied.
+// "guest-fault": an access to guest memory the runtime doesn't map (MEM1's uncached mirror), named
+// in the report by its guest address. "two-faults": two threads faulting at once give one whole
+// report, not two mixed (or the second ending the program in the middle of the first's).
 // "log-cleanup", after them (CTest's fixture, run however they ended): their
 // folders and the 80 MiB file removed, which they can't do themselves (the
 // log stays open until the process ends).
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +25,7 @@
 #include <string>
 #include <thread>
 
+#include "guest.hpp"
 #include "machine.hpp"
 #include "report.hpp"
 
@@ -173,7 +178,8 @@ int log_cap() {
 int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
-        std::fprintf(stderr, "usage: qilin_crash_report_test overflow|fault|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
+        std::fprintf(stderr,
+                     "usage: qilin_crash_report_test overflow|fault|guest-fault|two-faults|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
@@ -193,6 +199,35 @@ int main(int argc, char** argv) {
     rt::install_crash_handler();
     rt::g_build = "the test's build 1.2.3";  // (named in the report)
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
+    if (std::strcmp(argv[1], "guest-fault") == 0) {
+        if (!rt::map_guest_memory()) {
+            std::printf("FAIL guest memory can't be mapped\n");
+            return 1;
+        }
+        std::thread([] {
+            rt::set_thread_role("the test's thread");
+            rt::prepare_crash_stack();
+            *static_cast<volatile uint8_t*>(rt::g_mem + 0xC0001234u) = 1;  // MEM1's uncached mirror: not mapped
+        }).join();
+        std::printf("FAIL the fault was not taken\n");
+        return 1;
+    }
+    if (std::strcmp(argv[1], "two-faults") == 0) {
+        static std::atomic<int> ready{0};
+        const auto fault = [] {
+            rt::set_thread_role("the test's thread");
+            rt::prepare_crash_stack();
+            ready.fetch_add(1);
+            while (ready.load() < 2) {
+            }
+            *g_nowhere = 1;
+        };
+        std::thread a(fault), b(fault);
+        a.join();
+        b.join();
+        std::printf("FAIL the fault was not taken\n");
+        return 1;
+    }
     const bool overflow = std::strcmp(argv[1], "overflow") == 0, exception = std::strcmp(argv[1], "exception") == 0;
     const bool abort_call = std::strcmp(argv[1], "abort") == 0;
     std::thread([overflow, exception, abort_call] {

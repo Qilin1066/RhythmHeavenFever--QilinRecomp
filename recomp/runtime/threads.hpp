@@ -19,6 +19,8 @@ void adopt_boot_thread(const Context* c);
 // Each guest thread with its state and, unless it's the one running, its
 // call stack (blocked threads stored their registers on the way in).
 void report_threads();
+// The thread queue VIWaitForRetrace sleeps on (vi.cpp): 0 before VIInit. The report names it.
+uint32_t retrace_queue();
 // For a host thread whose guest thread has exited while others go on.
 [[noreturn]] void wait_forever();
 

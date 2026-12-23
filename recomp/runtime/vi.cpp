@@ -9,6 +9,7 @@
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "threads.hpp"
 
 namespace {
 
@@ -180,3 +181,5 @@ QILIN_NATIVE(VIGetNextField) {
 QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = console().component ? 1 : 0; }
 
 }  // namespace
+
+uint32_t qilin::rt::retrace_queue() { return vi.queue; }
