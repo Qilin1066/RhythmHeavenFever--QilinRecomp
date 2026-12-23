@@ -254,6 +254,38 @@ int main() {
               rt::g_slots.empty() && rt::peek32(fi3 + rt::kCbState) == rt::kStateEnd,
           "and it completes once, its earlier completions finding nothing");
 
+    // Priorities, as the SDK's queue: the running read finishes, then a waiting one of a higher
+    // priority (a lower number) goes before those of a lower one asked for earlier.
+    {
+        rt::g_calls.clear();
+        const auto read_prio = [&](uint32_t block, uint32_t entry, uint32_t callback, uint32_t prio) {
+            c.r[3] = entry, c.r[4] = block;
+            qilin::rt::qilin_native_DVDFastOpen(c);
+            c.r[3] = block, c.r[4] = buffer, c.r[5] = 4, c.r[6] = 0, c.r[7] = callback, c.r[8] = prio;
+            qilin::rt::qilin_native_DVDReadAsyncPrio(c);
+        };
+        read_prio(fi, 1, read1, 2);
+        read_prio(fi2, 2, read2, 3);
+        read_prio(fi3, 1, read3, 0);
+        check(rt::g_slots.at(fi3).start == rt::g_slots.at(fi).end && rt::g_slots.at(fi2).start == rt::g_slots.at(fi3).end &&
+                  rt::g_drive_free == rt::g_slots.at(fi2).end,
+              "a read of a higher priority goes ahead of a waiting one of a lower priority, not of the running one");
+        c.r[3] = fi3;
+        qilin::rt::qilin_native_DVDGetCommandBlockStatus(c);
+        check(c.r[3] == rt::kStateBusy, "DVDGetCommandBlockStatus: a waiting read's block is busy");
+        deliver_all();
+        check(rt::g_calls == std::vector<Called>{{read1, 4, fi, false}, {read3, 4, fi3, false}, {read2, 4, fi2, false}} && rt::g_slots.empty(),
+              "the reads complete in the drive's order, each once");
+        c.r[3] = fi3;
+        qilin::rt::qilin_native_DVDGetCommandBlockStatus(c);
+        check(c.r[3] == rt::kStateEnd, "and its block has ended");
+        rt::poke32(fi3 + rt::kCbState, 3);
+        c.r[3] = fi3;
+        qilin::rt::qilin_native_DVDGetCommandBlockStatus(c);
+        check(c.r[3] == rt::kStateBusy, "a block waiting for the cover reads as busy");
+        rt::poke32(fi3 + rt::kCbState, rt::kStateEnd);
+    }
+
     // A file shorter than the table says (a copy that stopped): fails at once too, not after retries.
     {
         { std::ofstream(root / "files" / "a.dat", std::ios::binary | std::ios::trunc) << "AAA"; }

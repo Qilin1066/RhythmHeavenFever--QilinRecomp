@@ -165,6 +165,66 @@ int main() {
     poke_string(name, "/");
     check(call(qilin_native_NANDDelete, name) == -8 && fs::is_directory(home), "NAND deletion protects the root directory");
 
+    // A file opened for writing is written in a copy beside it, which becomes the file at the close,
+    // as the console's file system commits a file's changes then: a crash or a power cut partway
+    // through a save leaves the save as it was, not half written.
+    {
+        const auto contents = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const auto stages_in = [](const fs::path& dir) {
+            size_t n = 0;
+            std::error_code walk;
+            for (fs::directory_iterator it(dir, walk), end; !walk && it != end; it.increment(walk))
+                if (it->path().filename().u8string().starts_with(u8".qilin-nand-")) ++n;
+            return n;
+        };
+        std::ofstream(home / "staged.dat", std::ios::binary) << "before";
+        poke_string(name, "staged.dat");
+        poke8(buffer, 'N');
+        check(call(qilin_native_NANDOpen, name, info, 2) == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == 1 &&
+                  contents(home / "staged.dat") == "before" && stages_in(home) == 1,
+              "a write isn't the file's before the close");
+        check(call(qilin_native_NANDGetLength, info, answer) == 0 && peek32(answer) == 6, "the copy written has the file's length");
+        check(call(qilin_native_NANDClose, info) == 0 && contents(home / "staged.dat") == "Nefore" && stages_in(home) == 0,
+              "the close makes the copy the file, and leaves no copy behind");
+        check(call(qilin_native_NANDOpen, name, info, 3) == 0 && call(qilin_native_NANDClose, info) == 0 && stages_in(home) == 0 &&
+                  contents(home / "staged.dat") == "Nefore",
+              "a file opened for writing and closed unwritten is unchanged, no copy left");
+        // A run that ends with the file open for writing (a crash, a power cut): the save is as it was,
+        // and the copy is dropped at the next start, as the console drops changes never committed.
+        poke8(buffer, 'X');
+        check(call(qilin_native_NANDOpen, name, info, 2) == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == 1, "a write cut short by a crash");
+        g_open.at(info).stream.close();
+        g_open.erase(info);
+        init_nand("SOMP");
+        check(contents(home / "staged.dat") == "Nefore" && stages_in(home) == 0, "after a crash mid-save the save is as it was, the copy gone");
+        // A safe open for writing (the Mii library's, NANDPrivateSafeOpenAsync) works on a copy and the
+        // safe close commits it; it stopped the game before.
+        poke8(buffer, 'S');
+        c.r[3] = name, c.r[4] = info, c.r[5] = 3, c.r[6] = buffer, c.r[7] = 0x20, c.r[8] = 0, c.r[9] = 0;
+        qilin_native_NANDPrivateSafeOpenAsync(c);
+        const bool safe_opened = c.r[3] == 0 && g_open.contains(info);
+        check(safe_opened && call(qilin_native_NANDWrite, info, buffer, 1) == 1 && contents(home / "staged.dat") == "Nefore",
+              "a safe open for writing is accepted, its writes in a copy");
+        c.r[3] = info, c.r[4] = 0, c.r[5] = 0;
+        qilin_native_NANDSafeCloseAsync(c);
+        check(c.r[3] == 0 && !g_open.contains(info) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 0,
+              "and the safe close puts the copy in the file's place");
+        fs::remove(home / "staged.dat");
+    }
+    // Directories (NANDPrivateCreateDirAsync's work): one level at a time, EXISTS if there.
+    poke_string(name, "newdir");
+    check(call(create_dir, name) == 0 && fs::is_directory(home / "newdir") && call(create_dir, name) == -6, "a directory is made, once");
+    poke_string(name, "nodir/sub");
+    check(call(create_dir, name) == -12 && !fs::exists(home / "nodir"), "a directory in one that isn't there: NOEXISTS");
+    poke_string(name, "thirteen.char");
+    check(call(create_dir, name) == -8, "a directory name over 12 characters: INVALID");
+    fs::remove(home / "newdir");
+    check(call(qilin_native_NANDSetAutoErrorMessaging, 1) == 0 && call(qilin_native_NANDSetAutoErrorMessaging, 0) == 1,
+          "NANDSetAutoErrorMessaging answers the previous setting");
+
     // One save for every region (builds.hpp's save_game_code): the USA release (SOME) sees its own
     // title's paths, and they are the PAL release's (SOMP) folder on the host.
     qilin::rt::init_nand("SOME01", "SOMP");

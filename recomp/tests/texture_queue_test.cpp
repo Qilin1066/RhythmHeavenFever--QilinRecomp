@@ -103,6 +103,22 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "Dolphin's wildcard palette names aren't read or made\n");
         }
     }
+    // C14X2's Dolphin names: big-endian texels, the index their low 14 bits, the palette's hash over
+    // the entries they reach (as C8's over the same entries); they had no name before.
+    {
+        uint8_t tlut[16] = {};
+        for (size_t i = 0; i < sizeof tlut; ++i) tlut[i] = static_cast<uint8_t>(i * 7 + 1);
+        const uint8_t c14[4] = {0xC0, 0x03, 0x00, 0x05}, c8[2] = {3, 5};
+        const std::string wide = qilin::rt::gx::dolphin_pack_name(10, 2, 1, false, c14, sizeof c14, tlut, sizeof tlut);
+        const std::string narrow = qilin::rt::gx::dolphin_pack_name(9, 2, 1, false, c8, sizeof c8, tlut, sizeof tlut);
+        const auto palette_of = [](const std::string& n) { return n.size() > 40 ? n.substr(n.size() - 22 - (n.ends_with("_10.png") ? 1 : 0), 16) : n; };
+        std::string parsed;
+        if (wide.empty() || !wide.ends_with("_10.png") || palette_of(wide) != palette_of(narrow) || !qilin::rt::gx::parse_pack_name(wide, parsed) ||
+            parsed != wide || !qilin::rt::gx::dolphin_pack_name(10, 2, 1, false, c14, sizeof c14, tlut, 10).empty()) {
+            ++failures;
+            std::fprintf(stderr, "C14X2 textures get no Dolphin name, or the wrong palette hash: %s / %s\n", wide.c_str(), narrow.c_str());
+        }
+    }
     (void)packs.replacement(odd_name, true);
     (void)packs.replacement(flat_name, false);
     packs.wait_idle();

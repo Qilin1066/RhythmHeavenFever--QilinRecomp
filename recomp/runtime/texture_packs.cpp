@@ -75,7 +75,7 @@ uint64_t dolphin_hash(const uint8_t* data, size_t size) {
     return hash ^ (hash >> 32);
 }
 
-constexpr bool supported_dolphin_format(uint32_t format) { return format < 16 && kFormatNames[format] && format != 10; }
+constexpr bool supported_dolphin_format(uint32_t format) { return format < 16 && kFormatNames[format]; }
 
 // `any_palette`: Dolphin's wildcard for an indexed texture's palette ("$" for its hash), one
 // picture whatever TLUT the texture is drawn with.
@@ -157,9 +157,12 @@ std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, 
     uint64_t palette = 0;
     if (has_tlut(format)) {
         if (!tlut) return {};
-        unsigned first = 255, last = 0;
-        for (size_t i = 0; i < base_bytes; ++i) {
-            const unsigned value = data[i];
+        unsigned first = format == 10 ? 0x3FFFu : 255u, last = 0;
+        // C14X2 (10): big-endian 16-bit texels, the index their low 14 bits, as Dolphin reads
+        // them for its names. (Such textures had no Dolphin name, so a pack's were never drawn.)
+        const size_t step = format == 10 ? 2 : 1;
+        for (size_t i = 0; i + step <= base_bytes; i += step) {
+            const unsigned value = format == 10 ? (unsigned{data[i]} << 8 | data[i + 1]) & 0x3FFFu : data[i];
             if (format == 8) {
                 first = std::min({first, value >> 4, value & 15});
                 last = std::max({last, value >> 4, value & 15});

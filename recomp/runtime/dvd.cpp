@@ -338,6 +338,7 @@ struct Slot {
     uint64_t asked, start, end;
     int32_t result;
     uint32_t callback;
+    uint32_t prio = 2;  // the request's priority: 0 the highest, 3 the lowest (DVDReadAsyncPrio's)
 };
 std::map<uint32_t, Slot> g_slots;
 
@@ -363,16 +364,41 @@ void post_completion(uint32_t fi, uint64_t request, int32_t result, uint32_t cal
     }, delay);
 }
 
-void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes) {
+// The SDK's drive queue has a waiting list for each of four priorities (0 the highest): the drive
+// finishes the request it is running, then takes the oldest of the highest priority waiting. Here
+// requests were run in the order asked whatever their priority, so a read the game asked for
+// urgently (a sound or the next scene's data, ahead of a background stream) waited behind every
+// read queued before it. A new request goes ahead of the waiting ones of a lower priority, which
+// move back (their completions posted again for their new times, under new numbers in the new
+// order); the running one is never stopped for it.
+void complete(uint32_t fi, int32_t result, uint32_t callback, uint32_t bytes, uint32_t prio = 2) {
+    const uint32_t running = executing();
     const uint64_t request = g_next_request++;
     if (g_canceling && g_canceling_block == fi)  // read again before its cancel ended: that cancel is dropped
         g_canceling = false, g_canceling_block = 0, g_cancel_callback = 0;
+    prio = std::min(prio, 3u);  // (the SDK takes 0 to 3)
+    std::vector<std::pair<uint64_t, uint32_t>> behind;  // waiting requests of a lower priority, in the drive's order
+    for (const auto& [b, r] : g_pending)
+        if (b != running && b != fi && g_slots.contains(b) && g_slots.at(b).prio > prio) behind.emplace_back(r, b);
+    std::sort(behind.begin(), behind.end());
     g_pending[fi] = request;
     stats().dvd_pending = g_pending.size();
-    const uint64_t now = time_base(), start = std::max(now, g_drive_free);
-    g_drive_free = start + kDriveAccess + uint64_t(bytes) * kTimeBaseHz / kDriveBytesPerSecond;
-    g_slots[fi] = {now, start, g_drive_free, result, callback};
-    post_completion(fi, request, result, callback, g_drive_free - now);
+    const uint64_t now = time_base(), ticks = kDriveAccess + uint64_t(bytes) * kTimeBaseHz / kDriveBytesPerSecond;
+    const uint64_t start = std::max(now, behind.empty() ? g_drive_free : g_slots.at(behind.front().second).start);
+    uint64_t free = start + ticks;
+    g_slots[fi] = {now, start, free, result, callback, prio};
+    post_completion(fi, request, result, callback, free - now);
+    for (const auto& [r, b] : behind) {
+        Slot& s = g_slots.at(b);
+        const uint64_t length = s.end - s.start;
+        s.start = std::max(s.asked, free);
+        s.end = s.start + length;
+        free = s.end;
+        const uint64_t again = g_next_request++;
+        g_pending[b] = again;
+        post_completion(b, again, s.result, s.callback, s.end > now ? s.end - now : 0);
+    }
+    g_drive_free = behind.empty() ? std::max(g_drive_free, start + ticks) : free;
 }
 
 // A pending request taken off the drive (cancelled) gives back the time it had left: the running
@@ -504,13 +530,35 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
     poke32(fi + kCallback, callback);
     poke32(fi + kCbTransferred, 0);
     poke32(fi + kCbState, kStateBusy);
-    complete(fi, ok ? static_cast<int32_t>(c.r[5]) : kResultFatal, callback, c.r[5]);
+    complete(fi, ok ? static_cast<int32_t>(c.r[5]) : kResultFatal, callback, c.r[5], c.r[8]);
     c.r[3] = 1;
 }
 
 // The drive: FATAL_ERROR (-1) once a read has failed (the SDK's FatalErrorFlag comes first), busy
 // while a request waits for its completion, else idle.
 QILIN_NATIVE(DVDGetDriveStatus) { c.r[3] = g_fatal ? kStateFatal : g_pending.empty() ? kStateEnd : kStateBusy; }
+
+// DVDGetCommandBlockStatus(block): the block's state, as the SDK's, which reads it with interrupts
+// off and gives a block waiting for the cover to close (3) as busy. DVDGetFileInfoStatus is this
+// call on a file info's block; it stopped the game ("no native code yet").
+QILIN_NATIVE_OPTIONAL(DVDGetCommandBlockStatus) {
+    require_guest_range(c.r[3], kCbState + sizeof(uint32_t), c.lr - 4, "DVD: a command block");
+    const uint32_t state = peek32(c.r[3] + kCbState);
+    c.r[3] = state == 3 ? kStateBusy : state;
+}
+
+// DVDSetAutoFatalMessaging(enable): whether the SDK puts up its own disc error screen when the
+// drive fails; the previous setting. There is no such screen here (a failed read is said in the
+// log, and the game's own error handling sees FATAL_ERROR): the setting is only kept for the
+// answer. DVDResume: the drive's queue is never paused here (no DVDPause), so nothing to resume.
+// Both stopped the game.
+bool g_auto_fatal_messaging = false;
+QILIN_NATIVE_OPTIONAL(DVDSetAutoFatalMessaging) {
+    const bool previous = g_auto_fatal_messaging;
+    g_auto_fatal_messaging = c.r[3] != 0;
+    c.r[3] = previous ? 1 : 0;
+}
+QILIN_NATIVE_OPTIONAL(DVDResume) {}
 
 // DVDCancel(block): 0 once cancelled, the request finished (cancel_now).
 // -1 while an asynchronous cancel of the block is under way, as the SDK's DVDCancel answers

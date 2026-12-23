@@ -41,7 +41,10 @@ inline std::FILE* open_staged_output(const std::filesystem::path& path, std::fil
                          (".qilin.tmp.write." + std::to_string(pid) + "." +
                           std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
 #if defined(_WIN32)
-        std::FILE* out = _wfopen(candidate.c_str(), L"wbx");
+        // (N: not inherited by a program started meanwhile, a capture's or the launcher's, whose
+        // copy of the handle held the staged file open and made its rename over the settings
+        // fail for a second, then for good: the settings change was lost.)
+        std::FILE* out = _wfopen(candidate.c_str(), L"wbxN");
 #else
         std::FILE* out = std::fopen(candidate.c_str(), "wbx");
 #endif
@@ -79,7 +82,13 @@ inline bool sync_output_descriptor(int fd) {
 #if defined(__APPLE__) && defined(F_FULLFSYNC)
     if (fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
-    return fsync(fd) == 0;
+    // A signal arriving during the sync (EINTR, which POSIX allows fsync to give) isn't a failed
+    // write: it is asked again, where the save or the settings were reported not written.
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
 }
 #endif
 

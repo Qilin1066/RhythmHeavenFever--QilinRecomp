@@ -23,6 +23,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #if defined(_WIN32)
 #include <fcntl.h>
@@ -63,9 +64,21 @@ struct OpenFile {
     std::fstream stream;
     uint32_t mode = 0;
     std::filesystem::path path;  // where it is on the host
-    bool written = false;        // written to since it was opened (synced at the close)
+    // Opened for writing: the copy beside it that is read and written, which replaces the file
+    // at the close (NANDClose). Empty for a file opened only for reading.
+    std::filesystem::path stage;
+    bool written = false;        // written to since it was opened (committed at the close)
     bool failed = false;         // a write failed: the file isn't what the game wrote (an error at the close too)
 };
+
+// The console's file system keeps a file's changes in flash blocks of their own and makes them
+// the file only when it is closed (its superblock is written then), so a power cut while a save
+// is being written leaves the save as it was. Here the file was written in place: a crash, a
+// power cut or a full disk partway through left half a save where the whole one had been, and
+// a game whose checksum then failed started over. A file opened for writing is now written in a
+// copy beside it (this name, longer than the flash's 12 characters, so the game never sees it),
+// which replaces it at the close, after it is on the disk.
+constexpr std::string_view kStagePrefix = ".qilin-nand-";
 
 // A file's bytes from the system's cache to the disk (fstream has no sync of
 // its own: the file is opened again for it, and a sync covers the file, not
@@ -91,6 +104,47 @@ bool sync_path(const std::filesystem::path& p) {
 #endif
 }
 std::map<uint32_t, OpenFile> g_open;
+
+// The folder holding `p` on the disk (its entries: a file made or deleted there). The console's
+// file system has a create or a delete on its flash when the call returns; a host keeps a
+// folder's change in its cache for a while, so a power cut just after the game was told could
+// bring a deleted save back, or lose a made file. (Windows' NTFS logs such changes itself, and
+// has no folder sync.)
+void sync_parent(const std::filesystem::path& p) {
+#if defined(_WIN32)
+    (void)p;
+#else
+    if (const int dir = open(p.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dir >= 0) {
+        (void)sync_descriptor(dir);
+        close(dir);
+    }
+#endif
+}
+
+// A copy of `p` beside it under a name of its own, to be written (OpenFile::stage); empty, with the
+// reason in `ec`, if it can't be made (a full disk is ENOSPC there).
+std::filesystem::path stage_copy(const std::filesystem::path& p, std::error_code& ec) {
+    static uint64_t serial = 0;
+    const auto tick = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        std::filesystem::path stage = p.parent_path() / (std::string(kStagePrefix) + std::to_string(tick) + "-" + std::to_string(serial++));
+        ec.clear();
+        if (std::filesystem::copy_file(p, stage, std::filesystem::copy_options::none, ec)) {
+            // (A copy keeps the save's permissions: the copy is this program's to write.)
+            std::error_code perms_ec;
+            std::filesystem::permissions(stage, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                         std::filesystem::perm_options::add, perms_ec);
+            return stage;
+        }
+        if (ec != std::errc::file_exists) {
+            std::error_code ignored;
+            std::filesystem::remove(stage, ignored);  // (a copy cut short by a full disk)
+            return {};
+        }
+    }
+    ec = std::make_error_code(std::errc::file_exists);
+    return {};
+}
 
 struct Nand {
     std::string home;  // the title's data directory, as the game sees it
@@ -243,12 +297,13 @@ QILIN_NATIVE(NANDCreate) {
         return;
     }
 #if defined(_WIN32)
-    std::FILE* file = _wfopen(p.c_str(), L"wbx");
+    std::FILE* file = _wfopen(p.c_str(), L"wbxN");  // (N: not inherited by a program started meanwhile)
 #else
     std::FILE* file = std::fopen(p.c_str(), "wbx");
 #endif
     if (!file) c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : errno == ENOSPC ? kMaxBlocks : kAccess);
     else c.r[3] = static_cast<uint32_t>(std::fclose(file) == 0 ? kOk : kAccess);
+    if (file) sync_parent(p);
 }
 
 int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode);
@@ -401,13 +456,27 @@ QILIN_NATIVE(NANDClose) {
     bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();
     ok = !f->stream.fail() && ok;
-    // A save written in place is on the disk before the game is told it's
-    // closed, as the console's flash has it (Punch-Out's): a power cut or a
-    // crash of the PC just after "saved" doesn't take it. A file only read is
-    // closed as before.
-    if (ok && f->written) ok = sync_path(f->path);
+    int32_t result = ok ? kOk : kUnknown;
+    if (!f->stage.empty()) {
+        // The copy written becomes the file: on the disk first, then renamed over it (the rename
+        // on the disk too, move_data_file), so a power cut or a crash of the PC just after
+        // "saved" doesn't take it (Punch-Out's), and one before it leaves the save as it was.
+        // One whose writing failed (a full disk) is dropped and the file is kept as it was, as
+        // the console's is when a write fails; the game hears the failure.
+        std::error_code ec;
+        if (ok && f->written) {
+            if (!sync_path(f->stage)) result = kUnknown;
+            else if (!move_data_file(f->stage, f->path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
+            if (result != kOk)
+                std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(f->path).c_str(),
+                             ec ? ec.message().c_str() : "its bytes didn't reach the disk");
+        } else if (f->written) {
+            std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(f->path).c_str());
+        }
+        if (result != kOk || !f->written) std::filesystem::remove(f->stage, ec);
+    }
     g_open.erase(c.r[3]);
-    c.r[3] = static_cast<uint32_t>(ok ? kOk : kUnknown);
+    c.r[3] = static_cast<uint32_t>(result);
 }
 
 // NANDMove(path, directory): the file goes into the directory, keeping its
@@ -474,15 +543,30 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
     if (g_open.contains(fi)) return kInvalid;  // a file info opened twice
     if (const Kind kind = kind_of(p); kind != Kind::file) return kind == Kind::missing ? kNoExists : kind == Kind::error ? kUnknown : kInvalid;
     if (g_open.size() >= kOpenLimit) return kMaxFd;
-    OpenFile& f = g_open[fi];
     std::ios::openmode m = std::ios::binary;
     if (mode & kModeRead) m |= std::ios::in;
     if (mode & kModeWrite) m |= std::ios::out | std::ios::in;
-    f.stream.open(p, m);
+    std::filesystem::path stage;
+    if (mode & kModeWrite) {
+        // A file the host won't let be written (read-only, another program's) is refused at the
+        // open (ACCESS), as before, not at the close; then the copy that is written (kStagePrefix).
+        if (std::fstream probe(p, m); !probe) return kAccess;
+        std::error_code ec;
+        stage = stage_copy(p, ec);
+        if (stage.empty()) {
+            std::fprintf(stderr, "qilin_run: NAND: %s can't be opened for writing (%s)\n", qilin::utf8_path(p).c_str(), ec.message().c_str());
+            return host_error(ec);
+        }
+    }
+    OpenFile& f = g_open[fi];
+    f.stream.open(stage.empty() ? p : stage, m);
     f.mode = mode;
     f.path = p;
+    f.stage = stage;
     if (!f.stream) {
         g_open.erase(fi);
+        std::error_code ec;
+        if (!stage.empty()) std::filesystem::remove(stage, ec);
         return kAccess;
     }
     return kOk;
@@ -492,16 +576,14 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
 // callback, block). "Private": a path outside the title's directory (the
 // system's shared files, the Mii database among them; the host folder has
 // them only if the owner copied in their own). A safe open for reading is a
-// plain open; for writing the SDK works on a copy in /tmp and commits it at
-// close, which isn't modelled yet.
+// plain open. For writing the SDK works on a copy of the file in /tmp and
+// puts it in the file's place at the safe close, so the file is either as it
+// was or as written, whatever happens between: what every open for writing
+// does here (OpenFile::stage), so it is an open too. (It stopped the game
+// before.) The SDK's buffer for its copy isn't needed.
 QILIN_NATIVE(NANDPrivateSafeOpenAsync) {
-    const uint32_t mode = c.r[5];
-    if (mode & kModeWrite) {
-        std::fprintf(stderr, "qilin_run: NAND: a safe open for writing isn't modelled yet\n");
-        throw Stop{Stop::Unsupported, c.lr - 4, mode};
-    }
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    complete(c.r[8], open_at(p, c.r[4], mode), c.r[9]);
+    complete(c.r[8], open_at(p, c.r[4], c.r[5]), c.r[9]);
     c.r[3] = static_cast<uint32_t>(kOk);
 }
 
@@ -518,12 +600,53 @@ void async_of(Context& c, unsigned callback_reg) {
 QILIN_NATIVE(NANDReadAsync) { async_of<qilin_native_NANDRead>(c, 6); }            // (info, buffer, length, cb, block)
 QILIN_NATIVE(NANDSeekAsync) { async_of<qilin_native_NANDSeek>(c, 6); }            // (info, offset, whence, cb, block)
 QILIN_NATIVE(NANDGetLengthAsync) { async_of<qilin_native_NANDGetLength>(c, 5); }  // (info, u32* length, cb, block)
-// A safe close commits a copy written in /tmp; files are only safe-opened for
-// reading here (NANDPrivateSafeOpenAsync), so it's a close.
+// A safe close commits the copy that was written, as every close of a file
+// opened for writing does here (NANDClose).
 QILIN_NATIVE(NANDSafeCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }  // (info, cb, block)
 // "Private" versions take any path in the flash, not only the title's.
 QILIN_NATIVE(NANDPrivateOpen) { qilin_native_NANDOpen(c); }
 QILIN_NATIVE(NANDPrivateCreateAsync) { async_of<qilin_native_NANDCreate>(c, 6); }  // (path, perm, attr, cb, block)
+// The rest of the library's asynchronous and private forms, which stopped the game ("no native
+// code yet") wherever it reached one: the synchronous work, the result through the callback.
+QILIN_NATIVE_OPTIONAL(NANDOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }         // (path, info, mode, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }  // (path, info, mode, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDWriteAsync) { async_of<qilin_native_NANDWrite>(c, 6); }       // (info, buffer, length, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }       // (info, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateCreate) { qilin_native_NANDCreate(c); }
+QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatus) { qilin_native_NANDGetStatus(c); }
+QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatusAsync) { async_of<qilin_native_NANDGetStatus>(c, 5); }  // (path, status, cb, block)
+
+// NANDCreateDir's work (path, permission, attribute): a new directory. EXISTS if something of
+// that name is there, NOEXISTS if the directory it would be in isn't (the console's file system
+// makes one level at a time), INVALID for a path outside the flash or a name too long.
+void create_dir(Context& c) {
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    if (p.empty() || p == nand.root) {
+        c.r[3] = static_cast<uint32_t>(p.empty() ? kInvalid : kExists);
+        return;
+    }
+    const Kind kind = kind_of(p), parent = kind == Kind::missing ? kind_of(p.parent_path()) : Kind::dir;
+    std::error_code ec;
+    if (kind == Kind::error || parent == Kind::error) c.r[3] = static_cast<uint32_t>(kUnknown);
+    else if (kind != Kind::missing) c.r[3] = static_cast<uint32_t>(kExists);
+    else if (parent != Kind::dir) c.r[3] = static_cast<uint32_t>(kNoExists);
+    else if (!std::filesystem::create_directory(p, ec) && !ec) c.r[3] = static_cast<uint32_t>(kExists);
+    else {
+        c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);
+        if (!ec) sync_parent(p);
+    }
+}
+QILIN_NATIVE_OPTIONAL(NANDPrivateCreateDirAsync) { async_of<create_dir>(c, 6); }  // (path, perm, attr, cb, block)
+
+// NANDSetAutoErrorMessaging(enable): whether the SDK shows its own NAND error screen on a
+// broken flash; the previous setting. There is no such screen here (the log says what failed):
+// the setting is only kept, for the answer. (It stopped the game.)
+bool g_auto_error_messaging = false;
+QILIN_NATIVE_OPTIONAL(NANDSetAutoErrorMessaging) {
+    const bool previous = g_auto_error_messaging;
+    g_auto_error_messaging = c.r[3] != 0;
+    c.r[3] = previous ? 1 : 0;
+}
 // NANDDelete(path): a file, or a directory with what's in it; NOEXISTS if
 // it isn't there.
 QILIN_NATIVE(NANDDelete) {
@@ -540,6 +663,7 @@ QILIN_NATIVE(NANDDelete) {
         c.r[3] = static_cast<uint32_t>(kAccess);
     } else {
         std::filesystem::remove_all(p, ec);
+        if (!ec) sync_parent(p);
         c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);
     }
 }
@@ -554,6 +678,9 @@ QILIN_NATIVE(NANDGetType) {
     else if (kind == Kind::file) poke8(c.r[4], kTypeFile), c.r[3] = kOk;
     else c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kNoExists);
 }
+QILIN_NATIVE_OPTIONAL(NANDPrivateDelete) { qilin_native_NANDDelete(c); }
+QILIN_NATIVE_OPTIONAL(NANDPrivateDeleteAsync) { async_of<qilin_native_NANDDelete>(c, 4); }    // (path, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_of<qilin_native_NANDGetType>(c, 5); }  // (path, u8* type, cb, block)
 
 }  // namespace
 
@@ -586,6 +713,23 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code) {
             if (ec)
                 std::fprintf(stderr, "qilin_run: NAND: %s can't be made (%s): the game's saves can't be written there\n",
                              qilin::utf8_path(dir).c_str(), ec.message().c_str());
+        }
+        // Copies being written when a run ended (a crash, a power cut, a stop: OpenFile::stage)
+        // are what the console's file system drops at its next start, changes never committed;
+        // the files they were for are as they were. Removed here, before /tmp is looked at (one
+        // there isn't a save left unmoved). No other copy of the game uses the folder.
+        {
+            std::vector<std::filesystem::path> stages;
+            std::error_code walk;
+            for (std::filesystem::recursive_directory_iterator it(nand.root, std::filesystem::directory_options::skip_permission_denied, walk), end;
+                 !walk && it != end; it.increment(walk)) {
+                std::error_code entry;
+                if (it->path().filename().u8string().starts_with(u8".qilin-nand-") && it->is_regular_file(entry)) stages.push_back(it->path());
+            }
+            for (const std::filesystem::path& stage : stages) std::filesystem::remove(stage, walk);
+            if (!stages.empty())
+                std::fprintf(stderr, "qilin_run: NAND: %zu file%s being written when the last run ended dropped; the saves are as they were before\n",
+                             stages.size(), stages.size() == 1 ? "" : "s");
         }
         // The console's file system empties /tmp at every start (IOS's FS; Dolphin's
         // FileSystem::Init likewise), so a game finds it empty. What a run cut short left there (a
