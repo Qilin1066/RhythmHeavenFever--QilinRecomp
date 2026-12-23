@@ -112,6 +112,11 @@ const char* pad_button_name(uint32_t bit) {
     return nullptr;
 }
 
+bool confirm_on_east(const std::array<FaceLabel, 4>& labels) {
+    const std::array<uint32_t, 4> by = face_buttons(labels);
+    return by[0] == kPadB && by[1] == kPadA;
+}
+
 std::array<uint32_t, 4> face_buttons(const std::array<FaceLabel, 4>& labels) {
     constexpr std::array<uint32_t, 4> by_position = {kPadA, kPadB, kPadX, kPadY};
     std::array<uint32_t, 4> by_label{};
@@ -417,6 +422,29 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+// The section a key is written under (empty if no section has it), from the file's own text: a
+// line pasted under another section ("volume" under [display]) was said to be no setting at all,
+// though it is one, so the player looked for a mistake in its name.
+std::string section_of(const std::string& key) {
+    static const std::vector<std::pair<std::string, std::string>> keys = [] {
+        std::vector<std::pair<std::string, std::string>> out{{"preset", "display"}};
+        std::istringstream in(settings_text(Settings{}));
+        std::string section;
+        for (std::string l; std::getline(in, l);) {
+            if (l.empty() || l.front() == '#') continue;
+            if (l.front() == '[') {
+                section = l.substr(1, l.size() - 2);
+                continue;
+            }
+            if (const size_t eq = l.find('='); eq != std::string::npos) out.emplace_back(trim(l.substr(0, eq)), section);
+        }
+        return out;
+    }();
+    for (const auto& [name, section] : keys)
+        if (name == key) return section;
+    return {};
+}
+
 // A control by the file's name; kControlCount if it isn't one.
 unsigned control_of(const std::string& name) {
     for (unsigned c = 0; c < kControlCount; ++c)
@@ -628,7 +656,9 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
         } else if (section == "console" && key == "speaker_volume") {
             number(s.speaker_volume, 0, 127);
         } else {
-            return bad("no setting " + (section.empty() ? key : "[" + section + "] " + key));
+            const std::string home = section_of(key);
+            return bad("no setting " + (section.empty() ? key : "[" + section + "] " + key) +
+                       (home.empty() || home == section ? std::string() : " (" + key + " is under [" + home + "])"));
         }
         return ok;
         };
@@ -654,7 +684,14 @@ bool g_unreadable = false;            // the file is there and couldn't be read:
 
 Settings load() {
     const std::filesystem::path path = settings_path();
-    if (path.empty()) return Settings{};
+    if (path.empty()) {
+        // No per-user folder (no LOCALAPPDATA or HOME) and none named: nothing the menu changes is
+        // kept, which nothing said (the menu's failure named an empty file).
+        std::fprintf(stderr, "qilin_run: settings: there is no data folder: playing with the defaults, and changes aren't kept\n");
+        g_problems.push_back("There is no data folder (the system gives no per-user folder): the settings are the defaults, and "
+                             "changes in the menu aren't kept. BEATTHEBEAT_SAVE_DIR names a folder.");
+        return Settings{};
+    }
     return load_settings_file(path, &g_problems, &g_unreadable);
 }
 }  // namespace
@@ -983,6 +1020,15 @@ bool lock_data_folder(unsigned wait_ms) {
             return true;
         }
         const DWORD error = GetLastError();
+        // ACCESS_DENIED too while there is time: the lock of a copy that has just ended (an
+        // OSRestart's, or a quick restart) is deleted as its handle closes, and while a virus
+        // scanner or the indexer still has it open it is "delete pending", which refuses every
+        // open with ACCESS_DENIED for that moment. The second copy then ran with no lock at all.
+        // (A folder that refuses it for good is said once the wait is over, as before.)
+        if (error == ERROR_ACCESS_DENIED && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
         if (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) {
             std::fprintf(stderr, "qilin_run: %s can't be opened (error %lu): another copy of the game on this folder won't be noticed\n",
                          qilin::utf8_path(path).c_str(), static_cast<unsigned long>(error));

@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -177,9 +179,17 @@ int main(int argc, char** argv) {
 #endif
     // UTF-8 on Windows too (not the ANSI code page): a disc folder may have any name.
     rt::remember_command_line(argc, argv);  // (as given: OSRestart starts the program again with it)
-    const qilin::CommandLine command_line(argc, argv);
-    argc = command_line.count();
-    argv = command_line.values();
+    // Windows' command line read again as UTF-16: one it can't give or convert threw out of main,
+    // which ended the program (an abort, with Windows' own box at most) with no word of why.
+    std::optional<qilin::CommandLine> command_line;
+    try {
+        command_line.emplace(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "qilin_run: %s\nqilin_run: the command line can't be read\n", e.what());
+        return 2;
+    }
+    argc = command_line->count();
+    argv = command_line->values();
 #ifndef QILIN_HEADLESS_ONLY
     // qilin_run --controllers: what SDL sees, and each button as it's
     // pressed, for 20 s: to check a controller without the game.

@@ -363,15 +363,15 @@ void report_profile() {
                      static_cast<unsigned long long>(n), n ? s * 1e6 / double(n) : 0.0);
     }
     std::fprintf(stderr, "qilin_run:          %-38s %7.2f s\n", "the rest (lifted code, OS, waits' CPU)", cpu - sections);
-    if (g_gpu_frames)
+    if (const uint64_t frames = g_gpu_frames.load(), ns = g_gpu_ns.load(); frames)
         std::fprintf(stderr, "qilin_run:          the GPU: %.3f ms a frame on average, %.3f ms at most (%llu frames)\n",
-                     double(g_gpu_ns) / double(g_gpu_frames) / 1e6, double(g_gpu_max_ns) / 1e6,
-                     static_cast<unsigned long long>(g_gpu_frames));
+                     double(ns) / double(frames) / 1e6, double(g_gpu_max_ns.load()) / 1e6, static_cast<unsigned long long>(frames));
     std::fprintf(stderr,
                  "qilin_run:          a frame's peak use: %llu KB of vertices, %llu KB of uniforms, %llu KB of texture "
                  "uploads, %llu descriptor sets\n",
-                 static_cast<unsigned long long>(g_peak_vertex_bytes >> 10), static_cast<unsigned long long>(g_peak_uniform_bytes >> 10),
-                 static_cast<unsigned long long>(g_peak_upload_bytes >> 10), static_cast<unsigned long long>(g_peak_sets));
+                 static_cast<unsigned long long>(g_peak_vertex_bytes.load() >> 10),
+                 static_cast<unsigned long long>(g_peak_uniform_bytes.load() >> 10),
+                 static_cast<unsigned long long>(g_peak_upload_bytes.load() >> 10), static_cast<unsigned long long>(g_peak_sets.load()));
     std::fprintf(stderr, "qilin_run:          %llu descriptor sets written for draws\n",
                  static_cast<unsigned long long>(g_sets_written.load()));
 }

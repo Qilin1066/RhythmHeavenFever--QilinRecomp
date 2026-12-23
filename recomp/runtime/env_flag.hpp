@@ -4,10 +4,15 @@
 // input and hung the game.
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
 namespace qilin::rt {
 
@@ -30,11 +35,41 @@ inline std::optional<bool> flag_value(const char* v) {
     return std::nullopt;
 }
 
-// The variable, said once on standard error (and taken as off) when it is neither.
+// A list of times in seconds, comma-separated ("2.5, 10,30"), as milliseconds in order of time
+// (QILIN_MENU_TOGGLE's): false, and `ms` empty, for anything else (a word, a negative, infinite
+// or NaN time, nothing between two commas). Listed out of order, a time waited for the one
+// before it in the list: they are taken in order of time.
+inline bool seconds_list(const char* v, std::vector<uint64_t>& ms) {
+    ms.clear();
+    if (!v) return true;
+    for (const char* p = v; *p;) {
+        char* end = nullptr;
+        const double s = std::strtod(p, &end);
+        while (end != p && (*end == ' ' || *end == '\t')) ++end;
+        if (end == p || !(s >= 0 && s < 1e7) || (*end && *end != ',')) {
+            ms.clear();
+            return false;
+        }
+        ms.push_back(static_cast<uint64_t>(s * 1000));
+        p = *end == ',' ? end + 1 : end;
+    }
+    std::sort(ms.begin(), ms.end());
+    return true;
+}
+
+// The variable, said once on standard error (and taken as off) when it is neither. Once a run,
+// not once a read: QILIN_HIDDEN is read in three places (the window, the data folder's lock, a
+// stop's box), and a value it doesn't take was said three times.
 inline bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     const std::optional<bool> on = flag_value(v);
-    if (!on) std::fprintf(stderr, "qilin_run: %s=%s is neither on (1, true, yes, on) nor off (0, false, no, off): taken as off\n", name, v);
+    if (!on) {
+        static std::mutex lock;
+        static std::set<std::string> said;
+        std::lock_guard held(lock);
+        if (said.insert(name).second)
+            std::fprintf(stderr, "qilin_run: %s=%s is neither on (1, true, yes, on) nor off (0, false, no, off): taken as off\n", name, v);
+    }
     return on.value_or(false);
 }
 

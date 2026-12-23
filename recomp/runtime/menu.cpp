@@ -53,6 +53,8 @@ constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's pr
 constexpr uint64_t kBannerMs = 6000;      // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;    // F9: this many pictures in a row
 constexpr uint64_t kCaptureIdleMs = 1000, kCaptureDeadlineMs = 3000;
+constexpr uint64_t kOpeningNoteMs = 700;  // the menu asked for, the game not paused yet: said after this
+constexpr const char* kOpeningNote = "Opening the settings once the game reaches the end of a frame (F1 or Esc again: never mind)...";
 
 // ImGui's frame is built on the main thread and drawn by whichever thread
 // records the window's frames (the renderer's thread, or the main thread's
@@ -97,8 +99,31 @@ uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
 
 // Escape, or a controller's B (its "back"), in a question the menu asks: ImGui closes an ordinary
 // popup on either itself, but never a modal one, so a player with a controller could only answer.
+// B is the south button on a Nintendo-layout pad (follow_pad_layout).
 bool cancel_pressed() {
-    return ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false);
+    const ImGuiKey back = ImGui::GetIO().ConfigNavSwapGamepadButtons ? ImGuiKey_GamepadFaceDown : ImGuiKey_GamepadFaceRight;
+    return ImGui::IsKeyPressed(ImGuiKey_Escape, false) || ImGui::IsKeyPressed(back, false);
+}
+
+// The menu's choose and back buttons as the pad last pressed has them: ImGui's are by position
+// (south chooses, east goes back), so on a Switch Pro Controller or Joy-Cons, whose A is on the
+// east, the button labelled A answered "Keep playing" and closed every question, and B chose.
+// Their labels decide, as they do for the game (face_buttons).
+void follow_pad_layout(SDL_JoystickID id) {
+    SDL_Gamepad* pad = SDL_GetGamepadFromID(id);
+    if (!pad) return;
+    const auto label = [pad](SDL_GamepadButton b) {
+        switch (SDL_GetGamepadButtonLabel(pad, b)) {
+        case SDL_GAMEPAD_BUTTON_LABEL_A: return FaceLabel::a;
+        case SDL_GAMEPAD_BUTTON_LABEL_B: return FaceLabel::b;
+        case SDL_GAMEPAD_BUTTON_LABEL_X: return FaceLabel::x;
+        case SDL_GAMEPAD_BUTTON_LABEL_Y: return FaceLabel::y;
+        case SDL_GAMEPAD_BUTTON_LABEL_UNKNOWN: return FaceLabel::unknown;
+        default: return FaceLabel::other;
+        }
+    };
+    ImGui::GetIO().ConfigNavSwapGamepadButtons = confirm_on_east({label(SDL_GAMEPAD_BUTTON_SOUTH), label(SDL_GAMEPAD_BUTTON_EAST),
+                                                                  label(SDL_GAMEPAD_BUTTON_WEST), label(SDL_GAMEPAD_BUTTON_NORTH)});
 }
 
 // iPadOS and Android: the menu, the hint and the frame times keep to the
@@ -288,11 +313,18 @@ Menu::~Menu() {
 }
 
 void Menu::save() {
-    settings().fullscreen = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
+    // As the window is, where it is shown: a hidden one (QILIN_HIDDEN's scripted runs, which the
+    // menu's toggles open and close) never goes full screen, and saved the player's full screen
+    // setting as off.
+    if (const SDL_WindowFlags flags = SDL_GetWindowFlags(window_); !(flags & SDL_WINDOW_HIDDEN))
+        settings().fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
     if (!save_settings()) {
         // Said in the window too: a player in a read-only or full folder otherwise changes the
-        // settings every time and never learns they weren't kept.
-        banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
+        // settings every time and never learns they weren't kept. (No data folder at all: the
+        // banner named an empty file.)
+        banner_ = settings_path().empty()
+                      ? std::string("The settings can't be kept: there is no data folder (BEATTHEBEAT_SAVE_DIR names one). They last until the game closes.")
+                      : "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
         banner_until_ = SDL_GetTicks() + kBannerMs;
         std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
     }
@@ -315,6 +347,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
         menu_shortcut_.remove(e.gdevice.which);
 
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) follow_pad_layout(e.gbutton.which);
     bool pad_shortcut = false;
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
@@ -359,7 +392,8 @@ bool Menu::handle(const SDL_Event& e) {
     const bool shown = open_ || opening_;
     switch (e.type) {
     case SDL_EVENT_KEY_DOWN:
-        if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) return false;  // full screen: the host's
+        if (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)))
+            return false;  // full screen: the host's
         // Give an active editor or popup the first chance to handle Escape.
         if (e.key.key == SDLK_ESCAPE && open_ &&
             (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
@@ -417,6 +451,7 @@ void Menu::toggle() {
         return;
     }
     opening_ = true;
+    opening_since_ = SDL_GetTicks();
     request_pause(true);  // the game parks at the end of its frame; tick() opens then
 }
 
@@ -459,6 +494,10 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
         if (int(c) != control) note_ = input_label(b) + " moved here from " + control_label(Control(c)) + ".";
     }
     all[control].push_back(b);
+    // A controller's Back and Start together open this menu, whatever they're bound to: bound to
+    // two buttons a song presses together (A and B), that press paused the song.
+    if (b.kind == Binding::kPad && (b.pad == kPadBack || b.pad == kPadStart))
+        note_ += std::string(note_.empty() ? "" : " ") + "Back and Start pressed together open this menu, mid-song too.";
     host::controls_changed();
     capture_ = -1;
     wait_release_ = true;
@@ -470,7 +509,15 @@ void Menu::tick() {
         banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
         banner_until_ = SDL_GetTicks() + kBannerMs;
     }
+    // The game parks at the end of a frame: in a long load that can take a while, and nothing
+    // showed that F1 or Esc was taken (a second press, to try again, cancelled it). Said after a
+    // moment, on the picture the game still shows.
+    if (opening_ && !game_parked() && SDL_GetTicks() - opening_since_ >= kOpeningNoteMs) {
+        banner_ = kOpeningNote;
+        banner_until_ = SDL_GetTicks() + 250;
+    }
     if (opening_ && game_parked()) {
+        if (banner_ == kOpeningNote) banner_until_ = 0;  // (the note above, done with)
         opening_ = false, open_ = true, hint_ = false;
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
         ImGui::GetIO().ClearEventsQueue();
@@ -488,10 +535,17 @@ void Menu::tick() {
             else bind(capture_, Binding::kPad, bit, {});
         }
     }
-    // The mouse and the pad's navigation come back once the press that set a control is let go.
-    if (wait_release_ && host::pad_bits_held() == 0) {
-        menu_navigation(true);
-        wait_release_ = false;
+    // The mouse and the pad's navigation come back once the press that set a control is let go:
+    // what was held before it began (a wheel's pedal at rest, a stick drifting past half way)
+    // isn't waited for. Waiting for nothing at all to be held, such an input kept the mouse and
+    // the controller out of the menu until it closed.
+    if (wait_release_) {
+        const uint32_t held = host::pad_bits_held();
+        capture_held_ &= held;
+        if ((held & ~capture_held_) == 0) {
+            menu_navigation(true);
+            wait_release_ = false;
+        }
     }
     if (frames_wanted_) capture_tick();
     if (open_) {
@@ -660,7 +714,10 @@ void Menu::build_hint() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
-    for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
+    // The settings file's problems for the hint's time only: under every later banner (an F9
+    // capture's name, a failed save) they came back, the whole list again each time.
+    if (hint_)
+        for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
     ImGui::End();
 }
 
@@ -1023,7 +1080,7 @@ void Menu::display_page() {
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag", &s.exclusive_audio);
     if (output.exclusive && (!s.exclusive_audio || !s.sound_device.empty()))
-        ImGui::TextDisabled("The device stays the game's alone until the next start.");
+        ImGui::TextDisabled("The device is let go of as this menu closes.");
     else if (s.exclusive_audio && !s.sound_device.empty())
         ImGui::TextDisabled("Exclusive sound is the system's default device's: the device chosen below is shared.");
     else if (s.exclusive_audio && !output.exclusive)
@@ -1055,7 +1112,7 @@ void Menu::display_page() {
         else if (s.sound_device != output.device && !output.exclusive)
             ImGui::TextDisabled("The sound moves to it as this menu closes.");
         else if (s.sound_device != output.device)
-            ImGui::TextDisabled("From the next start (the device is the game's alone until then).");
+            ImGui::TextDisabled("The sound moves to it as this menu closes (the exclusive device is let go of first).");
         ImGui::TextDisabled("The default follows the system's when it changes; exclusive sound is the default device's.");
     }
 #endif
@@ -1154,7 +1211,7 @@ void Menu::game_page() {
     ImGui::TextDisabled("The pointer isn't played yet: these two only change what the game's settings read.");
     int speaker = std::clamp(int(s.speaker_volume), 0, 127);
     if (ImGui::SliderInt("Wii Remote speaker volume", &speaker, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speaker_volume = uint8_t(speaker);
-    ImGui::TextDisabled("The remote's speaker isn't played yet: its sound is silent whatever the volume.");
+    ImGui::TextDisabled("The remote's speaker plays through the game's sound output (QILIN_REMOTE_SPEAKER=0 turns it off).");
 
     ImGui::SeparatorText("Save recovery");
     // The save as it was before each of the last five changes (save_history.hpp).
@@ -1221,7 +1278,12 @@ void Menu::game_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(for a black screen or a freeze: then quit, and send the log)");
     if (!report_note_.empty()) ImGui::TextDisabled("%s", report_note_.c_str());
-    ImGui::TextWrapped("The log: %s (the run before's: qilin_run.old.log, beside it)", qilin::utf8_path(game_data_dir() / "qilin_run.log").c_str());
+    // The log this run writes: with QILIN_LOG=console (or no data folder) there is none, and the
+    // file named was the run before's, or nothing.
+    if (const std::string log = log_to_file(); !log.empty())
+        ImGui::TextWrapped("The log: %s (the run before's: qilin_run.old.log, beside it)", log.c_str());
+    else
+        ImGui::TextWrapped("The log: on the console only (QILIN_LOG=console, or no data folder): nothing is written to a file.");
 
     ImGui::SeparatorText("About");
     ImGui::TextWrapped("Beat the Beat: Rhythm Paradise QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",

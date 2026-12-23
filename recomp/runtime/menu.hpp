@@ -91,6 +91,7 @@ private:
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool hint_ = false, peek_ = false;
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
+    uint64_t opening_since_ = 0;  // SDL ticks when the menu was asked for (opening_)
     // Setting a control by pressing it.
     int capture_ = -1;            // the control being set, or -1
     uint64_t capture_until_ = 0;  // SDL ticks

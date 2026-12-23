@@ -42,20 +42,28 @@ private:
 // cache: a set is written once a frame for each set of textures).
 inline std::atomic<uint64_t> g_sets_written{0};
 
-// The renderer's per-frame ring use, for sizing them (the peaks so far).
-inline uint64_t g_peak_vertex_bytes = 0, g_peak_uniform_bytes = 0, g_peak_upload_bytes = 0, g_peak_sets = 0;
+// The renderer's per-frame ring use, for sizing them (the peaks so far). Atomic: the render
+// thread notes them while a stop's or the time limit's report reads them on the game's thread
+// (plain globals, that was a data race: torn or stale values, and undefined behaviour).
+inline std::atomic<uint64_t> g_peak_vertex_bytes{0}, g_peak_uniform_bytes{0}, g_peak_upload_bytes{0}, g_peak_sets{0};
+inline void note_peak(std::atomic<uint64_t>& peak, uint64_t v) {
+    uint64_t seen = peak.load(std::memory_order_relaxed);
+    while (v > seen && !peak.compare_exchange_weak(seen, v, std::memory_order_relaxed)) {
+    }
+}
 inline void note_ring_peaks(uint64_t vtx, uint64_t ubo, uint64_t upload, uint64_t sets) {
-    if (vtx > g_peak_vertex_bytes) g_peak_vertex_bytes = vtx;
-    if (ubo > g_peak_uniform_bytes) g_peak_uniform_bytes = ubo;
-    if (upload > g_peak_upload_bytes) g_peak_upload_bytes = upload;
-    if (sets > g_peak_sets) g_peak_sets = sets;
+    note_peak(g_peak_vertex_bytes, vtx);
+    note_peak(g_peak_uniform_bytes, ubo);
+    note_peak(g_peak_upload_bytes, upload);
+    note_peak(g_peak_sets, sets);
 }
 
-// The GPU's time for each frame (timestamp queries; the renderer's frames).
-inline uint64_t g_gpu_frames = 0, g_gpu_ns = 0, g_gpu_max_ns = 0;
+// The GPU's time for each frame (timestamp queries; the renderer's frames), atomic as above.
+inline std::atomic<uint64_t> g_gpu_frames{0}, g_gpu_ns{0}, g_gpu_max_ns{0};
 inline void note_gpu_frame(uint64_t ns) {
-    ++g_gpu_frames, g_gpu_ns += ns;
-    if (ns > g_gpu_max_ns) g_gpu_max_ns = ns;
+    g_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+    g_gpu_frames.fetch_add(1, std::memory_order_relaxed);
+    note_peak(g_gpu_max_ns, ns);
 }
 
 // The profile so far, on stderr (with the stop or time-limit report).

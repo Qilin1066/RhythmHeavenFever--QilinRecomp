@@ -20,6 +20,17 @@
 #endif
 
 namespace qilin {
+
+// Windows reads a backslash before a quote as a quote in the argument (CommandLineToArgvW, and the
+// C runtime the same): a folder written in quotes with a backslash at its end, as a shortcut or a
+// script often writes one ("D:\Games\disc\"), reached the game as
+// D:\Games\disc" and was a folder not found. No Windows file name can hold a quote, so one at the
+// end is that backslash's: it is put back.
+inline std::string repaired_windows_argument(std::string argument) {
+    if (!argument.empty() && argument.back() == '"') argument.back() = '\\';
+    return argument;
+}
+
 class CommandLine {
 public:
     CommandLine(int count, char** values) : count_(count), values_(values) {
@@ -44,7 +55,7 @@ public:
             if (!WideCharToMultiByte(CP_UTF8, flags, wide.get()[i], -1, value.data(), bytes, nullptr, nullptr))
                 throw std::runtime_error("Cannot convert Windows command line");
             value.pop_back();
-            strings_.push_back(std::move(value));
+            strings_.push_back(i == 0 ? std::move(value) : repaired_windows_argument(std::move(value)));
         }
         pointers_.reserve(strings_.size() + 1);
         for (auto& value : strings_) pointers_.push_back(value.data());

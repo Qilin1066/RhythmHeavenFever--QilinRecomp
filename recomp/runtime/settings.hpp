@@ -63,6 +63,11 @@ enum class FaceLabel : uint8_t { unknown, a, b, x, y, other };
 // labels SDL doesn't know) presses by position, as an Xbox pad's: south A,
 // east B, west X, north Y. An Xbox pad is the same either way.
 std::array<uint32_t, 4> face_buttons(const std::array<FaceLabel, 4>& labels);
+// A pad that confirms with the button on the east (Nintendo's layout: A east, B south, by their
+// labels): the settings menu then takes that one for choosing and the south one for going back,
+// as the pad's own system does. By position (Xbox, PlayStation, unknown labels) and the GameCube
+// controller's layout (A south): false.
+bool confirm_on_east(const std::array<FaceLabel, 4>& labels);
 
 // One input that presses a control: a controller's button, a key (by SDL's
 // scancode name, so the same place on any layout: "Space", "Right Shift"),

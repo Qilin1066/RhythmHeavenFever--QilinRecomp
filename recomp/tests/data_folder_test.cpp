@@ -13,6 +13,7 @@
 //             next start's move (Windows: elsewhere an open file doesn't stop it)
 //   xdg-relative  a relative XDG_DATA_HOME is ignored (Linux and other XDG
 //             systems): ~/.local/share, not a folder under the working one
+//   no-folder no per-user folder and none named: the defaults, said, nothing saved
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -148,6 +149,19 @@ int main(int argc, char** argv) {
             std::puts("(an open file stops a folder's move on Windows only: nothing to check here)");
 #endif
         }
+    } else if (mode == "no-folder") {
+        // No per-user folder and none named: the settings are the defaults, that is said at start
+        // (it was said nowhere), and a save is refused rather than written somewhere else.
+        if (!set_env("BEATTHEBEAT_SAVE_DIR", {}) || !set_env("QILIN_SAVE_DIR", {}) || !set_env("QILIN_SETTINGS", {})) return 2;
+#if defined(_WIN32)
+        if (!set_env("LOCALAPPDATA", {})) return 2;
+#else
+        if (!set_env("HOME", {}) || !set_env("XDG_DATA_HOME", {})) return 2;
+#endif
+        check(qilin::rt::game_data_dir().empty() && qilin::rt::settings_path().empty(), "no data folder, no settings file");
+        const auto& problems = qilin::rt::settings_problems();
+        check(problems.size() == 1 && problems[0].find("no data folder") != std::string::npos, "said with the settings' problems");
+        check(!qilin::rt::save_settings(), "and a save says it isn't kept");
     } else if (mode == "xdg-relative") {
 #if defined(_WIN32) || defined(__APPLE__)
         std::puts("(XDG_DATA_HOME is read on Linux and the other XDG systems only: nothing to check here)");
@@ -161,7 +175,7 @@ int main(int argc, char** argv) {
         check(qilin::rt::user_data_base() == base / "absolute", "an absolute one is used");
 #endif
     } else {
-        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held | move-into-launcher | xdg-relative\n");
+        std::fprintf(stderr, "usage: qilin_data_folder_test game | launcher | settings | lock | move | move-held | move-into-launcher | xdg-relative | no-folder\n");
         return 2;
     }
     std::filesystem::remove_all(base, ec);

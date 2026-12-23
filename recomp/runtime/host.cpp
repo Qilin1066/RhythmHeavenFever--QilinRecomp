@@ -1281,9 +1281,12 @@ void audio_settings_changed() {
                          s.exclusive_audio != g_opened_exclusive;
     if (!changed) return;
 #if defined(_WIN32)
-    // The exclusive output's own thread pulls from its stream until the program ends (wasapi.cpp
-    // has no way to stop it): kept, and the menu says the change waits for the next start.
-    if (g_exclusive.load(std::memory_order_relaxed)) return;
+    // The exclusive output's thread is stopped first (it lets go of the device and no longer reads
+    // its stream); one that doesn't answer keeps its stream, and the change waits for the next start.
+    if (g_exclusive.load(std::memory_order_relaxed)) {
+        if (!wasapi::close()) return;
+        g_exclusive.store(false, std::memory_order_relaxed);
+    }
 #endif
     // The menu's choice of device, the short device buffer for a latency under 30 ms, or
     // exclusive mode took effect only at the next start (SDL takes them only as the output
@@ -1345,10 +1348,14 @@ void show_fatal(const char* message) {
     // A desktop started from a shortcut or by double-clicking the program: the window went away
     // with no word of why. The player kit's launcher shows the stop and the log itself, and a
     // scripted run has nobody to click the box.
-    if (!windowed() || bot::active() || env_flag("QILIN_HIDDEN") || started_by_launcher()) return;
+    if (!windowed() || bot::active() || hidden() || started_by_launcher()) return;
     std::string text = message;
-    if (const std::filesystem::path dir = game_data_dir(); !dir.empty())
-        text += "\n\nWhat happened is in the log: " + qilin::utf8_path(dir / "qilin_run.log") + "\nIt is kept until the next start.";
+    // The log in use: with QILIN_LOG=console, or no data folder, there is no file, and the box
+    // named one that had nothing of this run in it (the run before's, or none at all).
+    if (const std::string log = log_to_file(); !log.empty())
+        text += "\n\nWhat happened is in the log: " + log + "\nIt is kept until the next start.";
+    else
+        text += "\n\nThis run's log went to the console only (QILIN_LOG=console, or no data folder).";
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Beat the Beat stopped", text.c_str(), g_window))
         std::fprintf(stderr, "qilin_run: can't show the message: %s\n", SDL_GetError());
 #endif
@@ -1398,6 +1405,12 @@ bool test_controllers(unsigned seconds) {
     while (SDL_GetTicks() < end) {
         SDL_Event e;
         if (!SDL_WaitEventTimeout(&e, 50)) continue;
+        // Ctrl+C in the console (SDL turns it into a quit) or the system ending the program:
+        // it went on looking for the rest of its 20 s.
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING) {
+            std::fprintf(stderr, "qilin_run: stopped looking (asked to quit)\n");
+            break;
+        }
         switch (e.type) {
         case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
         case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;
@@ -1425,6 +1438,14 @@ bool test_controllers(unsigned seconds) {
 }
 
 bool run(const std::function<void()>& game) {
+    // QILIN_MENU_TOGGLE=<seconds>,...: the menu opened or closed at those times after start
+    // (scripted runs: the pause, the overlay). Read before anything starts: a list that didn't
+    // read returned from here with the game's thread and the menu already running, and the
+    // program ended under them (saying QILIN_HEADLESS would run it without a window). Said and
+    // left out instead, as QILIN_RUN_SECONDS is.
+    std::vector<uint64_t> toggles;
+    if (const char* v = std::getenv("QILIN_MENU_TOGGLE"); !seconds_list(v, toggles))
+        std::fprintf(stderr, "qilin_run: QILIN_MENU_TOGGLE=%s isn't seconds, comma-separated: the menu isn't opened by it\n", v);
     SDL_SetHint(SDL_HINT_APP_NAME, kGameName);
     // Controllers are read whether or not the window has the focus (SDL drops
     // their input in the background otherwise: a click elsewhere, an overlay,
@@ -1463,21 +1484,7 @@ bool run(const std::function<void()>& game) {
     g_report_extra = gx::vblank_report;
     start_guest_thread(game);  // the guest's stack size (machine.hpp), not the system's default
     Menu menu(g_window);
-    // QILIN_MENU_TOGGLE=<seconds>,...: the menu opened or closed at those
-    // times after start (scripted runs: the pause, the overlay).
-    std::vector<uint64_t> toggles;
-    if (const char* v = std::getenv("QILIN_MENU_TOGGLE"))
-        for (const char* p = v; *p;) {
-            char* end = nullptr;
-            const double s = std::strtod(p, &end);
-            // (A negative, infinite or NaN time made an out-of-range conversion below.)
-            if (end == p || !(s >= 0 && s < 1e7) || (*end && *end != ',')) {
-                std::fprintf(stderr, "qilin_run: QILIN_MENU_TOGGLE is seconds, comma-separated\n");
-                return false;
-            }
-            toggles.push_back(SDL_GetTicks() + uint64_t(s * 1000));
-            p = *end == ',' ? end + 1 : end;
-        }
+    for (uint64_t& at : toggles) at += SDL_GetTicks();  // (from now)
     auto quit = [] {
         stop_rumble_now();
         // The game parked first (at most a second): closing the window in the middle of a save
@@ -1552,8 +1559,11 @@ bool run(const std::function<void()>& game) {
                 break;
             case SDL_EVENT_KEY_DOWN:
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always
-                if (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
-                    if (e.key.key == SDLK_RETURN) g_fullscreen_key = e.key.scancode;  // no control until let go
+                // Alt with either Enter (the keypad's too, as Windows' own Alt+Enter takes it: it
+                // pressed whatever the keypad's Enter is bound to instead).
+                if (e.key.key == SDLK_F11 ||
+                    ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) {
+                    if (e.key.key != SDLK_F11) g_fullscreen_key = e.key.scancode;  // no control until let go
                     update_keys();
                     if (e.key.repeat) break;  // (held: once)
                     const bool full = !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
@@ -1632,7 +1642,20 @@ bool run(const std::function<void()>& game) {
             // Full screen switched (F11, the menu) or the display changed:
             // the game's clock and the vblank lock follow the refresh now.
             case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN: apply_display_mode(); break;
+            case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+                apply_display_mode();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // (the whole screen, always)
+                // Full screen as the system switched it (macOS's green button or its menu, a
+                // window manager's key, a double-click on some title bars): kept for the next
+                // start as F11's is. Only F11 and the menu were, so the next start undid it. The
+                // open menu saves it as it closes (its own Display choice passes through here).
+                if (const bool now = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
+                    !hidden() && !menu.is_active() && settings().fullscreen != now) {
+                    settings().fullscreen = now;
+                    save_settings_later();
+                }
+#endif
+                break;
             // Another display, or another mode or scale under the window: a
             // new swapchain too (Mario Kart's), not only on a new size.
             case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
