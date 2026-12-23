@@ -2,13 +2,18 @@
 #include "restart.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "env_flag.hpp"
+#include "settings.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -72,6 +77,38 @@ void remember_command_line(int argc, char** argv) {
 bool started_by_launcher() {
     static const bool launched = flag_value(std::getenv("QILIN_LAUNCHED")).value_or(false);
     return launched;
+}
+
+namespace {
+std::filesystem::path reset_code_path() { return game_data_dir() / "reset_code"; }
+}  // namespace
+
+bool keep_reset_code(uint32_t code) {
+    const std::filesystem::path path = reset_code_path();
+    char text[16];
+    std::snprintf(text, sizeof text, "%08X\n", code);
+    std::error_code error;
+    if (write_data_file_atomically(path, text, &error)) return true;
+    std::fprintf(stderr, "qilin_run: can't keep the reset code for the new start (%s): it starts as from cold\n", error.message().c_str());
+    return false;
+}
+
+std::optional<uint32_t> take_reset_code() {
+    const std::filesystem::path path = reset_code_path();
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) return std::nullopt;
+    const auto written = std::filesystem::last_write_time(path, error);
+    const bool fresh = !error && std::filesystem::file_time_type::clock::now() - written < std::chrono::minutes(2);
+    std::optional<uint32_t> code;
+    if (std::ifstream in(path); in && fresh) {
+        std::string text;
+        std::getline(in, text);
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(text.c_str(), &end, 16);
+        if (end && end != text.c_str() && v <= 0xFFFFFFFFul) code = static_cast<uint32_t>(v);
+    }
+    std::filesystem::remove(path, error);
+    return code;
 }
 
 void restart_process() {

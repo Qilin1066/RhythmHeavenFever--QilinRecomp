@@ -192,9 +192,22 @@ QILIN_NATIVE(AIStartDMA) {
         std::fprintf(stderr, "qilin_run: QILIN_AUDIO_DUMP: the WAV's 0 is %.4f s after the start (QILIN_INPUT's 0)\n",
                      double(ai.started - g_process_start) / double(kTimeBaseHz));
 }
-// The DMA interrupt comes when a buffer has played out: AX asks at that
-// moment, so nothing is left.
-QILIN_NATIVE(AIGetDMABytesLeft) { c.r[3] = 0; }
+// The bytes of the buffer the DMA has still to play, in its 32-byte blocks, as the register counts
+// them down: the DMA starts the buffer again as it plays out, which is when its interrupt comes,
+// so the count is the whole buffer then, and falls through the frame (each frame playing from its
+// interrupt's due time: ai.started is the first one's). It answered 0 at every moment, a DMA
+// that had always just ended. 0 while no DMA runs.
+uint32_t dma_bytes_left(uint64_t now) {
+    if (!ai.running || ai.length == 0) return 0;
+    constexpr uint64_t kPeriod = kTimeBaseHz * kFrameSamples / kSampleRate;
+    // The frame now playing began at the last interrupt's due time (one period before the first's,
+    // before any came).
+    const uint64_t begun = ai.frames ? ai.started + (ai.frames - 1) * kPeriod : ai.started - kPeriod;
+    const uint64_t into = now > begun ? std::min<uint64_t>(now - begun, kPeriod) : 0;
+    const uint64_t played = into * ai.length / kPeriod;
+    return static_cast<uint32_t>((ai.length - played + 31) & ~uint64_t(31));
+}
+QILIN_NATIVE(AIGetDMABytesLeft) { c.r[3] = std::min(dma_bytes_left(time_base()), ai.length); }
 // The registers' address, as the SDK reads it back: physical (their 32-byte
 // form, MEM2 from 0x10000000), not the cached address the buffer is played
 // from here. Before, the cached form came back: 0x80000000 more than the

@@ -337,6 +337,24 @@ int main() {
         check(stopped, "AI: a DMA of another length than AX's frame stops");
     }
 
+    // AIGetDMABytesLeft: the buffer's 32-byte blocks still to play, full at a frame's interrupt
+    // (the DMA starts the buffer again there) and counting down through the frame.
+    {
+        constexpr uint64_t kPeriod = kTimeBaseHz * kFrameSamples / kSampleRate;
+        const Ai kept = ai;
+        ai.running = false;
+        check(dma_bytes_left(1000) == 0, "AI: no bytes left while no DMA runs");
+        ai.running = true, ai.length = kFrameBytes, ai.started = 10 * kPeriod, ai.frames = 3;
+        const uint64_t begun = ai.started + 2 * kPeriod;  // the third interrupt's due time
+        check(dma_bytes_left(begun) == kFrameBytes, "AI: the whole buffer is left at its interrupt");
+        check(dma_bytes_left(begun + kPeriod / 2) == kFrameBytes / 2, "AI: half the buffer half a frame on");
+        check(dma_bytes_left(begun + kPeriod / 2 + 1) % 32 == 0, "AI: counted in the register's 32-byte blocks");
+        check(dma_bytes_left(begun + 2 * kPeriod) == 0, "AI: nothing left once the frame is due and its interrupt not taken yet");
+        ai.frames = 0;
+        check(dma_bytes_left(ai.started - kPeriod) == kFrameBytes, "AI: the first frame plays from a period before its interrupt");
+        ai = kept;
+    }
+
     std::printf("%s\n", failures ? "audio_test: FAILED" : "audio_test: all passed");
     return failures ? 1 : 0;
 }

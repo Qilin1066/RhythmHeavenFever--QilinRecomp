@@ -6,7 +6,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 // What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
@@ -20,6 +22,10 @@ void call(Context&, uint32_t target, uint32_t from) { bad_jump(from, target); }
 void report_profile() {}
 uint32_t disc_fst_size() { return 0; }
 void set_scratch(uint32_t, uint32_t) {}
+// OSRestart's reset code (restart.cpp keeps it in the data folder): here in memory.
+std::optional<uint32_t> g_kept_code;
+bool keep_reset_code(uint32_t code) { return g_kept_code = code, true; }
+std::optional<uint32_t> take_reset_code() { return std::exchange(g_kept_code, std::nullopt); }
 }  // namespace qilin::rt
 
 namespace {
@@ -122,6 +128,25 @@ int main() {
         k.r[3] = 0x80005200u;
         qilin_native_OSSetPowerCallback(k);
         check(k.r[3] == 0x800E4AC0u, "OSSetPowerCallback answers the default power callback first");
+    }
+
+    // OSGetResetCode: 0 from cold; after OSRestart, its code with the restart bit, in the new start.
+    {
+        rt::Context rc;
+        qilin_native_OSGetResetCode(rc);
+        check(rc.r[3] == 0, "OSGetResetCode is 0 from a cold start");
+        rc.r[3] = 0x1234u;
+        bool restarted = false;
+        try {
+            qilin_native_OSRestart(rc);
+        } catch (const rt::Exit& e) {
+            restarted = e.code == rt::kExitRestart;
+        }
+        check(restarted && rt::g_kept_code == 0x1234u, "OSRestart keeps its reset code for the new start");
+        os.reset_code = rt::take_reset_code();  // (as OSInit takes it in the new start)
+        qilin_native_OSGetResetCode(rc);
+        check(rc.r[3] == 0x80001234u && !rt::g_kept_code, "the new start's OSGetResetCode answers it with the restart bit, once");
+        os.reset_code.reset();
     }
 
     return failures ? 1 : 0;

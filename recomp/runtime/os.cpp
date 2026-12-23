@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,7 @@ static_assert(kBusClock / 4 == kTimeBaseHz);
 
 struct Os {
     bool initialised = false;
+    std::optional<uint32_t> reset_code;  // the code OSRestart gave the run before this one, if it asked for this start
     uint32_t mem1_lo = 0, mem1_hi = 0, mem2_lo = 0, mem2_hi = 0;
     std::vector<uint32_t> shutdown_functions;  // OSRegisterShutdownFunction, for when shutdown is native
 } os;
@@ -56,6 +58,7 @@ struct Os {
 QILIN_NATIVE(OSInit) {
     if (os.initialised) return;  // as the original: a second call does nothing
     os.initialised = true;
+    os.reset_code = take_reset_code();
     const qilin::Startup& start = qilin::running_build()->startup;  // (run.cpp chose it before the game started)
     const uint32_t kMem1ArenaLo = start.mem1_arena_lo, kMem1ArenaHi = start.mem1_arena_hi;
     // MEM1's arena ends where a console's apploader puts the disc's file
@@ -155,6 +158,18 @@ QILIN_NATIVE(DCFlushRange) { note_guest_write(c.r[3], c.r[4]); }
 QILIN_NATIVE(DCFlushRangeNoSync) { note_guest_write(c.r[3], c.r[4]); }
 QILIN_NATIVE(DCInvalidateRange) {}
 QILIN_NATIVE(ICInvalidateRange) {}
+// DCZeroRange(start, bytes): dcbz over the range, which zeroes whole 32-byte blocks: from the
+// block `start` is in to the one the last byte is in. It stopped the game, as a function with no
+// native code.
+QILIN_NATIVE_OPTIONAL(DCZeroRange) {
+    const uint32_t n = c.r[4];
+    if (n == 0) return;
+    const uint32_t first = c.r[3] & ~31u, end = (c.r[3] + n + 31u) & ~31u;
+    const uint32_t bytes = end - first;
+    require_guest_range(first, bytes, c.lr - 4, "DCZeroRange's range");
+    std::memset(g_mem + first, 0, bytes);
+    note_guest_write(first, bytes);
+}
 
 // ---- the locked cache ----
 // A 16 KB scratchpad at 0xE0000000 that DMA fills and empties. NW4R turns it
@@ -410,13 +425,28 @@ QILIN_NATIVE(OSPanic) {
     throw Exit{0};
 }
 QILIN_NATIVE(OSReturnToMenu) { leave("returns to the Wii Menu"); }
+// OSFatal(fg, bg, message): the console puts the message up in those colours and halts. Here it is
+// said and the run stops on it (the player sees the stop with the game's own words); it stopped
+// as a function with no native code, the message lost.
+QILIN_NATIVE_OPTIONAL(OSFatal) {
+    const std::string message = guest_text(c.r[5], 2048);
+    std::fprintf(stderr, "qilin_run: OSFatal: %s\n", message.c_str());
+    throw Stop{Stop::Trap, c.lr - 4, 0};
+}
 QILIN_NATIVE(OSReturnToDataManager) { leave("returns to Data Management"); }
 // OSRestart(resetCode): the HOME Menu's Reset, or the game starting itself again. It ended the
 // run as a quit, so Reset closed the game: the game starts again from the disc (restart.hpp).
+// The code goes to the new start, which OSGetResetCode answers there (it was dropped: the game
+// started again as from cold, whatever it had asked to be told).
 QILIN_NATIVE(OSRestart) {
     std::fprintf(stderr, "qilin_run: the game restarts (OSRestart, reset code %08X): it starts again\n", c.r[3]);
+    keep_reset_code(c.r[3]);
     throw Exit{kExitRestart};
 }
+// OSGetResetCode(): after OSRestart, its code with the restart bit (0x80000000), as the SDK's
+// answers from the boot's reboot parameters; 0 for a start from cold (the console's power-on
+// reset). Unregistered, it stopped the game.
+QILIN_NATIVE_OPTIONAL(OSGetResetCode) { c.r[3] = os.reset_code ? 0x80000000u | *os.reset_code : 0u; }
 QILIN_NATIVE(OSShutdownSystem) { leave("turns the console off"); }
 
 // ---- reports ----

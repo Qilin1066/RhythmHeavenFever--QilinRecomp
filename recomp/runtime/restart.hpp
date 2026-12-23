@@ -9,6 +9,9 @@
 // it again. Runtime code: no std::format.
 #pragma once
 
+#include <cstdint>
+#include <optional>
+
 namespace qilin::rt {
 
 // The exit status of a run that asks to be started again (run.cpp's list: 0
@@ -26,5 +29,13 @@ bool started_by_launcher();
 // started again with the same command line. Only returns if that couldn't
 // be done (said in the log): the caller then ends the run as a quit.
 void restart_process();
+
+// OSRestart's reset code, for the new start's OSGetResetCode (the console hands it to the game it
+// starts again): kept in the data folder (reset_code) until the next start takes it. False if it
+// couldn't be written (said).
+bool keep_reset_code(uint32_t code);
+// The reset code the run before kept, if it asked for this start in the last two minutes (a code
+// left by a restart that never came is no reset of this one); the file goes either way.
+std::optional<uint32_t> take_reset_code();
 
 }  // namespace qilin::rt
