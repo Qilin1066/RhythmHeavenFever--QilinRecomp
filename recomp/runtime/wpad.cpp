@@ -25,6 +25,7 @@
 #include "input.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
+#include "remote_speaker.hpp"
 #include "settings.hpp"
 
 namespace {
@@ -119,6 +120,8 @@ void drop_connection(unsigned ch) {
     wpad.connected[ch] = false;
     wpad.dpd[ch] = false;
     wpad.speaker_on[ch] = false;
+    // (The speaker goes with the connection: its queued sound and decoder too.)
+    speaker::speakers().with(ch, [](speaker::Speaker& s) { s.power(false); });
     wpad.motor[ch] = false;
     // A re-press under way goes with the connection: left, its press came at the next report,
     // which connected the remote again at once after WPADDisconnect.
@@ -234,6 +237,7 @@ QILIN_NATIVE(WPADiGetMplsStatus) {
 // the HOME Menu's reads it, where a stale value was left before.
 QILIN_NATIVE(WPADProbe) {
     const uint32_t ch = channel(c);
+    if (c.r[4]) require_guest_range(c.r[4], 4, c.lr - 4, "WPADProbe's type");
     if (c.r[4]) poke32(c.r[4], wpad.connected[ch] ? kDevCore : kDevNotFound);
     c.r[3] = wpad.connected[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
 }
@@ -242,6 +246,8 @@ QILIN_NATIVE(WPADProbe) {
 // no motion and no IR objects (see the top of this file).
 QILIN_NATIVE(WPADRead) {
     const uint32_t ch = channel(c), st = c.r[4];
+    // (The game's buffers are checked before they are written: a bad one wrote host memory.)
+    require_guest_range(st, kStatusBytes, c.lr - 4, "WPADRead's status");
     for (uint32_t i = 0; i < kStatusBytes; ++i) poke8(st + i, 0);
     if (!wpad.connected[ch]) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
@@ -268,25 +274,34 @@ QILIN_NATIVE(WPADSetDataFormat) {
 // own default.
 QILIN_NATIVE(WPADGetAccGravityUnit) {
     channel(c);
+    require_guest_range(c.r[5], 6, c.lr - 4, "WPADGetAccGravityUnit's values");
     for (uint32_t i = 0; i < 3; ++i) poke16(c.r[5] + 2 * i, 0);
 }
 // ---- the remote's speaker ----
-// The control protocol is modelled: commands succeed (the callback gets
-// (chan, 0) when the remote has done it), the speaker is on between "on"
-// and "off", and stream data is accepted while it's on. The sound itself
-// isn't played yet: the host has no remote speaker (a gap, until host audio
-// exists).
-constexpr uint32_t kSpeakerOff = 0, kSpeakerOn = 1;
+// The control protocol as the SDK's callers drive it (NW4R's RemoteSpeaker, the HOME Menu's): a
+// command succeeds, its callback getting (chan, 0) when the remote has done it. On powers the
+// speaker and writes its configuration, which starts the remote's decoder again; play starts a
+// stream (the game's encoder starts from its first state with it); mute and unmute silence it and
+// give it back; off powers it down. The stream data the game sends while it is on is played
+// through the host's output (remote_speaker.hpp): it was accepted and dropped, so every sound the
+// game gives the remote's speaker was missing.
+constexpr uint32_t kSpeakerOff = 0, kSpeakerOn = 1, kSpeakerMute = 2, kSpeakerUnmute = 3, kSpeakerPlay = 4;
+// The configuration written at "on": 4-bit Yamaha ADPCM, at the rate the stream comes in. The
+// game's sound for the remote is AX's remote output, 18 samples every 3 ms frame (6 kHz), which
+// WENC encodes 40 samples (20 bytes) to a packet: a divisor of 1000 (6 MHz / 1000).
+constexpr speaker::Config kSpeakerConfig{speaker::Format::adpcm4, 1000};
 // The speaker's volume, one for every remote as the console keeps it (SC's BT.SPKV, 0-127): from the
 // settings, set by the HOME Menu and saved by WPADSaveConfig. It read 0 (the HOME Menu showed the
 // speaker silenced) and its changes were lost at the next start.
 // A change in the settings menu (its slider) is taken as soon as it is seen, as the
 // HOME Menu's is; the HOME Menu's goes into the settings at WPADSaveConfig. Before, the
 // value was taken once, the slider was ignored and the next save wrote the old value over it.
+// It is the volume the remote's sound is played at (it changed nothing heard before).
 int g_speaker_volume = -1, g_speaker_setting = -1;
 uint8_t speaker_volume() {
     const int setting = std::min<int>(settings().speaker_volume, 127);
     if (g_speaker_volume < 0 || setting != g_speaker_setting) g_speaker_volume = g_speaker_setting = setting;
+    speaker::speakers().set_volume(static_cast<uint8_t>(g_speaker_volume));
     return static_cast<uint8_t>(g_speaker_volume);
 }
 
@@ -301,20 +316,43 @@ QILIN_NATIVE(WPADControlSpeaker) {
     }
     if (cmd == kSpeakerOn) wpad.speaker_on[ch] = true;
     if (cmd == kSpeakerOff) wpad.speaker_on[ch] = false;
+    (void)speaker_volume();
+    speaker::speakers().with(ch, [cmd](speaker::Speaker& s) {
+        switch (cmd) {
+        case kSpeakerOn: s.power(true, kSpeakerConfig); break;
+        case kSpeakerOff: s.power(false); break;
+        case kSpeakerMute: s.mute(true); break;
+        case kSpeakerUnmute: s.mute(false); break;
+        case kSpeakerPlay: s.restart(); break;
+        default: break;  // (the SDK's other command changes nothing heard)
+        }
+    });
     if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, 0); }, kIoLatency);
     c.r[3] = 0;
 }
 QILIN_NATIVE(WPADIsSpeakerEnabled) { c.r[3] = wpad.speaker_on[channel(c)] ? 1 : 0; }
 QILIN_NATIVE(WPADCanSendStreamData) { c.r[3] = wpad.speaker_on[channel(c)] ? 1 : 0; }
-// WPADSendStreamData(chan, data, length): accepted, not played (see above).
+// WPADSendStreamData(chan, data, length): a packet for the speaker, at most a data report's 20
+// bytes (a longer one is cut there, as the report carries no more), played at the speaker's
+// volume unless QILIN_REMOTE_SPEAKER turns it off.
 QILIN_NATIVE(WPADSendStreamData) {
-    const uint32_t ch = channel(c);
-    c.r[3] = wpad.speaker_on[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
+    const uint32_t ch = channel(c), data = c.r[4], length = std::min<uint32_t>(c.r[5] & 0xFFFF, speaker::kPacketBytes);
+    if (!wpad.speaker_on[ch]) {
+        c.r[3] = static_cast<uint32_t>(kErrNoController);
+        return;
+    }
+    require_guest_range(data, length, c.lr - 4, "WPADSendStreamData's data");
+    uint8_t packet[speaker::kPacketBytes];
+    for (uint32_t i = 0; i < length; ++i) packet[i] = peek8(data + i);
+    (void)speaker_volume();  // (a menu change taken)
+    if (speaker::enabled()) speaker::speakers().with(ch, [&](speaker::Speaker& s) { s.feed(packet, length); });
+    c.r[3] = 0;
 }
 QILIN_NATIVE(WPADGetSpeakerVolume) { c.r[3] = speaker_volume(); }
 QILIN_NATIVE(WPADSetSpeakerVolume) {
     (void)speaker_volume();  // a menu change first, so it isn't taken over this one later
     g_speaker_volume = std::min<int>(c.r[3] & 0xFF, 127);
+    speaker::speakers().set_volume(static_cast<uint8_t>(g_speaker_volume));
 }
 
 // WPADGetInfoAsync(chan, WPADInfo*, callback): the remote's state, as the
@@ -334,6 +372,7 @@ QILIN_NATIVE(WPADGetInfoAsync) {
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;
     }
+    require_guest_range(info, 24, c.lr - 4, "WPADGetInfoAsync's info");
     poke32(info + 0, wpad.dpd[ch] ? 1 : 0);
     poke32(info + 4, wpad.speaker_on[ch] ? 1 : 0);
     // (It was always full, so a wireless controller's batteries ran out unwarned.)

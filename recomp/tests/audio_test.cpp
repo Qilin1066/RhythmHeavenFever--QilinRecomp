@@ -224,6 +224,59 @@ int main() {
               "aux: a return past 32 bits on the main bus saturates instead of wrapping to full negative");
         check(int32_t(peek32(kAuxIn + 4 * 3)) == 30000, "aux: the bus is handed to the callback's input");
     }
+    // ---- the remote speakers (command 13) ----
+    {
+        constexpr uint32_t kRmt = 0x80360000u;  // four 36-byte buffers
+        const auto list_remotes = [&](uint32_t first_pb) {
+            uint32_t a = kList;
+            const auto w = [&](uint16_t v) { poke16(a, v), a += 2; };
+            const auto addr = [&](uint32_t v) { w(uint16_t(phys(v) >> 16)), w(uint16_t(phys(v))); };
+            w(1), addr(0x80340000u);
+            w(4), addr(first_pb);
+            w(11), w(0x8000), addr(0x80350000u), addr(kOut);
+            w(13);
+            for (uint32_t r = 0; r < 4; ++r) addr(kRmt + 64 * r);
+            w(14);
+            return kList;
+        };
+        const auto rmt = [&](uint32_t r, uint32_t i) { return int16_t(peek16(kRmt + 64 * r + 2 * i)); };
+        for (uint32_t i = 0; i < 200; ++i) poke16(kData + 2 * i, uint16_t(1000));
+        make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 199);
+        for (uint32_t i = 0; i < 4 * 64; i += 2) poke16(kRmt + i, 0x5555);
+        run_frame(list_remotes(kPb));
+        bool silent = true;
+        for (uint32_t r = 0; r < 4; ++r)
+            for (uint32_t i = 0; i < kRemoteSamples; ++i) silent = silent && rmt(r, i) == 0;
+        check(silent && out_l(5) == 1000, "remotes: a voice not on the remotes leaves their buffers silent");
+
+        make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 199);
+        poke16(kPb + pb::kRemote, 1);
+        poke16(kPb + pb::kRmtMix + 0, 0x8000);                                 // remote 1 at 1.0
+        poke16(kPb + pb::kRmtMix + 8, 0x4000);                                 // remote 2 at a half
+        poke16(kPb + pb::kRmtMix + 24, 0), poke16(kPb + pb::kRmtMix + 26, 0x100);  // remote 4 ramping up
+        run_frame(list_remotes(kPb));
+        check(rmt(0, 0) == 1000 && rmt(0, 17) == 1000 && rmt(1, 9) == 500 && rmt(2, 9) == 0 && out_l(5) == 1000,
+              "remotes: a voice on the remotes is mixed into each at its volume, 18 samples a frame");
+        check(rmt(3, 0) == 0 && rmt(3, 8) == int16_t((1000 * 8 * 0x100) >> 15) && peek16(kPb + pb::kRmtMix + 24) == 18 * 0x100,
+              "remotes: a remote's volume ramps per 6 kHz sample and is written back");
+
+        // A step in the sound: each 6 kHz sample is the mean of the 5 or 6 it stands for.
+        for (uint32_t i = 0; i < 200; ++i) poke16(kData + 2 * i, uint16_t(i < 8 ? 0 : 600));
+        make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 199);
+        poke16(kPb + pb::kRemote, 1), poke16(kPb + pb::kRmtMix, 0x8000);
+        run_frame(list_remotes(kPb));
+        // The second 6 kHz sample stands for 32 kHz samples 5-9: three of 0, two of 600.
+        check(rmt(0, 0) == 0 && rmt(0, 1) == 240 && rmt(0, 2) == 600, "remotes: 32 kHz is taken down to 6 kHz by averaging");
+
+        // The remote filter (a low-pass as the main one's), its state written back.
+        for (uint32_t i = 0; i < 200; ++i) poke16(kData + 2 * i, uint16_t(1000));
+        make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 199);
+        poke16(kPb + pb::kRemote, 1), poke16(kPb + pb::kRmtMix, 0x8000);
+        poke16(kPb + pb::kRmtIir, 1), poke16(kPb + pb::kRmtIir + 4, 0x4000), poke16(kPb + pb::kRmtIir + 6, 0x4000);
+        run_frame(list_remotes(kPb));
+        check(rmt(0, 0) == 500 && rmt(0, 1) == 750 && int16_t(peek16(kPb + pb::kRmtIir + 2)) == rmt(0, 17),
+              "remotes: the remote filter runs at 6 kHz and keeps its state");
+    }
     // ---- AI ----
     {
         rt::Context c;

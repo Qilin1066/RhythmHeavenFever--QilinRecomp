@@ -53,6 +53,9 @@ std::atomic<bool> g_playing{false}, g_lost{false};
 // one given up on, the last one that started the device.
 std::mutex g_open_lock;
 uint64_t g_open_number = 0, g_open_abandoned = 0, g_open_committed = 0;
+// close(): the open whose thread is asked to let go of the device, and the last one whose thread
+// has left its stream (it no longer reads it, so the host may destroy it).
+std::atomic<uint64_t> g_close_number{0}, g_left_number{0};
 
 // A COM pointer, released when it goes.
 template <class T>
@@ -228,6 +231,7 @@ void run(std::promise<Result> ready, uint64_t number) {
             }
             if (given_up || FAILED(client->Start())) {
                 // (Opened again after every loss of the device: nothing of a refusal may stay.)
+                g_left_number.store(number, std::memory_order_release);  // (never took the stream)
                 SDL_DestroyAudioStream(stream);
                 if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
                 CloseHandle(event);
@@ -263,9 +267,14 @@ void run(std::promise<Result> ready, uint64_t number) {
             // Before, the wait went on for ever, the queue filled, and every
             // frame of the game's sound was dropped from then on.
             unsigned stalls = 0, refused = 0;
-            bool hung = false;
+            bool hung = false, closing = false;
             for (unsigned n = 0;; ++n) {
-                if (WaitForSingleObject(event, 200) != WAIT_OBJECT_0) {
+                const bool signalled = WaitForSingleObject(event, 200) == WAIT_OBJECT_0;
+                if (g_close_number.load(std::memory_order_acquire) == number) {
+                    closing = true;
+                    break;
+                }
+                if (!signalled) {
                     if (++stalls < 10) continue;  // a stall: wait on
                     hung = true;
                     break;
@@ -307,7 +316,8 @@ void run(std::promise<Result> ready, uint64_t number) {
             // Otherwise the device is let go of first (the client, its services), so the next
             // opening, on the same device when its format changed under it (some laptops' drivers
             // do as the power source changes), doesn't find it still held by this one.
-            if (hung) g_lost.store(true, std::memory_order_release);
+            g_left_number.store(number, std::memory_order_release);
+            if (hung && !closing) g_lost.store(true, std::memory_order_release);
             client->Stop();
             render.reset();
             volume.reset();
@@ -316,7 +326,8 @@ void run(std::promise<Result> ready, uint64_t number) {
             CloseHandle(event);
             // (Not again for a hung one: by now the next output may have been opened, and this
             // would say it lost.)
-            if (!hung) g_lost.store(true, std::memory_order_release);
+            // (Nor for one the host closed: it isn't lost, and the host is opening another.)
+            if (!hung && !closing) g_lost.store(true, std::memory_order_release);
         }
     done:;
     }
@@ -362,6 +373,23 @@ bool open(Opened& out, const char*& why) {
 }
 
 void start() { g_playing.store(true, std::memory_order_release); }
+
+bool close() {
+    uint64_t number = 0;
+    {
+        const std::lock_guard l(g_open_lock);
+        number = g_open_committed;
+    }
+    g_playing.store(false, std::memory_order_release);
+    if (number == 0) return true;
+    g_close_number.store(number, std::memory_order_release);
+    // A pass comes every period (3-10 ms), a stalled device's wait ends within 200 ms.
+    for (int i = 0; i < 1000; ++i) {
+        if (g_left_number.load(std::memory_order_acquire) == number) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
 bool lost() { return g_lost.load(std::memory_order_acquire); }
 
 }  // namespace qilin::rt::host::wasapi

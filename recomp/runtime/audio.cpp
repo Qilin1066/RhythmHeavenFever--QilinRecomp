@@ -39,6 +39,7 @@
 #include "native.hpp"
 #include "path.hpp"
 #include "profile.hpp"
+#include "remote_speaker.hpp"
 #include "settings.hpp"
 
 namespace {
@@ -125,11 +126,14 @@ void dump_frame(uint32_t start) {
     else if (written != kFrameSamples) stop_wav(written != room ? "can't write more" : "a WAV holds no more");
 }
 
-// What AI plays goes to the host's audio output (host byte order).
+// What AI plays goes to the host's audio output (host byte order), with the
+// Wii Remotes' speakers mixed in (remote_speaker.hpp: the console has them in
+// the players' hands; here they come out of the same output).
 void play_frame(uint32_t start) {
     if (!host::windowed()) return;
     int16_t lr[kFrameSamples * 2];
     for (uint32_t i = 0; i < kFrameSamples * 2; ++i) lr[i] = static_cast<int16_t>(peek16(start + 2 * i));
+    speaker::speakers().mix(lr, kFrameSamples, kSampleRate);
     host::play_audio(lr, kFrameSamples);
 }
 
@@ -236,6 +240,11 @@ constexpr uint32_t kNext = 0, kSrcSelect = 8, kMixerCtrl = 12, kState = 16, kTyp
                    kAdpcmCoefs = 126, kGain = 158, kPredScale = 160, kYn1 = 162, kYn2 = 164, kRatio = 166, kFrac = 170,
                    kHistory = 172, kLoopPredScale = 180, kLoopYn1 = 182, kLoopYn2 = 184, kLpf = 186, kLpfYn1 = 188,
                    kLpfB0 = 190, kLpfA1 = 192, kBiquad = 194;
+// The remote speakers' part (AX's AXPB after the biquad): whether the voice is
+// heard on the remotes, their mixer control, four (main volume, its change
+// per sample, aux volume, its change) sets, depop, the remote resampler, and
+// the remote filter (a low-pass as the main one's: on, yn1, b0, a1).
+constexpr uint32_t kRemote = 214, kRmtMix = 218, kRmtIir = 276;
 constexpr uint32_t kSize = 320;
 constexpr uint16_t kRunning = 1, kStopped = 0;
 constexpr uint16_t kTypeStream = 1;  // the PB's type: 0 a sound, 1 a stream (a ring buffer refilled as it plays)
@@ -377,9 +386,50 @@ int16_t cubic(const int16_t h[4], uint32_t frac) {
     return clamp16(int64_t(((a * t + b) * t + cc) * t + float(h[1])));
 }
 
+// The remote speakers' output: 18 samples a frame (6 kHz) for each of four.
+constexpr uint32_t kRemoteSamples = 18;
+using RemoteBus = int32_t[4][kRemoteSamples];
+
+// A voice's sound for the remotes (its remote flag on): the frame's 96
+// samples after the envelope taken down to 18 at 6 kHz, through the remote
+// filter, then into each remote's mix at its volume, ramping per 6 kHz
+// sample; the filter's state and the volumes go back into the PB. Before,
+// the remotes' buffers were always silence: nothing the game plays on a
+// remote's speaker was heard. APPROX: the DSP's own decimating filter has no
+// source; each 6 kHz sample is the mean of the 5 or 6 it stands for (a
+// low-pass of its own, so the 32 kHz sound doesn't alias down). The remotes'
+// aux mixes have no output in the command list and aren't kept.
+void mix_remote(uint32_t p, const int32_t (&voice)[kFrameSamples], RemoteBus& remote) {
+    int32_t down[kRemoteSamples];
+    for (uint32_t k = 0; k < kRemoteSamples; ++k) {
+        const uint32_t from = k * kFrameSamples / kRemoteSamples, to = (k + 1) * kFrameSamples / kRemoteSamples;
+        int64_t sum = 0;
+        for (uint32_t i = from; i < to; ++i) sum += voice[i];
+        down[k] = int32_t(sum / int64_t(to - from));
+    }
+    if (peek16(p + pb::kRmtIir) == 1) {
+        const int32_t b0 = peek16(p + pb::kRmtIir + 4), a1 = peek16(p + pb::kRmtIir + 6);
+        int32_t y = int16_t(peek16(p + pb::kRmtIir + 2));
+        for (int32_t& s : down) s = y = clamp16((int64_t(b0) * s + int64_t(a1) * y) >> 15);
+        poke16(p + pb::kRmtIir + 2, uint16_t(y));
+    }
+    for (unsigned r = 0; r < 4; ++r) {
+        const uint32_t at = p + pb::kRmtMix + 8 * r;
+        int32_t vol = peek16(at);
+        const int32_t delta = int16_t(peek16(at + 2));
+        if (vol == 0 && delta == 0) continue;  // not heard on this remote
+        for (uint32_t k = 0; k < kRemoteSamples; ++k) {
+            remote[r][k] += int32_t((int64_t(down[k]) * vol) >> 15);
+            vol = std::clamp(vol + delta, 0, 0xFFFF);
+        }
+        poke16(at, uint16_t(vol));
+    }
+}
+
 // One voice for one frame: decode, resample, envelope, filter, mix into the
-// buses; then the DSP's state goes back into the PB for AX to read.
-void mix_voice(uint32_t p, Bus* buses, Mode mode) {
+// buses (and the remotes', given `remote`); then the DSP's state goes back
+// into the PB for AX to read.
+void mix_voice(uint32_t p, Bus* buses, Mode mode, RemoteBus* remote = nullptr) {
     if (peek16(p + pb::kItd) != 0) unsupported("interaural time delay", p);
     if (peek16(p + pb::kBiquad) != 0) unsupported("the biquad filter", p);
     Source src(p);
@@ -395,6 +445,8 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode) {
     int32_t ve = peek16(p + pb::kVeVolume);
     const int32_t ve_delta = int16_t(peek16(p + pb::kVeDelta));
     const uint32_t ctrl = half_pair(p + pb::kMixerCtrl);
+    const bool to_remotes = remote && peek16(p + pb::kRemote) != 0;
+    int32_t for_remotes[kFrameSamples] = {};
     int32_t vol[12], delta[12];
     int32_t* target[12];
     for (unsigned m = 0; m < 12; ++m) {
@@ -418,6 +470,7 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode) {
         // saturating to 16 bits.
         s = clamp16((int64_t(s) * ve) >> 15);
         ve = std::clamp(ve + ve_delta, 0, 0xFFFF);
+        for_remotes[i] = s;  // (the remotes have their own filter)
         if (lpf) s = lpf_y = clamp16((int64_t(lpf_b0) * s + int64_t(lpf_a1) * lpf_y) >> 15);
         for (unsigned m = 0; m < 12; ++m) {
             if (!(ctrl & kMixSlots[m].on)) continue;
@@ -425,6 +478,7 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode) {
             vol[m] = std::clamp(vol[m] + delta[m], 0, 0xFFFF);
         }
     }
+    if (to_remotes) mix_remote(p, for_remotes, *remote);
     src.write_back();
     if (src.ended) poke16(p + pb::kState, pb::kStopped);
     poke16(p + pb::kFrac, uint16_t(frac));
@@ -474,7 +528,7 @@ uint32_t list_addr(uint32_t at, uint32_t list, uint32_t bytes) {
 // The buffers' sizes: a channel is 96 32-bit samples; a stereo aux buffer
 // holds L, R and S one after the other; the AI buffer 96 stereo 16-bit
 // samples; a remote speaker's 18 16-bit samples (6 kHz).
-constexpr uint32_t kChannelBytes = kFrameSamples * 4, kRemoteSamples = 18;
+constexpr uint32_t kChannelBytes = kFrameSamples * 4;
 // One frame. AX's command list (__AXNextFrame; 16-bit words, addresses as
 // two halves):
 //   0 studio | 1, 2, 3 mix buffer set-up (stereo, surround, Pro Logic II)
@@ -583,11 +637,13 @@ void run_frame(uint32_t mail) {
     // link to a PB not wholly in guest memory (a voice freed and reused
     // under the chain, a stray write) stops, naming it; before, it was read
     // and written wherever it pointed, a crash outside the guest's memory.
+    RemoteBus remote_mix = {};
+    const bool any_remote = remotes[0] || remotes[1] || remotes[2] || remotes[3];
     uint32_t p = first_pb;
     for (unsigned n = 0; p != 0x80000000u; ++n) {
         if (n > 256) unsupported("a voice chain that doesn't end", first_pb);
         if (!guest_range_ok(p, pb::kSize)) unsupported("a voice outside guest memory", p);
-        if (peek16(p + pb::kState) == pb::kRunning) mix_voice(p, buses, mode);
+        if (peek16(p + pb::kState) == pb::kRunning) mix_voice(p, buses, mode, any_remote ? &remote_mix : nullptr);
         p = dsp_cached(half_pair(p + pb::kNext));
     }
     ++stats().dsp_frames;
@@ -609,10 +665,11 @@ void run_frame(uint32_t mail) {
             poke16(output + 4 * i + 2, uint16_t(clamp16((int64_t(buses[0][kR][i]) * master) >> 15)));
         }
     }
-    // The remote speakers: silent (no remote speaker output yet; see wpad.cpp).
-    for (uint32_t r : remotes)
-        if (r)
-            for (uint32_t i = 0; i < kRemoteSamples; ++i) poke16(r + 2 * i, 0);
+    // The remote speakers' mixes, for AX's remote buffers (AXRmtGetSamples: the game encodes
+    // them and sends them to the remotes, wpad.cpp).
+    for (unsigned r = 0; r < 4; ++r)
+        if (remotes[r])
+            for (uint32_t i = 0; i < kRemoteSamples; ++i) poke16(remotes[r] + 2 * i, uint16_t(clamp16(remote_mix[r][i])));
 }
 
 QILIN_NATIVE(DSPInit) { dsp.initialised = true; }

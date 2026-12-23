@@ -26,5 +26,11 @@ void start();
 // The device went away (unplugged, the default changed): the stream is no
 // longer taken, and the host opens the output again.
 bool lost();
+// The host lets go of the exclusive output (the settings menu turned it off, or chose another
+// device or latency): its thread stops taking the stream and releases the device, without saying
+// it was lost. True once the stream is no longer read (the host may destroy it then); false if the
+// thread didn't answer within a second (its stream must then be kept). Before, there was no way to
+// stop it: the device stayed the game's alone, and those changes waited for the next start.
+bool close();
 
 }  // namespace qilin::rt::host::wasapi

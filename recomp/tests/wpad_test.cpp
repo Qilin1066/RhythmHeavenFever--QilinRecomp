@@ -80,10 +80,11 @@ void rumble(unsigned ch, bool on) { motor[ch] = on; }
 }  // namespace qilin::rt
 
 int main() {
-    constexpr uint32_t status = 4, connect_cb = 1, sample_cb = 2;
+    // The game's buffers in MEM1 (WPAD checks that they lie in guest memory).
+    constexpr uint32_t status = 0x80000100u, connect_cb = 1, sample_cb = 2;
     constexpr uint32_t absent = static_cast<uint32_t>(kErrNoController);
-    std::array<uint8_t, status + kStatusBytes> memory{};
-    g_mem = memory.data();
+    std::vector<uint8_t> memory(0x01800000u, 0);
+    g_mem = memory.data() - 0x80000000u;
     Context c{};
     for (unsigned ch = 0; ch < 2; ++ch) {
         c.r[3] = ch, c.r[4] = connect_cb;
@@ -398,5 +399,101 @@ int main() {
               script[2].buttons == kButtonHome && script[2].to == 9.5,
           "a script written with spaces or in lower case is read");
     check(!parse_input_script("A@5 x", script, bad) && bad == "A@5 x", "but not a space inside a time");
+
+    // ---- the remote's speaker ----
+    {
+        // Yamaha ADPCM: the predictor moves by (2m + 1) / 8 of the step, the step scales and is
+        // kept in 127-24576.
+        speaker::YamahaAdpcm d;
+        const int16_t a = d.decode(0x0);  // +1/8 of 127; the step stays at its least
+        const int32_t step_a = d.step();
+        const int16_t b = d.decode(0x7);  // +15/8 of 127 = 238; step 127 * 614 / 256 = 304
+        const int32_t step_b = d.step();
+        const int16_t e = d.decode(0xF);  // -15/8 of 304 = -570; step 729
+        check(a == 15 && step_a == 127 && b == 253 && step_b == 304 && e == -317 && d.step() == 729,
+              "speaker: Yamaha ADPCM nibbles move the predictor and scale the step");
+        for (int i = 0; i < 40; ++i) d.decode(0x7);
+        check(d.predictor() == 32767 && d.step() == 24576, "speaker: the predictor saturates and the step stops at 24576");
+        for (int i = 0; i < 80; ++i) d.decode(0xF);
+        check(d.predictor() == -32768, "speaker: and saturates at the bottom too");
+        d.reset();
+        check(d.predictor() == 0 && d.step() == 127, "speaker: a reset starts the decoder again");
+        check(speaker::sample_rate({speaker::Format::adpcm4, 1000}) == 6000 && speaker::sample_rate({speaker::Format::pcm8, 1000}) == 12000 &&
+                  speaker::sample_rate({speaker::Format::adpcm4, 0}) == 0,
+              "speaker: the rate is 6 MHz (ADPCM) or 12 MHz (PCM) over the divisor");
+    }
+    {
+        // The packet path: a remote that is connected (Wii Remote 1, the keyboard's).
+        constexpr uint32_t data = 0x80000200u, spk_cb = 7;
+        const auto queued = [] { return speaker::speakers().with(0, [](speaker::Speaker& s) { return s.queued(); }); };
+        const auto send = [&](uint32_t bytes) {
+            c.r[3] = 0, c.r[4] = data, c.r[5] = bytes;
+            qilin_native_WPADSendStreamData(c);
+            return c.r[3];
+        };
+        for (uint32_t i = 0; i < 20; ++i) poke8(data + i, 0x00);  // each nibble +1/8 of the least step: +15
+        check(send(20) == absent && queued() == 0, "speaker: stream data before the speaker is on is refused and not played");
+        const auto control = [&](uint32_t cmd) {
+            c.r[3] = 0, c.r[4] = cmd, c.r[5] = spk_cb;
+            qilin_native_WPADControlSpeaker(c);
+            events.clear();
+            deliver(c);
+            return c.r[3] == 0 && events == std::vector<Event>{{spk_cb, 0, 0}};
+        };
+        check(control(kSpeakerOn) && control(kSpeakerPlay), "speaker: on and play complete through their callbacks");
+        check(send(20) == 0 && queued() == 40, "speaker: a 20-byte ADPCM packet is 40 samples");
+        const int32_t predictor = speaker::speakers().with(0, [](speaker::Speaker& s) { return s.decoder().predictor(); });
+        check(predictor == 40 * 15 && send(20) == 0 && queued() == 80 &&
+                  speaker::speakers().with(0, [](speaker::Speaker& s) { return s.decoder().predictor(); }) == 80 * 15,
+              "speaker: the decoder's state runs on from one packet to the next");
+        check(send(64) == 0 && queued() == 120, "speaker: a packet past a report's 20 bytes is cut there");
+        // Mixed into the host's frame once a few packets are queued, at the speaker's volume.
+        std::array<int16_t, 2 * 96> lr{};
+        speaker::speakers().mix(lr.data(), 96, 32000);
+        check(lr[2 * 95] > 0 && lr[2 * 95] == lr[2 * 95 + 1] && queued() < 120, "speaker: its sound is mixed into both channels");
+        c.r[3] = 0;
+        qilin_native_WPADSetSpeakerVolume(c);
+        std::array<int16_t, 2 * 96> quiet{};
+        speaker::speakers().mix(quiet.data(), 96, 32000);
+        check(quiet[2 * 50] == 0, "speaker: at volume 0 it is silent");
+        c.r[3] = 0x58;
+        qilin_native_WPADSetSpeakerVolume(c);
+        // Mute: the stream is taken but silent.
+        check(control(kSpeakerMute), "speaker: mute completes");
+        for (int i = 0; i < 3; ++i) send(20);
+        const uint32_t before = queued();
+        std::array<int16_t, 2 * 96> muted{};
+        speaker::speakers().mix(muted.data(), 96, 32000);
+        check(muted[2 * 50] == 0 && queued() < before, "speaker: muted, it is silent and its queue still goes on");
+        check(control(kSpeakerUnmute), "speaker: unmute completes");
+        // Play again starts a new stream: the decoder from its first state, nothing old queued.
+        check(control(kSpeakerPlay) && queued() == 0 &&
+                  speaker::speakers().with(0, [](speaker::Speaker& s) { return s.decoder().step(); }) == 127,
+              "speaker: play starts the decoder and the queue again");
+        send(20);
+        check(control(kSpeakerOff) && queued() == 0 && send(20) == absent, "speaker: off lets go of its sound and refuses data");
+        // Its data must lie in guest memory.
+        control(kSpeakerOn);
+        bool stopped = false;
+        try {
+            c.r[3] = 0, c.r[4] = 0x817FFFF0u, c.r[5] = 20;
+            qilin_native_WPADSendStreamData(c);
+        } catch (const Stop&) {
+            stopped = true;
+        }
+        check(stopped, "speaker: stream data running out of guest memory stops");
+        control(kSpeakerOff);
+    }
+    {
+        // The game's buffers are checked before they are written.
+        bool stopped = false;
+        try {
+            c.r[3] = 0, c.r[4] = 0x00000010u;
+            qilin_native_WPADRead(c);
+        } catch (const Stop&) {
+            stopped = true;
+        }
+        check(stopped, "WPADRead's status outside guest memory stops instead of writing host memory");
+    }
     return failures != 0;
 }
