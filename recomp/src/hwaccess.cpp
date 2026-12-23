@@ -43,18 +43,37 @@ std::string_view hw_region(uint32_t ea) {
 
 namespace {
 
-// Known constant GPRs at a point.
+// The GX write-gather pipe's page: a store anywhere in it is a pipe store.
+constexpr uint32_t kPipePage = 0xCC008000u;
+bool in_pipe_page(uint32_t ea) { return (ea & ~0xFFFu) == kPipePage; }
+
+// Known constant GPRs at a point, and those known only to point somewhere in the pipe's page
+// (`pipe`): where two paths meet with two different addresses on the pipe, as a loop that walks
+// a pointer through it with an update form does (the address it starts at meets the one it has
+// moved to). Before, the meet made such a register unknown, and every store through it in the
+// loop went to memory: commands the GPU never saw.
 struct Regs {
     std::array<uint32_t, 32> v{};
-    uint32_t known = 0;
+    uint32_t known = 0, pipe = 0;
     bool has(unsigned r) const { return (known >> r) & 1; }
+    bool on_pipe(unsigned r) const { return (pipe >> r) & 1; }
     void set(unsigned r, uint32_t x) {
         v[r] = x;
         known |= 1u << r;
+        pipe &= ~(1u << r);
     }
-    void clear(unsigned r) { known &= ~(1u << r); }
+    void set_pipe(unsigned r) {
+        known &= ~(1u << r);
+        pipe |= 1u << r;
+    }
+    void clear(unsigned r) {
+        known &= ~(1u << r);
+        pipe &= ~(1u << r);
+    }
+    // Whether r is on the pipe's page, as a constant or as the abstract value.
+    bool pipe_like(unsigned r) const { return on_pipe(r) || (has(r) && in_pipe_page(v[r])); }
     bool operator==(const Regs& o) const {
-        if (known != o.known) return false;
+        if (known != o.known || pipe != o.pipe) return false;
         for (unsigned r = 0; r < 32; ++r)
             if (has(r) && v[r] != o.v[r]) return false;
         return true;
@@ -63,8 +82,10 @@ struct Regs {
 
 Regs meet(const Regs& a, const Regs& b) {
     Regs m;
-    for (unsigned r = 0; r < 32; ++r)
+    for (unsigned r = 0; r < 32; ++r) {
         if (a.has(r) && b.has(r) && a.v[r] == b.v[r]) m.set(r, a.v[r]);
+        else if (a.pipe_like(r) && b.pipe_like(r)) m.set_pipe(r);
+    }
     return m;
 }
 
@@ -116,19 +137,26 @@ uint32_t access_size(const Insn& in) {
     }
 }
 
-// The effective address, if the registers it uses are known.
+// The effective address, if the registers it uses are known. A base only known to be on the
+// pipe's page gives the page's address plus the displacement while that stays on the page (the
+// lifter only needs the region; the runtime checks the address each store has).
 std::optional<uint32_t> effective_address(const Insn& in, const Regs& r) {
     const unsigned ra = in.ra(), rb = in.rb();
-    if (ra && !r.has(ra)) return std::nullopt;
-    const uint32_t base = ra ? r.v[ra] : 0;
-    if (in.op == Op::lswi || in.op == Op::stswi) return base;
+    const bool pipe_base = ra && r.on_pipe(ra);
+    if (ra && !r.has(ra) && !pipe_base) return std::nullopt;
+    const uint32_t base = pipe_base ? kPipePage : ra ? r.v[ra] : 0;
+    const auto checked = [&](uint32_t ea) -> std::optional<uint32_t> {
+        if (pipe_base && !in_pipe_page(ea)) return std::nullopt;
+        return ea;
+    };
+    if (in.op == Op::lswi || in.op == Op::stswi) return checked(base);
     const unsigned p = in.primary();
     if (p == 31 || p == 4) {  // indexed: (rA|0) + rB
         if (!r.has(rb)) return std::nullopt;
-        return base + r.v[rb];
+        return checked(base + r.v[rb]);
     }
-    if (p >= 56 && p <= 61) return base + static_cast<uint32_t>(in.psq_d());  // psq_l/psq_st
-    return base + static_cast<uint32_t>(in.simm());
+    if (p >= 56 && p <= 61) return checked(base + static_cast<uint32_t>(in.psq_d()));  // psq_l/psq_st
+    return checked(base + static_cast<uint32_t>(in.simm()));
 }
 
 // What an instruction does to the known constants. Anything that may write
@@ -138,13 +166,19 @@ void transfer(const Insn& in, Regs& r, bool reads_pc) {
     // An update form leaves rA at the address it accessed: still known when the address was (a
     // pointer walked through the pipe with stwu/stfsu stays on it).
     if (update_form(in.op)) {
-        if (const std::optional<uint32_t> ea = effective_address(in, r)) r.set(ra, *ea);
-        else r.clear(ra);
+        const bool pipe_base = ra && r.on_pipe(ra);
+        if (const std::optional<uint32_t> ea = effective_address(in, r)) {
+            if (pipe_base) r.set_pipe(ra);
+            else r.set(ra, *ea);
+        } else {
+            r.clear(ra);
+        }
     }
     switch (in.op) {
     case Op::addi:
         if (!ra) r.set(rd, static_cast<uint32_t>(in.simm()));
         else if (r.has(ra)) r.set(rd, r.v[ra] + static_cast<uint32_t>(in.simm()));
+        else if (r.on_pipe(ra) && in.simm() > -32 && in.simm() < 32) r.set_pipe(rd);  // a step within a gather block
         else r.clear(rd);
         return;
     case Op::addis:
@@ -159,6 +193,7 @@ void transfer(const Insn& in, Regs& r, bool reads_pc) {
         return;
     case Op::or_:  // mr rA, rS when rS == rB
         if (rd == rb && r.has(rd)) r.set(ra, r.v[rd]);
+        else if (rd == rb && r.on_pipe(rd)) r.set_pipe(ra);
         else r.clear(ra);
         return;
     case Op::lmw:
@@ -167,7 +202,7 @@ void transfer(const Insn& in, Regs& r, bool reads_pc) {
     case Op::lswi:
     case Op::lswx:
     case Op::sc:
-        r.known = 0;
+        r.known = 0, r.pipe = 0;
         return;
     case Op::b:
     case Op::bc:

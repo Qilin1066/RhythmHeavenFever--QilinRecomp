@@ -573,6 +573,15 @@ void test_identify() {
                   i.message == "This is " + title + ", disc SOMP01 revision 0, " + article + upper +
                                    " image: the right disc. " + how + ", and its main.dol is checked then.");
         }
+        // An NKit image is named as one, with the way back to a full ISO for a Wii disc.
+        {
+            std::vector<uint8_t> nkit = image("iso", "SOMP01", 0);
+            if (nkit.size() < 0x400) nkit.resize(0x400, 0);
+            std::memcpy(nkit.data() + 0x200, "NKIT", 4);
+            disc.write("game.nkit.iso", nkit);
+            const Identity n = identify(disc.dir / "game.nkit.iso", "", ours);
+            CHECK(n.ok && n.code == 0 && n.message.contains("an NKit ISO image: the right disc") && n.message.contains("Recover tool"));
+        }
         // A WIA or RVZ whose compression extract can't read: not "the right disc, read directly".
         {
             auto with_method = [&](std::string_view format, uint8_t method) {
@@ -1610,6 +1619,42 @@ void test_hwaccess() {
     Cfg cwk(*dwk);
     cwk.run();
     CHECK(hardware_accesses(cwk, cwk.functions().at(0x80003260)).empty());
+
+    // A loop walking a pointer through the pipe with an update form: at the loop's head the
+    // address it starts at meets the one it moved to, and the register stays "on the pipe", so
+    // the stores in the loop and after it are pipe stores (they were memory stores).
+    Program pl;
+    const uint32_t pipe_loop[] = {
+        0x3C60CC01,  // lis r3,0xCC01
+        0x38638000,  // addi r3,r3,-0x8000    -> 0xCC008000
+        0x38800004,  // li r4,4
+        0x94A30004,  // loop: stwu r5,4(r3)   -> on the pipe
+        0x3484FFFF,  // addic. r4,r4,-1
+        0x4082FFF8,  // bne loop
+        0x90C30000,  // stw r6,0(r3)          -> on the pipe
+        0x38630010,  // addi r3,r3,16         -> a step within the block: still on the pipe
+        0x90E30000,  // stw r7,0(r3)          -> on the pipe
+        0x3863F000,  // addi r3,r3,-0x1000    -> off the page: unknown
+        0x91030000,  // stw r8,0(r3)          -> not reported
+        0x4E800020,  // blr
+    };
+    at = 0x80003260;
+    for (uint32_t w : pipe_loop) pl.word(at, w), at += 4;
+    pl.word(0x80005020, 0x80003260);
+    auto dpl = Dol::parse(pl.bytes);
+    CHECK(dpl.has_value());
+    if (!dpl) return;
+    Cfg cpl(*dpl);
+    cpl.run();
+    const std::vector<HwAccess> walked = hardware_accesses(cpl, cpl.functions().at(0x80003260));
+    CHECK(walked.size() == 3);
+    if (walked.size() == 3)
+        CHECK(walked[0].pc == 0x8000326Cu && walked[1].pc == 0x80003278u && walked[2].pc == 0x80003280u &&
+              hw_region(walked[0].ea) == "GX FIFO (write-gather pipe)" && walked[0].store);
+    const LiftResult lpl = Lifter(cpl).lift(cpl.functions().at(0x80003260));
+    CHECK(lpl.ok);
+    CHECK(lpl.code.contains("rt::fifo_st32(ea, r5); r3 = ea;") && lpl.code.contains("rt::fifo_st32(ea, r6)") &&
+          lpl.code.contains("rt::fifo_st32(ea, r7)") && lpl.code.contains("rt::st32(ea, r8)"));
 
     // A loop's backward branch is a safe point, with the loop's stack pointer.
     Program lp;

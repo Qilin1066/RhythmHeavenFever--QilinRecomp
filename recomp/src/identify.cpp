@@ -244,7 +244,18 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
         return answer(2, "This file isn't a Wii or GameCube disc image: no disc header in it (as an ISO, WBFS, CISO, WIA or RVZ image)." +
                              for_text);
     }
-    const std::string kind = std::format("{} {} image", format == "ISO" || format == "RVZ" ? "an" : "a", format);
+    // An NKit image (an ISO with "NKIT" at 0x200, Nanook's tool): a disc with its padding, and on
+    // a Wii disc its update partition, left out. Named as such: it was called a plain ISO, and a
+    // Wii one's unpacking could then fail with nothing said of why.
+    decltype(read_range(input, 0, 0)) nkit_magic;
+    if (format == "ISO") nkit_magic = read_range(input, 0x200, 4);
+    const bool nkit = nkit_magic && std::string_view(reinterpret_cast<const char*>(nkit_magic->data()), 4) == "NKIT";
+    const std::string kind = nkit ? std::string("an NKit ISO image")
+                                  : std::format("{} {} image", format == "ISO" || format == "RVZ" ? "an" : "a", format);
+    const std::string nkit_advice = nkit && !h->gamecube
+                                        ? " NKit leaves parts of a Wii disc out: if unpacking fails, restore a full ISO with NKit's "
+                                          "Recover tool and choose that."
+                                        : "";
     Identity i = answer(3, "");
     i.id = h->id;
     i.title = h->title;
@@ -283,8 +294,8 @@ Identity identify_image(const fs::path& input, std::span<const KnownBuild* const
                                              "(right-click the game, Convert File, format RVZ), then choose the RVZ.",
                                              describe(b), kind));
         }
-        i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.", describe(b), kind,
-                                  direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)"));
+        i = answer(0, std::format("This is {}, {}: the right disc. {}, and its main.dol is checked then.{}", describe(b), kind,
+                                  direct ? "It is read directly" : "Dolphin's disc tool unpacks it (fetched automatically)", nkit_advice));
         i.title = std::string(b.title);
         i.id = std::string(b.disc_id);
         i.version = std::to_string(h->revision);
