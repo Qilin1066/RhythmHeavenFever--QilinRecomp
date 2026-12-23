@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local Android build tools and the desktop builder's JSON-lines protocol.
 
-Mario Kart: Double Dash!! QilinRecomp's, for Beat the Beat. Only dependencies
+Rhythm Heaven Fever QilinRecomp's (Beat the Beat). Only dependencies
 are downloaded; the extracted disc and generated code stay local. The Windows
 window (android-builder) bootstraps Python; no pip packages or administrator
 install.
@@ -305,6 +305,8 @@ def validate_disc(disc, tools):
         identified = json.loads(result.stdout)
     except ValueError:
         raise RuntimeError("The folder could not be read. Choose the folder you extracted the disc into with Dolphin.") from None
+    if not isinstance(identified, dict):
+        raise RuntimeError("The disc-checking tool gave no answer. Choose the folder you extracted the disc into with Dolphin.")
     if result.returncode or not identified.get("ok"):
         raise RuntimeError(identified.get("message", "Choose the extracted disc: SOME01 or SOMP01, revision 0."))
 

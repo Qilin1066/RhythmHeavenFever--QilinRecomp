@@ -107,6 +107,8 @@ def main():
         result = json.loads(identified.stdout)
     except ValueError:
         p.error("The disc-checking tool could not read the folder. " + identified.stderr.strip()[-500:])
+    if not isinstance(result, dict):
+        p.error("The disc-checking tool gave no answer. " + identified.stderr.strip()[-500:])
     if identified.returncode != 0 or not result.get("ok"):
         p.error(result.get("message", "this is not the supported disc"))
     env = os.environ.copy()
@@ -157,12 +159,20 @@ def main():
     else:
         print("Reusing the completed recompilation; resuming the Android build...", flush=True)
     version = (work / "VERSION").read_text(encoding="utf-8").strip()
+    # The release's version code, as the release APK has it (build-android-apk.sh):
+    # a newer personal APK installs over an older one, and Android refuses the reverse.
+    parts = version.split(".")
+    if all(part.isdigit() for part in parts) and 2 <= len(parts) <= 3:
+        major, minor, patch = (int(part) for part in (parts + ["0"])[:3])
+        version_code = major * 1000000 + minor * 1000 + patch if minor < 1000 and patch < 1000 else 1
+    else:
+        version_code = 1  # a development build
     # Java directly also works with the portable Python distribution and paths
     # containing spaces, ampersands or non-ASCII characters: no shell/.bat.
     command = [java, "-Dfile.encoding=UTF-8", "-Dorg.gradle.appname=gradlew", "-classpath",
                work / "gradle/wrapper/gradle-wrapper.jar", "org.gradle.wrapper.GradleWrapperMain",
                "--no-daemon", "--max-workers", str(a.jobs), "-PqilinJobs=" + str(a.jobs),
-               "-PqilinVersion=" + version]
+               "-PqilinVersion=" + version, "-PqilinVersionCode=" + str(version_code)]
     if a.ndk:
         command.append("-PqilinNdk=" + str(a.ndk.resolve()))
     run(command + ["assembleRelease"], cwd=work, env=env)

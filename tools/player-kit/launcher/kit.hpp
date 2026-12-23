@@ -169,8 +169,10 @@ std::expected<std::vector<Kit>, std::string> load_kits(const std::filesystem::pa
 std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher);
 std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher, const std::filesystem::path& user);
 
-// One launcher per folder at a time: false if another already has it.
-bool claim_folder(const Kit& kit);
+// One launcher per folder at a time: false if another already has it, or,
+// with `why` set to the reason, if the claim itself failed (an unwritable data
+// folder, say), which isn't another launcher.
+bool claim_folder(const Kit& kit, std::string* why = nullptr);
 
 // The launcher's own path.
 std::filesystem::path own_path();

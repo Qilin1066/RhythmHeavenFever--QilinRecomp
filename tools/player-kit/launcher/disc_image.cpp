@@ -289,6 +289,7 @@ std::vector<fs::path> disc_places(const Kit& kit, const fs::path& image) {
 // The first of `places` with room for `need` bytes, made; or why there is none.
 std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>& places, std::uint64_t need, const std::string& what) {
     std::string blocked;
+    bool short_of_room = false;  // a place skipped for room: said first, the real cause
     for (const fs::path& place : places) {
         std::error_code ec;
         fs::path probe = place;
@@ -299,15 +300,19 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
             blocked = "Can't use the folder " + show(place) + (ec ? ": " + ec.message() : ": it isn't a directory") + ".";
             continue;
         }
-        if (free_space(long_path(probe)) < need) continue;
+        if (free_space(long_path(probe)) < need) {
+            short_of_room = true;
+            continue;
+        }
         fs::create_directories(long_path(place), ec);
         if (!ec) return place;
         blocked = "Can't make the folder " + show(place) + ": " + ec.message() + ".";
     }
-    if (!blocked.empty()) return std::unexpected(blocked);
+    if (!blocked.empty() && !short_of_room) return std::unexpected(blocked);
     std::string where;
     for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
-    return std::unexpected(what + " needs about " + gigabytes(need) + " free on " + where + ". Make room and choose it again.");
+    return std::unexpected(what + " needs about " + gigabytes(need) + " free on " + where + ". Make room and choose it again." +
+                           (blocked.empty() ? "" : " (" + blocked + ")"));
 }
 
 bool nonempty_folder(const fs::path& path) {
@@ -689,8 +694,9 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     args.emplace_back("-o");
     args.push_back(show(staging));
     for (const char* a : {"-p", "DATA", "-q"}) args.emplace_back(a);
+    // A build tool (the default): it goes with the launcher, so a closed or
+    // killed launcher doesn't leave it writing a whole disc into the stage.
     Command command = tool(dolphin->exe, std::move(args), discs, *stage / "unpack.log");
-    command.build_tool = false;
     const auto said = [&] {
         const std::string last = std::string(trim(tail(command.out, 3)));
         return last.empty() ? std::string() : " Dolphin said: " + last;

@@ -177,17 +177,25 @@ std::string host_architecture() {
 #endif
 }
 
-bool claim_folder(const Kit& kit) {
+bool claim_folder(const Kit& kit, std::string* why) {
     std::error_code ec;
     const auto root = fs::canonical(kit.top, ec);
-    if (ec) return false;
+    if (ec) {
+        if (why) *why = "can't find the folder " + show(kit.top) + " (" + ec.message() + ")";
+        return false;
+    }
     const std::string key = root.string();
     const std::string name = "launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size())).substr(0, 16) + ".lock";
     // Kept open (and locked) until the launcher ends.
     const int fd = open((kit.user / name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        if (why) *why = "can't write in " + show(kit.user) + " (" + std::generic_category().message(errno) + ")";
+        return false;
+    }
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+    const int error = errno;
     close(fd);
+    if (error != EWOULDBLOCK && why) *why = "can't lock " + show(kit.user / name) + " (" + std::generic_category().message(error) + ")";
     return false;
 }
 

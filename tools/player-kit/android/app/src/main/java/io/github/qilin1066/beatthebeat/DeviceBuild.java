@@ -359,6 +359,8 @@ final class DeviceBuild {
         });
     }
 
+    private static final long kBuildSpace = 2L << 30;
+
     private static void buildLocked(Context context, Path root, Consumer<String> progress)
             throws IOException, InterruptedException {
         Path kit = root.resolve("kit");
@@ -368,6 +370,12 @@ final class DeviceBuild {
         File disc = DeviceRecipe.input(context);
         progress.accept("Checking your game image…");
         checkDisc(context, disc);
+        // The compiler's files, the recompiled game and its objects take about 2 GB: checked
+        // first, rather than failing as "Native compilation failed" partway through.
+        long free = root.toFile().getUsableSpace();
+        if (free > 0 && free < kBuildSpace)
+            throw new IOException("Building the game needs about " + (kBuildSpace >> 20) + " MB free on this device; " +
+                                  (free >> 20) + " MB are. Make room and tap Build game again.");
         progress.accept("Preparing compiler files…");
         unpack(context, kit);
         try (BuildJob job = new BuildJob(root.resolve("job"))) {

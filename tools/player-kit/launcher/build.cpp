@@ -938,7 +938,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
-    const auto input_identity = build_input_identity(input, &cancel);
+    // The input's digests as up_to_date remembers them: its files aren't read in full again
+    // here, at the end, and at the next start (four whole reads of a disc after its first
+    // setup). A file changed during the build has a new stamp, so it is still read again.
+    FileDigests digests(kit.user / "input-hashes.txt");
+    const auto input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
     if (!input_identity) return failed(input_identity.error());
 
@@ -983,6 +987,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const auto marker = read_file(work / "gen" / "lift-game.txt", 4096);
         if (!marker || trim(*marker) != kit.game) return failed("The recompiler didn't complete a lift for " + kit.title + "." + kSeeLog);
     }
+    // (The bar goes on from the recompile, not back to its start while the compile is prepared.)
+    progress.stage = Stage::Compiling;
     progress.done = 0;
     progress.total = 0;
 
@@ -1066,7 +1072,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
     }
 
-    const auto final_input_identity = build_input_identity(input, &cancel);
+    const auto final_input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
     if (!final_input_identity) return failed(final_input_identity.error());
     if (*final_input_identity != *input_identity)
@@ -1106,6 +1112,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
         return failed(stamp.error());
     }
+    digests.save();
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
              " files from the cache.");

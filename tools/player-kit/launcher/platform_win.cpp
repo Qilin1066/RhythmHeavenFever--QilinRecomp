@@ -146,16 +146,22 @@ std::string release_asset_suffix() { return "windows-x64.zip"; }
 std::string_view executable_suffix() { return ".exe"; }
 std::string host_architecture() { return "x86_64"; }  // the Windows download is x64 only
 
-bool claim_folder(const Kit& kit) {
+bool claim_folder(const Kit& kit, std::string* why) {
     std::error_code ec;
     std::wstring folder = fs::canonical(long_path(kit.top), ec).wstring();
-    if (ec) return false;
+    if (ec) {
+        if (why) *why = "can't find the folder " + show(kit.top) + " (" + ec.message() + ")";
+        return false;
+    }
     for (wchar_t& c : folder) c = static_cast<wchar_t>(towlower(c));
     const std::string key = narrow(folder);
     const std::string name = "Local\\QilinRecomp-launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
     // Kept until the launcher ends.
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, widen(name).c_str());
-    if (!mutex) return false;
+    if (!mutex) {
+        if (why) *why = std::system_category().message(static_cast<int>(GetLastError()));
+        return false;
+    }
     if (GetLastError() != ERROR_ALREADY_EXISTS) return true;
     CloseHandle(mutex);
     return false;

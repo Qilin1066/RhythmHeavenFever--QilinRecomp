@@ -389,6 +389,16 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (const auto contents = read_file(root / "README.txt", 2 << 20); contents)
             (void)write_file(readme, *contents);
     }
+    // The RecompLauncher manifest beside the launcher (what a frontend passes
+    // it, the inputs it asks for): the new release's, or a frontend kept
+    // reading the old one next to the new kit.
+    const fs::path manifest = kit.top / "recomplauncher.json";
+    const auto manifest_status = fs::symlink_status(long_path(manifest), ec);
+    if (plain_file(root / "recomplauncher.json") &&
+        (manifest_status.type() == fs::file_type::not_found || (!ec && fs::is_regular_file(manifest_status)))) {
+        if (const auto contents = read_file(root / "recomplauncher.json", 2 << 20); contents)
+            (void)write_file(manifest, *contents);
+    }
     if (plain_directory(root / "LICENSES")) {
         const fs::path licences = kit.top / "LICENSES";
         const auto licence_status = fs::symlink_status(long_path(licences), ec);

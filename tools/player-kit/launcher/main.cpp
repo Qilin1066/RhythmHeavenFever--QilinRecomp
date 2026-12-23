@@ -162,6 +162,8 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
             return {label, 0.01f + 0.06f * (total ? static_cast<float>(done) / static_cast<float>(total) : 0.0f)};
         }
         case Stage::Compiling:
+            // (Before the count is known: the compile's cache key is being worked out.)
+            if (!total) return {"Preparing to compile", 0.08f};
             return {"Compiling " + std::to_string(done) + " of " + std::to_string(total),
                     0.08f + 0.87f * (total ? static_cast<float>(done) / static_cast<float>(total) : 0.0f)};
         case Stage::Linking: return {"Linking", 0.96f};
@@ -271,7 +273,8 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         (void)remember_dolphin_tool(kits.front(), *dolphin);
     }
 
-    if (!claim_folder(kits.front())) return fail("This folder's launcher is already open.");
+    if (std::string why; !claim_folder(kits.front(), &why))
+        return fail(why.empty() ? "This folder's launcher is already open." : "Can't start in this folder: " + why + ".");
     const std::string save_env = save_env_option.empty() ? "QILIN_SAVE_DIR" : std::string(save_env_option);
     bool finished = false;
     bool built_game = false;
@@ -409,13 +412,14 @@ public:
         // After an update the old launcher starts this one, then quits: it holds the folder
         // until it has closed its window, which can take a moment. Asked again for three
         // seconds (under Windows' five-second "not responding" mark) before giving up.
-        bool claimed = claim_folder(first);
-        for (int attempt = 0; !claimed && attempt < 30; ++attempt) {
+        std::string why;
+        bool claimed = claim_folder(first, &why);
+        for (int attempt = 0; !claimed && why.empty() && attempt < 30; ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            claimed = claim_folder(first);
+            claimed = claim_folder(first, &why);
         }
         if (!claimed) {
-            fail_start("This folder's launcher is already open.");
+            fail_start(why.empty() ? "This folder's launcher is already open." : "Can't start in this folder: " + why + ".");
             return;
         }
         clean_after_update(first);
@@ -1349,6 +1353,12 @@ void App::draw_one(bool focus_primary) {
                 same_line_if_fits("Show build.log", true);
             }
             if (big_button("Show build.log")) show_file(kit.build_log());
+            // A failed rebuild (after an update, the disk full) leaves the last game in place
+            // (build_game swaps only on success): it can still be played.
+            if (std::error_code ec; g.disc && fs::exists(long_path(kit.game_exe()), ec) && built_with(kit)) {
+                same_line_if_fits("Play the previous build", true);
+                if (big_button("Play the previous build")) play(0);
+            }
             ImGui::Spacing();
             draw_disc_prompt();
             ImGui::EndDisabled();
@@ -1413,6 +1423,8 @@ void App::draw_one(bool focus_primary) {
             if (big_button(another_label(kit).c_str())) choose_disc(0);
             same_line_if_fits("Quit", true);
             if (big_button("Quit")) quit_ = true;
+            // The log the message asks for (work/ is hidden on macOS, in Application Support).
+            if (ImGui::Button("Show run.log")) show_file(kit.run_log());
             draw_crash_report(g, 0);
             ImGui::EndDisabled();
             break;
