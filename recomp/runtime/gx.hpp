@@ -250,9 +250,10 @@ public:
     virtual void draw(const State& s, const Draw& d) = 0;
     // GXCopyDisp: the embedded frame buffer to the external one at `xfb`.
     virtual void copy_display(const State& s, uint32_t xfb, bool clear) = 0;
-    // VIFlush: the display copies made since the last one go on screen (the
-    // last of them is the picture). Nothing to show for a headless sink.
-    virtual void show_display() {}
+    // VIFlush: the frame buffer VI was told to scan (VISetNextFrameBuffer's `xfb`) goes on
+    // screen, the last display copy made to it; black while VISetBlack has the screen blanked.
+    // Nothing to show for a headless sink.
+    virtual void show_display(uint32_t /*xfb*/, bool /*black*/) {}
     // GXCopyTex: the embedded frame buffer to a texture at `dest`.
     virtual void copy_texture(const State& s, uint32_t dest, bool clear) = 0;
 };
@@ -301,6 +302,74 @@ struct SaveFailures {
         return given_up();
     }
 };
+
+// The external frame buffers (XFBs) the game copies its pictures to and VI scans: which copy
+// VIFlush shows. Each XFB keeps the last display copy made to it, as the console's memory does,
+// so the picture shown is the one in the XFB VI is told to scan, not whichever copy came last
+// (a copy made only to clear the EFB, to another address, or a frame drawn ahead into the other
+// buffer of a pair). Addresses are compared physically (a cached and an uncached mirror are one
+// XFB). The renderer keeps a picture per slot (gx_vulkan.cpp).
+struct XfbSlots {
+    static constexpr unsigned kSlots = 3;  // double or triple buffering
+    struct Slot {
+        uint32_t addr = 0, w = 0, h = 0;
+        uint64_t copy = 0;  // the copy it holds (0: none)
+    };
+    std::array<Slot, kSlots> slot{};
+    uint64_t copies = 0;  // display copies made
+    uint64_t shown = 0;   // the copy last shown
+    bool black_shown = false;
+    static uint32_t physical(uint32_t a) { return a & 0x1FFFFFFFu; }
+    // A display copy of w x h to `addr`: the slot it goes in (the address's own, else an empty one,
+    // else the one written longest ago).
+    unsigned copy(uint32_t addr, uint32_t w, uint32_t h) {
+        const uint32_t p = physical(addr);
+        unsigned at = kSlots;
+        for (unsigned i = 0; i < kSlots && at == kSlots; ++i)
+            if (slot[i].copy && slot[i].addr == p) at = i;
+        for (unsigned i = 0; i < kSlots && at == kSlots; ++i)
+            if (!slot[i].copy) at = i;
+        if (at == kSlots) {
+            at = 0;
+            for (unsigned i = 1; i < kSlots; ++i)
+                if (slot[i].copy < slot[at].copy) at = i;
+        }
+        slot[at] = Slot{p, w, h, ++copies};
+        return at;
+    }
+    // VIFlush of `addr`: the slot to show, or -1 when nothing new is to be shown (the XFB's
+    // picture is the one on screen already). VI pointed at an address no copy went to shows the
+    // newest copy, if it is new (a game whose XFB address VI and GX take in different forms).
+    // `black`: VISetBlack's blanked screen; -2 to show black (once, until a picture is shown again).
+    int show(uint32_t addr, bool black) {
+        if (black) {
+            if (black_shown) return -1;
+            black_shown = true;
+            return -2;
+        }
+        const uint32_t p = physical(addr);
+        int at = -1;
+        for (unsigned i = 0; i < kSlots; ++i)
+            if (slot[i].copy && slot[i].addr == p) at = int(i);
+        if (at < 0)
+            for (unsigned i = 0; i < kSlots; ++i)
+                if (slot[i].copy && slot[i].copy == copies) at = int(i);
+        if (at < 0 || (slot[unsigned(at)].copy == shown && !black_shown)) return -1;
+        shown = slot[unsigned(at)].copy, black_shown = false;
+        return at;
+    }
+    void clear() { *this = XfbSlots{}; }
+};
+
+// The copy filter's three line weights (above, the line, below), in 64ths, from GXSetCopyFilter's
+// seven coefficients: the hardware reads 2 + 3 + 2 of them on the three lines a copy's line is
+// made from (two on the line above, three on its own, two below). Unfiltered: 0, 64, 0.
+inline std::array<uint32_t, 3> copy_filter_lines(bool enabled, const uint8_t (&v)[7]) {
+    if (!enabled) return {0u, 64u, 0u};
+    return {uint32_t(v[0] & 63) + (v[1] & 63), uint32_t(v[2] & 63) + (v[3] & 63) + (v[4] & 63), uint32_t(v[5] & 63) + (v[6] & 63)};
+}
+// GXSetDispCopyGamma's curve as an exponent on the copy's colour: GX_GM_1_0, GX_GM_1_7, GX_GM_2_2.
+inline float copy_gamma_exponent(uint8_t gamma) { return gamma == 1 ? 1.0f / 1.7f : gamma == 2 ? 1.0f / 2.2f : 1.0f; }
 
 // The renderer replaces the headless sink (gx_vulkan.cpp).
 void set_sink(Sink* s);

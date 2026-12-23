@@ -41,7 +41,9 @@ struct Presenting : gx::Sink {
     std::string log;
     void draw(const gx::State&, const gx::Draw&) override {}
     void copy_display(const gx::State&, uint32_t, bool) override { log += 'c'; }
-    void show_display() override { log += 's'; }
+    uint32_t shown_xfb = 0;
+    bool shown_black = false;
+    void show_display(uint32_t xfb, bool black) override { log += 's', shown_xfb = xfb, shown_black = black; }
     void copy_texture(const gx::State&, uint32_t, bool) override { log += 't'; }
 };
 
@@ -97,8 +99,47 @@ int main() {
         vc.r[3] = 0x81000000u;
         qilin_native_VISetNextFrameBuffer(vc);
         qilin_native_VIFlush(vc);
-        check(presenting.log == "ctccs" && vi.pending_fb == 0x81000000u && vi.flushed, "VIFlush shows the frame once, after its copies");
+        check(presenting.log == "ctccs" && vi.pending_fb == 0x81000000u && vi.flushed && presenting.shown_xfb == 0x81000000u &&
+                  !presenting.shown_black,
+              "VIFlush shows the frame once, after its copies, naming the XFB VI scans");
+        // VISetBlack blanks the screen from the next VIFlush, and unblanking shows pictures again.
+        vc.r[3] = 1;
+        qilin_native_VISetBlack(vc);
+        check(!presenting.shown_black, "VISetBlack waits for VIFlush");
+        qilin_native_VIFlush(vc);
+        check(presenting.shown_black, "VIFlush after VISetBlack(TRUE) shows black");
+        vc.r[3] = 0;
+        qilin_native_VISetBlack(vc);
+        qilin_native_VIFlush(vc);
+        check(!presenting.shown_black, "VISetBlack(FALSE) shows pictures again");
         gx::set_sink(&sink);
+    }
+
+    // Each XFB keeps its own last copy (gx.hpp's XfbSlots): VI shows the one it scans.
+    {
+        gx::XfbSlots x;
+        const unsigned a = x.copy(0x80700000u, 640, 528);
+        const unsigned b = x.copy(0x80800000u, 640, 528);  // drawn ahead into the other buffer
+        check(a != b, "two XFBs take two slots");
+        check(x.show(0xC0700000u, false) == int(a), "VI scanning the first XFB (its uncached mirror) shows its copy, not the newest");
+        check(x.show(0x80700000u, false) == -1, "the same XFB with no copy since shows nothing new");
+        check(x.show(0x80800000u, false) == int(b), "flipping to the other XFB shows its copy");
+        x.copy(0x80800000u, 640, 528);
+        check(x.show(0x80800000u, false) == int(b), "a new copy to the XFB shown is shown");
+        check(x.show(0x80800000u, true) == -2 && x.show(0x80800000u, true) == -1, "a blanked screen is shown black once");
+        check(x.show(0x80800000u, false) == int(b), "unblanked, the XFB's picture comes back");
+        check(x.show(0x81000000u, false) == -1, "an XFB no copy went to shows nothing new once the newest is shown");
+        const unsigned c2 = x.copy(0x80900000u, 320, 240), d = x.copy(0x80A00000u, 320, 240);
+        check(c2 != a && c2 != b && d == a, "a fourth XFB takes the slot written longest ago");
+        check(x.show(0x81000000u, false) == int(d), "VI pointed where no copy went shows the newest copy");
+    }
+    // GXSetCopyFilter's seven coefficients on the hardware's three lines.
+    {
+        const uint8_t deflicker[7] = {8, 8, 10, 12, 10, 8, 8}, sharp[7] = {0, 0, 21, 22, 21, 0, 0};
+        check(gx::copy_filter_lines(true, deflicker) == std::array<uint32_t, 3>{16, 32, 16}, "the deflicker filter weighs 16, 32, 16");
+        check(gx::copy_filter_lines(true, sharp) == std::array<uint32_t, 3>{0, 64, 0}, "the plain modes' filter is the line itself");
+        check(gx::copy_filter_lines(false, deflicker) == std::array<uint32_t, 3>{0, 64, 0}, "a disabled filter is the line itself");
+        check(gx::copy_gamma_exponent(0) == 1.0f && gx::copy_gamma_exponent(2) < gx::copy_gamma_exponent(1), "copy gamma 1.0, 1.7, 2.2");
     }
 
     // A flush running past MEM1's end marks its part in MEM1 (coherence.hpp): textures there are

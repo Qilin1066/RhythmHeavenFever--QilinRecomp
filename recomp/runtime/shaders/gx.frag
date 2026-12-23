@@ -15,7 +15,10 @@
 // block (gx_vulkan.cpp's indirect_draw); the indirect stages' orders and
 // scales and each TEV stage's indirect settings are constants (S0I...).
 // APPROX: not compared with a console; the texel's alpha, blue and green
-// give the S, T and U offsets.
+// give the S, T and U offsets. The formats take the low 8, 5, 4 or 3 bits
+// of each (biased by -128 at 8 bits, +1 at the others, where asked), and the
+// bits above them are the bump alpha a stage may read as its raster alpha
+// (GX_ALPHA_BUMP; GX_ALPHA_BUMPN with its top bits repeated below).
 #version 450
 
 layout(location = 0) in vec4 v_col0;
@@ -65,7 +68,7 @@ layout(constant_id = 63) const uint S15O = 0u; layout(constant_id = 64) const ui
 layout(constant_id = 65) const uint SWAPS = 0u;     // table t, channel c: 2 bits at t * 8 + c * 2
 layout(constant_id = 66) const uint ACOMPARE = 0u;  // comp0 | comp1 << 3 | op << 6
 layout(constant_id = 67) const uint FOG_TYPE = 0u;  // GXFogType (0 none)
-layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 8 + n manual scaling of coordinate n
+layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 2 fog range adjustment; bit 8 + n manual scaling of coordinate n
 // Indirect stage n (GXSetIndTexOrder, GXSetIndTexCoordScale): 8 bits at n * 8,
 // map | coord << 3 in IND_ORDER, the s shift | t shift << 4 in IND_SCALE.
 layout(constant_id = 69) const uint IND_ORDER = 0u;
@@ -74,7 +77,8 @@ layout(constant_id = 70) const uint IND_SCALE = 0u;
 // format << 2 | bias << 4 | matrix << 9 (GXIndTexMtxID) | wrap s << 13 |
 // wrap t << 16 | add the stage before's << 19 | LOD from the unmodified
 // coordinate << 20 | a texel looked up << 21 | coordinate << 22 | it has
-// one << 25 | an indirect stage << 31. With FLAGS bit 1, a direct stage
+// one << 25 | the bump alpha's component (GXIndTexAlphaSel) << 26 | an
+// indirect stage << 31. With FLAGS bit 1, a direct stage
 // still gives its coordinate (bits 22-25) for a next stage that adds to it.
 layout(constant_id = 71) const uint S0I = 0u;  layout(constant_id = 72) const uint S1I = 0u;
 layout(constant_id = 73) const uint S2I = 0u;  layout(constant_id = 74) const uint S3I = 0u;
@@ -95,6 +99,7 @@ layout(set = 0, binding = 0, std140) uniform Draw {
     uvec4 tcscale[8];  // per texture coordinate n: y s scale, z t scale (manual scaling); with indirect stages
                        // also x coordinate n's scale into texels, w map n's size (each s | t << 16)
     ivec4 indmtx[3];   // the indirect matrices: 16-bit fields m00 m01 | m02 m10 | m11 m12, then the scale exponent
+    vec4 fog_range[3]; // GXFogAdjTable's ten factors (at 32 ... 320 pixels from the centre), then the centre column and 1 / 32 pixels
 };
 layout(set = 0, binding = 1) uniform sampler2D u_tex[8];
 
@@ -158,6 +163,7 @@ int ind_wrap(int c, uint mode) {
     return c & ((32768 >> (mode - 1u)) - 1);
 }
 ivec2 tevcoord = ivec2(0);  // the last stage's coordinate (an indirect stage may add to it)
+int bump_alpha = 0;         // the last indirect lookup's bump alpha
 
 ivec4 swizzle(ivec4 c, uint table) {
     uint t = SWAPS >> (table * 8u);
@@ -243,19 +249,27 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
         vec2 unmodified = fixed_coord((IW >> 22) & 7u);
         ivec2 uv = ivec2(unmodified), offset = ivec2(0);
         if (((IW >> 21) & 1u) != 0u) {
-            ivec3 st = ind_texel(IW & 3u);
-            // 8-bit offsets (the format pack_draw lets through), each biased by -128 if asked
-            st -= ivec3(uvec3((IW >> 4) & 7u) >> uvec3(0u, 1u, 2u) & 1u) * 128;
-            uint mtx = (IW >> 9) & 15u;
-            ivec4 m = indmtx[(mtx & 3u) - 1u];
-            if ((mtx >> 2) == 0u) {  // a matrix's 10 fraction bits, 3 of them dropped here
-                ivec3 r0 = ivec3(bitfieldExtract(m.x, 0, 16), bitfieldExtract(m.x, 16, 16), bitfieldExtract(m.y, 0, 16));
-                ivec3 r1 = ivec3(bitfieldExtract(m.y, 16, 16), bitfieldExtract(m.z, 0, 16), bitfieldExtract(m.z, 16, 16));
-                offset = ivec2(r0.x * st.x + r0.y * st.y + r0.z * st.z, r1.x * st.x + r1.y * st.y + r1.z * st.z) >> 3;
-            } else {  // GX_ITM_S0-2, GX_ITM_T0-2: the coordinate itself times the S or T offset
-                offset = (uv * ((mtx >> 2) == 1u ? st.xx : st.yy)) >> 8;
+            ivec3 raw = ind_texel(IW & 3u);
+            uint fmt = (IW >> 2) & 3u, asel = (IW >> 26) & 3u;
+            if (asel != 0u) {
+                int comp = asel == 1u ? raw.x : asel == 2u ? raw.y : raw.z;
+                bump_alpha = comp & (fmt == 1u ? 0xE0 : fmt == 2u ? 0xF0 : 0xF8);
             }
-            offset = m.w >= 0 ? offset << min(m.w, 31) : offset >> min(-m.w, 31);
+            // The format's low bits are the offsets, each biased if asked: -128 at 8 bits, +1 below.
+            ivec3 st = raw & ivec3(fmt == 0u ? 255 : fmt == 1u ? 31 : fmt == 2u ? 15 : 7);
+            st += ivec3(uvec3((IW >> 4) & 7u) >> uvec3(0u, 1u, 2u) & 1u) * (fmt == 0u ? -128 : 1);
+            uint mtx = (IW >> 9) & 15u;
+            if ((mtx & 3u) != 0u) {
+                ivec4 m = indmtx[(mtx & 3u) - 1u];
+                if ((mtx >> 2) == 0u) {  // a matrix's 10 fraction bits, 3 of them dropped here
+                    ivec3 r0 = ivec3(bitfieldExtract(m.x, 0, 16), bitfieldExtract(m.x, 16, 16), bitfieldExtract(m.y, 0, 16));
+                    ivec3 r1 = ivec3(bitfieldExtract(m.y, 16, 16), bitfieldExtract(m.z, 0, 16), bitfieldExtract(m.z, 16, 16));
+                    offset = ivec2(r0.x * st.x + r0.y * st.y + r0.z * st.z, r1.x * st.x + r1.y * st.y + r1.z * st.z) >> 3;
+                } else {  // GX_ITM_S0-2, GX_ITM_T0-2: the coordinate itself times the S or T offset
+                    offset = (uv * ((mtx >> 2) == 1u ? st.xx : st.yy)) >> 8;
+                }
+                offset = m.w >= 0 ? offset << min(m.w, 31) : offset >> min(-m.w, 31);
+            }
         }
         ivec2 wrapped = ivec2(ind_wrap(uv.x, (IW >> 13) & 7u), ind_wrap(uv.y, (IW >> 16) & 7u));
         tevcoord = (((IW >> 19) & 1u) != 0u ? tevcoord : ivec2(0)) + wrapped + offset;
@@ -278,6 +292,8 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     }
     vec4 rc = chan == 4u ? v_col0 : chan == 5u ? v_col1 : vec4(0.0);
     ras = swizzle(ivec4(round(clamp(rc, 0.0, 255.0))), (KW >> 16) & 3u);
+    if (chan == 7u) ras = ivec4(0, 0, 0, bump_alpha);                          // GX_ALPHA_BUMP
+    else if (chan == 8u) ras = ivec4(0, 0, 0, bump_alpha | (bump_alpha >> 5));  // GX_ALPHA_BUMPN
     k3 = kcolor(KW & 255u);
     ka = kalpha((KW >> 8) & 255u);
 
@@ -367,7 +383,17 @@ void main() {
     // then the curve. APPROX: GX's fixed-point steps.
     if (FOG_TYPE != 0u) {
         float zs = (gl_FragCoord.z - depth_range.x) / max(depth_range.y - depth_range.x, 1e-6);
-        float ze = (FOG_TYPE & 8u) != 0u ? fog_abc.x * zs - fog_abc.z : fog_abc.x / (fog_abc.y - zs) - fog_abc.z;
+        float eye = (FOG_TYPE & 8u) != 0u ? fog_abc.x * zs : fog_abc.x / (fog_abc.y - zs);
+        if ((FLAGS & 4u) != 0u) {
+            // Range adjustment: the distance grows away from the centre column by 1 / k, k
+            // between the table's 32-pixel steps (1 at the centre, its last entry beyond).
+            float at = min(abs(gl_FragCoord.x - fog_range[2].z) * fog_range[2].w, 10.0);
+            int n = int(floor(at));
+            float k0 = n == 0 ? 1.0 : fog_range[(n - 1) >> 2][(n - 1) & 3];
+            float k1 = fog_range[min(n, 9) >> 2][min(n, 9) & 3];
+            eye /= mix(k0, k1, n >= 10 ? 0.0 : at - float(n));
+        }
+        float ze = eye - fog_abc.z;
         float f = clamp(ze, 0.0, 1.0);
         uint curve = FOG_TYPE & 7u;
         if (curve == 4u) f = 1.0 - exp2(-8.0 * f);

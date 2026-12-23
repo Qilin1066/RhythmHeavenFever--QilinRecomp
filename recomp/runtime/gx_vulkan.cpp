@@ -5,21 +5,19 @@
 // a few thousand vertices a frame. The GPU gets clip-space vertices with
 // their two colours and eight texture coordinates; one fragment shader
 // interprets the TEV stages (shaders/gx.frag). The embedded frame buffer
-// (EFB) is an offscreen 640x528 image; a display copy keeps its source
-// rectangle, which VIFlush blits to the window, keeping the console's
-// aspect, and presents;
+// (EFB) is an offscreen 640x528 image; a display copy is drawn into its XFB
+// (one image for each of the game's frame buffers, with the copy's filter and
+// gamma), and the one VIFlush names (black after VISetBlack) is blitted to the
+// window, keeping the console's aspect, and presented;
 // SMAA and AMD FSR 1 (settings: smaa, fsr) on the way, if asked.
 //
 // Not supported yet, each stopping with a message when a draw needs it:
-// indirect texturing's 5-, 4- and 3-bit formats and bump alpha (its 8-bit
-// offsets are drawn), bump-map texture coordinates and the binormal and
-// tangent as texgen sources (NBT normals' normal is lit), specular lighting,
 // logic ops other than copy on a GPU without Vulkan's logic ops,
 // Z textures, depth or YUV copies to textures. Values GX doesn't define stop
 // too. APPROX
 // (marked where they are): the TEV's rounding and konst fractions, CMPR's
 // in-between colours, edge LOD and anisotropy, line and point texture
-// offsets, fog's fixed-point steps and range adjustment, destination alpha
+// offsets, fog's fixed-point steps, destination alpha
 // with blending, the EFB's pixel format (always RGBA8 underneath: the formats
 // without alpha read it as 255, but colour isn't cut to RGB565's or RGBA6's
 // bits), and Z compared before texturing: GX
@@ -218,15 +216,19 @@ struct DrawBlock {
     float depth_range[4];
     uint32_t tcscale[8][4];  // [n][1], [n][2]: manual scales; [n][0], [n][3]: indirect_draw's sizes
     int32_t indmtx[3][4];    // the indirect matrices, packed (pack_draw)
+    // Fog range adjustment: the ten GXFogAdjTable factors as fractions (k at 32, 64 ... 320 pixels
+    // from the centre), then the centre in EFB texels and one 32-pixel step's inverse (draw()).
+    float fog_range[3][4];
 };
 // The fragment shader's specialisation constants (shaders/gx.frag): the
 // TEV configuration, constant ids 0-86.
 constexpr unsigned kSpecStages = 0, kSpecStage0 = 1, kSpecSwaps = 65, kSpecAlphaCompare = 66, kSpecFog = 67,
                    kSpecFlags = 68, kSpecIndOrder = 69, kSpecIndScale = 70, kSpecStageInd0 = 71, kSpecCount = 87;
 // FLAGS' bits (bit 8 + n: coordinate n scaled by hand).
-constexpr uint32_t kFlagDestAlpha = 1u, kFlagIndirect = 2u;
+constexpr uint32_t kFlagDestAlpha = 1u, kFlagIndirect = 2u, kFlagFogRange = 4u;
 // A TEV stage's indirect word (gx.frag's S0I...): bits pack_draw and indirect_draw read back.
 constexpr uint32_t kIndAddPrev = 1u << 19, kIndLookup = 1u << 21, kIndHasCoord = 1u << 25, kIndActive = 1u << 31;
+constexpr unsigned kIndAlphaShift = 26;  // GXIndTexAlphaSel, 2 bits: the component bump alpha comes from
 struct Spec {
     std::array<uint32_t, kSpecCount> v{};
 };
@@ -244,10 +246,17 @@ struct PipelineKeyHash {
     }
 };
 // The copy shader's push constants (shaders/copy.*).
+// The copy pass's push constants (shaders/copy.vert and copy.frag): the source rectangle; the
+// conversion, the 2x2 box, the format's bits (kQuant*) and whether it's a display copy (gamma); the
+// copy filter's line weights and the gamma exponent; the rows the filter may read (the copy clamps)
+// and one line's distance, at the internal resolution.
 struct CopyBlock {
     float src[4];
     uint32_t mode[4];
+    float filter[4];
+    float rows[4];
 };
+enum : uint32_t { kQuantNone = 0, kQuantRgb565 = 1, kQuantRgb5A3 = 2, kQuant4 = 3 };
 
 struct Buffer {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -344,11 +353,13 @@ struct Vk {
     // game's frames can show it under the menu; its size in pixels.
     Image last_frame;
     uint32_t last_w = 0, last_h = 0;
-    // A display copy made since the last present (the game's side), and its
-    // size: VIFlush shows it (show_display). A copy alone shows nothing, as
-    // on the console, where the XFB is seen only once VI is told to scan it.
-    bool display_pending = false;
-    uint32_t pending_w = 0, pending_h = 0;
+    // The external frame buffers (gx.hpp's XfbSlots, the game's side): each XFB's last display
+    // copy, at the internal resolution, made through the copy pass (gamma, the copy filter). VIFlush
+    // shows the one VI scans (show_display), copied into last_frame. A copy alone shows nothing, as
+    // on the console, where the XFB is seen only once VI is told to scan it. Made at the first copy
+    // to a slot; freed with the EFB images.
+    XfbSlots xfb_book;
+    Image xfb[XfbSlots::kSlots];
     // What the menu draws over the picture (gx_vulkan.hpp's set_overlay).
     std::function<void(VkCommandBuffer)> overlay;
     std::mutex overlay_lock;
@@ -2015,9 +2026,12 @@ struct Rgba {
 };
 Rgba vertex_color(const uint8_t* p, uint8_t type) {
     switch (type) {
+    // Fewer bits than eight are widened as the hardware widens them, the top bits repeated below
+    // (they were scaled and truncated: 30 of 31 gave 246, not 247, one step darker for most values).
     case kRgb565: {
         const uint16_t v = be16(p);
-        return {float((v >> 11) * 255 / 31), float(((v >> 5) & 63) * 255 / 63), float((v & 31) * 255 / 31), 255};
+        const uint32_t r = v >> 11, g5 = (v >> 5) & 63, b = v & 31;
+        return {float(r << 3 | r >> 2), float(g5 << 2 | g5 >> 4), float(b << 3 | b >> 2), 255};
     }
     case kRgb8:
     case kRgbx8: return {float(p[0]), float(p[1]), float(p[2]), 255};
@@ -2027,7 +2041,7 @@ Rgba vertex_color(const uint8_t* p, uint8_t type) {
     }
     case kRgba6: {
         const uint32_t v = uint32_t(p[0]) << 16 | uint32_t(p[1]) << 8 | p[2];
-        auto x = [](uint32_t c) { return float(c * 255 / 63); };
+        auto x = [](uint32_t c) { return float(c << 2 | c >> 4); };
         return {x(v >> 18), x((v >> 12) & 63), x((v >> 6) & 63), x(v & 63)};
     }
     default: return {float(p[0]), float(p[1]), float(p[2]), float(p[3])};
@@ -2042,6 +2056,8 @@ struct InVertex {
     float pos[3] = {};
     float nrm[3] = {};
     bool has_nrm = false;
+    float bin[3] = {}, tan[3] = {};  // NBT normals' binormal and tangent
+    bool has_nbt = false;
     Rgba col[2];
     bool has_col[2] = {};
     float tex[8][2] = {};
@@ -2059,19 +2075,43 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
         if (desc == kNone) continue;
         // Normals with a binormal and a tangent (GX_VA_NBT: GX_NRM_NBT, one index for the three, or
         // GX_NRM_NBT3, an index each): the normal comes first and is all lighting reads; the other
-        // two only feed bump-map coordinates and the binormal and tangent texgen sources, which stop
+        // two feed bump-map (emboss) coordinates and the binormal and tangent texgen sources
         // (transform). Sized as vertex_size sizes them.
         const bool nbt = a == kNrm && f[a].cnt != 0;
+        if (nbt) {
+            const uint8_t frac = f[a].type == kS8 ? 6 : f[a].type == kS16 ? 14 : 0;
+            const uint32_t cs = comp_size(f[a].type, a);
+            const uint8_t* part[3];
+            if (desc == kDirect) {
+                for (unsigned k = 0; k < 3; ++k) part[k] = v + off + k * 3 * cs;
+                off += 9u * cs;
+            } else {
+                const unsigned indices = f[a].cnt == 2 ? 3 : 1;  // NBT3: an index each; NBT: one for the three
+                for (unsigned k = 0; k < 3; ++k) {
+                    const unsigned n = indices == 3 ? k : 0;
+                    const uint32_t index = desc == kIndex8 ? v[off + n] : be16(v + off + 2 * n);
+                    const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride + (indices == 3 ? 0u : k * 3 * cs);
+                    if (!guest_range_ok(at, 3 * cs)) unsupported("an indexed vertex attribute outside MEM1 and MEM2", at);
+                    part[k] = g_mem + at;
+                }
+                off += (desc == kIndex8 ? 1u : 2u) * indices;
+            }
+            float* const dst[3] = {out.nrm, out.bin, out.tan};
+            for (unsigned k = 0; k < 3; ++k)
+                for (unsigned e = 0; e < 3; ++e) dst[k][e] = component(part[k] + e * cs, f[a].type, frac);
+            out.has_nrm = out.has_nbt = true;
+            continue;
+        }
         const uint8_t* src;
         if (desc == kDirect) {
             src = v + off;
             off += a == kPos                    ? (f[a].cnt ? 3u : 2u) * comp_size(f[a].type, a)
-                   : a == kNrm                  ? (nbt ? 9u : 3u) * comp_size(f[a].type, a)
+                   : a == kNrm                  ? 3u * comp_size(f[a].type, a)
                    : a == kClr0 || a == kClr1   ? color_size(f[a].type, a)
                                                 : (f[a].cnt ? 2u : 1u) * comp_size(f[a].type, a);
         } else {
             const uint32_t index = desc == kIndex8 ? v[off] : be16(v + off);
-            off += (desc == kIndex8 ? 1u : 2u) * (nbt && f[a].cnt == 2 ? 3u : 1u);  // (NBT3: the normal's index, then two more)
+            off += desc == kIndex8 ? 1u : 2u;
             const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride;
             const uint32_t n = (a == kClr0 || a == kClr1) ? 4 : 3 * 4;  // at most one element's bytes
             if (!guest_range_ok(at, n))  // (summed in 64 bits: an element at FFFFFFF8 doesn't wrap into MEM2's bounds)
@@ -2134,7 +2174,15 @@ void lit_color(const State& s, unsigned which, const InVertex& in, const float v
                     const float den = L.k[0] + L.k[1] * dist + L.k[2] * dist * dist;
                     attn = den != 0 ? ang / den : 0.0f;
                 } else if (ch.attn_fn == 0) {
-                    unsupported("specular lighting", l);
+                    // GX_AF_SPEC (it stopped the game): the light's direction slot holds the
+                    // half-angle (GXInitSpecularDir), and both polynomials are in N.H (GXInitLight-
+                    // Shininess sets them so), lit only on the side facing the light. APPROX: the
+                    // hardware's own precision.
+                    const float facing = d[0] * normal[0] + d[1] * normal[1] + d[2] * normal[2];
+                    const float h = facing >= 0.0f ? std::max(0.0f, L.dir[0] * normal[0] + L.dir[1] * normal[1] + L.dir[2] * normal[2]) : 0.0f;
+                    const float num = std::max(0.0f, L.a[0] + L.a[1] * h + L.a[2] * h * h);
+                    const float den = L.k[0] + L.k[1] * h + L.k[2] * h * h;
+                    attn = den != 0 ? num / den : 0.0f;
                 }
                 const float lc[4] = {float(L.color.r), float(L.color.g), float(L.color.b), float(L.color.a)};
                 for (unsigned k = k0; k < k1; ++k) light[k] += lc[k] / 255.0f * diffuse * attn;
@@ -2185,11 +2233,37 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
     for (unsigned i = 0; i < s.num_texgens; ++i) {
         const TexGen& tg = s.texgen[i];
         float src[4] = {0, 0, 1, 1};
+        const bool bump = tg.type >= 2 && tg.type <= 9;  // GX_TG_BUMP0-7: emboss offsets toward light 0-7
         if (tg.src == 0) src[0] = in.pos[0], src[1] = in.pos[1], src[2] = in.pos[2];
         else if (tg.src == 1) src[0] = in.nrm[0], src[1] = in.nrm[1], src[2] = in.nrm[2];
-        else if (tg.src >= 4 && tg.src <= 11) src[0] = in.tex[tg.src - 4][0], src[1] = in.tex[tg.src - 4][1];
-        else if (tg.type != 10) unsupported("a texture coordinate source", tg.src);
+        else if ((tg.src == 2 || tg.src == 3) && in.has_nbt) {  // GX_TG_BINRM, GX_TG_TANGENT (they stopped the game)
+            const float* b = tg.src == 2 ? in.bin : in.tan;
+            src[0] = b[0], src[1] = b[1], src[2] = b[2];
+        } else if (tg.src >= 4 && tg.src <= 11) src[0] = in.tex[tg.src - 4][0], src[1] = in.tex[tg.src - 4][1];
+        else if (!(bump && tg.src >= 12 && tg.src <= 18) && tg.type != 10) unsupported("a texture coordinate source", tg.src);
         float stq[3];
+        if (bump) {
+            // Emboss bump mapping (it stopped the game): an earlier coordinate (GX_TG_TEXCOORD0-6)
+            // moved by the light's direction along the tangent (s) and the binormal (t), both in
+            // view space through the normal matrix. No post-transform. APPROX: the earlier
+            // coordinate as it came out (after its own post-transform).
+            const unsigned from = tg.src >= 12 ? tg.src - 12u : 8u;
+            if (from >= i) unsupported("a bump-map coordinate from a coordinate not made before it", tg.src);
+            if (!in.has_nbt) unsupported("a bump-map texture coordinate without binormals and tangents", tg.type);
+            const Light& L = s.lights[tg.type - 2u];
+            float d[3] = {L.pos[0] - view[0], L.pos[1] - view[1], L.pos[2] - view[2]};
+            const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (len > 0) d[0] /= len, d[1] /= len, d[2] /= len;
+            float t[3], b[3];
+            for (unsigned r = 0; r < 3; ++r) {
+                t[r] = nm[r * 3] * in.tan[0] + nm[r * 3 + 1] * in.tan[1] + nm[r * 3 + 2] * in.tan[2];
+                b[r] = nm[r * 3] * in.bin[0] + nm[r * 3 + 1] * in.bin[1] + nm[r * 3 + 2] * in.bin[2];
+            }
+            out.tex[i][0] = out.tex[from][0] + d[0] * t[0] + d[1] * t[1] + d[2] * t[2];
+            out.tex[i][1] = out.tex[from][1] + d[0] * b[0] + d[1] * b[1] + d[2] * b[2];
+            out.tex[i][2] = out.tex[from][2];
+            continue;
+        }
         if (tg.type == 10) {  // GX_TG_SRTG: colour 0's red and green
             stq[0] = c0[0] / 255.0f, stq[1] = c0[1] / 255.0f, stq[2] = 1.0f;
         } else if (tg.type <= 1) {
@@ -2203,7 +2277,7 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
                 stq[0] = r[0], stq[1] = r[1], stq[2] = tg.type == 0 ? r[2] : 1.0f;
             }
         } else {
-            unsupported("a bump-map texture coordinate", tg.type);
+            unsupported("a texture coordinate generation type", tg.type);
         }
         if (tg.normalize || tg.pt_mtx != 125) {  // the post-transform (dual texture) stage
             if (tg.normalize) {
@@ -2236,8 +2310,8 @@ int32_t indirect_element(float v) {
 }
 
 // A TEV stage's indirect word (gx.frag's S0I...), its indirect stage's order and scale and its
-// matrix into the configuration and block. What isn't pinned down stops: the 5-, 4- and 3-bit
-// formats (which texel bits give the offset and which the bump alpha) and bump alpha.
+// matrix into the configuration and block. The formats (8, 5, 4 or 3 bits of each texel component
+// give the offset, the rest the bump alpha) and bump alpha are drawn (they stopped the game).
 uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     const TevStage& t = s.tev[i];
     const auto stop = [&](const char* what, uint32_t value) {
@@ -2245,9 +2319,9 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
                      t.ind_stage, t.ind_format, t.ind_bias, t.ind_mtx, t.ind_wrap_s, t.ind_wrap_t, t.ind_add_prev, t.ind_alpha);
         unsupported(what, value);
     };
-    if (t.ind_alpha) stop("indirect bump alpha", t.ind_alpha);
+    if (t.ind_alpha > 3) stop("an indirect bump alpha selection", t.ind_alpha);
     if (t.ind_stage > 3) stop("an indirect stage", t.ind_stage);
-    if (t.ind_format != 0) stop("an indirect format other than 8 bits", t.ind_format);
+    if (t.ind_format > 3) stop("an indirect format", t.ind_format);
     if (t.ind_bias > 7) stop("an indirect bias", t.ind_bias);
     if (t.ind_mtx > 11 || (t.ind_mtx != 0 && (t.ind_mtx & 3) == 0)) stop("an indirect matrix", t.ind_mtx);
     if (t.ind_wrap_s > 6 || t.ind_wrap_t > 6) stop("an indirect wrap", t.ind_wrap_s > 6 ? t.ind_wrap_s : t.ind_wrap_t);
@@ -2255,8 +2329,8 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     k.v[kSpecFlags] |= kFlagIndirect;
     uint32_t w = uint32_t(t.ind_stage) | uint32_t(t.ind_format) << 2 | uint32_t(t.ind_bias) << 4 | uint32_t(t.ind_mtx) << 9 |
                  uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | uint32_t(t.ind_add_prev) << 19 |
-                 uint32_t(t.ind_utc_lod) << 20 | kIndActive;
-    if (t.ind_mtx != 0) {  // an offset: the indirect stage's texel through the matrix
+                 uint32_t(t.ind_utc_lod) << 20 | uint32_t(t.ind_alpha) << kIndAlphaShift | kIndActive;
+    if (t.ind_mtx != 0 || t.ind_alpha != 0) {  // the indirect stage's texel: an offset through the matrix, or bump alpha
         if (t.ind_stage >= s.num_ind_stages) stop("a TEV stage reading an indirect stage that is off", t.ind_stage);
         const State::IndStage& n = s.ind[t.ind_stage];
         if (n.coord >= 8 || n.map >= 8) stop("an indirect stage's coordinate or map", n.coord >= 8 ? n.coord : n.map);
@@ -2264,13 +2338,15 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
         const unsigned shift = 8u * t.ind_stage;
         k.v[kSpecIndOrder] |= (uint32_t(n.map) | uint32_t(n.coord) << 3) << shift;
         k.v[kSpecIndScale] |= (uint32_t(n.scale_s) | uint32_t(n.scale_t) << 4) << shift;
-        const State::IndMtx& m = s.ind_mtx[(t.ind_mtx & 3) - 1];
-        int32_t* out = b.indmtx[(t.ind_mtx & 3) - 1];
-        const auto pair = [&](float lo, float hi) {
-            return static_cast<int32_t>((uint32_t(indirect_element(lo)) & 0xFFFFu) | uint32_t(indirect_element(hi)) << 16);
-        };
-        out[0] = pair(m.m[0], m.m[1]), out[1] = pair(m.m[2], m.m[3]), out[2] = pair(m.m[4], m.m[5]);
-        out[3] = ((m.scale_exp + 17) & 31) - 17;  // the 5 bits the hardware reads (indirect_element)
+        if (t.ind_mtx != 0) {
+            const State::IndMtx& m = s.ind_mtx[(t.ind_mtx & 3) - 1];
+            int32_t* out = b.indmtx[(t.ind_mtx & 3) - 1];
+            const auto pair = [&](float lo, float hi) {
+                return static_cast<int32_t>((uint32_t(indirect_element(lo)) & 0xFFFFu) | uint32_t(indirect_element(hi)) << 16);
+            };
+            out[0] = pair(m.m[0], m.m[1]), out[1] = pair(m.m[2], m.m[3]), out[2] = pair(m.m[4], m.m[5]);
+            out[3] = ((m.scale_exp + 17) & 31) - 17;  // the 5 bits the hardware reads (indirect_element)
+        }
         w |= kIndLookup;
     }
     return w;
@@ -2354,6 +2430,16 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         } else {
             b.fog_abc[0] = fr * n / ((fr - n) * range), b.fog_abc[1] = fr / (fr - n), b.fog_abc[2] = s.fog_start / range;
         }
+        // GXSetFogRangeAdj (it was drawn as at the screen's centre everywhere): the eye's distance
+        // grows towards the sides by 1 / k, k the table's factor (256ths, 12 bits) at that distance
+        // from the centre column, between its 32-pixel steps. draw() adds the centre's place.
+        if (s.fog_range_adj) {
+            k.v[kSpecFlags] |= kFlagFogRange;
+            for (unsigned i = 0; i < 10; ++i) {
+                const float f = float(s.fog_range_table[i] & 0xFFF) / 256.0f;
+                b.fog_range[i / 4][i % 4] = f > 0.0f ? f : 1.0f / 256.0f;
+            }
+        }
     }
     b.depth_range[0] = std::clamp(s.viewport[4], 0.0f, 1.0f), b.depth_range[1] = std::clamp(s.viewport[5], 0.0f, 1.0f);
     for (unsigned i = 0; i < 8; ++i)
@@ -2375,8 +2461,9 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         if (t.kalpha_sel > 31 || (t.kalpha_sel >= 8 && t.kalpha_sel < 16)) unsupported("a TEV konst alpha selection", t.kalpha_sel);
         if (t.color_op > 15 || (t.color_op >= 2 && t.color_op < 8)) unsupported("a TEV colour op", t.color_op);
         if (t.alpha_op > 15 || (t.alpha_op >= 2 && t.alpha_op < 8)) unsupported("a TEV alpha op", t.alpha_op);
-        if (t.channel == 7 || t.channel == 8) unsupported("a bump alpha channel", t.channel);
-        if (t.channel != 4 && t.channel != 5 && t.channel != 6 && t.channel != 0xFF) unsupported("a TEV raster channel", t.channel);
+        // GX_ALPHA_BUMP and GX_ALPHA_BUMPN (7, 8: they stopped the game) read the bump alpha.
+        if (t.channel != 4 && t.channel != 5 && t.channel != 6 && t.channel != 7 && t.channel != 8 && t.channel != 0xFF)
+            unsupported("a TEV raster channel", t.channel);
         if ((t.coord != 0xFF && t.coord >= 8) || (t.map != 0xFF && t.map >= 8)) unsupported("a TEV coordinate or map", t.coord);
         if (t.color_out > 3 || t.alpha_out > 3) unsupported("a TEV output register", t.color_out);
         const uint32_t color_op = uint32_t(t.color_op) | uint32_t(t.color_bias) << 4 | uint32_t(t.color_scale) << 6 |
@@ -2413,7 +2500,7 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
 // only when they differ. QILIN_CHECK_STATE_CACHE=1 translates every such
 // draw again too and reports any difference (and the count at the end).
 static_assert(std::is_standard_layout_v<State>);
-constexpr size_t kTevBytesFrom = offsetof(State, num_tev_stages), kTevBytesTo = offsetof(State, fog_range_adj);
+constexpr size_t kTevBytesFrom = offsetof(State, num_tev_stages), kTevBytesTo = offsetof(State, ztex_op);  // (with the fog range table)
 constexpr size_t kScaleBytesFrom = offsetof(State, tex_scale_manual), kScaleBytesTo = offsetof(State, cyl_wrap_s);
 static_assert(kTevBytesFrom < offsetof(State, fog_color) && offsetof(State, fog_color) + sizeof(Color) <= kTevBytesTo);
 static_assert(kScaleBytesFrom < offsetof(State, tex_scale_t) && offsetof(State, tex_scale_t) + sizeof(State::tex_scale_t) <= kScaleBytesTo);
@@ -2474,7 +2561,7 @@ class Renderer final : public Sink {
 public:
     void draw(const State& s, const Draw& d) override;
     void copy_display(const State& s, uint32_t xfb, bool clear) override;
-    void show_display() override;
+    void show_display(uint32_t xfb, bool black) override;
     void copy_texture(const State& s, uint32_t dest, bool clear) override;
 } g_renderer;
 
@@ -2548,6 +2635,53 @@ void opaque_efb_alpha(const uint16_t rect[4]) {
     });
 }
 
+// The copy pass's constants for a copy of `rect` (EFB pixels): the conversion, the 2x2 box, the
+// format's bits; for a display copy GXSetDispCopyGamma's exponent. The copy filter (GXSetCopyFilter's
+// vertical filter, the console's deflicker), unless the settings turn it off: its three lines'
+// weights, the line above and below read one line away at the internal resolution (APPROX above
+// 1x: the console's line is `scale` texels away, which would show three offset copies of an edge),
+// kept within the source rectangle at an edge GXSetCopyClamp clamps, else read from the EFB beyond.
+CopyBlock copy_block(const State& s, const uint16_t rect[4], uint32_t conversion, bool box, uint32_t quant, bool display) {
+    const float k = float(g.scale);
+    CopyBlock pc{};
+    pc.src[0] = rect[0] * k, pc.src[1] = rect[1] * k, pc.src[2] = rect[2] * k, pc.src[3] = rect[3] * k;
+    pc.mode[0] = conversion, pc.mode[1] = box ? 1u : 0u, pc.mode[2] = quant, pc.mode[3] = display ? 1u : 0u;
+    const std::array<uint32_t, 3> lines = copy_filter_lines(s.vfilter_enable && settings().copy_filter, s.vfilter);
+    pc.filter[0] = float(lines[0]) / 64.0f, pc.filter[1] = float(lines[1]) / 64.0f, pc.filter[2] = float(lines[2]) / 64.0f;
+    pc.filter[3] = display ? copy_gamma_exponent(s.gamma) : 1.0f;
+    const float top = (s.copy_clamp & 1) ? float(rect[1]) * k : 0.0f;
+    const float bottom = (s.copy_clamp & 2) ? float(uint32_t(rect[1]) + rect[3]) * k - 1.0f : float(kEfbHeight) * k - 1.0f;
+    pc.rows[0] = top + 0.5f, pc.rows[1] = bottom + 0.5f, pc.rows[2] = 1.0f;
+    return pc;
+}
+
+// The render thread's: the copy pass from the EFB into `view` (w x h, in COLOR_ATTACHMENT_OPTIMAL).
+void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc) {
+    Frame& f = rcur();
+    transition(f.cb, g.efb_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    const VkDescriptorSet set = allocate_set(f, g.copy_set_layout);
+    VkDescriptorImageInfo ii{g.efb_sampler, g.efb_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wr = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+    wr.dstSet = set, wr.descriptorCount = 1, wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr.pImageInfo = &ii;
+    vkUpdateDescriptorSets(g.device, 1, &wr, 0, nullptr);
+    VkRenderingAttachmentInfo color = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
+    color.imageView = view, color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
+    ri.renderArea = {{0, 0}, {w, h}}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
+    vkCmdBeginRendering(f.cb, &ri);
+    vkCmdBindPipeline(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.copy_pipeline);
+    vkCmdBindDescriptorSets(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.copy_layout, 0, 1, &set, 0, nullptr);
+    const VkViewport vp{0, 0, float(w), float(h), 0, 1};
+    const VkRect2D sc{{0, 0}, {w, h}};
+    vkCmdSetViewport(f.cb, 0, 1, &vp);
+    vkCmdSetScissor(f.cb, 0, 1, &sc);
+    vkCmdPushConstants(f.cb, g.copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+    vkCmdDraw(f.cb, 3, 1, 0, 0);
+    vkCmdEndRendering(f.cb);
+    g_rec.valid = false;  // the copy's pipeline and state replaced the draws'
+}
+
 // GXCopyTex: the EFB's source rectangle into a texture image the later
 // GXLoadTexObj of `dest` picks up (texture()), converted as the format says,
 // halved by a 2x2 box with the mipmap flag. The copy stays on the GPU.
@@ -2581,37 +2715,21 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     c.guest_bytes = bytes;
     c.made = write_generation(), c.last_used = g.frame_number;
 
-    const uint32_t k = g.scale;  // the copy keeps the internal resolution
-    const CopyBlock pc{{float(s.tex_src[0] * k), float(s.tex_src[1] * k), float(s.tex_src[2] * k), float(s.tex_src[3] * k)},
-                       {cf.mode, s.tex_dst_mipmap ? 1u : 0u, 0, 0}};
-    record([img = c.image.img, view = c.image.view, fresh, w = w * k, h = h * k, pc] {
+    // The copy keeps the internal resolution; its colour is cut to the format's bits, as the
+    // console's copy writes them (they were kept whole: an RGB565 or I4 copy sampled back smoother
+    // than the console's, with no banding where a game's effect counts on it).
+    const uint32_t quant = cf.mem_format == kTexRgb565 ? kQuantRgb565
+                           : cf.mem_format == kTexRgb5A3 ? kQuantRgb5A3
+                           : cf.mem_format == kTexI4 || cf.mem_format == kTexIA4 ? kQuant4
+                                                                                  : kQuantNone;
+    const CopyBlock pc = copy_block(s, s.tex_src, cf.mode, s.tex_dst_mipmap, quant, false);
+    record([img = c.image.img, view = c.image.view, fresh, w = w * g.scale, h = h * g.scale, pc] {
         r_end_rendering();
         Frame& f = rcur();
-        transition(f.cb, g.efb_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
         transition(f.cb, img, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        const VkDescriptorSet set = allocate_set(f, g.copy_set_layout);
-        VkDescriptorImageInfo ii{g.efb_sampler, g.efb_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        VkWriteDescriptorSet wr = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        wr.dstSet = set, wr.descriptorCount = 1, wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr.pImageInfo = &ii;
-        vkUpdateDescriptorSets(g.device, 1, &wr, 0, nullptr);
-        VkRenderingAttachmentInfo color = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
-        color.imageView = view, color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-        ri.renderArea = {{0, 0}, {w, h}}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
-        vkCmdBeginRendering(f.cb, &ri);
-        vkCmdBindPipeline(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.copy_pipeline);
-        vkCmdBindDescriptorSets(f.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.copy_layout, 0, 1, &set, 0, nullptr);
-        const VkViewport vp{0, 0, float(w), float(h), 0, 1};
-        const VkRect2D sc{{0, 0}, {w, h}};
-        vkCmdSetViewport(f.cb, 0, 1, &vp);
-        vkCmdSetScissor(f.cb, 0, 1, &sc);
-        vkCmdPushConstants(f.cb, g.copy_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
-        vkCmdDraw(f.cb, 3, 1, 0, 0);
-        vkCmdEndRendering(f.cb);
+        r_copy_pass(view, w, h, pc);
         transition(f.cb, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        g_rec.valid = false;  // the copy's pipeline and state replaced the draws'
     });
     if (clear) clear_efb(s, s.tex_src);
 }
@@ -2633,11 +2751,6 @@ void Renderer::draw(const State& s, const Draw& d) {
     const float box_x = float(s.scissor_offset[0]), box_y = float(s.scissor_offset[1]);
     const float placed[6] = {s.viewport[0] - box_x, s.viewport[1] - box_y, s.viewport[2], s.viewport[3], s.viewport[4], s.viewport[5]};
     if (!viewport_fits(placed, float(g.scale), g.max_viewport, g.viewport_bounds)) return;  // (one the device can't take)
-    if (s.fog_type != 0 && s.fog_range_adj) {
-        static bool said = false;  // APPROX
-        if (!std::exchange(said, true))
-            std::fprintf(stderr, "qilin_run: GX: fog range adjustment isn't drawn: fog is as at the screen's centre across it (said once)\n");
-    }
 
     // vertices, transformed (into buffers kept from draw to draw: no
     // allocation per draw)
@@ -2739,6 +2852,11 @@ void Renderer::draw(const State& s, const Draw& d) {
     if (translated.key.spec.v[kSpecFlags] & kFlagIndirect) {
         if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
         indirect_draw(s, translated.key.spec, scaled, views, samps);
+    }
+    if (translated.key.spec.v[kSpecFlags] & kFlagFogRange) {  // the centre column (screen pixels) in EFB texels
+        if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
+        scaled.fog_range[2][2] = (float(s.fog_range_center) - float(s.scissor_offset[0])) * float(g.scale);
+        scaled.fog_range[2][3] = 1.0f / (32.0f * float(g.scale));
     }
     const DrawBlock& block = *blockp;
 
@@ -3470,15 +3588,15 @@ void steer_to_vblank() {
         set_time_base_speed(base * (1.0 + g_vbl.delta));
 }
 
-// GXCopyDisp: the EFB's source rectangle becomes the picture to show (kept
-// in last_frame) and the EFB is cleared there if asked. It goes to the
-// window only at VIFlush (show_display), as on the console, where a copy to
-// an XFB is seen only once VI is told to scan that XFB: a game may copy
-// several times in a frame. Rhythm Heaven Fever's CDynTex::update (Shrimp
-// Shuffle) copies twice around drawing a texture, only to clear the EFB;
-// shown, those copies made the picture flicker black, and at 180 frames a
-// second with vsync off (#9).
-void Renderer::copy_display(const State& s, uint32_t, bool clear) {
+// GXCopyDisp: the EFB's source rectangle goes to the XFB at `xfb` (its slot's picture: gx.hpp's
+// XfbSlots), through the copy pass: GXSetDispCopyGamma's curve and the copy filter (the settings'
+// copy_filter), as the console's copy does (it was copied as it was: no gamma, no filter). The EFB
+// is cleared there if asked. It goes to the window only at VIFlush (show_display), and only if VI
+// scans that XFB, as on the console, where a copy to an XFB is seen only once VI is told to scan
+// it: a game may copy several times in a frame. Rhythm Heaven Fever's CDynTex::update (Shrimp
+// Shuffle) copies twice around drawing a texture, only to clear the EFB; shown, those copies made
+// the picture flicker black, and at 180 frames a second with vsync off (#9).
+void Renderer::copy_display(const State& s, uint32_t xfb, bool clear) {
     const Timed timed(Section::Present);
     ++stats().display_copies;
     if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
@@ -3486,37 +3604,61 @@ void Renderer::copy_display(const State& s, uint32_t, bool clear) {
         unsupported("a display copy from outside the EFB", s.disp_src[0]);
     begin_frame();
     end_rendering();
-    const unsigned slot = g.frame;
     const uint32_t rw = s.disp_src[2] * g.scale, rh = s.disp_src[3] * g.scale;
-    VkImageCopy region{};
-    region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.srcOffset = {int32_t(s.disp_src[0] * g.scale), int32_t(s.disp_src[1] * g.scale), 0};
-    region.extent = {rw, rh, 1};
-    record([slot, region, rw, rh] {
+    const unsigned at = g.xfb_book.copy(xfb, rw, rh);
+    if (!g.xfb[at].img)
+        g.xfb[at] = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+    const CopyBlock pc = copy_block(s, s.disp_src, 1, false, kQuantNone, true);  // (1: RGB, opaque: an XFB has no alpha)
+    record([at, rw, rh, pc] {
         r_end_rendering();
-        VkCommandBuffer cb = g.frames[slot].cb;
-        transition(cb, g.efb_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        vkCmdCopyImage(cb, g.efb_color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                       1, &region);
-        g.last_w = rw, g.last_h = rh;
-        g_last_frame_unsubmitted = true;
+        transition(rcur().cb, g.xfb[at], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        r_copy_pass(g.xfb[at].view, rw, rh, pc);
     });
-    g.display_pending = true, g.pending_w = rw, g.pending_h = rh;
     if (clear) clear_efb(s, s.disp_src);
 }
 
-// VIFlush: the frame. The last display copy goes to the window (nothing new
-// to show without one since the last present). Then the game parks here if
-// the menu asked.
-void Renderer::show_display() {
-    if (!g.display_pending) return;
+// The size of the picture last shown, the game's side (a black screen keeps it).
+uint32_t g_shown_w = 0, g_shown_h = 0;
+
+// VIFlush: the frame. The XFB VI scans goes to the window (nothing new to show if it is the
+// picture shown already: no copy to it since); black while VISetBlack blanks the screen. Then the
+// game parks here if the menu asked.
+void Renderer::show_display(uint32_t xfb, bool black) {
+    const int at = g.xfb_book.show(xfb, black);
+    if (at == -1) return;
     {
         const Timed timed(Section::Present);
-        g.display_pending = false;
         Frame& f = cur();
         const unsigned slot = g.frame;
-        const uint32_t rw = g.pending_w, rh = g.pending_h;
+        if (at >= 0) {
+            g_shown_w = g.xfb_book.slot[unsigned(at)].w, g_shown_h = g.xfb_book.slot[unsigned(at)].h;
+        } else if (!g_shown_w || !g_shown_h) {
+            g_shown_w = kEfbWidth * g.scale, g_shown_h = 480 * g.scale;
+        }
+        const uint32_t rw = g_shown_w, rh = g_shown_h;
+        record([at, rw, rh] {
+            r_end_rendering();
+            VkCommandBuffer cb = rcur().cb;
+            transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            if (at >= 0) {
+                Image& src = g.xfb[unsigned(at)];
+                transition(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+                VkImageCopy region{};
+                region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.extent = {rw, rh, 1};
+                vkCmdCopyImage(cb, src.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &region);
+            } else {  // VISetBlack: a black screen, opaque
+                VkClearColorValue black_colour{};
+                black_colour.float32[3] = 1.0f;
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cb, g.last_frame.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black_colour, 1, &range);
+            }
+            writes_done(cb);
+            g.last_w = rw, g.last_h = rh;
+            g_last_frame_unsubmitted = true;
+        });
         // QILIN_FRAME_STATS / QILIN_FRAME_DUMP: the picture read back with
         // the frame, looked at when its fence is next waited on (sample_frame).
         const bool sampled = sample_every() && g.frame_number % sample_every() == 0;
@@ -3547,11 +3689,15 @@ void Renderer::show_display() {
         if (bot::active()) {
             // The game's clock stops from here until the bot has answered:
             // the wait for the picture and the bot's thinking aren't the game's.
-            const uint64_t stopped = time_base_unpaused();
+            // Frozen for every thread (it ran on for the others, the audio DMA's and the
+            // remotes' interrupts among them, then stepped back by the whole wait).
+            freeze_time_base();
+            struct Thaw {
+                ~Thaw() { thaw_time_base(); }
+            } thaw;
             wait_submitted(g.frame_number + 1);
             vk_check(vkWaitForFences(g.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
             bot::frame(g.frame_number, f.readback.map, rw, rh);
-            skip_time_base(time_base_unpaused() - stopped);
         }
         g.frame = (g.frame + 1) % kFrames;
         ++g.frame_number;
@@ -3695,6 +3841,8 @@ void create_efb_images() {
         f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kEfbHeight * 4 * g.scale * g.scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
     free_image(g.efb_color), free_image(g.efb_depth), free_image(g.last_frame);
+    for (Image& im : g.xfb) free_image(im);  // (made again, at the new resolution, by the next copies)
+    g.xfb_book.clear();
     g.efb_color = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,

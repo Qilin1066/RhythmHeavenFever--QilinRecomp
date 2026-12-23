@@ -244,9 +244,12 @@ QILIN_NATIVE(GXSetCoPlanar) { g_state.coplanar = c.r[3] & 0xFF; }
 QILIN_NATIVE(GXSetNumChans) { g_state.num_chans = static_cast<uint8_t>(check(c, c.r[3] & 0xFF, 3, "colour channels")); }
 // (chan, enable, amb_src, mat_src, light_mask, diff_fn, attn_fn); GX_COLOR0A0
 // and GX_COLOR1A1 set the colour and the alpha channel.
+// With GX_AF_SPEC the SDK writes no diffuse function (GX_DF_NONE) whatever was asked: a specular
+// channel is the light's colour times its specular attenuation alone.
 QILIN_NATIVE(GXSetChanCtrl) {
+    const uint8_t attn = static_cast<uint8_t>(c.r[9]);
     const ChanCtrl ctl{(c.r[4] & 0xFF) != 0, static_cast<uint8_t>(c.r[5]), static_cast<uint8_t>(c.r[6]),
-                       static_cast<uint8_t>(c.r[8]), static_cast<uint8_t>(c.r[9]), c.r[7]};
+                       attn == 0 ? uint8_t(0) : static_cast<uint8_t>(c.r[8]), attn, c.r[7]};
     const uint32_t chan = check(c, c.r[3], 6, "colour channel");
     if (chan >= 4) g_state.chan[chan - 4] = ctl, g_state.chan[chan - 2] = ctl;
     else g_state.chan[chan] = ctl;
@@ -523,8 +526,9 @@ QILIN_NATIVE(GXSetCopyFilter) {
     if (g_state.aa && c.r[4])
         for (unsigned i = 0; i < 24; ++i) g_state.sample_pattern[i / 2][i % 2] = peek8(c.r[4] + i);
     g_state.vfilter_enable = c.r[5] & 0xFF;
-    if (g_state.vfilter_enable && c.r[6])
-        for (unsigned i = 0; i < 7; ++i) g_state.vfilter[i] = peek8(c.r[6] + i);
+    // Off, the SDK writes the plain coefficients (the line itself): the old ones don't linger.
+    static constexpr uint8_t kPlain[7] = {0, 0, 21, 22, 21, 0, 0};
+    for (unsigned i = 0; i < 7; ++i) g_state.vfilter[i] = g_state.vfilter_enable && c.r[6] ? peek8(c.r[6] + i) : kPlain[i];
 }
 QILIN_NATIVE(GXSetDispCopyGamma) { g_state.gamma = static_cast<uint8_t>(c.r[3]); }
 QILIN_NATIVE(GXSetDispCopyFrame2Field) { g_state.frame2field = c.r[3] & 0xFF; }

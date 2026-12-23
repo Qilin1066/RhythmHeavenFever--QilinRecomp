@@ -25,7 +25,11 @@ struct Vi {
     uint32_t tv_mode = 0, xfb_mode = 0;
     uint16_t fb_width = 0, efb_height = 0, xfb_height = 0, vi_y_origin = 0, vi_width = 0, vi_height = 0;
     uint32_t next_fb = 0, pending_fb = 0, shown_fb = 0;
-    bool black = true, flushed = false;
+    // VISetBlack's: the screen blanked from the next VIFlush. The SDK's VIInit starts blanked and
+    // the game unblanks it once its first picture is ready; here the screen starts unblanked (a
+    // game that never unblanks would show nothing), and only the game's own VISetBlack(TRUE)
+    // blanks it (it was ignored: the last picture stayed while the game had the screen black).
+    bool black = false, pending_black = false, flushed = false;
     uint32_t pre_cb = 0, post_cb = 0;
     uint32_t retraces = 0;
     uint32_t queue = 0;  // an OSThreadQueue in guest memory: VIWaitForRetrace sleeps on it
@@ -110,12 +114,16 @@ QILIN_NATIVE(VISetNextFrameBuffer) { vi.next_fb = c.r[3]; }
 // the XFB it is filling several times in a frame (Shrimp Shuffle does, to
 // clear the EFB around a texture it draws), and the console shows none of
 // those copies until VI is told to scan that XFB (#9).
+// The frame buffer shown is the one VI is told to scan (VISetNextFrameBuffer), with the last
+// display copy made to it: not whichever copy came last (gx.hpp's XfbSlots).
 QILIN_NATIVE(VIFlush) {
     vi.pending_fb = vi.next_fb;
+    vi.black = vi.pending_black;
     vi.flushed = true;
-    gx::sink().show_display();
+    gx::sink().show_display(vi.next_fb, vi.black);
 }
-QILIN_NATIVE(VISetBlack) { vi.black = c.r[3] & 0xFF; }
+// (black): from the next VIFlush, as the SDK's (it sets the change, VIFlush commits it).
+QILIN_NATIVE(VISetBlack) { vi.pending_black = c.r[3] & 0xFF; }
 QILIN_NATIVE(VISetPreRetraceCallback) {
     const uint32_t old = vi.pre_cb;
     vi.pre_cb = c.r[3];
