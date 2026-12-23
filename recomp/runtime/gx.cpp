@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "machine.hpp"
@@ -352,18 +353,38 @@ QILIN_NATIVE(GXLoadTexObj) {
     t.wrap_s = w0 & 3, t.wrap_t = (w0 >> 2) & 3;
     t.width = static_cast<uint16_t>((w2 & 0x3FF) + 1), t.height = static_cast<uint16_t>(((w2 >> 10) & 0x3FF) + 1);
     t.image = virt((peek32(o + 12) << 5) & 0x1FFFFFE0u);
-    t.format = peek32(o + 20), t.tlut = peek32(o + 24), t.mipmap = peek8(o + 31) & 1;
+    t.format = texture_unit_format(peek32(o + 20)), t.tlut = peek32(o + 24), t.mipmap = peek8(o + 31) & 1;
 }
 // (obj, name): the object as the lifted GXInitTlutObj fills it: the format
 // at bits 10-11 of the first word, the table's physical address >> 5 in the
 // low 24 bits of the second, the entry count at +8.
+// The console copies the table into TMEM here: draws read that copy, not memory, until the
+// table is loaded again (they read memory at draw time, so a palette the game rewrote after
+// loading it, for the next frame or an animation, changed the draws of this one).
+void snapshot_tlut(Tlut& t, std::vector<uint8_t>& store) {
+    const uint32_t n = 2u * t.entries;
+    t.bytes = nullptr, t.hash = 0;
+    if (n == 0 || !guest_range_ok(t.data, n)) return;
+    store.assign(g_mem + t.data, g_mem + t.data + n);
+    uint64_t h = 0xCBF29CE484222325ull ^ (uint64_t(t.format) << 32 | t.entries);
+    size_t i = 0;
+    for (; i + 8 <= store.size(); i += 8) {  // (eight bytes a step: a 16384-entry table may be loaded every draw)
+        uint64_t w;
+        std::memcpy(&w, store.data() + i, 8);
+        h = std::rotl((h ^ w) * 0x9E3779B97F4A7C15ull, 29);
+    }
+    for (; i < store.size(); ++i) h = (h ^ store[i]) * 0x100000001B3ull;
+    t.bytes = store.data(), t.hash = h;
+}
 QILIN_NATIVE(GXLoadTlut) {
-    const uint32_t o = c.r[3];
-    Tlut& t = g_state.tlut[check(c, c.r[4], 20, "TLUT")];
+    const uint32_t o = c.r[3], name = check(c, c.r[4], 20, "TLUT");
+    static std::array<std::vector<uint8_t>, 20> tmem;  // each name's copy (State holds a pointer to it)
+    Tlut& t = g_state.tlut[name];
     t.loaded = true;
     t.format = (peek32(o) >> 10) & 3;
     t.data = virt((peek32(o + 4) & 0xFFFFFF) << 5);
     t.entries = peek16(o + 8);
+    snapshot_tlut(t, tmem[name]);
 }
 
 // ---- TEV ----

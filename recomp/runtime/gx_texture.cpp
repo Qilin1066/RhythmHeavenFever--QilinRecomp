@@ -83,7 +83,10 @@ void ia8(uint8_t* p, uint16_t v) {  // alpha in the high byte, intensity in the 
 }
 
 void palette(uint8_t* p, uint32_t index, const Tlut& t) {
-    if (index >= t.entries) {
+    uint16_t v;
+    if (index < t.entries && t.bytes) {  // TMEM's copy, as GXLoadTlut took it
+        v = static_cast<uint16_t>(t.bytes[2 * index] << 8 | t.bytes[2 * index + 1]);
+    } else if (index >= t.entries) {
         // GX reads whatever TMEM holds past the loaded table: here what memory holds past it
         // (APPROX), or transparent black outside memory. It stopped the game (a palette padded
         // past its loaded size, a C8 image drawn with a 16-entry table).
@@ -96,8 +99,10 @@ void palette(uint8_t* p, uint32_t index, const Tlut& t) {
             put(p, 0, 0, 0, 0);
             return;
         }
+        v = peek16(t.data + 2 * index);
+    } else {
+        v = peek16(t.data + 2 * index);
     }
-    const uint16_t v = peek16(t.data + 2 * index);
     switch (t.format) {
     case 0: ia8(p, v); break;
     case 1: rgb565(p, v); break;

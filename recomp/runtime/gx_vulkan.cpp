@@ -89,6 +89,12 @@
 #include "smaa3_vert.h"
 #include "gx_frag.h"
 #include "gx_vert.h"
+// gx.frag writing the pixel's depth from a Z texture (shaders/gx_ztex.frag): without it (shaders
+// built before it), GXSetZTexture's textures stop the game as before.
+#if __has_include("gx_ztex_frag.h")
+#include "gx_ztex_frag.h"
+#define QILIN_HAVE_ZTEX_SHADER 1
+#endif
 
 namespace qilin::rt::gx {
 
@@ -211,7 +217,7 @@ struct GpuVertex {
 struct DrawBlock {
     int32_t regs[4][4];
     int32_t konst[4][4];
-    uint32_t misc[4];  // alpha refs, destination alpha, fog colour
+    uint32_t misc[4];  // alpha refs, destination alpha, fog colour, the Z texture's bias
     float fog_abc[4];
     float depth_range[4];
     uint32_t tcscale[8][4];  // [n][1], [n][2]: coordinate n's scale (by hand or another map's); [n][0]: its scale, [n][3]: map n's size
@@ -371,6 +377,7 @@ struct Vk {
     float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     bool logic_ops = false;        // the GPU has Vulkan's logic ops (GX_BM_LOGIC; MoltenVK and many phones don't)
+    bool depth_sampled = false;    // the EFB's depth can be read by a shader (depth copies to textures)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
     std::vector<VkSemaphore> rendered;  // one per swapchain image
     // VK_EXT_swapchain_maintenance1, where the GPU has it: each image's last
@@ -404,6 +411,7 @@ struct Vk {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
     VkShaderModule frag_early = VK_NULL_HANDLE;  // gx.frag with the depth test first (pipeline_key's bit 15)
+    VkShaderModule frag_ztex = VK_NULL_HANDLE;   // gx_ztex.frag: depth from a Z texture (pipeline_key's bit 24)
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // kept on disk (save_pipeline_cache)
     bool pipeline_cache_dirty = false, pipeline_keys_dirty = false;
@@ -779,7 +787,7 @@ bool efb_without_alpha(const State& s) { return s.pixel_fmt == 0 || s.pixel_fmt 
 // Bits: the blend type (0-1), source and destination factors (2-4, 5-7), the
 // colour and alpha writes (8, 9), the logic op (10-13), destination alpha under
 // blending (14, its value in 16-23: blend_dst_alpha), the depth test before the
-// shader (15: early_depth).
+// shader (15: early_depth), the depth from a Z texture (24: gx_ztex.frag).
 // GXSetDstAlpha while blending (GX_BM_BLEND, GX_BM_SUBTRACT): the colour blends with the TEV's
 // alpha and the EFB's alpha is written with the constant. Under GX_BM_BLEND the constant was
 // ignored (the EFB kept the blended alpha, and a later copy or DSTALPHA blend read that); under
@@ -793,7 +801,7 @@ bool blend_dst_alpha(const State& s) {
 // GX_FALSE). Anything else draws the same either way, with the usual shader.
 bool early_depth(const State& s) {
     const bool always = (s.alpha_comp0 & 7) == 7 && (s.alpha_comp1 & 7) == 7 && (s.alpha_op & 3) != 2;  // (ALWAYS XOR ALWAYS: never)
-    return s.z_comp_before_tex && s.z_enable && s.z_update && !always;
+    return s.z_comp_before_tex && s.z_enable && s.z_update && !always && s.ztex_op == 0;  // (a Z texture's depth comes from the shader)
 }
 uint32_t pipeline_key(const State& s) {
     uint32_t type = s.blend_type, logic = 0;
@@ -814,7 +822,7 @@ uint32_t pipeline_key(const State& s) {
     }
     const uint32_t dst_alpha = blend_dst_alpha(s) ? 1u << 14 | uint32_t(s.dst_alpha) << 16 : 0u;
     return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update) << 9 | logic << 10 | dst_alpha |
-           uint32_t(early_depth(s)) << 15;
+           uint32_t(early_depth(s)) << 15 | uint32_t(s.ztex_op != 0) << 24;
 }
 
 // The pipeline cache on disk (pipelines.bin in the per-user folder): what
@@ -879,7 +887,8 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = g.vert, stages[0].pName = "main";
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT, stages[1].pName = "main";
-    stages[1].module = ((key >> 15) & 1) && g.frag_early ? g.frag_early : g.frag;
+    if (((key >> 24) & 1) && !g.frag_ztex) unsupported("a Z texture (these shaders have no Z texture variant)", key);
+    stages[1].module = ((key >> 24) & 1) ? g.frag_ztex : ((key >> 15) & 1) && g.frag_early ? g.frag_early : g.frag;
     stages[1].pSpecializationInfo = &spec;
 
     VkVertexInputBindingDescription binding{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
@@ -1015,6 +1024,7 @@ void start_precompiling() {
         try {
             for (const PipelineKey& k : keys) {
                 if ((k.blend & 3) == 2 && !g.logic_ops) continue;  // (a logic op met on another GPU: this one stops there)
+                if (((k.blend >> 24) & 1) && !g.frag_ztex) continue;  // (a Z texture met with other shaders)
                 {
                     std::lock_guard l(g_prebuilt_lock);
                     if (g_prebuilt.contains(k)) continue;
@@ -1181,31 +1191,12 @@ void create_copy_pipeline() {
     vk_check(vkCreateSampler(g.device, &si, nullptr, &g.efb_sampler), "vkCreateSampler");
 }
 
-// GX's copy formats: how the copy shader converts (shaders/copy.frag), and
-// the texture format of the same size in memory (for the guest-bytes hash).
-struct CopyFormat {
-    uint32_t mode, mem_format;
-};
+// GX's copy formats (gx.hpp's copy_format_of): how the copy shader converts, and the texture
+// format of the same size in memory (for the guest-bytes hash). One it doesn't copy stops.
 CopyFormat copy_format(uint32_t f) {
-    switch (f) {
-    case kTexRgba8: return {0, kTexRgba8};
-    case kTexRgb5A3: return {0, kTexRgb5A3};
-    case kTexRgb565: return {1, kTexRgb565};
-    case kTexI4: return {2, kTexI4};
-    case kTexI8: return {2, kTexI8};
-    case kTexIA4: return {3, kTexIA4};
-    case kTexIA8: return {3, kTexIA8};
-    case 0x20: return {4, kTexI4};    // GX_CTF_R4
-    case 0x28: return {4, kTexI8};    // GX_CTF_R8
-    case 0x22: return {5, kTexIA4};   // GX_CTF_RA4
-    case 0x23: return {5, kTexIA8};   // GX_CTF_RA8
-    case 0x29: return {6, kTexI8};    // GX_CTF_G8
-    case 0x2A: return {7, kTexI8};    // GX_CTF_B8
-    case 0x27: return {8, kTexI8};    // GX_CTF_A8
-    case 0x2B: return {9, kTexIA8};   // GX_CTF_RG8
-    case 0x2C: return {10, kTexIA8};  // GX_CTF_GB8
-    default: unsupported("a copy to a texture in this format (depth or YUV)", f);
-    }
+    const CopyFormat cf = copy_format_of(f);
+    if (!cf.known) unsupported("a copy to a texture in this format (YUV)", f);
+    return cf;
 }
 
 // ---- frames ----
@@ -1903,15 +1894,23 @@ const Image& texture(const State& s, const TexMap& t) {
         if (t.tlut >= s.tlut.size()) unsupported("a TLUT name", t.tlut);
         tlut = &s.tlut[t.tlut];
         if (!tlut->loaded) unsupported("a colour-indexed texture whose TLUT isn't loaded", t.tlut);
-        require_texture_memory(tlut->data, 2u * tlut->entries, "a TLUT outside MEM1 and MEM2");
+        if (!tlut->bytes) require_texture_memory(tlut->data, 2u * tlut->entries, "a TLUT outside MEM1 and MEM2");
     }
     require_texture_memory(t.image, bytes, "a texture outside MEM1 and MEM2");
+    // The palette is TMEM's copy, taken at GXLoadTlut (gx.cpp's snapshot_tlut), so the key holds
+    // its contents: the same texture drawn with two palettes loaded one after the other from one
+    // buffer is two textures, and a palette the game rewrites in memory after loading it changes
+    // nothing until it is loaded again (it was read from memory whenever it was written there).
+    const uint8_t* palette = tlut ? (tlut->bytes ? tlut->bytes : g_mem + tlut->data) : nullptr;
     uint64_t key = hash_bytes(nullptr, 0, 0x51C0FFEEull);
-    const uint32_t id[7] = {t.image, t.format, t.width, t.height, tlut ? tlut->data : 0u, tlut ? tlut->format : 0u, levels};
+    const uint32_t palette_key[2] = {tlut ? uint32_t(tlut->hash) : 0u, tlut ? uint32_t(tlut->hash >> 32) : 0u};
+    const uint32_t id[9] = {t.image,  t.format, t.width, t.height, tlut && !tlut->bytes ? tlut->data : 0u, tlut ? tlut->format : 0u, levels,
+                            palette_key[0], palette_key[1]};
     key = hash_bytes(reinterpret_cast<const uint8_t*>(id), sizeof id, key);
     Texture& tex = g.textures[key];
     tex.last_used = g.frame_number;
-    const uint64_t written = std::max(newest_write(t.image, bytes), tlut ? newest_write(tlut->data, 2u * tlut->entries) : 0);
+    const uint64_t written =
+        std::max(newest_write(t.image, bytes), tlut && !tlut->bytes ? newest_write(tlut->data, 2u * tlut->entries) : 0);
     // Texture packs: decoded again when the packs have changed since it was
     // last (or it is a replacement and they're off now), or its replacement
     // has been read since.
@@ -1921,7 +1920,7 @@ const Image& texture(const State& s, const TexMap& t) {
     if (!packs_again && tex.image.img && written <= tex.validated) return tex.image;
     tex.validated = write_generation();
     uint64_t h = hash_bytes(g_mem + t.image, bytes, 0);
-    if (tlut) h = hash_bytes(g_mem + tlut->data, 2u * tlut->entries, h);
+    if (tlut) h = hash_bytes(palette, 2u * tlut->entries, h);
     if (!packs_again && tex.image.img && tex.hash == h) return tex.image;  // written, but to the same bytes
     if (tex.image.img && !packs_again)
         tex.pack_churn = g.frame_number - tex.pack_changed <= 30 ? tex.pack_churn + 1 : 0, tex.pack_changed = g.frame_number;
@@ -1936,7 +1935,8 @@ const Image& texture(const State& s, const TexMap& t) {
     if (p.active()) {
         // (The TLUT's entries the format reaches, as Billy Hatcher hashes them.)
         const uint32_t reach = t.format == kTexC4 ? 16u : t.format == kTexC8 ? 256u : 16384u;
-        const auto* palette = tlut ? g_mem + tlut->data : nullptr;
+        // (TMEM's copy of the palette, as the texture is drawn with it: the packs' names were
+        // made from memory, which the game may have rewritten since it loaded the table.)
         const uint32_t palette_bytes = tlut ? 2u * std::min(reach, tlut->entries) : 0u;
         const std::string name = pack_name(t.format, t.width, t.height, levels, g_mem + t.image, bytes, palette, palette_bytes,
                                            tlut ? tlut->format : 0u);
@@ -2464,6 +2464,16 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         }
     }
     b.depth_range[0] = std::clamp(s.viewport[4], 0.0f, 1.0f), b.depth_range[1] = std::clamp(s.viewport[5], 0.0f, 1.0f);
+    // GXSetZTexture (it stopped every draw): the last stage's texel, read as an 8-, 16- or 24-bit
+    // depth by the format the SDK names it with, replaces the pixel's depth or is added to it,
+    // with the bias (gx_ztex.frag).
+    if (s.ztex_op != 0) {
+        if (s.ztex_op > 2) unsupported("a Z texture op", s.ztex_op);
+        const uint32_t bits = s.ztex_fmt == kTexZ8 ? 0u : s.ztex_fmt == kTexZ16 ? 1u : s.ztex_fmt == kTexZ24X8 ? 2u : 3u;
+        if (bits == 3) unsupported("a Z texture format", s.ztex_fmt);
+        k.v[kSpecFlags] |= uint32_t(s.ztex_op) << 3 | bits << 5;
+        b.misc[3] = s.ztex_bias & 0xFFFFFFu;
+    }
     for (unsigned i = 0; i < 8; ++i)
         if (s.tex_scale_manual[i]) {
             k.v[kSpecFlags] |= 1u << (8 + i);
@@ -2522,7 +2532,7 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
 // only when they differ. QILIN_CHECK_STATE_CACHE=1 translates every such
 // draw again too and reports any difference (and the count at the end).
 static_assert(std::is_standard_layout_v<State>);
-constexpr size_t kTevBytesFrom = offsetof(State, num_tev_stages), kTevBytesTo = offsetof(State, ztex_op);  // (with the fog range table)
+constexpr size_t kTevBytesFrom = offsetof(State, num_tev_stages), kTevBytesTo = offsetof(State, pixel_fmt);  // (with the fog range table and the Z texture)
 constexpr size_t kScaleBytesFrom = offsetof(State, tex_scale_manual), kScaleBytesTo = offsetof(State, cyl_wrap_s);
 static_assert(kTevBytesFrom < offsetof(State, fog_color) && offsetof(State, fog_color) + sizeof(Color) <= kTevBytesTo);
 static_assert(kScaleBytesFrom < offsetof(State, tex_scale_t) && offsetof(State, tex_scale_t) + sizeof(State::tex_scale_t) <= kScaleBytesTo);
@@ -2679,12 +2689,15 @@ CopyBlock copy_block(const State& s, const uint16_t rect[4], uint32_t conversion
     return pc;
 }
 
-// The render thread's: the copy pass from the EFB into `view` (w x h, in COLOR_ATTACHMENT_OPTIMAL).
-void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc) {
+// The render thread's: the copy pass from the EFB into `view` (w x h, in COLOR_ATTACHMENT_OPTIMAL),
+// from its colour or (`depth`: a depth copy) its depth. The depth goes back to an attachment at
+// the next rendering pass (r_begin_rendering).
+void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc, bool depth = false) {
     Frame& f = rcur();
-    transition(f.cb, g.efb_color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+    Image& source = depth ? g.efb_depth : g.efb_color;
+    transition(f.cb, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
     const VkDescriptorSet set = allocate_set(f, g.copy_set_layout);
-    VkDescriptorImageInfo ii{g.efb_sampler, g.efb_color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ii{g.efb_sampler, source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet wr = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     wr.dstSet = set, wr.descriptorCount = 1, wr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, wr.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.device, 1, &wr, 0, nullptr);
@@ -2709,9 +2722,15 @@ void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc) 
 // GXCopyTex: the EFB's source rectangle into a texture image the later
 // GXLoadTexObj of `dest` picks up (texture()), converted as the format says,
 // halved by a 2x2 box with the mipmap flag. The copy stays on the GPU.
+// A depth format copies the EFB's depth (the SDK switches the copy's source to Z for them): the
+// bits the format keeps, laid out as the texture format of its size reads them (copy_format_of).
+// They stopped the game. APPROX: the depth isn't averaged by the halving box nor put through the
+// copy filter (the top-left texel of each 2x2 is taken).
 void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     ++stats().texture_copies;
     const CopyFormat cf = copy_format(s.tex_dst_format);
+    const bool depth = cf.depth();
+    if (depth && !g.depth_sampled) unsupported("a depth copy (this GPU can't read its depth images in shaders)", s.tex_dst_format);
     const uint32_t w = s.tex_dst_width, h = s.tex_dst_height;
     if (w == 0 || h == 0 || w > 1024 || h > 1024) unsupported("a texture copy's size", w);
     // The source inside the EFB, and a halving box's whole 2x2 blocks with it.
@@ -2720,7 +2739,7 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     if (s.tex_dst_mipmap && (2 * w > s.tex_src[2] || 2 * h > s.tex_src[3])) unsupported("a halving copy larger than its source", w);
     begin_frame();
     // (RGBA8 and RGB5A3, IA, RA and A8: the copy formats that keep alpha)
-    if (efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
+    if (!depth && efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
     end_rendering();
     EfbCopy& c = g_copies[norm_addr(dest)];
     if (c.image.img && (c.width != w || c.height != h || c.scale != g.scale))  // (the menu can change the scale)
@@ -2742,17 +2761,19 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     // The copy keeps the internal resolution; its colour is cut to the format's bits, as the
     // console's copy writes them (they were kept whole: an RGB565 or I4 copy sampled back smoother
     // than the console's, with no banding where a game's effect counts on it).
-    const uint32_t quant = cf.mem_format == kTexRgb565 ? kQuantRgb565
-                           : cf.mem_format == kTexRgb5A3 ? kQuantRgb5A3
+    const uint32_t quant = depth                                                  ? kQuantNone  // (the shader keeps the format's bits)
+                           : cf.mem_format == kTexRgb565                          ? kQuantRgb565
+                           : cf.mem_format == kTexRgb5A3                          ? kQuantRgb5A3
                            : cf.mem_format == kTexI4 || cf.mem_format == kTexIA4 ? kQuant4
                                                                                   : kQuantNone;
-    const CopyBlock pc = copy_block(s, s.tex_src, cf.mode, s.tex_dst_mipmap, quant, false);
-    record([img = c.image.img, view = c.image.view, fresh, w = w * g.scale, h = h * g.scale, pc] {
+    CopyBlock pc = copy_block(s, s.tex_src, cf.mode, s.tex_dst_mipmap, quant, false);
+    if (depth) pc.filter[0] = 0.0f, pc.filter[1] = 1.0f, pc.filter[2] = 0.0f;
+    record([img = c.image.img, view = c.image.view, fresh, w = w * g.scale, h = h * g.scale, pc, depth] {
         r_end_rendering();
         Frame& f = rcur();
         transition(f.cb, img, fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        r_copy_pass(view, w, h, pc);
+        r_copy_pass(view, w, h, pc, depth);
         transition(f.cb, img, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     });
     if (clear) clear_efb(s, s.tex_src);
@@ -2767,7 +2788,7 @@ void Renderer::draw(const State& s, const Draw& d) {
     // Indirect stages (s.num_ind_stages) change nothing drawn unless a TEV
     // stage uses their offsets (pack_indirect, indirect_draw): set up but
     // unused, they are left alone (Shrimp Shuffle's layouts stopped here, #6).
-    if (s.ztex_op != 0) unsupported("a Z texture", s.ztex_op);
+    if (s.ztex_op != 0 && !g.frag_ztex) unsupported("a Z texture (these shaders have no Z texture variant)", s.ztex_op);
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
     // A negative height flips the picture (Vulkan takes it as GX does); an empty viewport draws
     // nothing. Only a negative width, which Vulkan can't take, still stops.
@@ -3901,6 +3922,7 @@ bool create_device() {
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(g.gpu, kEfbDepth, &fp);
     if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) return fail("D32_SFLOAT depth isn't supported");
+    g.depth_sampled = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
     return true;
 }
 
@@ -3922,7 +3944,9 @@ void create_efb_images() {
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                              VK_IMAGE_ASPECT_COLOR_BIT);
     g.efb_depth = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbDepth,
-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                 (g.depth_sampled ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : VkImageUsageFlags(0)),
+                             VK_IMAGE_ASPECT_DEPTH_BIT);  // (sampled by depth copies)
     g.last_frame = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT);  // sampled by the CRT look
@@ -3972,6 +3996,9 @@ bool create_resources() {
     g.frag = shader(k_gx_frag, sizeof k_gx_frag);
     if (const std::vector<uint32_t> early = spirv_with_early_fragment_tests(k_gx_frag, sizeof k_gx_frag / 4); !early.empty())
         g.frag_early = shader(early.data(), early.size() * 4);
+#ifdef QILIN_HAVE_ZTEX_SHADER
+    g.frag_ztex = shader(k_gx_ztex_frag, sizeof k_gx_ztex_frag);
+#endif
     create_pipeline_cache();
     start_precompiling();
     create_copy_pipeline();

@@ -4,7 +4,9 @@
 // say), converted as the copy format reads it, cut to the format's bits, and
 // for a display copy through GXSetDispCopyGamma's curve. Intensity is luma
 // with BT.601's studio-range coefficients (APPROX: the hardware's own
-// rounding).
+// rounding). A depth copy (conversions 11-17, gx.hpp's copy_format_of) reads
+// the EFB's depth (bound in u_efb's place) as GX's 24 bits and writes the
+// bits its format keeps, as the texture format of its layout reads them back.
 #version 450
 
 layout(push_constant) uniform Copy {
@@ -37,7 +39,30 @@ float bits(float v, uint n) {
     return float(full) / 255.0;
 }
 
+// The depth copies: Z24X8 (RGBA8's layout), Z16 and Z16L (IA8's: the higher byte as alpha), Z8,
+// Z8M and Z8L (I8's), Z4 (I4's). The top-left texel of a halving box's 2x2.
+vec4 depth_copy(uint mode) {
+    ivec2 at = ivec2(floor(p.mode.y != 0u ? v_pos - 0.5 : v_pos));
+    uint z = uint(clamp(texelFetch(u_efb, at, 0).r, 0.0, 1.0) * 16777215.0 + 0.5);
+    uint hi = z >> 16, mid = (z >> 8) & 255u, lo = z & 255u;
+    vec4 o;
+    switch (mode) {
+    case 11u: o = vec4(float(hi), float(mid), float(lo), 255.0); break;  // Z24X8
+    case 12u: o = vec4(vec3(float(mid)), float(hi)); break;               // Z16: the top 16 bits
+    case 13u: o = vec4(float(hi)); break;                                 // Z8: the top byte
+    case 14u: o = vec4(float(mid)); break;                                // Z8M
+    case 15u: o = vec4(float(lo)); break;                                 // Z8L
+    case 16u: o = vec4(float((hi >> 4) * 17u)); break;                    // Z4: the top 4 bits
+    default: o = vec4(vec3(float(lo)), float(mid)); break;                // Z16L: the low 16 bits
+    }
+    return o / 255.0;
+}
+
 void main() {
+    if (p.mode.x >= 11u) {
+        o_color = depth_copy(p.mode.x);
+        return;
+    }
     vec4 c = texel(v_pos);
     if (p.weights.x != 0.0 || p.weights.z != 0.0 || p.weights.y != 1.0) {
         vec2 up = vec2(v_pos.x, clamp(v_pos.y - p.rows.z, p.rows.x, p.rows.y));

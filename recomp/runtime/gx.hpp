@@ -57,7 +57,18 @@ struct TexMap {
 struct Tlut {
     bool loaded = false;
     uint32_t data = 0, format = 0, entries = 0;
+    // The entries as GXLoadTlut copied them into TMEM (2 bytes each, as in memory): what draws
+    // read until the next GXLoadTlut of this name, whatever the game writes at `data` after it
+    // (a palette rewritten for the next frame, or a heap buffer reused, changed textures drawn
+    // with the table already loaded). Null: read from memory at `data` (a table that isn't in
+    // MEM1 or MEM2, or one made by hand). `hash`: of the format and those bytes, for the
+    // texture cache's key.
+    const uint8_t* bytes = nullptr;
+    uint64_t hash = 0;
 };
+// GXLoadTlut's copy: `t`'s entries from memory at t.data into `store`, and t.bytes and t.hash
+// set from it (gx.cpp). Nothing is copied for a table outside MEM1 and MEM2 (bytes null).
+void snapshot_tlut(Tlut& t, std::vector<uint8_t>& store);
 
 struct TevStage {
     uint8_t color_in[4] = {15, 15, 15, 15}, alpha_in[4] = {7, 7, 7, 7};  // ZERO
@@ -306,7 +317,57 @@ uint32_t color_size(uint8_t type, uint32_t attr);
 enum : uint32_t {
     kTexI4 = 0, kTexI8 = 1, kTexIA4 = 2, kTexIA8 = 3, kTexRgb565 = 4, kTexRgb5A3 = 5, kTexRgba8 = 6,
     kTexC4 = 8, kTexC8 = 9, kTexC14X2 = 10, kTexCmpr = 14,
+    // The depth formats (GX_TF_Z8, Z16, Z24X8: _GX_TF_ZTF with I8's, IA8's and RGBA8's number), and
+    // the copy-only depth formats (GX_CTF_Z4, Z8M, Z8L, Z16L).
+    kTexZ8 = 0x11, kTexZ16 = 0x13, kTexZ24X8 = 0x16, kCopyZ4 = 0x30, kCopyZ8M = 0x39, kCopyZ8L = 0x3A, kCopyZ16L = 0x3C,
 };
+// The format the texture unit reads a texture object in: GXInitTexObj writes the format's low 4
+// bits to the hardware, so a depth texture (a depth copy drawn back) is read as I8, IA8 or RGBA8,
+// the layouts the copy wrote it in. (They stopped the game as unknown formats.)
+inline uint32_t texture_unit_format(uint32_t format) {
+    return format == kTexZ8 || format == kTexZ16 || format == kTexZ24X8 ? format & 0xFu : format;
+}
+// A GXSetTexCopyDst format as the copy writes it: the copy shader's conversion (shaders/copy.frag:
+// 0-10 colour, 11-17 depth), and the texture format of the same layout in memory (what a texture
+// read of the copy's bytes takes: copy_serves; and the bits the copy keeps). `known` false: a
+// format the renderer doesn't copy (YUVA8, or none GX defines).
+struct CopyFormat {
+    uint32_t mode = 0, mem_format = 0;
+    bool known = false;
+    bool depth() const { return mode >= 11; }
+};
+// Depth copies take the EFB's 24-bit depth: GX_TF_Z24X8 all of it (RGBA8's layout: red the top
+// byte, then green, then blue), GX_TF_Z16 the top 16 bits and GX_CTF_Z16L the low 16 (IA8's: the
+// first, higher, byte where IA8 has alpha), GX_TF_Z8 the top byte, GX_CTF_Z8M the middle one,
+// GX_CTF_Z8L the low one (I8's), GX_CTF_Z4 the top 4 bits (I4's).
+inline CopyFormat copy_format_of(uint32_t f) {
+    switch (f) {
+    case kTexRgba8: return {0, kTexRgba8, true};
+    case kTexRgb5A3: return {0, kTexRgb5A3, true};
+    case kTexRgb565: return {1, kTexRgb565, true};
+    case kTexI4: return {2, kTexI4, true};
+    case kTexI8: return {2, kTexI8, true};
+    case kTexIA4: return {3, kTexIA4, true};
+    case kTexIA8: return {3, kTexIA8, true};
+    case 0x20: return {4, kTexI4, true};    // GX_CTF_R4
+    case 0x28: return {4, kTexI8, true};    // GX_CTF_R8
+    case 0x22: return {5, kTexIA4, true};   // GX_CTF_RA4
+    case 0x23: return {5, kTexIA8, true};   // GX_CTF_RA8
+    case 0x29: return {6, kTexI8, true};    // GX_CTF_G8
+    case 0x2A: return {7, kTexI8, true};    // GX_CTF_B8
+    case 0x27: return {8, kTexI8, true};    // GX_CTF_A8
+    case 0x2B: return {9, kTexIA8, true};   // GX_CTF_RG8
+    case 0x2C: return {10, kTexIA8, true};  // GX_CTF_GB8
+    case kTexZ24X8: return {11, kTexRgba8, true};
+    case kTexZ16: return {12, kTexIA8, true};
+    case kTexZ8: return {13, kTexI8, true};
+    case kCopyZ8M: return {14, kTexI8, true};
+    case kCopyZ8L: return {15, kTexI8, true};
+    case kCopyZ4: return {16, kTexI4, true};
+    case kCopyZ16L: return {17, kTexIA8, true};
+    default: return {};
+    }
+}
 // The bytes a texture's first level takes in guest memory; 0 for a format
 // GX doesn't define.
 uint32_t texture_bytes(uint32_t format, uint32_t w, uint32_t h);
