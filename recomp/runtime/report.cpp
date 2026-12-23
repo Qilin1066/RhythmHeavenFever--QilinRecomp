@@ -126,8 +126,8 @@ void on_purecall() {
     report_crash("a call of a pure virtual function");
     std::_Exit(70);
 }
-#endif
 LPTOP_LEVEL_EXCEPTION_FILTER g_previous_filter = nullptr;  // the C runtime's (install_crash_handler)
+#endif
 LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD& r = *e->ExceptionRecord;
 #if defined(_MSC_VER)
@@ -356,8 +356,12 @@ void report_crash(const char* what) {
 void install_crash_handler() {
     make_watchdog();
 #if defined(_WIN32)
+#if defined(_MSC_VER)
     if (LPTOP_LEVEL_EXCEPTION_FILTER previous = SetUnhandledExceptionFilter(on_exception); previous != on_exception)
         g_previous_filter = previous;
+#else
+    SetUnhandledExceptionFilter(on_exception);  // (only Microsoft's runtime's filter is called on)
+#endif
     std::signal(SIGABRT, on_abort);
 #if defined(_MSC_VER)
     _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);

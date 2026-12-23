@@ -187,7 +187,7 @@ QILIN_NATIVE(GXSetVtxDesc) {
         bool& other = attr == kNbt ? g_state.has_nrm : g_state.has_binrm;
         if (type != kNone) mine = true, other = false, g_state.nrm_type = static_cast<uint8_t>(type);
         else mine = false;
-        g_state.desc[kNrm] = g_state.has_nrm || g_state.has_binrm ? g_state.nrm_type : kNone;
+        g_state.desc[kNrm] = g_state.has_nrm || g_state.has_binrm ? g_state.nrm_type : static_cast<uint8_t>(kNone);
     } else {
         g_state.desc[check(c, attr, kNbt, "vertex attribute")] = static_cast<uint8_t>(type);
     }

@@ -1770,9 +1770,12 @@ int run_paired_model(const char* path) {
         std::println(stderr, "cannot open {}", path);
         return 2;
     }
-    std::array<uint8_t, 16> mem{};
+    // Guest memory 0x0000-0x100F, so the base pointer points into the buffer it addresses
+    // (a base 0x1000 bytes before a 16-byte array was out-of-bounds pointer arithmetic).
+    std::vector<uint8_t> guest(0x1010);
+    const std::span<uint8_t, 16> mem(guest.data() + 0x1000, 16);
     uint8_t* const saved = rt::g_mem;
-    rt::g_mem = mem.data() - 0x1000;  // guest 0x1000-0x100F (unchecked memory in this build)
+    rt::g_mem = guest.data();  // unchecked memory in this build
     std::string text, out;
     size_t number = 0;
     while (std::getline(file, text)) {

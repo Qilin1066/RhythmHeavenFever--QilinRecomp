@@ -2950,7 +2950,7 @@ void Renderer::draw(const State& s, const Draw& d) {
     VkViewport vp{placed[0] * k, placed[1] * k, placed[2] * k, placed[3] * k, placed[4], placed[5]};
     vp.minDepth = std::clamp(vp.minDepth, 0.0f, 1.0f), vp.maxDepth = std::clamp(vp.maxDepth, 0.0f, 1.0f);
     // The scissor box, moved by the offset, within the EFB (Vulkan takes no negative corner).
-    const auto within = [](int64_t v, uint32_t most) { return uint32_t(std::clamp<int64_t>(v, 0, most)); };
+    const auto within = [](int64_t at, uint32_t most) { return uint32_t(std::clamp<int64_t>(at, 0, most)); };
     const int64_t left = int64_t(s.scissor[0]) - s.scissor_offset[0], top = int64_t(s.scissor[1]) - s.scissor_offset[1];
     const uint32_t sx = within(left, kEfbWidth), sy = within(top, kEfbHeight);
     const uint32_t sx1 = within(left + s.scissor[2], kEfbWidth), sy1 = within(top + s.scissor[3], kEfbHeight);

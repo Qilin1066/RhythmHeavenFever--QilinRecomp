@@ -1162,7 +1162,7 @@ void record_copy(Context& c, bool display) {
         cntrl |= uint32_t(s.gamma & 3) << 7 | uint32_t(s.disp_yscale != 256) << 10 | (s.frame2field ? 2u : 0u) << 12 | 1u << 14;
     } else {
         const CopyFormat cf = copy_format_of(s.tex_dst_format);
-        const uint32_t mem = cf.known ? cf.mem_format : kTexRgba8;
+        const uint32_t mem = cf.known ? cf.mem_format : static_cast<uint32_t>(kTexRgba8);
         const uint32_t tile = mem == kTexI4 ? 8u : (mem == kTexI8 || mem == kTexIA4) ? 8u : 4u;
         record_bp(0x4D, ((s.tex_dst_width + tile - 1) / tile) * (mem == kTexRgba8 ? 2u : 1u));
         cntrl |= texture_copy_bits(s.tex_dst_format, depth) | uint32_t(s.tex_dst_mipmap) << 9;

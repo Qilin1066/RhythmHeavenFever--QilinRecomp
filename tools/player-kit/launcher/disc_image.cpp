@@ -415,6 +415,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     if (reusable()) return folder;
     std::error_code ec;
     fs::rename(long_path(data), long_path(folder), ec);
+    bool placed = !ec;  // the folder is this stage's, not another prepare's that got there first
     // Already there: the same contents (the key says so), whole, from
     // another launcher or prepare that got there first and may not have
     // written its marker yet. Used, and this copy goes with the stage.
@@ -424,6 +425,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
         // (a file in it changed or went): taken away in one rename (to go
         // with this stage), and this one put in its place.
         fs::rename(long_path(data), long_path(folder), ec);
+        placed = !ec;
         if (ec && is_whole(folder)) ec.clear();  // another one got there in between
     }
     if (ec) {
@@ -433,15 +435,27 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
         marker = discs / (alternate + ".source.txt");
         fs::rename(long_path(data), long_path(folder), ec);
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
+        placed = true;
     }
     // Without its notes the folder is never reused nor forgotten: each retry (a full drive) left
     // another unpacked disc of gigabytes behind. It goes, and the reason is said.
-    const auto noted = write_file(marker, source);
-    const auto named = noted ? write_file(discs / (show(folder.filename()) + ".image.txt"), image) : noted;
+    // A note another prepare of the same contents wrote meanwhile is as good as this one's.
+    const auto note = [](const fs::path& at, std::string_view text) {
+        auto written = write_file(at, text);
+        if (!written) {
+            if (const auto there = read_file(at, 64 * 1024); there && *there == text) written = std::expected<void, std::string>{};
+        }
+        return written;
+    };
+    const auto noted = note(marker, source);
+    const auto named = noted ? note(discs / (show(folder.filename()) + ".image.txt"), image) : noted;
     if (!noted || !named) {
-        remove_quietly(folder);
-        std::error_code removed;
-        fs::remove(long_path(marker), removed);
+        // Only a folder this stage put there goes: one another prepare published is theirs, in use.
+        if (placed) {
+            remove_quietly(folder);
+            std::error_code removed;
+            fs::remove(long_path(marker), removed);
+        }
         return std::unexpected("Can't note the unpacked disc in " + show(discs) + " (" + (!noted ? noted.error() : named.error()) +
                                "). Is the drive full?");
     }

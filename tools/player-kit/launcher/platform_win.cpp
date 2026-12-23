@@ -111,9 +111,18 @@ fs::path own_path() {
     }
 }
 
+// A file open elsewhere without delete sharing (a reader such as std::ifstream, a virus
+// scanner) can't be replaced until it is closed: the replacement waits up to about a second
+// for that, where it failed at once (and a disc folder's note, unwritten, lost its folder).
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
-    return std::unexpected(system_message(GetLastError()));
+    DWORD error = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 50; ++attempt) {
+        if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
+        error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION) break;
+        Sleep(20);
+    }
+    return std::unexpected(system_message(error));
 }
 
 std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
