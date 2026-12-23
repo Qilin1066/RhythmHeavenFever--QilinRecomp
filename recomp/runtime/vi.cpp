@@ -35,6 +35,7 @@ struct Vi {
     uint32_t pre_cb = 0, post_cb = 0;
     uint32_t retraces = 0;
     uint32_t queue = 0;  // an OSThreadQueue in guest memory: VIWaitForRetrace sleeps on it
+    uint32_t time_to_dim = 0, dim_after = 18000;  // VISetTimeToDimming's setting and its retraces
 } vi;
 
 // The field rate: NTSC timing at 60 Hz (59.94: an NTSC console, or EuRGB60),
@@ -166,14 +167,12 @@ QILIN_NATIVE(VIWaitForRetrace) {
 // Once VIConfigure has set a mode, it is that mode's format, as the SDK's (its current TV mode):
 // the debugger's formats read as NTSC and PAL, MPAL and EuRGB60 as themselves. (It answered the
 // console's setting whatever mode the game had set: EuRGB60 for a 50 Hz PAL mode.)
-QILIN_NATIVE(VIGetTvFormat) {
-    if (!vi.configured) {
-        c.r[3] = console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal;
-        return;
-    }
+uint32_t tv_format() {
+    if (!vi.configured) return console().ntsc ? kTvNtsc : console().eurgb60 ? kTvEuRgb60 : kTvPal;
     const uint32_t format = vi.tv_mode >> 2;
-    c.r[3] = format == 3 || format == 6 ? kTvNtsc : format == kTvDebugPal ? kTvPal : format;
+    return format == 3 || format == 6 ? kTvNtsc : format == kTvDebugPal ? kTvPal : format;
 }
+QILIN_NATIVE(VIGetTvFormat) { c.r[3] = tv_format(); }
 // The retraces so far (the count the callbacks are given). Optional: a
 // two-instruction getter the symbol port may not name in every build.
 QILIN_NATIVE_OPTIONAL(VIGetRetraceCount) { c.r[3] = vi.retraces; }
@@ -191,6 +190,21 @@ QILIN_NATIVE(VIGetNextField) {
 }
 // 1: the cable can carry progressive scan.
 QILIN_NATIVE(VIGetDTVStatus) { c.r[3] = console().component ? 1 : 0; }
+// VISetTimeToDimming(time): how long the screen may go without input before VI dims it (the
+// console's burn-in guard): VI_DM_DEFAULT (0) 5 minutes, VI_DM_10M (1) 10, VI_DM_15M (2) 15. It
+// returns the setting before; the SDK turns it into a count of retraces at the format's field
+// rate (PAL's 50 a second, every other format's 60), kept here as `dim_after`. The game calls it
+// and nothing in the SDK does, so it stopped the game, as a function with no native code. The
+// screen itself never dims here: a PC's display has its own saver. Optional, as VIResetDimmingCount:
+// small, and the port may not name them in every build.
+QILIN_NATIVE_OPTIONAL(VISetTimeToDimming) {
+    const uint32_t old = std::exchange(vi.time_to_dim, c.r[3]);
+    const uint32_t minutes = c.r[3] == 1 ? 10 : c.r[3] == 2 ? 15 : 5;
+    vi.dim_after = minutes * 60 * (tv_format() == kTvPal ? 50 : 60);
+    c.r[3] = old;
+}
+// VIResetDimmingCount(): input from a device VI doesn't watch restarts the count; TRUE, as the SDK.
+QILIN_NATIVE_OPTIONAL(VIResetDimmingCount) { c.r[3] = 1; }
 
 }  // namespace
 

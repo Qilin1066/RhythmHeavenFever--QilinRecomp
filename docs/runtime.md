@@ -278,7 +278,7 @@ The game makes one heap of the whole MEM1 arena and one of the MEM2 arena (`memI
 - `os.cpp`: `OSInit`, the interrupt enable (`OSDisableInterrupts`, `OSEnableInterrupts`, `OSRestoreInterrupts`), the twelve arena getters and setters, the cache range functions (nothing to do: guest memory has no caches behind it), the exception table (`__OSSetExceptionHandler`, `__OSGetExceptionHandler`), `PPCMtdec`, `OSRegisterShutdownFunction` (kept for when shutdown is native), `OSRegisterVersion` (the version string, to stderr) and `PPCHalt`.
 - `threads.cpp`: `SelectThread`, `OSSetCurrentContext`, `OSInitContext`, `OSLoadContext`.
 - `dvd.cpp`: `DVDInit`, `DVDConvertPathToEntrynum`, `DVDFastOpen`, `DVDOpen`, `DVDClose`, `DVDReadPrio`, `DVDReadAsyncPrio`, `DVDGetDriveStatus`, `DVDCancel`, `DVDCancelAsync`, `DVDCancelAllAsync`, `DVDGetCommandBlockStatus`, `DVDSetAutoFatalMessaging`, `DVDResume`.
-- `vi.cpp`: `VIInit`, `VIGetTvFormat`, `VIGetDTVStatus`, and SC's `SCGetProgressiveMode`, `SCGetEuRgb60Mode`, `SCGetAspectRatio`, `SCGetLanguage`.
+- `vi.cpp`: `VIInit`, `VIGetTvFormat`, `VIGetDTVStatus`, `VISetTimeToDimming` (the setting kept; the screen never dims), `VIResetDimmingCount`, and SC's `SCGetProgressiveMode`, `SCGetEuRgb60Mode`, `SCGetAspectRatio`, `SCGetLanguage`.
 
 ### Console settings (`recomp/runtime/console.hpp`)
 

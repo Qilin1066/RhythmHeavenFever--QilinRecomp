@@ -967,6 +967,10 @@ endif()
 if(Python3_FOUND)
     add_test(NAME qilin_paired_model_test COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/paired_model_test.py
              --tests $<TARGET_FILE:qilin_tests>)
+    # The replaced functions with no native code, from the decomp's symbols and the runtime's
+    # registrations (tools/analysis/unregistered_natives.py): no disc needed.
+    add_test(NAME qilin_unregistered_natives_test COMMAND Python3::Interpreter -I
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/unregistered_natives_test.py)
 endif()
 
 

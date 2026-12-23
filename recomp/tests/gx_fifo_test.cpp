@@ -480,6 +480,24 @@ int main() {
         check(format_after(4) == 1 && format_after(20) == 5 && format_after(8) == 2 && format_after(12) == 0 &&
                   format_after(16) == 1 && format_after(1) == 0,
               "VIGetTvFormat follows VIConfigure's mode: PAL, EuRGB60, MPAL, the debugger's as NTSC and PAL, NTSC");
+        // VISetTimeToDimming answers the setting before and counts the time in the format's fields.
+        const auto dim = [](uint32_t time) {
+            qilin::rt::Context vc;
+            vc.r[3] = time;
+            qilin_native_VISetTimeToDimming(vc);
+            return std::pair{vc.r[3], vi.dim_after};
+        };
+        format_after(4);  // PAL: 50 fields a second
+        const auto pal10 = dim(1);
+        format_after(0);  // NTSC: 60
+        const auto ntsc15 = dim(2), ntsc5 = dim(0);
+        format_after(20);  // EuRGB60: 60
+        const auto eu10 = dim(1);
+        qilin::rt::Context rc;
+        qilin_native_VIResetDimmingCount(rc);
+        check(pal10 == std::pair{0u, 30000u} && ntsc15 == std::pair{1u, 54000u} && ntsc5 == std::pair{2u, 18000u} &&
+                  eu10 == std::pair{0u, 36000u} && rc.r[3] == 1,
+              "VISetTimeToDimming returns the setting before; 5, 10 or 15 minutes of fields at 50 Hz on PAL, 60 Hz otherwise");
     }
     // gx.frag's variant with the depth test before the shader (GXSetZCompLoc(GX_TRUE)).
     {
