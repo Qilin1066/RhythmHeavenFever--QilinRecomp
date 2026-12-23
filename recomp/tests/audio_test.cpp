@@ -152,6 +152,44 @@ int main() {
         run_frame(list_stereo(kList, kPb));
         check(out_l(0) == 0x4000 && out_l(1) == -0x4000, "PCM8: signed bytes as the high byte of the sample");
     }
+    {
+        // PCM8 with another gain: the byte is signed (0xFF is -1, not 255).
+        poke8(kData, 0xFF), poke8(kData + 1, 0x01);
+        make_pb(kPb, pb::kPcm8, phys(kData), phys(kData) + 1);
+        poke16(kPb + pb::kGain, 0x80);
+        run_frame(list_stereo(kList, kPb));
+        check(out_l(0) == -128 && out_l(1) == 128, "PCM8: a gain other than AX's scales the signed byte");
+    }
+    {
+        // An end address on a frame's header nibbles: the sound ends at that header (it played
+        // on through memory). Frame 1's 14 samples (nibble 1, scale 0: 1 each), then the end at
+        // frame 2's header.
+        poke8(kData, 0x00);
+        for (unsigned i = 1; i < 8; ++i) poke8(kData + i, 0x11);
+        make_pb(kPb, pb::kAdpcm, nibbles + 2, nibbles + 16);
+        Source s(kPb);
+        int16_t sum = 0;
+        for (unsigned i = 0; i < 14; ++i) sum = int16_t(sum + s.next());
+        const int16_t after = s.next();
+        check(sum == 14 && after == 0 && s.ended, "ADPCM: an end address on a header ends there");
+        // Looping from there goes back to the loop's start.
+        make_pb(kPb, pb::kAdpcm, nibbles + 2, nibbles + 17);
+        poke16(kPb + pb::kLoopFlag, 1);
+        Source l(kPb);
+        for (unsigned i = 0; i < 14; ++i) l.next();
+        const int16_t again = l.next();
+        check(!l.ended && again == 1 && l.cur == nibbles + 3, "ADPCM: a loop with its end on a header goes back to the start");
+    }
+    {
+        // A ratio near 2^32: the 16.16 position goes forward (the sum wrapped in 32 bits).
+        make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 0x01000000u);
+        put_pair(kPb + pb::kRatio, 0xFFFFFFFFu);
+        poke16(kPb + pb::kFrac, 0x8000);
+        run_frame(list_stereo(kList, kPb));
+        const uint64_t total = 0x8000ull + 96ull * 0xFFFFFFFFull;
+        check(half_pair(kPb + pb::kCurAddr) == phys(kData) / 2 + (total >> 16) && peek16(kPb + pb::kFrac) == (total & 0xFFFF),
+              "SRC: a ratio near 2^32 steps forward, its fraction kept");
+    }
     // ---- resampling positions (16.16) ----
     for (const uint32_t ratio : {0x8000u, 0x18000u, 0x10000u}) {
         make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 100000);

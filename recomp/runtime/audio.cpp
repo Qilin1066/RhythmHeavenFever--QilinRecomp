@@ -310,8 +310,8 @@ struct Source {
     // PCM through the accelerator: the sample times the PB's gain, plus the
     // predictor's two terms (each shifted on its own), wrapping to 16 bits,
     // as ADPCM's history is kept. The shift is the format's gain scale: 11
-    // for PCM16 (AX's gain 0x0800 is 1.0), none for PCM8, whose byte is taken
-    // unsigned (AX's gain 0x0100 puts it in the high byte: 0x80 is -32768).
+    // for PCM16 (AX's gain 0x0800 is 1.0), none for PCM8, whose byte is signed
+    // (AX's gain 0x0100 puts it in the high byte: 0x80 is -32768).
     // AX zeroes the coefficients for PCM, so with its gains the sample comes
     // out as stored; a voice given another gain is scaled by it, as on the
     // console, where before the gain was ignored.
@@ -323,6 +323,23 @@ struct Source {
         yn2 = yn1, yn1 = s;
         return s;
     }
+    // The end: a sound stops; a loop goes on from the loop address with the loop context.
+    void wrap() {
+        if (!looping) {
+            ended = true;
+            return;
+        }
+        cur = loop;
+        // The loop context: the predictor and scale at the loop start,
+        // and for a sound its history there. A stream's history isn't
+        // taken (the DSP checks the PB's type): its ring buffer goes on
+        // from the end to the start in one piece of sound, so the history
+        // is the samples just decoded, which the loop's history (set for
+        // the stream's start) is not. Before, each wrap of a stream's
+        // ring put that history in: a click at every turn of the buffer.
+        ps = peek16(pb_addr + pb::kLoopPredScale);
+        if (!stream) yn1 = int16_t(peek16(pb_addr + pb::kLoopYn1)), yn2 = int16_t(peek16(pb_addr + pb::kLoopYn2));
+    }
     int16_t next() {
         if (ended) return 0;
         int16_t s = 0;
@@ -330,7 +347,18 @@ struct Source {
         case pb::kAdpcm: {
             // DSP-ADPCM: 8-byte frames, a header byte (predictor, scale) then
             // 14 four-bit samples. Nibble addresses; a frame's first two
-            // nibbles are its header.
+            // nibbles are its header. An end address on a header's nibbles
+            // (no sample there) ends at the header: before, the header's skip
+            // stepped over it, and the voice played on through memory until
+            // it left MEM1 and stopped the game.
+            if ((cur & 15) == 0 && (end == cur || end == cur + 1)) {
+                wrap();
+                if (ended) return 0;
+                if ((cur & 15) == 0 && (end == cur || end == cur + 1)) {  // a loop onto the same header: silence
+                    ended = true;
+                    return 0;
+                }
+            }
             if ((cur & 15) == 0) {
                 ps = peek8(sample_memory(cur >> 1, pb_addr)) & 0x7F;  // (the register keeps seven bits)
                 cur += 2;
@@ -346,23 +374,12 @@ struct Source {
             break;
         }
         case pb::kPcm16: s = pcm(int16_t(peek16(sample_memory(cur * 2, pb_addr))), 11); break;
-        default: s = pcm(peek8(sample_memory(cur, pb_addr)), 0); break;
+        // PCM8 is signed: with AX's gain 0x0100 an unsigned byte wrapped to the same sample, but
+        // with any other gain a negative one came out near full scale of the other sign.
+        default: s = pcm(int8_t(peek8(sample_memory(cur, pb_addr))), 0); break;
         }
         if (cur == end) {
-            if (!looping) {
-                ended = true;
-                return s;
-            }
-            cur = loop;
-            // The loop context: the predictor and scale at the loop start,
-            // and for a sound its history there. A stream's history isn't
-            // taken (the DSP checks the PB's type): its ring buffer goes on
-            // from the end to the start in one piece of sound, so the history
-            // is the samples just decoded, which the loop's history (set for
-            // the stream's start) is not. Before, each wrap of a stream's
-            // ring put that history in: a click at every turn of the buffer.
-            ps = peek16(pb_addr + pb::kLoopPredScale);
-            if (!stream) yn1 = int16_t(peek16(pb_addr + pb::kLoopYn1)), yn2 = int16_t(peek16(pb_addr + pb::kLoopYn2));
+            wrap();
         } else {
             ++cur;
         }
@@ -436,7 +453,8 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode, RemoteBus* remote = nullptr) {
     const uint16_t src_select = peek16(p + pb::kSrcSelect);
     if (src_select > pb::kSrcNone) unsupported("a resampler type", p);
     const uint32_t ratio = half_pair(p + pb::kRatio);
-    uint32_t frac = peek16(p + pb::kFrac);
+    // (64 bits: a ratio near 2^32 wrapped the 32-bit sum, and the position went backwards.)
+    uint64_t frac = peek16(p + pb::kFrac);
     int16_t h[4];
     for (unsigned i = 0; i < 4; ++i) h[i] = int16_t(peek16(p + pb::kHistory + 2 * i));
     const bool lpf = peek16(p + pb::kLpf) != 0;
@@ -462,8 +480,8 @@ void mix_voice(uint32_t p, Bus* buses, Mode mode, RemoteBus* remote = nullptr) {
             h[3] = src.next();
         }
         int32_t s = src_select == pb::kSrcNone     ? h[3]
-                    : src_select == pb::kSrcLinear ? h[1] + int32_t((int64_t(h[2] - h[1]) * frac) >> 16)
-                                                   : cubic(h, frac);
+                    : src_select == pb::kSrcLinear ? h[1] + int32_t((int64_t(h[2] - h[1]) * int64_t(frac)) >> 16)
+                                                   : cubic(h, uint32_t(frac));
         // The envelope, then the low-pass filter, as the DSP runs them (the
         // filter after the envelope: it was before, so an envelope's ramp
         // reached the filter's state a sample later and unfiltered), each
