@@ -133,7 +133,7 @@ std::optional<uint32_t> effective_address(const Insn& in, const Regs& r) {
 
 // What an instruction does to the known constants. Anything that may write
 // a GPR, other than the forms followed here, makes it unknown.
-void transfer(const Insn& in, Regs& r) {
+void transfer(const Insn& in, Regs& r, bool reads_pc) {
     const unsigned rd = in.rd(), ra = in.ra(), rb = in.rb();
     if (update_form(in.op)) r.clear(ra);
     switch (in.op) {
@@ -172,7 +172,7 @@ void transfer(const Insn& in, Regs& r) {
         // that CodeWarrior follows keeps r1, r2, r13 and r14-r31: lifted
         // code relies on that (a FIFO address set up in r24, then GXBegin,
         // then the vertex stores through r24).
-        if (in.lk()) {
+        if (in.lk() && !reads_pc) {  // `bl` to the next instruction only reads the PC
             r.clear(0);
             for (unsigned x = 3; x <= 12; ++x) r.clear(x);
         }
@@ -211,7 +211,7 @@ std::vector<HwAccess> hardware_accesses(const Cfg& cfg, const Function& f) {
         const uint32_t pc = f.insns[i];
         const Insn ins = cfg.insn(pc);
         Regs out = *in_state[i];
-        transfer(ins, out);
+        transfer(ins, out, cfg.reads_pc(pc));
         std::vector<size_t> succ;
         if ((ins.op == Op::b || ins.op == Op::bc) && !ins.lk())
             if (auto it = index.find(ins.branch_target(pc)); it != index.end()) succ.push_back(it->second);

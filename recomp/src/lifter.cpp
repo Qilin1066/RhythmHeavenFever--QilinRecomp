@@ -725,8 +725,10 @@ void Emitter::paired(uint32_t pc, const Insn& in) {
         frc({pc_()});
         pair(std::format("rt::fmas({}, {}, {}, false, false)", fa(), pc_(), fb()), std::format("rt::fmas({}, {}, {}, false, false)", pa(), pc_(), pb()));
         break;
-    case Op::ps_sum0: pair(std::format("rt::fadds({}, {})", fa(), pb()), pc_()); break;
-    case Op::ps_sum1: pair(fc(), std::format("rt::fadds({}, {})", fa(), pb())); break;
+    // Both halves are written as singles: the lane taken from frC is rounded
+    // to single too (it may hold a double from lfd or double arithmetic).
+    case Op::ps_sum0: pair(std::format("rt::fadds({}, {})", fa(), pb()), std::format("rt::frsp({})", pc_())); break;
+    case Op::ps_sum1: pair(std::format("rt::frsp({})", fc()), std::format("rt::fadds({}, {})", fa(), pb())); break;
     case Op::ps_merge00: pair(fa(), fb()); break;
     case Op::ps_merge01: pair(fa(), pb()); break;
     case Op::ps_merge10: pair(pa(), fb()); break;

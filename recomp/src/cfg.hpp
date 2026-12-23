@@ -115,6 +115,8 @@ public:
     // Decoded word at a text address (invalid outside text).
     ppc::Insn insn(uint32_t a) const;
     bool in_text(uint32_t a) const;
+    // Is the `bl` at `a` one to the next instruction (reads the PC, calls nothing)?
+    bool reads_pc(uint32_t a) const { return not_calls_.contains(a); }
     // Does execution never continue past this instruction?
     static bool is_terminator(const ppc::Insn& in);
 

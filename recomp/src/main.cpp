@@ -483,6 +483,8 @@ int cmd_lift(const Args& a) {
     std::map<uint32_t, SymbolInfo> names;
     if (a.runtime && !a.symbols)
         throw Failure{"lift --runtime needs --symbols <the list qilin symbols writes>"};
+    // (Without --runtime the names were loaded and then not used: every function kept fn_XXXXXXXX.)
+    if (a.symbols && !a.runtime) throw Failure{"--symbols is for lift --runtime"};
     if (a.symbols) {
         try {
             names = load_symbols(native_path(*a.symbols));
@@ -715,6 +717,7 @@ int cmd_identify(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--json") json = true;
+        else if (a == "--build" && i + 1 < argc && build && problem.empty()) problem = "identify: --build is given twice", ++i;
         else if (a == "--build" && i + 1 < argc) build = argv[++i];
         else if (a == "--build" && problem.empty()) problem = "identify: --build needs the title of a build";
         else if (!a.starts_with("-") && !path) path = std::string(a);

@@ -22,10 +22,11 @@ bool branch_always(unsigned bo) { return (bo & 0x14) == 0x14; }
 
 // Does the instruction (possibly) write GPR r? A call may write the
 // registers the PowerPC EABI doesn't preserve (r0, r3-r12); the string loads
-// may write anything.
-bool writes_gpr(const Insn& in, unsigned r) {
+// may write anything. `reads_pc`: the instruction is a `bl` to the next
+// instruction, which only puts the PC in LR and calls nothing.
+bool writes_gpr(const Insn& in, unsigned r, bool reads_pc = false) {
     const ppc::Spec& s = ppc::spec(in.op);
-    if ((s.flags & ppc::kLk) && in.lk()) return r == 0 || (r >= 3 && r <= 12);
+    if ((s.flags & ppc::kLk) && in.lk()) return !reads_pc && (r == 0 || (r >= 3 && r <= 12));
     if (in.op == Op::lswi || in.op == Op::lswx) return true;
     if ((s.flags & (ppc::kLoad | ppc::kStore)) && (s.flags & (ppc::kRaNonZero | ppc::kRaNotZeroOrRd)) &&
         in.ra() == r)
@@ -40,6 +41,30 @@ bool writes_gpr(const Insn& in, unsigned r) {
 
 // Code above `in` can reach the instruction after it only by falling through it.
 bool ends_straight_line(const Insn& in) { return Cfg::is_terminator(in); }
+
+constexpr uint32_t kNop = 0x60000000u;  // ori r0,r0,0: CodeWarrior's alignment padding, as zero is
+
+// Does the instruction (possibly) write condition register field `crf`? A
+// call may change cr0, cr1 and cr5-cr7 (the EABI keeps cr2-cr4).
+bool writes_cr_field(const Insn& in, unsigned crf) {
+    const ppc::Spec& s = ppc::spec(in.op);
+    if ((s.flags & ppc::kLk) && in.lk()) return crf <= 1 || crf >= 5;
+    switch (in.op) {
+    case Op::cmp: case Op::cmpi: case Op::cmpl: case Op::cmpli:
+    case Op::fcmpu: case Op::fcmpo: case Op::ps_cmpu0: case Op::ps_cmpo0: case Op::ps_cmpu1: case Op::ps_cmpo1:
+    case Op::mcrf: case Op::mcrxr: case Op::mcrfs:
+        return in.crfd() == crf;
+    case Op::mtcrf: return (((in.word >> 12) & 0xFF) & (0x80u >> crf)) != 0;
+    case Op::andi_rc: case Op::andis_rc: case Op::addic_rc: case Op::stwcx_rc: return crf == 0;
+    case Op::crand: case Op::crandc: case Op::creqv: case Op::crnand: case Op::crnor: case Op::cror:
+    case Op::crorc: case Op::crxor:
+        return in.rd() / 4 == crf;  // crbD is in the rD field
+    default: break;
+    }
+    if ((s.flags & ppc::kRc) && in.rc())  // a record form: integer ones write cr0, floating-point ones cr1
+        return crf == ((s.flags & (ppc::kFloat | ppc::kPaired)) ? 1u : 0u);
+    return false;
+}
 
 }  // namespace
 
@@ -141,7 +166,12 @@ bool Cfg::clean_boundary(uint32_t a) const {
     const DolSection* s = in_text(a) ? dol_.text_section_at(a) : nullptr;
     if (!s || !insn(a).valid()) return false;
     if (a == s->address) return true;
-    const Insn prev = insn(a - 4);
+    // Over CodeWarrior's nop padding to what is before it: a run of nops
+    // after a function's last instruction is padding, not a function.
+    uint32_t p = a - 4;
+    while (p > s->address && insn(p).word == kNop) p -= 4;
+    const Insn prev = insn(p);
+    if (prev.word == kNop) return true;  // nops from the section start
     return prev.word == 0 || is_terminator(prev);
 }
 
@@ -193,7 +223,7 @@ std::optional<uint32_t> Cfg::constant_reg(uint32_t start, uint32_t at, unsigned 
         if (!in.valid()) return std::nullopt;
         const bool call = (ppc::spec(in.op).flags & ppc::kLk) && in.lk() && !not_calls_.contains(p);
         if (call && !preserved && !writers.empty()) return std::nullopt;
-        if (!call && writes_gpr(in, r)) writers.push_back(p);
+        if (!call && writes_gpr(in, r, not_calls_.contains(p))) writers.push_back(p);
     }
     if (writers.size() == 1) {  // lis rX, hi alone: the low half is added where it's used
         const Insn hi = insn(writers[0]);
@@ -210,30 +240,36 @@ std::optional<uint32_t> Cfg::constant_reg(uint32_t start, uint32_t at, unsigned 
 
 bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& out) const {
     const uint32_t lo = std::max(start, at >= kTableWindow * 4 ? at - kTableWindow * 4 : 0u);
+    // The function's direct branches (not calls), by target, from all of its
+    // span: a join is an instruction some branch reaches besides the one above it.
+    // (Up to 4096 words past the bctr: the scan of unexplored code passes the
+    // section's end as the bound.)
+    std::map<uint32_t, std::vector<uint32_t>> branches_to;
+    const uint32_t scan_end = bound - at > 0x4000 ? at + 0x4000 : bound;
+    for (uint32_t q = start; q < scan_end && in_text(q); q += 4) {
+        const Insn b = insn(q);
+        if ((b.op == Op::b || b.op == Op::bc) && !b.lk()) branches_to[b.branch_target(q)].push_back(q);
+    }
     // The latest instruction before `before` that writes GPR r, walking back
     // on the straight line. Where the code above can't fall through (an early
     // return, say), the walk continues from the one branch in the function
-    // that jumps there, if there is exactly one.
+    // that jumps there, if there is exactly one. Where another path joins the
+    // line (a label something branches to), the register may come from either
+    // path: no single definition.
     auto def_of = [&](unsigned r, uint32_t before) -> std::optional<uint32_t> {
         uint32_t p = before;
         for (int steps = 0; steps < 64 && p > start; ++steps) {
             const Insn in = insn(p - 4);
             if (!in.valid()) return std::nullopt;
+            const auto joined = branches_to.find(p);
             if (ends_straight_line(in)) {
-                std::optional<uint32_t> from;
-                for (uint32_t q = start; q < at; q += 4) {
-                    const Insn b = insn(q);
-                    if ((b.op == Op::b || b.op == Op::bc) && !b.lk() && b.branch_target(q) == p) {
-                        if (from) return std::nullopt;
-                        from = q;
-                    }
-                }
-                if (!from) return std::nullopt;
-                p = *from;
+                if (joined == branches_to.end() || joined->second.size() != 1) return std::nullopt;
+                p = joined->second.front();
                 continue;
             }
+            if (joined != branches_to.end()) return std::nullopt;
             p -= 4;
-            if (writes_gpr(in, r)) return p;
+            if (writes_gpr(in, r, not_calls_.contains(p))) return p;
         }
         return std::nullopt;
     };
@@ -271,38 +307,63 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
     const uint32_t table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
     const DolSection* data = dol_.section_at(table);
     if (!data || data->text || table % 4) return false;
-    // The index: slwi rB, rI, 2.
+    // The index: slwi rB, rI, 2, or clrlslwi rB, rI, n, 2 (rlwinm rB, rI, 2, n - 2, 29),
+    // which keeps the index below 2^(32 - n) by itself (a switch on a byte).
     const auto shift_def = def_of(load.rb(), *lw);
     if (!shift_def) return false;
     const Insn shift = insn(*shift_def);
-    if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() != 0 || shift.me() != 29) return false;
+    if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() > 29 || shift.me() != 29) return false;
     const unsigned index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
+    std::optional<uint32_t> mask_count;
+    if (shift.mb() > 0 && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
 
     // The bound: cmplwi crN, rI, N, then a conditional branch out of the
-    // straight line: bgt crN (index > N) or bge crN (index >= N).
-    std::optional<uint32_t> count;
-    std::optional<std::pair<unsigned, unsigned>> exit;  // CR bit, branch-if-true
-    for (uint32_t p = *shift_def; p > lo && !count;) {
+    // straight line, bgt crN (index > N) or bge crN (index >= N), with
+    // nothing writing crN between them. The scheduler may put the compare,
+    // the branch and the shift in any order on the line into the bctr; rI
+    // must hold the same value at the compare as at the shift.
+    std::vector<uint32_t> line;  // the straight line into the bctr, latest first
+    for (uint32_t p = at; p > lo;) {
         p -= 4;
         const Insn in = insn(p);
-        if (!in.valid() || ends_straight_line(in)) break;
-        if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && !exit) {  // bgt default, or bgtlr
-            exit = std::pair{in.ra(), (in.rd() & 0x1E) == 12 ? 1u : (in.rd() & 0x1E) == 4 ? 0u : 2u};
-            continue;
-        }
-        if (writes_gpr(in, index)) break;
-        if (in.op == Op::cmpli && in.ra() == index && exit) {
-            const unsigned crf = in.crfd();
-            if (exit->first == 4 * crf + 1 && exit->second == 1) count = in.uimm() + 1;  // bgt
-            else if (exit->first == 4 * crf + 0 && exit->second == 0) count = in.uimm();  // bge
-            break;
+        if (!in.valid() || ends_straight_line(in) || (p + 4 != at && branches_to.contains(p + 4))) break;
+        line.push_back(p);
+    }
+    const auto on_line = [&](uint32_t a) { return std::ranges::find(line, a) != line.end(); };
+    const auto index_kept = [&](uint32_t c) {  // rI unchanged between the compare at c and the shift
+        if (!on_line(*shift_def)) return false;
+        const uint32_t from = std::min(c, *shift_def) + 4, to = std::max(c, *shift_def);
+        for (uint32_t q = from; q < to; q += 4)
+            if (writes_gpr(insn(q), index, not_calls_.contains(q))) return false;
+        return !(c > *shift_def && shift.ra() == index);  // an in-place shift changed rI before the compare
+    };
+    std::optional<uint32_t> count;
+    for (size_t k = 0; k < line.size() && !count; ++k) {
+        const Insn cmp = insn(line[k]);
+        if (cmp.op != Op::cmpli || cmp.ra() != index || !index_kept(line[k])) continue;
+        const unsigned crf = cmp.crfd();
+        // A branch after the compare that tests crN before anything rewrites it.
+        for (size_t j = k; j-- > 0;) {
+            const Insn in = insn(line[j]);
+            if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && in.ra() / 4 == crf) {  // bgt default, or bgtlr
+                const unsigned bit = in.ra() % 4, bo = in.rd() & 0x1E;
+                if (bit == 1 && bo == 12) count = cmp.uimm() + 1;  // bgt: branch if index > N
+                else if (bit == 0 && bo == 4) count = cmp.uimm();  // bge: branch unless index < N
+                if (count) break;
+            }
+            if (writes_cr_field(in, crf)) break;
         }
     }
-
+    if (count && mask_count) count = std::min(*count, *mask_count);
     JumpTable t;
     t.at = at;
     t.table = table;
     auto plausible = [&](uint32_t target) { return target >= start && target < bound && in_text(target) && insn(target).valid(); };
+    // The mask's bound alone proves the table only if every entry it allows
+    // is code here (else a compare the search missed bounds it more tightly).
+    if (!count && mask_count && dol_.mapped(table, 4 * *mask_count) &&
+        std::ranges::all_of(std::views::iota(0u, *mask_count), [&](uint32_t k) { return plausible(dol_.u32(table + 4 * k)); }))
+        count = mask_count;
     if (count) {
         if (*count == 0 || !dol_.mapped(table, 4 * *count)) return false;
         for (uint32_t k = 0; k < *count; ++k) {
@@ -444,7 +505,7 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
             p -= 4;
             const Insn h = insn(p);
             if (!h.valid() || is_terminator(h)) break;
-            if (!writes_gpr(h, high_reg)) continue;
+            if (!writes_gpr(h, high_reg, not_calls_.contains(p))) continue;
             writer = h;
             break;
         }
@@ -552,7 +613,7 @@ void Cfg::seed_gaps() {
                 after_boundary = is_terminator(in);
                 continue;
             }
-            if (in.word == 0) {
+            if (in.word == 0 || (in.word == kNop && after_boundary)) {  // padding, zero or nops
                 after_boundary = true;
                 continue;
             }

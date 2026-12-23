@@ -450,7 +450,7 @@ QILIN_HOT_INLINE uint32_t stfs(double d) {
 // loads and stores separately. A load gives I * 2^-S; a store gives
 // I * 2^S rounded toward zero and clamped to the type, where +inf and NaNs
 // with sign 0 clamp high, -inf and NaNs with sign 1 low. A single passes
-// through unconverted, except that a store of a denormal stores 0.0.
+// through unconverted, except that a store of a denormal stores a zero of its sign.
 inline unsigned gqr_ld_type(uint32_t g) { return (g >> 16) & 7; }
 inline int gqr_ld_scale(uint32_t g) { return static_cast<int32_t>(g << 2) >> 26; }
 inline unsigned gqr_st_type(uint32_t g) { return g & 7; }
@@ -479,7 +479,7 @@ template <bool Fifo = false>
 inline void quantize(uint32_t ea, double v, unsigned type, int scale) {
     if (type == 0) {
         uint32_t w = stfs(v);
-        if ((w & 0x7F800000u) == 0 && (bits(v) & 0x7FFFFFFFFFFFFFFFull) != 0) w = 0;  // a denormal stores 0.0
+        if ((w & 0x7F800000u) == 0 && (bits(v) & 0x7FFFFFFFFFFFFFFFull) != 0) w &= 0x80000000u;  // a denormal stores a zero of its sign
         if constexpr (Fifo) fifo_st32(ea, w);
         else st32(ea, w);
         return;
