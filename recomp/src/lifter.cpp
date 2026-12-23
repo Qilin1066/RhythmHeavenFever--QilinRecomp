@@ -456,6 +456,9 @@ void Emitter::instruction(uint32_t pc, const Insn& in) {
         const uint32_t target = in.branch_target(pc);
         if (in.lk()) {
             if (target == pc + 4) {  // bl to the next instruction: the PC into LR
+                // Taken or not it goes on at pc + 4, but a bcl that counts (bdnzl $+4) still takes
+                // one from CTR, which was left as it was.
+                if (in.op == Op::bc) (void)branch_cond(in, pc);
                 line(std::format("lr = {};", hex(pc + 4)));
                 break;
             }
@@ -855,11 +858,12 @@ struct UseDef {
 UseDef use_def(std::string_view t) {
     UseDef u;
     std::string_view rest;
-    for (const std::string_view stop : {"if (", "switch ("})
-        if (const size_t at = t.find(stop); at != std::string_view::npos) {
-            rest = t.substr(at);
-            t = t.substr(0, at);
-        }
+    // Cut once, at the first condition of either kind (cut at each in turn, a switch before an
+    // if left what followed the if out of gen).
+    if (const size_t at = std::min(t.find("if ("), t.find("switch (")); at != std::string_view::npos) {
+        rest = t.substr(at);
+        t = t.substr(0, at);
+    }
     size_t start = 0;
     for (size_t i = 0; i <= t.size(); ++i) {
         if (i < t.size() && t[i] != ';' && t[i] != '{' && t[i] != '}') continue;
