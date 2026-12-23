@@ -161,6 +161,7 @@ enum Flag : uint32_t {
     kValidBo = 1u << 20,        // BO is one of the defined encodings
     kBoNoDecrement = 1u << 21,  // bcctr: BO must not decrement CTR
     kLswx = 1u << 22,           // rD differs from rA and rB
+    kTbr = 1u << 23,            // mftb: TBR is 268 (TBL) or 269 (TBU)
 };
 
 struct Spec {

@@ -340,15 +340,17 @@ constexpr Bad kInvalid[] = {
     {0x7C000265, "tlbie with the record bit set"},
     {0x7C4004AC, "sync with bit 9 set"},
     {0x7C0002E4, "tlbia: not on the 750CL"},
+    {0x7C7C42E6, "mftb r3,284: only 268 and 269 name the time base"},
 };
 
 // One valid word per instruction: the opcode bits plus operand fields taken
 // from a template chosen to satisfy every operand constraint (rD/BO/TO = 20,
-// rA = 4, rB/NB = 5, frC = 6).
+// rA = 4, rB/NB = 5, frC = 6; mftb's TBR 268, the only numbers it takes being 268 and 269).
 uint32_t canonical(const ppc::Spec& s) {
     constexpr uint32_t kTemplate = (20u << 21) | (4u << 16) | (5u << 11) | (6u << 6) | (7u << 1);
     uint32_t fields = 0;
     for (ppc::Opnd o : s.operands) fields |= ppc::field_mask(o);
+    if (s.op == ppc::Op::mftb) return s.match | (20u << 21) | (12u << 16) | (8u << 11);
     return s.match | (kTemplate & fields & ~s.mask);
 }
 
@@ -1228,6 +1230,33 @@ void test_cfg_table_bounds() {
         const Function* f = cfg_function(cfg, 0x80003260);
         CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 16);
     }
+    {  // a branch straight to the bctr, past the mtctr: that path's CTR isn't the table's
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x28030001);  // cmplwi r3,1
+        p.word(0x80003264, 0x2C850000);  // cmpwi cr1,r5,0
+        p.word(0x80003268, Program::bc(0x80003268, 12, 6, 0x80003284));  // beq cr1, to the bctr
+        p.word(0x8000326C, Program::bc(0x8000326C, 12, 1, 0x8000328C));  // bgt default
+        p.word(0x80003270, 0x3C808000);  // lis r4,0x8000
+        p.word(0x80003274, 0x5460103A);  // slwi r0,r3,2
+        p.word(0x80003278, 0x38845040);  // addi r4,r4,0x5040
+        p.word(0x8000327C, 0x7C04002E);  // lwzx r0,r4,r0
+        p.word(0x80003280, 0x7C0903A6);  // mtctr r0
+        p.word(0x80003284, 0x4E800420);  // bctr
+        p.word(0x80003288, Program::li(3, 0));
+        p.word(0x8000328C, 0x4E800020);
+        p.word(0x80003290, Program::li(3, 1));
+        p.word(0x80003294, 0x4E800020);
+        p.word(0x80005040, 0x80003288);
+        p.word(0x80005044, 0x80003290);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->jtabs.empty() && std::ranges::find(f->itails, 0x80003284u) != f->itails.end());
+    }
 }
 
 void test_cfg_nop_padding() {
@@ -1467,6 +1496,29 @@ void test_hwaccess() {
     const std::vector<HwAccess> kept = hardware_accesses(ck, ck.functions().at(0x80003260));
     CHECK(kept.size() == 1 && kept[0].pc == 0x8000326Cu && kept[0].ea == 0xCC008000u);
 
+    // Instructions that only read the base (the rS of an rlwinm, an add's rA) or name CR bits
+    // in the register fields (creqv) leave it known.
+    Program rs;
+    const uint32_t reads[] = {
+        0x3C60CC01,  // lis r3,0xCC01
+        0x5460043E,  // rlwinm r0,r3,0,16,31  (rS = r3)
+        0x7CA32214,  // add r5,r3,r4
+        0x4C631A42,  // creqv 3,3,3
+        0xD0238000,  // stfs f1,-0x8000(r3)   -> the GX FIFO
+        0xD0258000,  // stfs f1,-0x8000(r5)   -> r5 unknown: not reported
+        0x4E800020,  // blr
+    };
+    at = 0x80003260;
+    for (uint32_t w : reads) rs.word(at, w), at += 4;
+    rs.word(0x80005020, 0x80003260);
+    auto drs = Dol::parse(rs.bytes);
+    CHECK(drs.has_value());
+    if (!drs) return;
+    Cfg crs(*drs);
+    crs.run();
+    const std::vector<HwAccess> through = hardware_accesses(crs, crs.functions().at(0x80003260));
+    CHECK(through.size() == 1 && through[0].pc == 0x80003270u && through[0].ea == 0xCC008000u);
+
     // A loop's backward branch is a safe point, with the loop's stack pointer.
     Program lp;
     const uint32_t loop[] = {
@@ -1554,6 +1606,101 @@ void test_paired() {
     CHECK(r.code.contains("f2 = f31;") && !r.code.contains("p2 = f2;"));  // fmr leaves ps1 alone
     r = lift_one({0x10200834, 0x4E800020});  // ps_rsqrte f1,f1
     CHECK(!r.ok && r.why == "floating-point estimate (Broadway's table not known): ps_rsqrte");
+    // ps_sum0/ps_sum1: the lane copied from frC is rounded to single as frsp rounds it.
+    r = lift_one({0x102220D4,    // ps_sum0 f1,f2,f3,f4
+                  0x102220D6,    // ps_sum1 f1,f2,f3,f4
+                  0x4E800020});  // blr
+    CHECK(r.ok);
+    CHECK(r.code.contains("{ const double x0 = rt::fadds(f2, p4), x1 = rt::frsp(p3); f1 = x0; p1 = x1; }"));
+    CHECK(r.code.contains("{ const double x0 = rt::frsp(f3), x1 = rt::fadds(f2, p4); f1 = x0; p1 = x1; }"));
+    // mftb reads the time base's halves; any other TBR doesn't decode.
+    r = lift_one({0x7C6C42E6, 0x7C8D42E6, 0x4E800020});  // mftb r3,268; mftb r4,269
+    CHECK(r.ok && r.code.contains("r3 = rt::mftb(c, 268);") && r.code.contains("r4 = rt::mftb(c, 269);"));
+}
+
+// qilin_tests --paired-model <cases>: guest.hpp's arithmetic, conversion and quantisation
+// helpers on each line's operands, for tools/tests/paired_model_test.py, which checks them
+// against the differential test's own model (tools/difftest/paired.py) with no disc. One line
+// out per line in; operands and results are hex bits, and a helper that stops gives "stop":
+//   fadd A B, fsub A B, fmul A C, fdiv A B, fma A C B SUB NEG       (double precision)
+//   fadds A B, fsubs A B, fmuls A C, fdivs A B, fmas A C B SUB NEG, frsp B
+//   lfs W (the double), stfs D (the word)
+//   psq_l GQR W MEM -> ps0 ps1; psq_st GQR W PS0 PS1 MEM -> MEM after the store
+// MEM is 16 bytes at guest address 0x1000, the access's EA.
+int run_paired_model(const char* path) {
+    std::ifstream file(path);
+    if (!file) {
+        std::println(stderr, "cannot open {}", path);
+        return 2;
+    }
+    std::array<uint8_t, 16> mem{};
+    uint8_t* const saved = rt::g_mem;
+    rt::g_mem = mem.data() - 0x1000;  // guest 0x1000-0x100F (unchecked memory in this build)
+    std::string text, out;
+    size_t number = 0;
+    while (std::getline(file, text)) {
+        ++number;
+        if (!text.empty() && text.back() == '\r') text.pop_back();
+        if (text.empty()) continue;
+        std::istringstream fields(text);
+        std::string op;
+        fields >> op;
+        std::vector<std::string> args;
+        for (std::string a; fields >> a;) args.push_back(a);
+        const auto u = [&](size_t i) { return static_cast<uint64_t>(std::stoull(args.at(i), nullptr, 16)); };
+        const auto d = [&](size_t i) { return rt::dbl(u(i)); };
+        const auto w32 = [&](size_t i) { return static_cast<uint32_t>(u(i)); };
+        const auto put_mem = [&](size_t i) {
+            const std::string& h = args.at(i);
+            if (h.size() != 2 * mem.size()) throw std::invalid_argument("memory is 16 bytes");
+            for (size_t k = 0; k < mem.size(); ++k) mem[k] = static_cast<uint8_t>(std::stoul(h.substr(2 * k, 2), nullptr, 16));
+        };
+        const auto mem_hex = [&] {
+            std::string h;
+            for (uint8_t b : mem) h += std::format("{:02X}", b);
+            return h;
+        };
+        const auto bits = [](double x) { return std::format("{:016X}", rt::bits(x)); };
+        std::string result;
+        try {
+            if (op == "fadd") result = bits(rt::fadd(d(0), d(1)));
+            else if (op == "fsub") result = bits(rt::fsub(d(0), d(1)));
+            else if (op == "fmul") result = bits(rt::fmul(d(0), d(1)));
+            else if (op == "fdiv") result = bits(rt::fdiv(d(0), d(1)));
+            else if (op == "fma") result = bits(rt::fma_(d(0), d(1), d(2), u(3) != 0, u(4) != 0));
+            else if (op == "fadds") result = bits(rt::fadds(d(0), d(1)));
+            else if (op == "fsubs") result = bits(rt::fsubs(d(0), d(1)));
+            else if (op == "fmuls") result = bits(rt::fmuls(d(0), d(1)));
+            else if (op == "fdivs") result = bits(rt::fdivs(d(0), d(1)));
+            else if (op == "fmas") result = bits(rt::fmas(d(0), d(1), d(2), u(3) != 0, u(4) != 0));
+            else if (op == "frsp") result = bits(rt::frsp(d(0)));
+            else if (op == "lfs") result = bits(rt::lfs(w32(0)));
+            else if (op == "stfs") result = std::format("{:08X}", rt::stfs(d(0)));
+            else if (op == "psq_l") {
+                put_mem(2);
+                double p0 = 0, p1 = 0;
+                rt::psq_l(p0, p1, 0x1000, u(1) != 0, w32(0), 0);
+                result = bits(p0) + " " + bits(p1);
+            } else if (op == "psq_st") {
+                put_mem(4);
+                rt::psq_st(d(2), d(3), 0x1000, u(1) != 0, w32(0), 0);
+                result = mem_hex();
+            } else {
+                throw std::invalid_argument("unknown operation " + op);
+            }
+        } catch (const rt::Stop&) {
+            result = "stop";
+        } catch (const std::exception& e) {
+            std::println(stderr, "{}:{}: {}", path, number, e.what());
+            rt::g_mem = saved;
+            return 2;
+        }
+        out += result;
+        out += '\n';
+    }
+    rt::g_mem = saved;
+    std::print("{}", out);
+    return 0;
 }
 
 void test_native_memory_polling() {
@@ -2657,6 +2804,16 @@ void test_settings() {
         rt::parse_settings_keeping_going(typo, t, said);
         CHECK(said.size() == 1 && said[0].ends_with("(2 settings under it went back to the default)") && t.audio_volume == 50);
     }
+    // A key set twice: the first kept, the second said; a first that was refused doesn't stop a later one.
+    {
+        std::istringstream in("[display]\ninternal_scale = 2\ninternal_scale = 5\nscanlines = 900\nscanlines = 40\n");
+        rt::Settings d;
+        std::vector<std::string> problems;
+        rt::parse_settings_keeping_going(in, d, problems);
+        CHECK(d.internal_scale == 2 && d.scanlines == 40);
+        CHECK(problems.size() == 2 && problems[0].starts_with("line 3: ") && problems[0].find("set again") != std::string::npos &&
+              problems[1].starts_with("line 4: "));
+    }
     // Sections, keys and the words settings take in any case; a space after "key:"; key names
     // in any case are the same key.
     {
@@ -3228,6 +3385,8 @@ int main(int argc, char** argv) {
         std::println("all tests passed");
         return 0;
     }
+    // qilin_tests --paired-model <cases>: guest.hpp's helpers for tools/tests/paired_model_test.py.
+    if (argc == 3 && std::string_view(argv[1]) == "--paired-model") return run_paired_model(argv[2]);
     test_dpl2();
     test_audio_queue_recovery();
     test_settings();

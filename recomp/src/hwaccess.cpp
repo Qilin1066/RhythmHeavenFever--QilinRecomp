@@ -191,8 +191,13 @@ void transfer(const Insn& in, Regs& r, bool reads_pc) {
         return;
     }
     if (f & (ppc::kFloat | ppc::kPaired)) return;  // FPRs and FPSCR only
-    r.clear(rd);  // everything else: assume both GPR fields may be written
-    r.clear(ra);
+    // Everything else writes the GPR its first operand names: rD, or rA for the logical, rotate
+    // and shift forms, which only read rS (in the rD field). The CR-logical forms name CR bits
+    // there, no GPR. (Clearing both fields lost a FIFO base that an rlwinm or an add only read,
+    // and the FIFO stores through it then went to memory.)
+    const ppc::Opnd first = ppc::spec(in.op).operands[0];
+    if (first == ppc::Opnd::rD) r.clear(rd);
+    else if (first == ppc::Opnd::rA) r.clear(ra);
 }
 
 }  // namespace

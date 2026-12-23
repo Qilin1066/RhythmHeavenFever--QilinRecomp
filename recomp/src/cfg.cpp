@@ -273,12 +273,13 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         }
         return std::nullopt;
     };
-    // mtctr rT, with nothing else writing CTR in between.
+    // mtctr rT, with nothing else writing CTR in between, and no branch into the line after it
+    // (the bctr included): another path there brings a CTR from somewhere else.
     std::optional<uint32_t> mt;
     for (uint32_t p = at; p > lo && !mt;) {
         p -= 4;
         const Insn in = insn(p);
-        if (!in.valid() || ends_straight_line(in)) break;
+        if (!in.valid() || ends_straight_line(in) || branches_to.contains(p + 4)) break;
         if (in.op == Op::mtspr && in.spr() == kCtr) mt = p;
         else if (in.op == Op::bc || in.op == Op::bcctr || in.op == Op::bclr) {
             if (!(in.rd() & 4)) break;  // decrements CTR

@@ -197,7 +197,7 @@ constexpr Row kRows[] = {
     {Op::xor_, X(31, 316), {rA, rD, rB}, kRc},
     {Op::mfspr, X(31, 339), {rD, spr}, 0},
     {Op::lhax, X(31, 343), {rD, rA0, rB}, kLd},
-    {Op::mftb, X(31, 371), {rD, tbr}, 0},
+    {Op::mftb, X(31, 371), {rD, tbr}, kTbr},
     {Op::lhaux, X(31, 375), {rD, rA, rB}, kLd | kRaNotZeroOrRd},
     {Op::sthx, X(31, 407), {rD, rA0, rB}, kSt},
     {Op::orc, X(31, 412), {rA, rD, rB}, kRc},
@@ -377,6 +377,9 @@ bool constraints_hold(uint32_t flags, const Insn& in) {
     if ((flags & kLswx) && (rd == ra || rd == in.rb())) return false;
     if ((flags & kValidBo) && !valid_bo(in.rd())) return false;
     if ((flags & kBoNoDecrement) && !(in.rd() & 4)) return false;
+    // mftb names the time base's two halves only (750CL manual, mftb: any other TBR is an
+    // illegal instruction); lifted code would otherwise read TBL for any other number.
+    if ((flags & kTbr) && in.spr() != 268 && in.spr() != 269) return false;
     return true;
 }
 

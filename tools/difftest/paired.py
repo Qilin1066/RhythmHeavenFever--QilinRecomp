@@ -54,6 +54,11 @@ def to_single(b):
     return d2b(ctypes.c_float(b2d(b)).value)
 
 
+def frsp(b):
+    """frsp: a signalling NaN is quieted first; the rest rounds as single-precision results do."""
+    return to_single(b | 0x0008000000000000 if is_nan(b) else b)
+
+
 def add(a, b, sub=False):
     if is_nan(a) or is_nan(b):
         return nan_of(a, b)
@@ -110,8 +115,8 @@ def fma(a, c, b, sub, neg):
         else:
             try:
                 r = float(exact)
-            except OverflowError:
-                r = math.copysign(math.inf, exact)
+            except OverflowError:  # rounds past the largest double (copysign would convert exact again)
+                r = math.inf if exact > 0 else -math.inf
     if neg:
         r = -r
     return d2b(r)
@@ -176,7 +181,7 @@ class Paired:
         if t == 0:
             w = double_to_single_bits(b)
             if w & 0x7F800000 == 0 and b & ~SIGN:
-                w = 0  # a denormal stores 0.0
+                w &= 0x80000000  # a denormal stores a zero of its sign, as the 750CL
             return self.write(ea, struct.pack(">I", w))
         lo, hi = LIMITS[t]
         if is_nan(b):
@@ -281,10 +286,10 @@ class Paired:
             r = (s(fma(A0, C0, B0, False, False)), s(fma(A1, C0, B1, False, False)))
         elif x5 == 15:
             r = (s(fma(A0, C1, B0, False, False)), s(fma(A1, C1, B1, False, False)))
-        elif x5 == 10:  # ps_sum0
-            r = (s(add(A0, B1)), C1)
+        elif x5 == 10:  # ps_sum0: the lane taken from frC is rounded to single too, as frsp does
+            r = (s(add(A0, B1)), frsp(C1))
         elif x5 == 11:  # ps_sum1
-            r = (C0, s(add(A0, B1)))
+            r = (frsp(C0), s(add(A0, B1)))
         else:
             return (6, pc, 0xFFFFFFFF)  # not lifted either (ps_sel, estimates, dcbz_l)
         self.set_pair(d, *r)
