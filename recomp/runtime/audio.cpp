@@ -191,7 +191,13 @@ QILIN_NATIVE(AIStartDMA) {
 // The DMA interrupt comes when a buffer has played out: AX asks at that
 // moment, so nothing is left.
 QILIN_NATIVE(AIGetDMABytesLeft) { c.r[3] = 0; }
-QILIN_NATIVE(AIGetDMAStartAddr) { c.r[3] = ai.start; }
+// The registers' address, as the SDK reads it back: physical (their 32-byte
+// form, MEM2 from 0x10000000), not the cached address the buffer is played
+// from here. Before, the cached form came back: 0x80000000 more than the
+// registers hold, which a caller converting it (OSPhysicalToCached adds
+// 0x80000000) wrapped to a physical address, or compared with its buffer's
+// physical address and found unequal.
+QILIN_NATIVE(AIGetDMAStartAddr) { c.r[3] = ai.start & 0x1FFFFFE0u; }
 QILIN_NATIVE(AIGetDMALength) { c.r[3] = ai.length; }
 
 // ---- the DSP ----
@@ -211,6 +217,11 @@ void put_half_pair(uint32_t a, uint32_t v) {
     poke16(a + 2, uint16_t(v));
 }
 int16_t clamp16(int64_t v) { return int16_t(std::clamp<int64_t>(v, -32768, 32767)); }
+int32_t clamp32(int64_t v) { return int32_t(std::clamp<int64_t>(v, INT32_MIN, INT32_MAX)); }
+// The DSP reaches main memory by DMA, at physical addresses: an address in
+// any of the CPU's forms (physical, cached, uncached) is the same memory,
+// taken here in its cached form (MEM1 at 0x80000000, MEM2 at 0x90000000).
+uint32_t dsp_cached(uint32_t addr) { return (addr & 0x1FFFFFFFu) | 0x80000000u; }
 
 [[noreturn]] void unsupported(const char* what, uint32_t where) {
     std::fprintf(stderr, "qilin_run: DSP: %s (at %08X): not supported yet\n", what, where);
@@ -225,6 +236,7 @@ constexpr uint32_t kNext = 0, kSrcSelect = 8, kMixerCtrl = 12, kState = 16, kTyp
                    kAdpcmCoefs = 126, kGain = 158, kPredScale = 160, kYn1 = 162, kYn2 = 164, kRatio = 166, kFrac = 170,
                    kHistory = 172, kLoopPredScale = 180, kLoopYn1 = 182, kLoopYn2 = 184, kLpf = 186, kLpfYn1 = 188,
                    kLpfB0 = 190, kLpfA1 = 192, kBiquad = 194;
+constexpr uint32_t kSize = 320;
 constexpr uint16_t kRunning = 1, kStopped = 0;
 constexpr uint16_t kTypeStream = 1;  // the PB's type: 0 a sound, 1 a stream (a ring buffer refilled as it plays)
 // Sample formats (the DSP's codes) and resampler types.
@@ -439,21 +451,30 @@ void aux_round_trip(const Bus& bus, const Aux& aux, unsigned channels, Bus& main
     for (unsigned ch = 0; ch < channels; ++ch)
         for (uint32_t i = 0; i < kFrameSamples; ++i) {
             poke32(aux.in[ch] + 4 * i, uint32_t(bus[ch][i]));
-            main[ch][i] += int32_t((int64_t(int32_t(peek32(aux.out[ch] + 4 * i))) * aux.volume) >> 15);
+            // (Saturating: what an aux callback returns is the game's, and a
+            // loud or broken effect could carry the sum past 32 bits, which
+            // wrapped, a full-scale click of the other sign, and is undefined.)
+            main[ch][i] = clamp32(int64_t(main[ch][i]) + ((int64_t(int32_t(peek32(aux.out[ch] + 4 * i))) * aux.volume) >> 15));
         }
 }
 
 Dpl2Encoder<kFrameSamples> g_dpl2;  // dpl2.hpp
 Mode g_last_mode = Mode::stereo;
 
-// An address in the command list (two halves, physical): a buffer in MEM1 or
-// MEM2. Zero, or one outside guest memory, stops rather than becoming a
-// write into low memory.
-uint32_t list_addr(uint32_t at, uint32_t list) {
+// An address in the command list (two halves, physical): a buffer of `bytes`
+// in MEM1 or MEM2. Zero, or a buffer that doesn't lie wholly in guest memory,
+// stops rather than becoming a write into low memory or past the end of
+// MEM1 or MEM2 (before, only its first 4 bytes were checked, and the frame
+// wrote up to 1152 bytes from there).
+uint32_t list_addr(uint32_t at, uint32_t list, uint32_t bytes) {
     const uint32_t phys = half_pair(at);
-    if (phys == 0 || !guest_range_ok(phys | 0x80000000u, 4)) unsupported("an address in the command list", list);
-    return phys | 0x80000000u;
+    if (phys == 0 || !guest_range_ok(dsp_cached(phys), bytes)) unsupported("an address in the command list", list);
+    return dsp_cached(phys);
 }
+// The buffers' sizes: a channel is 96 32-bit samples; a stereo aux buffer
+// holds L, R and S one after the other; the AI buffer 96 stereo 16-bit
+// samples; a remote speaker's 18 16-bit samples (6 kHz).
+constexpr uint32_t kChannelBytes = kFrameSamples * 4, kRemoteSamples = 18;
 // One frame. AX's command list (__AXNextFrame; 16-bit words, addresses as
 // two halves):
 //   0 studio | 1, 2, 3 mix buffer set-up (stereo, surround, Pro Logic II)
@@ -468,11 +489,16 @@ uint32_t list_addr(uint32_t at, uint32_t list) {
 // output and aux commands are the same for stereo and surround. So stereo
 // has no main S channel: what reaches S (AXFX's reverb writes L, R and S in
 // every mode but Pro Logic II) isn't heard, as on the console.
-void run_frame(uint32_t list) {
+void run_frame(uint32_t mail) {
     const Timed timed(Section::Mixer);
+    // The DSP takes the list by DMA: whatever form of its address AX mails,
+    // it is that physical memory. Before, the mail was read as a cached
+    // address as it came, so an uncached or physical one read host memory
+    // outside the guest's.
+    const uint32_t list = dsp_cached(mail);
     Bus buses[kBuses] = {};
     Aux aux[kBuses];
-    bool aux_on[kBuses] = {}, mode_set = false;
+    bool aux_on[kBuses] = {}, aux_dpl2[kBuses] = {}, mode_set = false;
     Mode mode = Mode::stereo;
     uint32_t output = 0, remotes[4] = {};
     uint16_t master = 0, output_cmd = 0;
@@ -480,7 +506,12 @@ void run_frame(uint32_t list) {
     uint32_t a = list;
     for (unsigned n = 0;; ++n) {
         if (n > 64) unsupported("a command list with no end", list);
+        // Each command is read only where all of it (its word and its
+        // arguments) lies in guest memory.
+        constexpr uint8_t kArgBytes[15] = {4, 4, 4, 4, 4, 10, 10, 10, 26, 26, 8, 10, 10, 16, 0};
+        if (!guest_range_ok(a, 2)) unsupported("a command list running out of guest memory", list);
         const uint16_t cmd = peek16(a);
+        if (cmd < 15 && !guest_range_ok(a, 2u + kArgBytes[cmd])) unsupported("a command list running out of guest memory", list);
         a += 2;
         if (cmd == 14) break;
         switch (cmd) {
@@ -493,14 +524,14 @@ void run_frame(uint32_t list) {
         // source for its encoding, and this game never asks for it (it maps
         // the console's surround setting to Pro Logic II).
         case 2: unsupported("AX's surround (Pro Logic I) mode", list);
-        case 4: first_pb = list_addr(a, list), a += 4; break;
+        case 4: first_pb = list_addr(a, list, pb::kSize), a += 4; break;
         case 5: case 6: case 7: {
             const unsigned bus = cmd - 4u;
             Aux& x = aux[bus];
             x.volume = peek16(a);
-            const uint32_t in = list_addr(a + 2, list), out = list_addr(a + 6, list);
-            for (unsigned ch = kL; ch <= kS; ++ch) x.in[ch] = in + 384 * ch, x.out[ch] = out + 384 * ch;  // L, R, S
-            aux_on[bus] = true;
+            const uint32_t in = list_addr(a + 2, list, 3 * kChannelBytes), out = list_addr(a + 6, list, 3 * kChannelBytes);
+            for (unsigned ch = kL; ch <= kS; ++ch) x.in[ch] = in + kChannelBytes * ch, x.out[ch] = out + kChannelBytes * ch;  // L, R, S
+            aux_on[bus] = true, aux_dpl2[bus] = false;
             a += 10;
             break;
         }
@@ -508,11 +539,12 @@ void run_frame(uint32_t list) {
             const unsigned bus = cmd - 7u;
             Aux& x = aux[bus];
             x.volume = peek16(a);
-            const uint32_t in = list_addr(a + 2, list);
-            x.in[kL] = in, x.in[kR] = in + 384, x.in[kLs] = in + 768, x.in[kRs] = list_addr(a + 6, list);
-            x.out[kL] = list_addr(a + 10, list), x.out[kR] = list_addr(a + 14, list);
-            x.out[kLs] = list_addr(a + 18, list), x.out[kRs] = list_addr(a + 22, list);
-            aux_on[bus] = true;
+            const uint32_t in = list_addr(a + 2, list, 3 * kChannelBytes);
+            x.in[kL] = in, x.in[kR] = in + kChannelBytes, x.in[kLs] = in + 2 * kChannelBytes;
+            x.in[kRs] = list_addr(a + 6, list, kChannelBytes);
+            x.out[kL] = list_addr(a + 10, list, kChannelBytes), x.out[kR] = list_addr(a + 14, list, kChannelBytes);
+            x.out[kLs] = list_addr(a + 18, list, kChannelBytes), x.out[kRs] = list_addr(a + 22, list, kChannelBytes);
+            aux_on[bus] = true, aux_dpl2[bus] = true;
             a += 26;
             break;
         }
@@ -520,11 +552,11 @@ void run_frame(uint32_t list) {
         case 11: case 12:
             output_cmd = cmd;
             master = peek16(a);
-            output = list_addr(a + 6, list);
+            output = list_addr(a + 6, list, kFrameBytes);
             a += 10;
             break;
         case 13:
-            for (unsigned r = 0; r < 4; ++r) remotes[r] = list_addr(a + 4 * r, list);
+            for (unsigned r = 0; r < 4; ++r) remotes[r] = list_addr(a + 4 * r, list, 2 * kRemoteSamples);
             a += 16;
             break;
         default:
@@ -536,16 +568,27 @@ void run_frame(uint32_t list) {
     const bool dpl2 = mode == Mode::dpl2;
     if ((output_cmd == 12) != dpl2) unsupported("an output command for another mode than the set-up's", list);
     if (dpl2 && aux_on[3]) unsupported("aux C in Pro Logic II", list);
+    // An aux bus given in the other mode's form (AX picks the form by the
+    // mode): its round trip would take channels the command didn't give, a
+    // Pro Logic II one the Rs that a stereo command leaves at address 0, a
+    // write through it into host memory below the guest's.
+    for (unsigned bus = 1; bus < kBuses; ++bus)
+        if (aux_on[bus] && aux_dpl2[bus] != dpl2) unsupported("an aux command for another mode than the set-up's", list);
     if (mode != g_last_mode) {  // no old surround in a new mode
         g_dpl2.reset(), g_last_mode = mode;
         std::fprintf(stderr, "qilin_run: DSP: output %s\n", dpl2 ? "Dolby Pro Logic II" : "stereo");
     }
 
+    // The chain of PBs, each linked by its physical address (0 ends it). A
+    // link to a PB not wholly in guest memory (a voice freed and reused
+    // under the chain, a stray write) stops, naming it; before, it was read
+    // and written wherever it pointed, a crash outside the guest's memory.
     uint32_t p = first_pb;
     for (unsigned n = 0; p != 0x80000000u; ++n) {
         if (n > 256) unsupported("a voice chain that doesn't end", first_pb);
+        if (!guest_range_ok(p, pb::kSize)) unsupported("a voice outside guest memory", p);
         if (peek16(p + pb::kState) == pb::kRunning) mix_voice(p, buses, mode);
-        p = half_pair(p + pb::kNext) | 0x80000000u;
+        p = dsp_cached(half_pair(p + pb::kNext));
     }
     ++stats().dsp_frames;
     for (unsigned bus = 1; bus < kBuses; ++bus)
@@ -567,7 +610,6 @@ void run_frame(uint32_t list) {
         }
     }
     // The remote speakers: silent (no remote speaker output yet; see wpad.cpp).
-    constexpr uint32_t kRemoteSamples = 18;  // 6 kHz
     for (uint32_t r : remotes)
         if (r)
             for (uint32_t i = 0; i < kRemoteSamples; ++i) poke16(r + 2 * i, 0);
