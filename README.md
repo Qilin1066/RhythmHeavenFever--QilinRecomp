@@ -162,7 +162,7 @@ The Wii Remote is held upright. The menu's Controls page rebinds a button by pre
 | Home | Guide | H |
 | D-pad | d-pad or left stick | I, J, K, L, or the Up and Down arrows |
 
-A controller takes the lowest free Wii Remote at its first press and keeps it until it is unplugged, so a second controller plays Wii Remote 2 (Dual Play); rumble reaches each remote's controller. The keyboard and mouse play Wii Remote 1 with the first controller, or Wii Remote 2 with `keyboard_remote = 2` (the Controls page: Dual Play with the keyboard and one controller, which then takes Wii Remote 1).
+A controller takes the lowest free Wii Remote at its first press and keeps it until it is unplugged, so a second controller plays Wii Remote 2 (Dual Play); as on a console, that first press only connects the remote, and the next press is the game's; rumble reaches each remote's controller. The keyboard and mouse play Wii Remote 1 with the first controller, or Wii Remote 2 with `keyboard_remote = 2` (the Controls page: Dual Play with the keyboard and one controller, which then takes Wii Remote 1).
 
 ### Saves and settings
 

@@ -9,7 +9,8 @@
 // PLUS MINUS HOME UP DOWN LEFT RIGHT. Presses are Wii Remote 1's unless the
 // buttons start with the remote's number and a colon: 2:A@20 is player
 // two's A at 20 s, that remote joining with its first press (Dual Play's
-// second player coming in late). A malformed script stops the runtime at
+// second player coming in late), which only wakes it as on a console:
+// 2:A@20,2:A@21 is player two joining, then pressing A. A malformed script stops the runtime at
 // start. Runtime code: no std::format.
 #include "input.hpp"
 #include "script_timing.hpp"

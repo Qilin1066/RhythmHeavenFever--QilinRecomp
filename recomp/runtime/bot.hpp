@@ -22,7 +22,8 @@
 //   buttons (u16, the remote's bits: input.hpp), the remote (u16: 0 for Wii
 //   Remote 1, up to 3; it was padding, sent as 0), from and to (u64 each,
 //   the game's clock). A remote other than the first is there from the
-//   bot's first press on it, as a second player joining. A count of
+//   bot's first press on it, as a second player joining; that press only
+//   wakes the remote, as a console's does, and the next is input. A count of
 //   0xFFFFFFFF ends the run (exit status 0). Runtime code: no std::format.
 #pragma once
 

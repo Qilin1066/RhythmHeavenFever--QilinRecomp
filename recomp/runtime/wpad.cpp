@@ -82,6 +82,15 @@ struct Wpad {
     // button reads released for one report (`release`), then pressed again in the next
     // (`repress`), as two presses on one remote would. `shown`: what the last report gives.
     uint16_t shown[kChannels] = {}, release[kChannels] = {}, repress[kChannels] = {};
+    // The press that woke a remote: a console's remote connects on a press of any button, and
+    // that press is never input (the remote sends its first report a moment later, once the
+    // connection is up). Here the press was given to the game in the report that connected the
+    // remote, before KPAD had the remote's type, so player two's join at Dual Play's game select
+    // also chose there, on a remote the game was still setting up (#4). Each bit stays masked
+    // until it is let go of; its late tap is the same press. Remotes connected at the first
+    // report were already there when the game started, as a console's are, and keep what is held.
+    uint16_t wake[kChannels] = {};
+    bool reported = false;  // the first report has been made
 } wpad;
 
 void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
@@ -126,6 +135,7 @@ void drop_connection(unsigned ch) {
     // A re-press under way goes with the connection: left, its press came at the next report,
     // which connected the remote again at once after WPADDisconnect.
     wpad.release[ch] = wpad.repress[ch] = 0;
+    wpad.wake[ch] = 0;
     host::rumble(ch, false);
 }
 
@@ -151,15 +161,18 @@ void report(Context& c) {
         uint16_t taps = uint16_t(((host::windowed() ? host::take_pad_taps(ch) : 0) | (ch == keyboard_channel() ? key_taps : 0) |
                                   input_taps(ch)) &
                                  kCoreButtons);
+        // (A waking press's tap, late or not, is that press; a bit let go of is input again.)
+        taps = uint16_t(taps & ~wpad.wake[ch]);
+        wpad.wake[ch] = uint16_t(wpad.wake[ch] & wpad.held[ch]);
         const uint16_t late = uint16_t(taps & wpad.untapped[ch]);  // the last report showed this press already
         taps = uint16_t(taps & ~late);
         const uint16_t again = wpad.connected[ch] ? uint16_t(taps & wpad.shown[ch]) : uint16_t(0);
         taps = uint16_t((taps & ~again) | wpad.repress[ch]);
         // (A re-press is a tap of its own: the bit let go of for one report comes back with it.)
-        untapped[ch] = uint16_t(wpad.held[ch] & ~wpad.shown[ch] & ~taps);
+        untapped[ch] = uint16_t(wpad.held[ch] & ~wpad.shown[ch] & ~taps & ~wpad.wake[ch]);
         wpad.release[ch] = again, wpad.repress[ch] = again;
         wpad.taps[ch] = taps;
-        wpad.shown[ch] = uint16_t((wpad.held[ch] | taps) & ~again);
+        wpad.shown[ch] = uint16_t((wpad.held[ch] | taps) & ~again & ~wpad.wake[ch]);
     }
     for (unsigned ch = 0; ch < kChannels; ++ch) {
         const bool present = input_present(ch);
@@ -175,20 +188,27 @@ void report(Context& c) {
             }
         } else if (!wpad.connected[ch] && !wpad.disconnecting[ch]) {
             const bool pressed = (wpad.held[ch] | taps) != 0;
-            if (joined || (pressed && !wpad.wait_for_release[ch])) connect(c, ch);
+            if (joined || (pressed && !wpad.wait_for_release[ch])) {
+                connect(c, ch);
+                // The press that woke it isn't input (see `wake`); one connected at the first
+                // report was there from the start.
+                if (wpad.reported) {
+                    wpad.wake[ch] = uint16_t(wpad.held[ch] | taps);
+                    wpad.shown[ch] = 0;
+                }
+            }
             if (!pressed) wpad.wait_for_release[ch] = false;
         }
-        // The next report replaces these taps. Let KPAD read a tap that arrived
-        // in the same report as a new connection.
-        const bool sampled = wpad.connected[ch] && (was_connected || taps) && wpad.sampling_cb[ch];
-        // (Only a press KPAD was given is one whose late tap is the same press: a remote joining
-        // on a held press isn't sampled in its first report, and its tap is the next report's.)
+        // A remote's first sample comes at the report after it connected, as KPAD has its
+        // connect callback first (the wake press isn't one of its buttons).
+        const bool sampled = wpad.connected[ch] && was_connected && wpad.sampling_cb[ch];
         wpad.untapped[ch] = sampled ? untapped[ch] : 0;
         if (sampled) {
             ++stats().remote_reports;
             call_back(c, wpad.sampling_cb[ch], ch, 0);
         }
     }
+    wpad.reported = true;
 }
 
 uint32_t channel(const Context& c) {

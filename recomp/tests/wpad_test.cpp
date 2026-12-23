@@ -48,7 +48,8 @@ Settings& settings() {
 }
 unsigned settings_saves = 0;
 void save_settings_later() { ++settings_saves; }
-uint64_t time_base() { return 0; }
+uint64_t g_now = 0;  // the time base, for QILIN_INPUT's schedule
+uint64_t time_base() { return g_now; }
 
 void post_interrupt(std::function<void(Context&)> handler, uint64_t) { pending = std::move(handler); }
 size_t add_periodic(uint64_t, std::function<void(Context&)> handler) {
@@ -80,6 +81,13 @@ void rumble(unsigned ch, bool on) { motor[ch] = on; }
 }  // namespace qilin::rt
 
 int main() {
+    // A scripted Dual Play late join on Wii Remote 4 (played at the end): the first press wakes the
+    // remote, the second is the player's A.
+#ifdef _WIN32
+    _putenv_s("QILIN_INPUT", "4:A@100,4:A@101");
+#else
+    setenv("QILIN_INPUT", "4:A@100,4:A@101", 1);
+#endif
     // The game's buffers in MEM1 (WPAD checks that they lie in guest memory).
     constexpr uint32_t status = 0x80000100u, connect_cb = 1, sample_cb = 2;
     constexpr uint32_t absent = static_cast<uint32_t>(kErrNoController);
@@ -135,7 +143,14 @@ int main() {
     periodic(c);
     held[1] = kButtonB;
     periodic(c);
-    check(read(1) == kButtonB, "a fresh press reconnects a guest-disconnected remote");
+    check(read(1) == 0 && peek8(status + kStatusErr) == 0, "a fresh press reconnects a guest-disconnected remote, as no input");
+    periodic(c);
+    check(read(1) == 0, "the waking press stays out while it is held");
+    held[1] = 0;
+    periodic(c);
+    held[1] = kButtonB;
+    periodic(c);
+    check(read(1) == kButtonB, "once let go of, the button is input again");
 
     // [controls] keyboard_remote = 2: the keyboard plays Wii Remote 2 (Dual Play with one
     // controller), which stays connected with no pad there.
@@ -177,10 +192,15 @@ int main() {
     plugged[1] = true;
     host::pad_taps[1] = kButtonA;
     periodic(c);
-    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}} && read(1) == kButtonA,
-          "a tap that joins player two connects the remote and delivers the tap in the same report");
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}} && read(1) == 0,
+          "a tap that joins player two connects the remote, with no sample in that report");
+    events.clear();
     periodic(c);
-    check(read(1) == 0, "the joining tap is not replayed");
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}} && read(1) == 0,
+          "the joining tap is never given to the game (a console's waking press isn't input)");
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(read(1) == kButtonA, "the next tap is player two's A");
 
     c.r[3] = 1;
     qilin_native_WPADDisconnect(c);
@@ -189,8 +209,32 @@ int main() {
     events.clear();
     host::pad_taps[1] = kButtonB;
     periodic(c);
-    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}} && read(1) == kButtonB,
-          "a fresh tap also reconnects a guest-disconnected remote");
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, 0}} && read(1) == 0,
+          "a fresh tap also reconnects a guest-disconnected remote, as no input");
+    periodic(c);
+    check(read(1) == 0, "nor in the report after");
+
+    // A remote joining on a press still held: masked until let go of, its late tap the same press,
+    // while another button pressed meanwhile is input.
+    plugged[1] = false;
+    periodic(c);
+    plugged[1] = true;
+    held[1] = kButtonA;
+    periodic(c);
+    check(read(1) == 0, "a held joining press isn't input");
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(read(1) == 0, "nor is its late tap");
+    held[1] = kButtonA | kButtonB;
+    periodic(c);
+    check(read(1) == kButtonB, "another button pressed while it is held is");
+    held[1] = 0;
+    periodic(c);
+    held[1] = kButtonA;
+    periodic(c);
+    check(read(1) == kButtonA, "and a new press of the waking button is");
+    held[1] = 0;
+    periodic(c);
 
     // A bot's press shorter than a report (from and to between two of them): the next report
     // has it on Wii Remote 1, and the one after doesn't.
@@ -332,7 +376,7 @@ int main() {
     deliver(c);
     host::pad_taps[1] = kButtonB;
     periodic(c);
-    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, absent}, {sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}},
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, absent}, {sample_cb, 0, 0}, {connect_cb, 1, 0}},
           "a remote connects again only after its disconnect callback");
     deliver(c);
 
@@ -375,8 +419,13 @@ int main() {
     bot::bot_taps[2] = kButtonA;
     events.clear();
     periodic(c);
-    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}, {connect_cb, 2, 0}, {sample_cb, 2, 0}} && read(2) == kButtonA,
-          "the bot's first press on Wii Remote 3 connects it with that press");
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}, {connect_cb, 2, 0}} && read(2) == 0,
+          "the bot's first press on Wii Remote 3 wakes it, as no input");
+    periodic(c);
+    check(read(2) == 0, "the bot's waking press isn't replayed");
+    bot::bot_taps[2] = kButtonA;
+    periodic(c);
+    check(read(2) == kButtonA, "the bot's next press on Wii Remote 3 is its A");
 
     // Only a core remote's bits: none a remote with nothing attached can't send.
     bot::bot_taps[0] = uint16_t(0x2000 | 0x0040 | kButton1);
@@ -399,6 +448,33 @@ int main() {
               script[2].buttons == kButtonHome && script[2].to == 9.5,
           "a script written with spaces or in lower case is read");
     check(!parse_input_script("A@5 x", script, bad) && bad == "A@5 x", "but not a space inside a time");
+
+    // QILIN_INPUT=4:A@100,4:A@101: Wii Remote 4 joins late at its first press, which only wakes it;
+    // the second press is the game's.
+    c.r[3] = 3, c.r[4] = connect_cb;
+    qilin_native_WPADSetConnectCallback(c);
+    c.r[3] = 3, c.r[4] = sample_cb;
+    qilin_native_WPADSetSamplingCallback(c);
+    const auto at = [&](double seconds) {
+        g_now = uint64_t(seconds * double(kTimeBaseHz));
+        events.clear();
+        periodic(c);
+    };
+    at(99.0);
+    check(!wpad.connected[3], "script: Wii Remote 4 waits for its first press");
+    at(100.0);
+    check(std::find(events.begin(), events.end(), Event{connect_cb, 3, 0}) != events.end() && read(3) == 0,
+          "script: the first press connects Wii Remote 4 and isn't input");
+    at(100.05);
+    check(std::find(events.begin(), events.end(), Event{sample_cb, 3, 0}) != events.end() && read(3) == 0,
+          "script: Wii Remote 4 reports from the next report, its waking press still held out");
+    at(100.5);
+    check(read(3) == 0, "script: nothing after the press ends");
+    at(101.0);
+    check(read(3) == kButtonA, "script: the second press is player four's A");
+    at(101.5);
+    check(read(3) == 0, "script: and it ends");
+    if (pending) deliver(c);  // (Wii Remote 4's extension callback)
 
     // ---- the remote's speaker ----
     {
