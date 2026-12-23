@@ -4,10 +4,11 @@
 // The remote: WPAD drives KPAD through two callbacks, as KPAD's code shows:
 // the connect callback (chan, 0 connected / else disconnected) and, once
 // connected, the sampling callback for every report, in which KPAD reads
-// the latest status with WPADRead. Channel 0 also accepts scripted input,
-// and the keyboard and touch unless they play channel 1 (keyboard_channel:
-// Dual Play with one controller). Other channels follow their own host
-// gamepads.
+// the latest status with WPADRead. Each report is one sample of the remote's
+// buttons, taken as it is made: every read until the next gives the same.
+// Every channel follows its own host gamepad and scripted or bot input; the
+// keyboard and touch play channel 0, or channel 1 (keyboard_channel: Dual
+// Play with one controller).
 //
 // Nothing is made up for motion or the pointer: the pointer sees no IR
 // objects (the remote isn't aimed at the sensor bar), acceleration and its
@@ -52,10 +53,24 @@ struct Wpad {
     bool initialised = false, by_kpad = false, motor_enabled = true;
     uint32_t connect_cb[kChannels] = {}, sampling_cb[kChannels] = {}, extension_cb[kChannels] = {};
     bool connected[kChannels] = {}, present[kChannels] = {}, wait_for_release[kChannels] = {};
-    bool speaker_on[kChannels] = {};
+    // WPADDisconnect's connection still dropping: its callback (chan, no controller) is yet to
+    // come, and the remote can't connect again before it has (it did, and the late callback then
+    // told KPAD a connected remote had gone).
+    bool disconnecting[kChannels] = {};
+    bool speaker_on[kChannels] = {}, motor[kChannels] = {};
+    uint8_t led[kChannels] = {};  // the player LEDs lit (WPADControlLed; WPADGetInfoAsync's +21)
     bool rumble_setting = true;  // the settings' rumble as last taken: the menu's change is seen (motor_on)
     uint32_t format[kChannels] = {};
     bool dpd[kChannels] = {};
+    // What the host held on each channel as the report was made, read before its taps are taken
+    // (WPADRead used to read the host again at each read, so two reads in one report could
+    // differ, and a press landing between taking the taps and reading was shown at once and its
+    // tap counted again at the next report, as a second press).
+    uint16_t held[kChannels] = {};
+    // Bits the last report showed from held alone, before their own tap had come: the host
+    // makes a press held a moment before it adds its tap, and a report in between saw the press
+    // with no tap. That tap, in the next report, is the same press, not another.
+    uint16_t untapped[kChannels] = {};
     // Each channel's taps since the last report, shown by every read until the next one: a
     // button pressed and let go within a report's 5 ms is still a press. Its controller's
     // (host::take_pad_taps), the keyboard's on the keyboard's channel (host::take_key_taps), and
@@ -64,7 +79,7 @@ struct Wpad {
     // A press of a button another input already holds (A on Space, held, and A on Right
     // Shift, tapped): ORed into a held bit it was no new press, and KPAD saw none. Such a
     // button reads released for one report (`release`), then pressed again in the next
-    // (`repress`), as two presses on one remote would. `shown`: what the last read gave.
+    // (`repress`), as two presses on one remote would. `shown`: what the last report gives.
     uint16_t shown[kChannels] = {}, release[kChannels] = {}, repress[kChannels] = {};
 } wpad;
 
@@ -80,6 +95,8 @@ const char* name_of(uint32_t fn) {
 
 void connect(Context& c, unsigned ch) {
     wpad.connected[ch] = true;
+    // WPAD lights the player's LED as the remote connects (WPADGetInfoAsync shows it).
+    wpad.led[ch] = uint8_t(1u << ch);
     // A remote connects sending its core report: a format the game set for an earlier
     // connection is gone with it (KPAD compares what WPADGetDataFormat says with what it wants,
     // and asks again only when they differ).
@@ -102,27 +119,47 @@ void drop_connection(unsigned ch) {
     wpad.connected[ch] = false;
     wpad.dpd[ch] = false;
     wpad.speaker_on[ch] = false;
+    wpad.motor[ch] = false;
+    // A re-press under way goes with the connection: left, its press came at the next report,
+    // which connected the remote again at once after WPADDisconnect.
+    wpad.release[ch] = wpad.repress[ch] = 0;
     host::rumble(ch, false);
 }
+
+bool motor_on();  // (below)
 
 // Deliver hotplug and sampling to KPAD independently for each remote. A guest
 // disconnect leaves the source present, so only a fresh press reconnects it.
 void report(Context& c) {
+    // The rumble switch turned off in the settings menu stops a motor already running (it ran
+    // on until the game next set it), as WPADEnableMotor(FALSE) does.
+    if (!motor_on())
+        for (unsigned ch = 0; ch < kChannels; ++ch)
+            if (wpad.motor[ch]) wpad.motor[ch] = false, host::rumble(ch, false);
+    // What is held first, then the taps: a press that lands in between is then in the taps,
+    // never in held alone with its tap left for the next report.
+    for (unsigned ch = 0; ch < kChannels; ++ch) wpad.held[ch] = uint16_t(input_buttons(ch) & kCoreButtons);
     const uint16_t key_taps = host::windowed() ? host::take_key_taps() : 0;
-    // (A scripted or bot press shorter than a report fell between two of them and was never
-    // read: a QILIN_INPUT press of 3 ms, or a bot's, timed to the game's clock, inside a frame.)
-    const uint16_t scripted_taps = input_taps();
+    uint16_t untapped[kChannels] = {};
     for (unsigned ch = 0; ch < kChannels; ++ch)
     {
-        wpad.taps[ch] = uint16_t((host::windowed() ? host::take_pad_taps(ch) : 0) | (ch == keyboard_channel() ? key_taps : 0) |
-                                 (ch == 0 ? scripted_taps : 0));
-        const uint16_t again = wpad.connected[ch] ? uint16_t(wpad.taps[ch] & wpad.shown[ch]) : uint16_t(0);
-        wpad.taps[ch] = uint16_t((wpad.taps[ch] & ~again) | wpad.repress[ch]);
+        // (A scripted or bot press shorter than a report fell between two of them and was never
+        // read: a QILIN_INPUT press of 3 ms, or a bot's, timed to the game's clock, inside a frame.)
+        uint16_t taps = uint16_t(((host::windowed() ? host::take_pad_taps(ch) : 0) | (ch == keyboard_channel() ? key_taps : 0) |
+                                  input_taps(ch)) &
+                                 kCoreButtons);
+        const uint16_t late = uint16_t(taps & wpad.untapped[ch]);  // the last report showed this press already
+        taps = uint16_t(taps & ~late);
+        const uint16_t again = wpad.connected[ch] ? uint16_t(taps & wpad.shown[ch]) : uint16_t(0);
+        taps = uint16_t((taps & ~again) | wpad.repress[ch]);
+        // (A re-press is a tap of its own: the bit let go of for one report comes back with it.)
+        untapped[ch] = uint16_t(wpad.held[ch] & ~wpad.shown[ch] & ~taps);
         wpad.release[ch] = again, wpad.repress[ch] = again;
+        wpad.taps[ch] = taps;
+        wpad.shown[ch] = uint16_t((wpad.held[ch] | taps) & ~again);
     }
     for (unsigned ch = 0; ch < kChannels; ++ch) {
-        const bool present = ch == 0 ? input_source()
-                                     : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
+        const bool present = input_present(ch);
         const bool joined = present && !wpad.present[ch];
         const bool was_connected = wpad.connected[ch];
         const uint16_t taps = wpad.taps[ch];
@@ -133,14 +170,18 @@ void report(Context& c) {
                 drop_connection(ch);
                 if (const uint32_t cb = wpad.connect_cb[ch]) call_back(c, cb, ch, static_cast<uint32_t>(kErrNoController));
             }
-        } else if (!wpad.connected[ch]) {
-            const bool pressed = (input_buttons(ch) | taps) != 0;
+        } else if (!wpad.connected[ch] && !wpad.disconnecting[ch]) {
+            const bool pressed = (wpad.held[ch] | taps) != 0;
             if (joined || (pressed && !wpad.wait_for_release[ch])) connect(c, ch);
             if (!pressed) wpad.wait_for_release[ch] = false;
         }
         // The next report replaces these taps. Let KPAD read a tap that arrived
         // in the same report as a new connection.
-        if (wpad.connected[ch] && (was_connected || taps) && wpad.sampling_cb[ch]) {
+        const bool sampled = wpad.connected[ch] && (was_connected || taps) && wpad.sampling_cb[ch];
+        // (Only a press KPAD was given is one whose late tap is the same press: a remote joining
+        // on a held press isn't sampled in its first report, and its tap is the next report's.)
+        wpad.untapped[ch] = sampled ? untapped[ch] : 0;
+        if (sampled) {
             ++stats().remote_reports;
             call_back(c, wpad.sampling_cb[ch], ch, 0);
         }
@@ -206,9 +247,7 @@ QILIN_NATIVE(WPADRead) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
         return;
     }
-    const uint16_t buttons = uint16_t((input_buttons(ch) | wpad.taps[ch]) & ~wpad.release[ch]);
-    wpad.shown[ch] = buttons;
-    poke16(st, buttons);
+    poke16(st, wpad.shown[ch]);
     poke8(st + kStatusDev, kDevCore);
 }
 
@@ -304,10 +343,21 @@ QILIN_NATIVE(WPADGetInfoAsync) {
     poke32(info + 12, level <= 1 ? 1 : 0);  // low
     poke32(info + 16, level == 0 ? 1 : 0);  // nearly empty
     poke8(info + 20, level);
-    poke8(info + 21, uint8_t(1u << ch));
+    poke8(info + 21, wpad.led[ch]);
     poke8(info + 22, 0), poke8(info + 23, 0);
     if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, 0); }, kIoLatency);
     c.r[3] = 0;
+}
+
+// WPADControlLed(chan, pattern, callback): which of the remote's player LEDs are lit, as
+// WPADGetInfoAsync then reports them; the callback gets (chan, result) when the remote has done
+// it, the error with none there (the request is turned down at once, as the others').
+QILIN_NATIVE(WPADControlLed) {
+    const uint32_t ch = channel(c), cb = c.r[5];
+    const uint32_t result = wpad.connected[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
+    if (wpad.connected[ch]) wpad.led[ch] = static_cast<uint8_t>(c.r[4]);
+    if (cb) post_interrupt([ch, cb, result](Context& ctx) { call_back(ctx, cb, ch, result); }, kIoLatency);
+    c.r[3] = result;
 }
 
 QILIN_NATIVE(WPADIsDpdEnabled) { c.r[3] = wpad.dpd[channel(c)] ? 1 : 0; }
@@ -334,8 +384,12 @@ QILIN_NATIVE(WPADDisconnect) {
     if (!wpad.connected[ch]) return;
     drop_connection(ch);
     wpad.wait_for_release[ch] = input_buttons(ch) != 0;
-    if (const uint32_t cb = wpad.connect_cb[ch])
-        post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController)); }, kIoLatency);
+    wpad.disconnecting[ch] = true;
+    // (The callback set when it has gone, as WPAD calls the one it has then.)
+    post_interrupt([ch](Context& ctx) {
+        wpad.disconnecting[ch] = false;
+        if (const uint32_t cb = wpad.connect_cb[ch]) call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController));
+    }, kIoLatency);
 }
 // WPADControlMotor(chan, command): rumble on (1) or off (0), on the
 // controller playing the remote (host.cpp), while rumble is enabled and the
@@ -350,13 +404,14 @@ bool motor_on() {
 }
 QILIN_NATIVE(WPADControlMotor) {
     const uint32_t ch = channel(c);
-    host::rumble(ch, c.r[4] == 1 && motor_on() && wpad.connected[ch]);
+    wpad.motor[ch] = c.r[4] == 1 && motor_on() && wpad.connected[ch];
+    host::rumble(ch, wpad.motor[ch]);
 }
 QILIN_NATIVE(WPADEnableMotor) {
     (void)motor_on();
     wpad.motor_enabled = c.r[3] & 0xFF;
     if (!wpad.motor_enabled)
-        for (unsigned ch = 0; ch < kChannels; ++ch) host::rumble(ch, false);
+        for (unsigned ch = 0; ch < kChannels; ++ch) wpad.motor[ch] = false, host::rumble(ch, false);
 }
 QILIN_NATIVE(WPADIsMotorEnabled) { c.r[3] = motor_on() ? 1 : 0; }
 

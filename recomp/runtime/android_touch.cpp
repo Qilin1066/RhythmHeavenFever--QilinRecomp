@@ -53,9 +53,14 @@ void set_menu(bool active) {
 }
 
 void set_buttons(uint32_t held) {
-    const uint32_t before = g_held.exchange(held, std::memory_order_acq_rel);
+    // The press goes into the taps before the buttons are held: the report reads what is held,
+    // then takes the taps, so a press it sees held has its tap in the same report. The other way
+    // round, a report in between saw the finger held with no tap, and the tap came a report later.
+    // (Only this thread writes fingers; the others only let go of everything.)
+    const uint32_t before = g_held.load(std::memory_order_acquire);
     // (Not while the menu has the fingers: a tap there would reach the game as it closed.)
     if (const uint32_t pressed = held & ~before; pressed && !menu_active()) g_taps.fetch_or(pressed, std::memory_order_acq_rel);
+    g_held.store(held, std::memory_order_release);
 }
 
 void configure(bool touch) {

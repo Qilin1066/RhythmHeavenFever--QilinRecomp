@@ -58,9 +58,11 @@ size_t add_periodic(uint64_t, std::function<void(Context&)> handler) {
 
 namespace bot {
 bool active() { return false; }
-uint16_t buttons() { return 0; }
-uint16_t bot_taps = 0;
-uint16_t take_taps() { return std::exchange(bot_taps, uint16_t{0}); }
+uint16_t buttons(unsigned) { return 0; }
+std::array<uint16_t, kChannels> bot_taps{};
+std::array<bool, kChannels> bot_joined{};
+uint16_t take_taps(unsigned ch) { return std::exchange(bot_taps[ch], uint16_t{0}); }
+bool joined(unsigned ch) { return bot_joined[ch]; }
 }  // namespace bot
 namespace host {
 bool windowed() { return true; }
@@ -144,6 +146,7 @@ int main() {
     check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}}, "the keyboard keeps Wii Remote 2 connected");
     check(read(0) == kButtonA && read(1) == kButtonPlus, "the keyboard plays Wii Remote 2 alone, the pad Wii Remote 1");
     settings().keyboard_remote = 1;
+    periodic(c);
     check(read(0) == (kButtonA | kButtonPlus) && read(1) == 0, "back on Wii Remote 1");
 
     // A key pressed and let go between two reports: every read of the next report has it, and
@@ -190,7 +193,7 @@ int main() {
 
     // A bot's press shorter than a report (from and to between two of them): the next report
     // has it on Wii Remote 1, and the one after doesn't.
-    bot::bot_taps = kButton2;
+    bot::bot_taps[0] = kButton2;
     periodic(c);
     check((read(0) & kButton2) && !(read(1) & kButton2), "a bot's press between reports is pressed for the next, on remote 1");
     periodic(c);
@@ -272,5 +275,128 @@ int main() {
     c.r[3] = 0;
     qilin_native_WPADSaveConfig(c);
     check(settings_saves == 1, "an unchanged config isn't written again");
+
+    // Each report is one sample: reads until the next report give the same, whatever the host
+    // does in between.
+    periodic(c);
+    held[1] = kButtonA;
+    periodic(c);
+    held[1] = 0;
+    check(read(1) == kButtonA && read(1) == kButtonA, "a report's reads all give what it sampled");
+    periodic(c);
+    check(read(1) == 0, "the next report samples the host again");
+
+    // The host makes a press held a moment before it adds its tap: a report in between shows the
+    // press from held, and the tap the next report takes is that same press, not a second one.
+    held[1] = kButtonA;
+    periodic(c);
+    check(read(1) == kButtonA, "a press seen held before its tap is pressed");
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(read(1) == kButtonA, "its late tap doesn't let go of it and press it again");
+    // A real second press of a button another input holds still lets go for a report.
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    const uint16_t released = read(1);
+    periodic(c);
+    check(released == 0 && read(1) == kButtonA, "a tap of a held button is still a second press");
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    check(read(1) == 0, "and the next tap of it a third");
+    periodic(c);
+
+    // A re-press under way when the game disconnects the remote isn't a press after it.
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    held[1] = 0;
+    c.r[3] = 1;
+    qilin_native_WPADDisconnect(c);
+    deliver(c);
+    events.clear();
+    periodic(c);
+    periodic(c);
+    check(read(1) == 0 && peek8(status + kStatusErr) == 0xff && events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 0, 0}},
+          "a pending re-press doesn't reconnect a disconnected remote");
+
+    // WPADDisconnect's callback comes a moment later: a press in between doesn't connect the remote
+    // again before it (KPAD was told the remote was gone after it had come back).
+    host::pad_taps[1] = kButtonA;
+    periodic(c);
+    deliver(c);  // (its extension callback)
+    events.clear();
+    c.r[3] = 1;
+    qilin_native_WPADDisconnect(c);
+    host::pad_taps[1] = kButtonB;
+    periodic(c);
+    deliver(c);
+    host::pad_taps[1] = kButtonB;
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {connect_cb, 1, absent}, {sample_cb, 0, 0}, {connect_cb, 1, 0}, {sample_cb, 1, 0}},
+          "a remote connects again only after its disconnect callback");
+    deliver(c);
+
+    // The rumble switch turned off in the settings menu stops a motor that is running.
+    settings().rumble = true;
+    c.r[3] = 1, c.r[4] = 1;
+    qilin_native_WPADControlMotor(c);
+    check(motor[1], "the motor runs");
+    settings().rumble = false;
+    periodic(c);
+    check(!motor[1], "switching rumble off in the menu stops it at the next report");
+    settings().rumble = true;
+
+    // The player LEDs: Wii Remote 2's once it connects, then what WPADControlLed sets.
+    const auto leds = [&](unsigned ch) {
+        c.r[3] = ch, c.r[4] = status, c.r[5] = 0;
+        qilin_native_WPADGetInfoAsync(c);
+        return peek8(status + 21);
+    };
+    check(leds(1) == 0x2, "a connected remote lights its player's LED");
+    c.r[3] = 1, c.r[4] = 0x9, c.r[5] = info_cb;
+    qilin_native_WPADControlLed(c);
+    check(c.r[3] == 0 && leds(1) == 0x9, "WPADControlLed sets the LEDs");
+    events.clear();
+    deliver(c);
+    check(events == std::vector<Event>{{info_cb, 1, 0}}, "and completes through its callback");
+    c.r[3] = 3, c.r[4] = 0x1, c.r[5] = 0;
+    qilin_native_WPADControlLed(c);
+    check(c.r[3] == absent, "no LEDs to set with no remote");
+
+    // The bot plays another remote: it joins at the bot's first press there.
+    c.r[3] = 2, c.r[4] = connect_cb;
+    qilin_native_WPADSetConnectCallback(c);
+    c.r[3] = 2, c.r[4] = sample_cb;
+    qilin_native_WPADSetSamplingCallback(c);
+    events.clear();
+    periodic(c);
+    check(events.size() == 2, "nothing plays Wii Remote 3 yet");
+    bot::bot_joined[2] = true;
+    bot::bot_taps[2] = kButtonA;
+    events.clear();
+    periodic(c);
+    check(events == std::vector<Event>{{sample_cb, 0, 0}, {sample_cb, 1, 0}, {connect_cb, 2, 0}, {sample_cb, 2, 0}} && read(2) == kButtonA,
+          "the bot's first press on Wii Remote 3 connects it with that press");
+
+    // Only a core remote's bits: none a remote with nothing attached can't send.
+    bot::bot_taps[0] = uint16_t(0x2000 | 0x0040 | kButton1);
+    periodic(c);
+    const uint16_t core = read(0);
+    check((core & kButton1) && !(core & 0x2040), "bits a core remote doesn't have are dropped");
+
+    // QILIN_INPUT's remote number.
+    std::vector<ScriptedPress> script;
+    std::string bad;
+    check(parse_input_script("2:A+B@20,A@1:0.5,4:HOME@3", script, bad) && script.size() == 3 && script[0].channel == 1 &&
+              script[0].buttons == (kButtonA | kButtonB) && script[0].from == 20.0 && script[1].channel == 0 &&
+              script[2].channel == 3 && script[2].buttons == kButtonHome,
+          "a press can name its remote");
+    for (const char* wrong : {"5:A@1", "0:A@1", ":A@1", "12:A@1", "A:1@1", "2:@1", "2:A"})
+        check(!parse_input_script(wrong, script, bad) && bad == wrong, "a remote that isn't 1-4 is refused");
+    // Spaces around the parts and names, and lower case.
+    check(parse_input_script("a@5, b+A@8 , 2: home@9:0.5 ", script, bad) && script.size() == 3 && script[0].buttons == kButtonA &&
+              script[1].buttons == (kButtonA | kButtonB) && script[1].from == 8.0 && script[2].channel == 1 &&
+              script[2].buttons == kButtonHome && script[2].to == 9.5,
+          "a script written with spaces or in lower case is read");
+    check(!parse_input_script("A@5 x", script, bad) && bad == "A@5 x", "but not a space inside a time");
     return failures != 0;
 }

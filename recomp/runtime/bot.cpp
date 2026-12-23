@@ -15,6 +15,7 @@
 #endif
 
 #include "guest.hpp"
+#include "input.hpp"
 #include "native.hpp"
 
 namespace qilin::rt::bot {
@@ -24,9 +25,14 @@ void (*at_end)() = nullptr;
 namespace {
 
 constexpr uint32_t kVersion = 1, kSampleRate = 32000, kEnd = 0xFFFFFFFFu;
+constexpr unsigned kRemotes = 4;
+// Presses that were over this long before the first report (one report's time) are dropped
+// there, not delivered.
+constexpr uint64_t kReportTicks = kTimeBaseHz / 200;
 
 struct Press {
     uint16_t buttons;
+    uint16_t channel;
     uint64_t from, to;
     bool reported = false;  // a remote report has seen it begin (take_taps)
 };
@@ -37,6 +43,8 @@ struct State {
     std::vector<int16_t> audio;  // since the last frame
     uint64_t audio_first = 0, audio_count = 0, audio_started = 0;
     std::vector<Press> presses;
+    bool taken[kRemotes] = {};   // a report has taken this remote's taps before
+    bool joined[kRemotes] = {};  // a press on this remote has begun
 } g;
 
 [[noreturn]] void broken(const char* what) {
@@ -128,9 +136,12 @@ void frame(uint64_t number, const uint8_t* rgba, uint32_t w, uint32_t h) {
     if (count > 4096) broken("it sent a malformed answer");
     std::vector<Press> presses(count);
     for (Press& p : presses) {
-        uint16_t pad = 0;
-        get(&p.buttons, 2), get(&pad, 2), get(&p.from, 8), get(&p.to, 8);
+        get(&p.buttons, 2), get(&p.channel, 2), get(&p.from, 8), get(&p.to, 8);
         if (p.to < p.from) broken("it sent a press that ends before it starts");
+        if (p.channel >= kRemotes) broken("it sent a press for a remote past the fourth");
+        // (Only what a core remote can press: a stray bit read as a Nunchuk's Z or C, on a
+        // remote with nothing attached.)
+        p.buttons &= kCoreButtons;
     }
     const uint64_t now = time_base();
     std::lock_guard l(g.lock);
@@ -140,27 +151,40 @@ void frame(uint64_t number, const uint8_t* rgba, uint32_t w, uint32_t h) {
     g.presses.insert(g.presses.end(), presses.begin(), presses.end());
 }
 
-uint16_t take_taps() {
-    if (!active()) return 0;
+uint16_t take_taps(unsigned channel) {
+    if (!active() || channel >= kRemotes) return 0;
     const uint64_t now = time_base();
     std::lock_guard l(g.lock);
+    // The first report comes once WPAD has started, after frames the bot may already have
+    // pressed in: what was over by then was made with no remote there to see it, and was all
+    // delivered together in that one report.
+    const bool first = !g.taken[channel];
+    g.taken[channel] = true;
     uint16_t taps = 0;
     for (Press& p : g.presses)
-        if (!p.reported && now >= p.from) {
-            taps |= p.buttons;
+        if (p.channel == channel && !p.reported && now >= p.from) {
             p.reported = true;
+            g.joined[channel] = true;
+            if (first && p.to <= now && now - p.to >= kReportTicks) continue;
+            taps |= p.buttons;
         }
     return taps;
 }
 
-uint16_t buttons() {
-    if (!active()) return 0;
+uint16_t buttons(unsigned channel) {
+    if (!active() || channel >= kRemotes) return 0;
     const uint64_t now = time_base();
     std::lock_guard l(g.lock);
     uint16_t held = 0;
     for (const Press& p : g.presses)
-        if (now >= p.from && now < p.to) held |= p.buttons;
+        if (p.channel == channel && now >= p.from && now < p.to) held |= p.buttons;
     return held;
+}
+
+bool joined(unsigned channel) {
+    if (!active() || channel >= kRemotes) return false;
+    std::lock_guard l(g.lock);
+    return g.joined[channel];
 }
 
 }  // namespace qilin::rt::bot
