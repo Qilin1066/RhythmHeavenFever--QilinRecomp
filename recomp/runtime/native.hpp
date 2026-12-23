@@ -30,9 +30,11 @@ struct NativeEntry {
 };
 extern const NativeEntry g_natives[];
 extern const size_t g_native_count;
-// Called before every native while set (it throws Stop to refuse one): GX
-// sets it while a display list is recorded (gx_fifo.cpp).
-using NativeGuard = void (*)(Context& c, const NativeEntry& e);
+// While set, every native goes through it, given the native's function to call: it may call it
+// and then look at what it did, do something else in its place, or throw Stop to refuse it. GX
+// sets it while a display list is recorded (gx_fifo.cpp: the calls become register loads in the
+// list).
+using NativeGuard = void (*)(Context& c, const NativeEntry& e, Fn fn);
 extern NativeGuard g_native_guard;
 
 // Generated (symbols.cpp): every named function, by address. For reports,

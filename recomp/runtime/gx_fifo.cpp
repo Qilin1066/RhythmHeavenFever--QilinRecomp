@@ -7,9 +7,14 @@
 // what a list made by the SDK's setters, or a model's material list, sets.
 // A register not decoded, or data outside a draw, stops: guessing would
 // draw wrong without a word. Runtime code: no std::format.
+#include <algorithm>
+#include <array>
 #include <bit>
+#include <bitset>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 
 #include "coherence.hpp"
 #include "gx.hpp"
@@ -70,15 +75,26 @@ struct Stream {
 
 // GXBeginDisplayList .. GXEndDisplayList: the command stream goes to guest
 // memory instead of the GPU, as the console's FIFO does when pointed at a
-// buffer. Only draws are recorded (GXBegin and the vertex bytes after it,
-// which is what GXCallDisplayList decodes and all the game records: RFL's
-// Mii models); any other GX call while recording stops (native.cpp asks
-// recording_guard), since it would have to be serialised as well.
+// buffer: draws (GXBegin and the vertex bytes after it) and the state the GX
+// calls in between set, as the register loads the SDK's setters write
+// (CP, XF and BP: record_state below), which GXCallDisplayList decodes back.
+// The SDK keeps its own state around a list (GXInit's display-list save
+// context): what the calls set while recording is put back at
+// GXEndDisplayList, so it reaches the GPU only when the list is called. A call
+// whose effect no register load carries stops, naming it.
+struct Registers;
 struct Recording {
     bool on = false;
     bool overflowed = false;  // more was recorded than the buffer holds
     uint32_t start = 0, size = 0, pos = 0;
-} g_rec;
+};
+Recording g_rec;
+State& saved_state() {  // the state at GXBeginDisplayList, put back at GXEndDisplayList
+    static State saved;
+    return saved;
+}
+void recording_guard(Context& c, const NativeEntry& e, Fn fn);
+void begin_recording_state();
 
 // A list that outgrows its buffer goes on being recorded into nothing, and GXEndDisplayList
 // returns 0 for it, as the SDK's does (the FIFO wrapped): a game can make a larger buffer and
@@ -197,15 +213,6 @@ QILIN_NATIVE(GXBegin) {
     begin(static_cast<uint8_t>(prim), static_cast<uint8_t>(vf), static_cast<uint16_t>(c.r[5]), c.lr - 4);
 }
 
-// While recording, the other GX calls stop: they would have to go into the
-// list too, and only draws are recorded yet.
-void recording_guard(Context& c, const NativeEntry& e) {
-    if (std::strcmp(e.library, "gx") != 0 || std::strcmp(e.name, "GXBegin") == 0 || std::strcmp(e.name, "GXEndDisplayList") == 0)
-        return;
-    std::fprintf(stderr, "qilin_run: GX: %s while a display list is recorded (only draws are recorded yet)\n", e.name);
-    throw Stop{Stop::Unsupported, c.lr - 4, e.addr};
-}
-
 // GXBeginDisplayList(list, size): commands go to the list from here.
 QILIN_NATIVE(GXBeginDisplayList) {
     const uint32_t list = c.r[3], size = c.r[4];
@@ -218,7 +225,9 @@ QILIN_NATIVE(GXBeginDisplayList) {
         throw Stop{Stop::Unsupported, c.lr - 4, list};
     }
     require_guest_range(list, size, c.lr - 4, "GXBeginDisplayList's list");
-    g_rec = {true, false, list, size, 0};
+    g_rec.on = true, g_rec.overflowed = false, g_rec.start = list, g_rec.size = size, g_rec.pos = 0;
+    saved_state() = state();
+    begin_recording_state();
     g_native_guard = recording_guard;
 }
 
@@ -239,6 +248,7 @@ QILIN_NATIVE(GXEndDisplayList) {
     note_guest_write(g_rec.start, g_rec.pos);
     g_rec.on = false;
     g_native_guard = nullptr;
+    state() = saved_state();  // what the list's calls set reaches the GPU when it is called
     c.r[3] = g_rec.overflowed ? 0 : g_rec.pos;
 }
 
@@ -257,6 +267,77 @@ struct Fields {
 };
 
 uint32_t g_bp_mask = 0xFFFFFFu;  // BP 0xFE: the bits the next BP write changes
+
+// The registers an EFB copy reads at its trigger (BP 0x52), written before it: the source's corner
+// and size, the destination's address and stride. They aren't the API's: the SDK writes them at
+// each GXCopyDisp and GXCopyTex from its own copy settings, which a copy in a list leaves as they
+// were. And BP 0x64, the TLUT a TLUT load (0x65) copies from.
+struct CopyRegs {
+    uint32_t src = 0, size = 0, addr = 0, stride = 0;
+} g_copy;
+uint32_t g_tlut_src = 0;
+
+// The plain copy filter (the line itself), as GXSetCopyFilter writes it off.
+constexpr uint8_t kPlainFilter[7] = {0, 0, 21, 22, 21, 0, 0};
+
+// A texture copy's format from its trigger (BP 0x52): the format's number in bits 3-6 (its bit 3
+// first, then its low three), the intensity conversion (bit 15), and whether the pixel engine was
+// switched to depth for it (the SDK does, around a depth copy). 0xFF: none GX defines.
+uint32_t texture_copy_format(uint32_t cntrl, bool depth) {
+    const uint32_t f = ((cntrl >> 4) & 7) | ((cntrl >> 3) & 1) << 3;
+    if (depth) {
+        switch (f) {
+        case 0: return kCopyZ4;
+        case 1: return kTexZ8;
+        case 3: case 0xB: return kTexZ16;
+        case 6: return kTexZ24X8;
+        case 9: return kCopyZ8M;
+        case 10: return kCopyZ8L;
+        case 12: return kCopyZ16L;
+        default: return 0xFF;
+        }
+    }
+    if ((cntrl >> 15) & 1) return f <= 3 ? f : 0xFF;  // I4, I8, IA4, IA8
+    static constexpr uint32_t kRaw[13] = {0x20, 0xFF, 0x22, 0x23, kTexRgb565, kTexRgb5A3, kTexRgba8, 0x27, 0x28, 0x29, 0x2A, 0x2B, 0x2C};
+    return f < 13 ? kRaw[f] : 0xFF;
+}
+// And back: the trigger's format bits for GXSetTexCopyDst's format, whether it is a depth copy.
+uint32_t texture_copy_bits(uint32_t format, bool& depth) {
+    depth = format == kTexZ8 || format == kTexZ16 || format == kTexZ24X8 || (format >= 0x30 && format < 0x40);
+    const uint32_t f = format == kTexZ16 ? 0xBu : format & 0xF;
+    const bool intensity = format <= kTexIA8;
+    return (f & 7) << 4 | (f >> 3) << 3 | uint32_t(intensity) << 15;
+}
+
+// An EFB copy a list triggers (BP 0x52): a display copy (bit 14) or a texture copy, with the copy
+// registers written before it, on a copy of the state (the API's copy settings stay the game's).
+// False for a format GX doesn't define.
+bool efb_copy(const State& s, uint32_t cntrl) {
+    State t = s;
+    const uint16_t rect[4] = {static_cast<uint16_t>(g_copy.src & 0x3FF), static_cast<uint16_t>((g_copy.src >> 10) & 0x3FF),
+                              static_cast<uint16_t>((g_copy.size & 0x3FF) + 1), static_cast<uint16_t>(((g_copy.size >> 10) & 0x3FF) + 1)};
+    const uint32_t addr = ((g_copy.addr & 0xFFFFFF) << 5 & 0x1FFFFFE0u) | 0x80000000u;
+    const bool clear = (cntrl >> 11) & 1;
+    t.copy_clamp = static_cast<uint8_t>(cntrl & 3);
+    if ((cntrl >> 14) & 1) {
+        std::copy(rect, rect + 4, t.disp_src);
+        t.disp_dst_width = static_cast<uint16_t>((g_copy.stride & 0x3FF) * 16);  // 32-byte units of two-byte pixels
+        t.gamma = static_cast<uint8_t>((cntrl >> 7) & 3);
+        t.frame2field = ((cntrl >> 12) & 3) != 0;
+        if (!((cntrl >> 10) & 1)) t.disp_yscale = 256;  // the Y scale register is used only with bit 10
+        sink().copy_display(t, addr, clear);
+        return true;
+    }
+    const uint32_t format = texture_copy_format(cntrl, s.pixel_fmt == 3);
+    if (format == 0xFF) return false;
+    const bool half = (cntrl >> 9) & 1;
+    std::copy(rect, rect + 4, t.tex_src);
+    t.tex_dst_width = static_cast<uint16_t>(rect[2] >> (half ? 1 : 0)), t.tex_dst_height = static_cast<uint16_t>(rect[3] >> (half ? 1 : 0));
+    t.tex_dst_format = format, t.tex_dst_mipmap = half;
+    sink().copy_texture(t, addr, clear);
+    return true;
+}
+uint32_t merged(uint32_t old, uint32_t v, uint32_t mask) { return (old & ~mask) | (v & mask); }
 
 // The hardware's raster channel IDs (0 COLOR0A0, 1 COLOR1A1, 5 bump alpha, 6 its normalised
 // form, 7 zero) as the API's (GX_COLOR0A0 4, GX_COLOR1A1 5, GX_ALPHA_BUMP 7, GX_ALPHA_BUMPN 8,
@@ -368,6 +449,7 @@ bool load_xf(State& s, uint32_t addr, uint32_t v) {
         return true;
     }
     switch (addr) {
+    case 0x1005: s.clip = static_cast<uint8_t>(v & 1); return true;  // GXSetClipMode's (1: clipping off)
     case 0x1008: return true;  // the vertex's specs: what the descriptors say already
     case 0x1009: s.num_chans = static_cast<uint8_t>(v & 3); return true;
     case 0x100A: case 0x100B: s.amb[addr - 0x100A] = rgba_word(v); return true;
@@ -489,6 +571,14 @@ bool load_bp(State& s, uint32_t word) {
         }
         return true;
     }
+    if (reg >= 0x01 && reg <= 0x04) {  // the copy's sample pattern: three samples (x, y in 4 bits) a register
+        for (unsigned k = 0; k < 6; ++k)
+            if (f.has(4 * k, 4)) s.sample_pattern[3 * (reg - 1) + k / 2][k % 2] = static_cast<uint8_t>(f.at(4 * k, 4));
+        bool aa = false;
+        for (const auto& p : s.sample_pattern) aa = aa || p[0] != 6 || p[1] != 6;  // (off: all at the pixel's centre, 6)
+        s.aa = aa;
+        return true;
+    }
     if (reg == 0x0F) return true;  // the indirect texture mask: TMEM's, nothing drawn reads it
     if (reg >= 0x10 && reg < 0x20) {  // indirect command of a TEV stage
         TevStage& t = s.tev[reg - 0x10];
@@ -519,6 +609,7 @@ bool load_bp(State& s, uint32_t word) {
         if (f.has(8, 8)) s.point_size = float(f.at(8, 8)) / 6.0f;
         if (f.has(16, 3)) s.line_tex_offset = static_cast<uint8_t>(f.at(16, 3));
         if (f.has(19, 3)) s.point_tex_offset = static_cast<uint8_t>(f.at(19, 3));
+        if (f.has(22, 1)) s.half_aspect = f.at(22, 1) != 0;  // GXSetFieldMode's half-aspect lines
         return true;
     }
     if (reg == 0x23 || reg == 0x24) return true;  // performance counters: not modelled
@@ -586,14 +677,67 @@ bool load_bp(State& s, uint32_t word) {
         if (f.has(6, 1)) s.z_comp_before_tex = f.at(6, 1) != 0;
         return true;
     }
+    if (reg == 0x44) {  // GXSetFieldMask: the odd field's lines, the even field's
+        if (f.has(0, 1)) s.field_mask_odd = static_cast<uint8_t>(f.at(0, 1));
+        if (f.has(1, 1)) s.field_mask_even = static_cast<uint8_t>(f.at(1, 1));
+        return true;
+    }
+    if (reg == 0x49) return g_copy.src = merged(g_copy.src, f.v, f.mask), true;
+    if (reg == 0x4A) return g_copy.size = merged(g_copy.size, f.v, f.mask), true;
+    if (reg == 0x4B) return g_copy.addr = merged(g_copy.addr, f.v, f.mask), true;
+    if (reg == 0x4D) return g_copy.stride = merged(g_copy.stride, f.v, f.mask), true;
+    if (reg == 0x4E) {  // GXSetDispCopyYScale's register (256 / scale)
+        if (f.has(0, 9)) s.disp_yscale = f.at(0, 9);
+        return true;
+    }
+    if (reg == 0x4F || reg == 0x50) {  // GXSetCopyClear's colour: alpha and red, then green and blue
+        Color& k = s.clear_color;
+        if (f.has(0, 8)) (reg == 0x4F ? k.r : k.b) = static_cast<uint8_t>(f.at(0, 8));
+        if (f.has(8, 8)) (reg == 0x4F ? k.a : k.g) = static_cast<uint8_t>(f.at(8, 8));
+        return true;
+    }
+    if (reg == 0x51) return s.clear_z = merged(s.clear_z, f.v, f.mask) & 0xFFFFFF, true;
+    if (reg == 0x52) return f.has(0, 16) && efb_copy(s, f.v);
+    if (reg == 0x53 || reg == 0x54) {  // the copy filter's seven coefficients, 6 bits each: four, then three
+        const unsigned first = reg == 0x53 ? 0 : 4, n = reg == 0x53 ? 4 : 3;
+        for (unsigned k = 0; k < n; ++k)
+            if (f.has(6 * k, 6)) s.vfilter[first + k] = static_cast<uint8_t>(f.at(6 * k, 6));
+        s.vfilter_enable = !std::equal(s.vfilter, s.vfilter + 7, kPlainFilter);
+        return true;
+    }
+    if (reg == 0x64) return g_tlut_src = merged(g_tlut_src, f.v, f.mask), true;
+    if (reg == 0x65) {  // a TLUT load: TMEM's offset (GXInit's regions name it) and the count in 16s, from 0x64's address
+        if (!f.has(0, 21)) return false;
+        const int name = tlut_name_at(f.at(0, 10));
+        if (name < 0) return false;
+        Tlut& t = s.tlut[unsigned(name)];
+        t.loaded = true;
+        t.data = ((g_tlut_src & 0xFFFFFF) << 5 & 0x1FFFFFE0u) | 0x80000000u;
+        t.entries = f.at(10, 11) * 16;
+        load_tlut(s, unsigned(name));
+        return true;
+    }
+    if (reg == 0x66) return true;  // TMEM's texture cache invalidated: the renderer follows memory itself
+    if (reg == 0x68) {             // GXSetFieldMode's field rendering
+        if (f.has(0, 1)) s.field_mode = static_cast<uint8_t>(f.at(0, 1));
+        return true;
+    }
     if (reg == 0x59) {  // the scissor box offset, (offset + 342) / 2 in ten bits each
         if (f.has(0, 10)) s.scissor_offset[0] = int32_t(f.at(0, 10)) * 2 - 342;
         if (f.has(10, 10)) s.scissor_offset[1] = int32_t(f.at(10, 10)) * 2 - 342;
         return true;
     }
     // Texture maps 0-3 at 0x80.., 4-7 at 0xA0..: mode 0 and 1, the image's size and format, its
-    // TMEM regions, its address. (The TLUT register, 0x98/0xB8, isn't decoded: which table name a
-    // TMEM offset is depends on the game's regions.)
+    // TMEM regions, its address. (The TLUT register, 0x98/0xB8, is above: the table names follow
+    // GXInit's default TLUT regions.)
+    if ((reg >= 0x98 && reg < 0x9C) || (reg >= 0xB8 && reg < 0xBC)) {  // a map's TLUT: TMEM's offset, the format
+        if (!f.has(0, 12)) return false;
+        const int name = tlut_name_at(f.at(0, 10));
+        if (name < 0) return false;
+        s.tex[(reg & 3) + (reg >= 0xB8 ? 4 : 0)].tlut = uint32_t(name);
+        set_tlut_format(s.tlut[unsigned(name)], f.at(10, 2));
+        return true;
+    }
     if ((reg >= 0x80 && reg < 0x98) || (reg >= 0xA0 && reg < 0xB8)) {
         const unsigned group = (reg & 0x1F) >> 2, map = (reg & 3) + (reg >= 0xA0 ? 4 : 0);
         TexMap& t = s.tex[map];
@@ -630,6 +774,29 @@ bool load_bp(State& s, uint32_t word) {
         }
         return true;
     }
+    if (reg == 0xE8) {  // GXSetFogRangeAdj: the centre column (342 added), the enable
+        if (f.has(0, 10)) s.fog_range_center = static_cast<uint16_t>(int(f.at(0, 10)) - 342);
+        if (f.has(10, 1)) s.fog_range_adj = f.at(10, 1) != 0;
+        return true;
+    }
+    if (reg >= 0xE9 && reg <= 0xED) {  // its table, two 12-bit factors a register
+        if (f.has(0, 12)) s.fog_range_table[2 * (reg - 0xE9)] = static_cast<uint16_t>(f.at(0, 12));
+        if (f.has(12, 12)) s.fog_range_table[2 * (reg - 0xE9) + 1] = static_cast<uint16_t>(f.at(12, 12));
+        return true;
+    }
+    if (reg >= 0xEE && reg <= 0xF1) {  // GXSetFog's A, B's magnitude, B's shift, C (with the type)
+        uint32_t& r = s.fog_regs[reg - 0xEE];
+        r = merged(r, f.v, f.mask);
+        if (reg == 0xF1) s.fog_type = fog_type_of(r);
+        return true;
+    }
+    if (reg == 0xF2) {  // the fog's colour: red, green, blue from the top
+        Color& k = s.fog_color;
+        if (f.has(16, 8)) k.r = static_cast<uint8_t>(f.at(16, 8));
+        if (f.has(8, 8)) k.g = static_cast<uint8_t>(f.at(8, 8));
+        if (f.has(0, 8)) k.b = static_cast<uint8_t>(f.at(0, 8));
+        return true;
+    }
     if (reg == 0xF3) {  // alpha compare: references, functions, the logic between them
         if (f.has(0, 8)) s.alpha_ref0 = static_cast<uint8_t>(f.at(0, 8));
         if (f.has(8, 8)) s.alpha_ref1 = static_cast<uint8_t>(f.at(8, 8));
@@ -662,6 +829,375 @@ bool load_bp(State& s, uint32_t word) {
     }
     return false;
 }
+
+// ---- recording: the state as register loads (the decoders above, the other way) ----
+namespace {
+
+// Every register the decoders take, as state `s` has it: what the SDK's setters write for it.
+struct Registers {
+    std::array<uint32_t, 256> cp{};
+    std::bitset<256> has_cp;
+    std::array<uint32_t, 512> bp{};  // [reg], and at [256 + reg] the TEV registers' konst form (bit 23)
+    std::bitset<512> has_bp;
+    std::array<uint32_t, 0x680> xfm{};  // XF's matrix memory and lights
+    std::bitset<0x680> has_xfm;
+    std::array<uint32_t, 0x60> xfr{};  // XF's registers from 0x1000
+    std::bitset<0x60> has_xfr;
+};
+
+uint32_t word_of(float f) { return std::bit_cast<uint32_t>(f); }
+uint32_t rgba_of(Color k) { return uint32_t(k.r) << 24 | uint32_t(k.g) << 16 | uint32_t(k.b) << 8 | k.a; }
+uint32_t s11_of(int v) { return uint32_t(v) & 0x7FF; }
+// The API's raster channel as the hardware's (api_channel's other way); GX_COLOR_NULL is zero.
+uint32_t hw_channel(uint8_t api) {
+    switch (api) {
+    case 0: case 2: case 4: return 0;
+    case 1: case 3: case 5: return 1;
+    case 7: return 5;
+    case 8: return 6;
+    default: return api & 0x80 ? api & 7u : 7u;
+    }
+}
+// A TEV stage's colour or alpha combiner word (tev_env's other way).
+uint32_t tev_env_word(const TevStage& t, bool alpha) {
+    const uint8_t* in = alpha ? t.alpha_in : t.color_in;
+    const unsigned w = alpha ? 3 : 4, from = alpha ? 4 : 0;
+    uint32_t v = 0;
+    for (unsigned i = 0; i < 4; ++i) v |= uint32_t(in[3 - i] & ((1u << w) - 1)) << (from + w * i);
+    const uint8_t op = alpha ? t.alpha_op : t.color_op;
+    const uint32_t bias = op >= 8 ? 3u : (alpha ? t.alpha_bias : t.color_bias) & 3u;
+    const uint32_t sub = op & 1u, scale = op >= 8 ? (op >> 1) & 3u : (alpha ? t.alpha_scale : t.color_scale) & 3u;
+    v |= bias << 16 | sub << 18 | uint32_t(alpha ? t.alpha_clamp : t.color_clamp) << 19 | scale << 20;
+    v |= uint32_t((alpha ? t.alpha_out : t.color_out) & 3) << 22;
+    if (alpha) v |= uint32_t(t.ras_swap & 3) | uint32_t(t.tex_swap & 3) << 2;
+    return v;
+}
+// A texture coordinate generator's XF register (texgen_reg's other way), as GXSetTexCoordGen2
+// writes it: the projection, the input form, the kind, the source row, an emboss's source and light.
+uint32_t texgen_word(const TexGen& t) {
+    uint32_t row = 5, form = 0, kind = 0, proj = 0, emboss = 0;
+    switch (t.src) {
+    case 0: row = 0, form = 1; break;  // position, normal, binormal, tangent: ABC1
+    case 1: row = 1, form = 1; break;
+    case 2: row = 3, form = 1; break;
+    case 3: row = 4, form = 1; break;
+    case 19: case 20: row = 2; break;  // the colours
+    default: row = t.src >= 4 && t.src < 12 ? 5u + (t.src - 4) : t.src >= 12 && t.src < 19 ? 5u + (t.src - 12) : 5u; break;
+    }
+    if (t.type >= 2 && t.type <= 9) {  // GX_TG_BUMP0..7: from a texture coordinate, by a light
+        kind = 1, emboss = uint32_t(t.src >= 12 ? (t.src - 12) & 7 : 0) << 12 | uint32_t(t.type - 2) << 15;
+    } else if (t.type == 10) {  // GX_TG_SRTG
+        kind = t.src == 20 ? 3 : 2, row = 2;
+    } else {
+        proj = t.type == 0 ? 1 : 0;
+    }
+    return proj << 1 | form << 2 | kind << 4 | row << 7 | emboss;
+}
+// A colour channel's XF control register (chan_ctrl's other way).
+uint32_t chan_word(const ChanCtrl& ch) {
+    return uint32_t(ch.mat_src & 1) | uint32_t(ch.enable) << 1 | (ch.light_mask & 15) << 2 | uint32_t(ch.amb_src & 1) << 6 |
+           uint32_t(ch.diff_fn & 3) << 7 | uint32_t(ch.attn_fn != 2) << 9 | uint32_t(ch.attn_fn != 0) << 10 | ((ch.light_mask >> 4) & 15) << 11;
+}
+bool colour_indexed(uint32_t format) { return format == kTexC4 || format == kTexC8 || format == kTexC14X2; }
+uint32_t attr_bits(const AttrFmt& a, bool frac) { return (a.cnt & 1u) | uint32_t(a.type & 7) << 1 | (frac ? uint32_t(a.frac & 31) << 4 : 0u); }
+
+void registers_of(const State& s, Registers& r) {
+    r.has_cp.reset(), r.has_bp.reset(), r.has_xfm.reset(), r.has_xfr.reset();
+    const auto cp = [&](unsigned reg, uint32_t v) { r.cp[reg] = v, r.has_cp.set(reg); };
+    const auto bp = [&](unsigned reg, uint32_t v, bool konst = false) {
+        const unsigned at = reg | (konst ? 256u : 0u);
+        r.bp[at] = v & 0xFFFFFFu, r.has_bp.set(at);
+    };
+    const auto xf = [&](unsigned addr, uint32_t v) {
+        if (addr < 0x1000) r.xfm[addr] = v, r.has_xfm.set(addr);
+        else r.xfr[addr - 0x1000] = v, r.has_xfr.set(addr - 0x1000);
+    };
+    // CP: the vertex descriptor, the formats, the arrays, the matrix indices.
+    uint32_t lo = 0, hi = 0;
+    for (unsigned i = 0; i < 9; ++i) lo |= uint32_t(s.desc[kPnMtxIdx + i] != kNone) << i;
+    lo |= uint32_t(s.desc[kPos] & 3) << 9 | uint32_t(s.desc[kNrm] & 3) << 11 | uint32_t(s.desc[kClr0] & 3) << 13 | uint32_t(s.desc[kClr1] & 3) << 15;
+    for (unsigned i = 0; i < 8; ++i) hi |= uint32_t(s.desc[kTex0 + i] & 3) << (2 * i);
+    cp(0x50, lo), cp(0x60, hi);
+    for (unsigned vf = 0; vf < 8; ++vf) {
+        const auto& f = s.fmt[vf];
+        // (bit 30 and B's bit 31, the dequantisation and vertex cache flags, as the SDK always sets them)
+        cp(0x70 + vf, attr_bits(f[kPos], true) | uint32_t(f[kNrm].cnt != 0) << 9 | uint32_t(f[kNrm].type & 7) << 10 |
+                          attr_bits(f[kClr0], false) << 13 | attr_bits(f[kClr1], false) << 17 | attr_bits(f[kTex0], true) << 21 | 1u << 30 |
+                          uint32_t(f[kNrm].cnt == 2) << 31);
+        cp(0x80 + vf, attr_bits(f[kTex0 + 1], true) | attr_bits(f[kTex0 + 2], true) << 9 | attr_bits(f[kTex0 + 3], true) << 18 |
+                          attr_bits(f[kTex0 + 4], false) << 27 | 1u << 31);
+        cp(0x90 + vf, uint32_t(f[kTex0 + 4].frac & 31) | attr_bits(f[kTex0 + 5], true) << 5 | attr_bits(f[kTex0 + 6], true) << 14 |
+                          attr_bits(f[kTex0 + 7], true) << 23);
+    }
+    for (unsigned i = 0; i < 16; ++i) cp(0xA0 + i, s.arrays[kPos + i].base & 0x1FFFFFFFu), cp(0xB0 + i, s.arrays[kPos + i].stride);
+    uint32_t idx0 = s.current_mtx & 63, idx1 = 0;
+    for (unsigned i = 0; i < 4; ++i) idx0 |= (s.texgen[i].mtx & 63) << (6 + 6 * i), idx1 |= (s.texgen[4 + i].mtx & 63) << (6 * i);
+    cp(0x30, idx0), cp(0x40, idx1);
+    // XF: matrix memory, lights, the registers.
+    for (unsigned i = 0; i < 256; ++i) xf(i, word_of(s.mtx[i])), xf(0x500 + i, word_of(s.post_mtx[i]));
+    for (unsigned i = 0; i < 96; ++i) xf(0x400 + i, word_of(s.nrm_mtx[i]));
+    for (unsigned i = 0; i < 8; ++i) {
+        const Light& l = s.lights[i];
+        if (!l.loaded) continue;
+        const unsigned at = 0x600 + 16 * i;
+        xf(at + 3, rgba_of(l.color));
+        for (unsigned k = 0; k < 3; ++k)
+            xf(at + 4 + k, word_of(l.a[k])), xf(at + 7 + k, word_of(l.k[k])), xf(at + 10 + k, word_of(l.pos[k])), xf(at + 13 + k, word_of(l.dir[k]));
+    }
+    xf(0x1005, s.clip & 1u);
+    xf(0x1009, s.num_chans);
+    for (unsigned i = 0; i < 2; ++i) xf(0x100A + i, rgba_of(s.amb[i])), xf(0x100C + i, rgba_of(s.mat[i]));
+    for (unsigned i = 0; i < 4; ++i) xf(0x100E + i, chan_word(s.chan[i]));
+    xf(0x1018, idx0), xf(0x1019, idx1);
+    float vp[6];
+    viewport_to_xf(s.viewport, vp);
+    for (unsigned i = 0; i < 6; ++i) xf(0x101A + i, word_of(vp[i])), xf(0x1020 + i, word_of(s.projection[i]));
+    xf(0x1026, s.projection_type & 1);
+    xf(0x103F, s.num_texgens);
+    for (unsigned i = 0; i < 8; ++i) {
+        xf(0x1040 + i, texgen_word(s.texgen[i]));
+        xf(0x1050 + i, ((s.texgen[i].pt_mtx - 64) & 63) | uint32_t(s.texgen[i].normalize & 1) << 8);
+    }
+    // BP.
+    const uint32_t cull = s.cull == 1 ? 2u : s.cull == 2 ? 1u : s.cull & 3u;
+    bp(0x00, (s.num_texgens & 15u) | (s.num_chans & 7u) << 4 | ((s.num_tev_stages ? s.num_tev_stages - 1u : 0u) & 15) << 10 | cull << 14 |
+                 (s.num_ind_stages & 7u) << 16 | uint32_t(s.coplanar) << 19);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t v = 0;
+        for (unsigned k = 0; k < 6; ++k) v |= uint32_t(s.sample_pattern[3 * i + k / 2][k % 2] & 15) << (4 * k);
+        bp(0x01 + i, v);
+    }
+    for (unsigned m = 0; m < 3; ++m) {
+        const State::IndMtx& x = s.ind_mtx[m];
+        const uint32_t e = static_cast<uint32_t>(x.scale_exp + 17) & 63;
+        for (unsigned part = 0; part < 3; ++part)
+            bp(0x06 + 3 * m + part, s11_of(int(x.m[part] * 1024.0f)) | s11_of(int(x.m[3 + part] * 1024.0f)) << 11 | ((e >> (2 * part)) & 3) << 22);
+    }
+    for (unsigned i = 0; i < 16; ++i) {
+        const TevStage& t = s.tev[i];
+        bp(0x10 + i, uint32_t(t.ind_stage & 3) | uint32_t(t.ind_format & 3) << 2 | uint32_t(t.ind_bias & 7) << 4 | uint32_t(t.ind_alpha & 3) << 7 |
+                         uint32_t(t.ind_mtx & 15) << 9 | uint32_t(t.ind_wrap_s & 7) << 13 | uint32_t(t.ind_wrap_t & 7) << 16 |
+                         uint32_t(t.ind_utc_lod) << 19 | uint32_t(t.ind_add_prev) << 20);
+        bp(0xC0 + 2 * i, tev_env_word(t, false)), bp(0xC1 + 2 * i, tev_env_word(t, true));
+    }
+    {
+        const int x0 = int(s.scissor[0]) + 342, y0 = int(s.scissor[1]) + 342;
+        const int x1 = x0 + int(s.scissor[2]) - 1, y1 = y0 + int(s.scissor[3]) - 1;
+        bp(0x20, (uint32_t(y0) & 0x7FF) | (uint32_t(x0) & 0x7FF) << 12), bp(0x21, (uint32_t(y1) & 0x7FF) | (uint32_t(x1) & 0x7FF) << 12);
+    }
+    bp(0x22, (uint32_t(std::lround(s.line_width * 6.0f)) & 0xFF) | (uint32_t(std::lround(s.point_size * 6.0f)) & 0xFF) << 8 |
+                 uint32_t(s.line_tex_offset & 7) << 16 | uint32_t(s.point_tex_offset & 7) << 19 | uint32_t(s.half_aspect) << 22);
+    for (unsigned i = 0; i < 2; ++i) {
+        const State::IndStage &a = s.ind[2 * i], &b = s.ind[2 * i + 1];
+        bp(0x25 + i, uint32_t(a.scale_s & 15) | uint32_t(a.scale_t & 15) << 4 | uint32_t(b.scale_s & 15) << 8 | uint32_t(b.scale_t & 15) << 12);
+    }
+    uint32_t iref = 0;
+    for (unsigned i = 0; i < 4; ++i) iref |= (uint32_t(s.ind[i].map & 7) | uint32_t(s.ind[i].coord & 7) << 3) << (6 * i);
+    bp(0x27, iref);
+    for (unsigned i = 0; i < 8; ++i) {
+        uint32_t v = 0;
+        for (unsigned k = 0; k < 2; ++k) {
+            const TevStage& t = s.tev[2 * i + k];
+            const uint32_t map = t.map < 8 ? t.map : 0u, coord = t.coord < 8 ? t.coord : 0u;
+            const uint32_t on = t.map < 8 && !t.tex_disabled;
+            v |= (map | coord << 3 | on << 6 | hw_channel(t.channel) << 7) << (12 * k);
+        }
+        bp(0x28 + i, v);
+    }
+    for (unsigned i = 0; i < 8; ++i)  // the setup unit's offsets and wrapping (the sizes follow the maps at each draw)
+        bp(0x30 + 2 * i, uint32_t(s.cyl_wrap_s[i]) << 17 | uint32_t(s.tex_offset_lines[i]) << 18 | uint32_t(s.tex_offset_points[i]) << 19),
+            bp(0x31 + 2 * i, uint32_t(s.cyl_wrap_t[i]) << 17);
+    bp(0x40, uint32_t(s.z_enable) | uint32_t(s.z_func & 7) << 1 | uint32_t(s.z_update) << 4);
+    bp(0x41, uint32_t(s.blend_type == 1 || s.blend_type == 3) | uint32_t(s.blend_type == 2) << 1 | uint32_t(s.dither) << 2 |
+                 uint32_t(s.color_update) << 3 | uint32_t(s.alpha_update) << 4 | uint32_t(s.blend_dst & 7) << 5 | uint32_t(s.blend_src & 7) << 8 |
+                 uint32_t(s.blend_type == 3) << 11 | uint32_t(s.logic_op & 15) << 12);
+    bp(0x42, s.dst_alpha | uint32_t(s.dst_alpha_enable) << 8);
+    bp(0x43, uint32_t(s.pixel_fmt & 7) | uint32_t(s.z_fmt & 7) << 3 | uint32_t(s.z_comp_before_tex) << 6);
+    bp(0x44, uint32_t(s.field_mask_odd & 1) | uint32_t(s.field_mask_even & 1) << 1);
+    bp(0x4E, s.disp_yscale & 0x1FF);
+    bp(0x4F, s.clear_color.r | uint32_t(s.clear_color.a) << 8), bp(0x50, s.clear_color.b | uint32_t(s.clear_color.g) << 8);
+    bp(0x51, s.clear_z);
+    bp(0x53, uint32_t(s.vfilter[0] & 63) | uint32_t(s.vfilter[1] & 63) << 6 | uint32_t(s.vfilter[2] & 63) << 12 | uint32_t(s.vfilter[3] & 63) << 18);
+    bp(0x54, uint32_t(s.vfilter[4] & 63) | uint32_t(s.vfilter[5] & 63) << 6 | uint32_t(s.vfilter[6] & 63) << 12);
+    bp(0x59, (uint32_t((s.scissor_offset[0] + 342) >> 1) & 0x3FF) | (uint32_t((s.scissor_offset[1] + 342) >> 1) & 0x3FF) << 10);
+    bp(0x68, s.field_mode & 1u);
+    for (unsigned m = 0; m < 8; ++m) {
+        const TexMap& t = s.tex[m];
+        if (!t.loaded) continue;
+        const unsigned at = (m < 4 ? 0x80u : 0xA0u) + (m & 3);
+        bp(at, t.mode0), bp(at + 4, t.mode1);
+        bp(at + 8, ((t.width - 1u) & 0x3FF) | ((t.height - 1u) & 0x3FF) << 10 | (t.format & 15) << 20);
+        bp(at + 0x14, (t.image & 0x1FFFFFFFu) >> 5);
+        if (colour_indexed(t.format) && t.tlut < 20) bp(at + 0x18, tlut_tmem(t.tlut) | (s.tlut[t.tlut].format & 3) << 10);
+    }
+    for (unsigned i = 0; i < 4; ++i) {
+        const ColorS10& c = s.tev_color[i];
+        const Color& k = s.kcolor[i];
+        bp(0xE0 + 2 * i, s11_of(c.r) | s11_of(c.a) << 12), bp(0xE1 + 2 * i, s11_of(c.b) | s11_of(c.g) << 12);
+        bp(0xE0 + 2 * i, k.r | uint32_t(k.a) << 12 | 1u << 23, true), bp(0xE1 + 2 * i, k.b | uint32_t(k.g) << 12 | 1u << 23, true);
+    }
+    bp(0xE8, (uint32_t(int(int16_t(s.fog_range_center)) + 342) & 0x3FF) | uint32_t(s.fog_range_adj) << 10);
+    for (unsigned i = 0; i < 5; ++i) bp(0xE9 + i, (s.fog_range_table[2 * i] & 0xFFFu) | (s.fog_range_table[2 * i + 1] & 0xFFFu) << 12);
+    for (unsigned i = 0; i < 4; ++i) bp(0xEE + i, s.fog_regs[i]);
+    bp(0xF2, s.fog_color.b | uint32_t(s.fog_color.g) << 8 | uint32_t(s.fog_color.r) << 16);
+    bp(0xF3, s.alpha_ref0 | uint32_t(s.alpha_ref1) << 8 | uint32_t(s.alpha_comp0 & 7) << 16 | uint32_t(s.alpha_comp1 & 7) << 19 | uint32_t(s.alpha_op & 3) << 22);
+    bp(0xF4, s.ztex_bias);
+    const uint32_t zfmt = s.ztex_fmt == kTexZ8 ? 0u : s.ztex_fmt == kTexZ16 ? 1u : s.ztex_fmt == kTexZ24X8 ? 2u : 3u;
+    bp(0xF5, zfmt | uint32_t(s.ztex_op & 3) << 2);
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto& table = s.swap_table[i / 2];
+        const TevStage &a = s.tev[2 * i], &b = s.tev[2 * i + 1];
+        bp(0xF6 + i, uint32_t(table[(i & 1) * 2] & 3) | uint32_t(table[(i & 1) * 2 + 1] & 3) << 2 | uint32_t(a.kcolor_sel & 31) << 4 |
+                         uint32_t(a.kalpha_sel & 31) << 9 | uint32_t(b.kcolor_sel & 31) << 14 | uint32_t(b.kalpha_sel & 31) << 19);
+    }
+}
+
+// What the list says so far: the registers as last recorded.
+Registers& recorded() {
+    static Registers r;
+    return r;
+}
+
+void record32(uint32_t v) {
+    for (unsigned i = 4; i-- > 0;) record8(v >> (8 * i));
+}
+void record_bp(uint32_t reg, uint32_t v) { record8(0x61), record32(reg << 24 | (v & 0xFFFFFFu)); }
+void record_cp(uint32_t reg, uint32_t v) { record8(0x08), record8(reg), record32(v); }
+void record_xf(uint32_t addr, const uint32_t* v, uint32_t n) {
+    record8(0x10), record32((n - 1) << 16 | addr);
+    for (uint32_t i = 0; i < n; ++i) record32(v[i]);
+}
+
+// Into the list: each register whose value differs from what the list holds, XF's runs of
+// changed words as one load each. (Both corners of the scissor, and all three registers of an
+// indirect matrix, go together: each decodes against the other's state.)
+void record_changes(const Registers& now) {
+    Registers& was = recorded();
+    for (unsigned i = 0; i < 256; ++i)
+        if (now.has_cp[i] && (!was.has_cp[i] || was.cp[i] != now.cp[i])) record_cp(i, now.cp[i]);
+    const auto xf_runs = [&](unsigned base, unsigned n, const auto& nv, const auto& nh, const auto& wv, const auto& wh) {
+        for (unsigned i = 0; i < n;) {
+            if (!nh[i] || (wh[i] && wv[i] == nv[i])) {
+                ++i;
+                continue;
+            }
+            unsigned j = i;
+            while (j < n && j - i < 16 && nh[j] && !(wh[j] && wv[j] == nv[j])) ++j;
+            record_xf(base + i, &nv[i], j - i);
+            i = j;
+        }
+    };
+    xf_runs(0, 0x680, now.xfm, now.has_xfm, was.xfm, was.has_xfm);
+    xf_runs(0x1000, 0x60, now.xfr, now.has_xfr, was.xfr, was.has_xfr);
+    const auto differs = [&](unsigned at) { return now.has_bp[at] && (!was.has_bp[at] || was.bp[at] != now.bp[at]); };
+    for (unsigned at = 0; at < 512; ++at) {
+        bool emit = differs(at);
+        const unsigned reg = at & 0xFF;
+        if (reg == 0x20 || reg == 0x21) emit = differs(0x20) || differs(0x21);
+        if (reg >= 0x06 && reg < 0x0F) {
+            const unsigned first = 0x06 + (reg - 0x06) / 3 * 3;
+            emit = differs(first) || differs(first + 1) || differs(first + 2);
+        }
+        if (emit && now.has_bp[at]) record_bp(reg, now.bp[at]);
+    }
+    was = now;
+}
+
+// The state a call changed that no register carries (the SDK keeps it in its own memory: a
+// manual texture coordinate scale is written at the next draw, from its own copy), or null.
+const char* unrecorded_change(const State& a, const State& b) {
+    if (a.tex_scale_manual != b.tex_scale_manual || a.tex_scale_s != b.tex_scale_s || a.tex_scale_t != b.tex_scale_t)
+        return "a manual texture coordinate scale";
+    if (a.tex_mtx != b.tex_mtx) return "the texture matrix indices";
+    return nullptr;
+}
+
+// After a call while recording: what it set, into the list.
+void record_state(const Context& c, const char* name, const State& before) {
+    if (const char* what = unrecorded_change(before, state())) {
+        std::fprintf(stderr, "qilin_run: GX: %s sets %s while a display list is recorded, which the list can't carry\n", name, what);
+        throw Stop{Stop::Unsupported, c.lr - 4, g_rec.start};
+    }
+    static Registers now;
+    registers_of(state(), now);
+    record_changes(now);
+}
+
+void begin_recording_state() { registers_of(state(), recorded()); }
+
+// GXLoadTlut(obj, name) while recording: the TLUT load's two registers (the table's address, then
+// TMEM's place and size for the name, GXInit's regions), and the name's format for the textures
+// that follow.
+void record_tlut(Context& c) {
+    const uint32_t o = c.r[3], name = c.r[4];
+    if (name >= 20) {
+        std::fprintf(stderr, "qilin_run: GX: GXLoadTlut(%u) while a display list is recorded\n", name);
+        throw Stop{Stop::Unsupported, c.lr - 4, name};
+    }
+    record_bp(0x64, peek32(o + 4) & 0xFFFFFF);
+    record_bp(0x65, tlut_tmem(name) | (name < 16 ? 16u : 64u) << 10);  // (the region's entries, in 16s: 256 or 1024)
+    Tlut& t = state().tlut[name];  // (not loaded into TMEM: the list's call does that)
+    t.loaded = true, t.format = (peek32(o) >> 10) & 3, t.data = ((peek32(o + 4) & 0xFFFFFF) << 5) | 0x80000000u;
+    t.entries = name < 16 ? 256 : 1024;
+    static Registers now;
+    registers_of(state(), now);
+    record_changes(now);
+}
+
+// GXCopyDisp(dest, clear) and GXCopyTex(dest, clear) while recording: the copy's registers from
+// the API's copy settings and its trigger, as the SDK writes them at the copy. A depth copy
+// switches the pixel engine to depth around it.
+void record_copy(Context& c, bool display) {
+    const State& s = state();
+    const uint16_t* src = display ? s.disp_src : s.tex_src;
+    const uint32_t dest = c.r[3];
+    const bool clear = c.r[4] & 0xFF;
+    record_bp(0x49, (src[0] & 0x3FFu) | (src[1] & 0x3FFu) << 10);
+    record_bp(0x4A, ((src[2] - 1u) & 0x3FF) | ((src[3] - 1u) & 0x3FF) << 10);
+    record_bp(0x4B, (dest & 0x1FFFFFFFu) >> 5);
+    uint32_t cntrl = (s.copy_clamp & 3u) | uint32_t(clear) << 11;
+    bool depth = false;
+    if (display) {
+        record_bp(0x4D, (s.disp_dst_width * 2u) >> 5);
+        cntrl |= uint32_t(s.gamma & 3) << 7 | uint32_t(s.disp_yscale != 256) << 10 | (s.frame2field ? 2u : 0u) << 12 | 1u << 14;
+    } else {
+        const CopyFormat cf = copy_format_of(s.tex_dst_format);
+        const uint32_t mem = cf.known ? cf.mem_format : kTexRgba8;
+        const uint32_t tile = mem == kTexI4 ? 8u : (mem == kTexI8 || mem == kTexIA4) ? 8u : 4u;
+        record_bp(0x4D, ((s.tex_dst_width + tile - 1) / tile) * (mem == kTexRgba8 ? 2u : 1u));
+        cntrl |= texture_copy_bits(s.tex_dst_format, depth) | uint32_t(s.tex_dst_mipmap) << 9;
+    }
+    const uint32_t pe = recorded().bp[0x43];
+    if (depth) record_bp(0x43, (pe & ~7u) | 3u);
+    record_bp(0x52, cntrl);
+    if (depth) record_bp(0x43, pe);
+}
+
+// While recording, every native goes through here: GX's calls are made and what they set is
+// recorded (record_state); a TLUT load, an EFB copy and the cache invalidations become their
+// commands in the list; GX's calls that wait for the GPU, start GX again or call a list (GX
+// can't nest them) stop, as before. Other libraries' calls go ahead.
+void recording_guard(Context& c, const NativeEntry& e, Fn fn) {
+    if (std::strcmp(e.library, "gx") != 0) return fn(c);
+    const std::string_view name = e.name;
+    if (name == "GXBegin" || name == "GXEndDisplayList") return fn(c);
+    if (name == "GXLoadTlut") return record_tlut(c);
+    if (name == "GXCopyDisp" || name == "GXCopyTex") return record_copy(c, name == "GXCopyDisp");
+    if (name == "GXInvalidateVtxCache") return record8(0x48);
+    if (name == "GXInvalidateTexAll") {
+        record_bp(0x66, 0x001000), record_bp(0x66, 0x001100);
+        return;
+    }
+    if (name == "GXInit" || name == "GXDrawDone" || name == "GXCallDisplayList" || name == "GXBeginDisplayList") {
+        std::fprintf(stderr, "qilin_run: GX: %s while a display list is recorded\n", e.name);
+        throw Stop{Stop::Unsupported, c.lr - 4, e.addr};
+    }
+    const State before = state();
+    fn(c);
+    record_state(c, e.name, before);
+}
+
+}  // namespace
 
 // GXCallDisplayList(list, bytes): its draw commands and register loads; NOPs and vertex-cache
 // invalidations do nothing here. A register load used to stop the game: a list made with the

@@ -120,8 +120,8 @@ void native(Context& c, uint32_t index) {
     // One guest thread runs at a time, so the counter needs no atomics.
     static uint32_t tick = 0;
     if (g_irq_pending.load(std::memory_order_relaxed) || (++tick & 15u) == 0) deliver_due(c);
-    if (g_native_guard) g_native_guard(c, g_natives[index]);
-    fn(c);
+    if (g_native_guard) g_native_guard(c, g_natives[index], fn);
+    else fn(c);
     c.ret = c.lr;  // as the function's blr
 }
 

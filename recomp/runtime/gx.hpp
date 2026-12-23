@@ -169,6 +169,10 @@ struct State {
     uint8_t dst_alpha = 0;
     uint8_t fog_type = 0;
     float fog_start = 0, fog_end = 0, fog_near = 0, fog_far = 0;
+    // The fog as the hardware takes it (BP 0xEE-0xF1, fog_registers): A, B's magnitude, B's shift,
+    // C with the projection and the function. What draws read (fog_constants), whether GXSetFog
+    // or a display list set it. GXInit's: no fog anywhere (A 0, B 0.5, C 0).
+    uint32_t fog_regs[4] = {0, 4194319u, 1, 0};
     Color fog_color;
     bool fog_range_adj = false;
     uint16_t fog_range_center = 0;
@@ -200,6 +204,48 @@ struct State {
 };
 
 State& state();
+
+// GXSetFog's registers, as the SDK computes them (BP 0xEE A, 0xEF B's magnitude, 0xF0 its shift,
+// 0xF1 C with the projection bit and the function): A and C in the hardware's 20-bit float (an
+// 11-bit mantissa, truncated), B as a 23-bit fraction and a power of two. An empty range (end ==
+// start, or far == near) is no fog anywhere, as the SDK writes it.
+std::array<uint32_t, 4> fog_registers(uint8_t type, float start, float end, float znear, float zfar);
+// The A, B and C the fog's distance is made from (perspective: A / (B - z) - C; orthographic:
+// A z - C, z the depth from 0 at near to 1 at far), from State::fog_regs.
+std::array<float, 3> fog_constants(const State& s);
+// The fog type the registers name (0: none).
+uint8_t fog_type_of(uint32_t c_reg);
+
+// GXLoadTlut's copy of TLUT `name` into TMEM: s.tlut[name]'s entries from its data address,
+// snapshotted (Tlut::bytes, hash). A table's format changed after the copy (a display list's
+// texture TLUT register) keeps the bytes and takes a new hash.
+void load_tlut(State& s, unsigned name);
+void set_tlut_format(Tlut& t, uint32_t format);
+// Where GXInit's default TLUT regions put each name in TMEM (16 tables of 256 entries from 0xC0000,
+// then 4 of 1024 from 0xE0000), in the hardware's form (512-byte units from 0x80000, BP 0x65 and
+// the textures' TLUT registers), and back: -1 for an offset no name has.
+inline uint32_t tlut_tmem(unsigned name) { return name < 16 ? 0x200u + 16u * name : 0x300u + 64u * (name - 16); }
+inline int tlut_name_at(uint32_t tmem) {
+    tmem &= 0x3FF;
+    if (tmem >= 0x200 && tmem < 0x300 && (tmem & 15) == 0) return int((tmem - 0x200) / 16);
+    if (tmem >= 0x300 && (tmem & 63) == 0) return int(16 + (tmem - 0x300) / 64);
+    return -1;
+}
+
+// The lines a display copy of `height` EFB lines writes to its XFB with GXSetDispCopyYScale's
+// register `yscale` (256 / scale, 9 bits; 256 no scaling): the SDK's own arithmetic, (height - 1)
+// * 256 / yscale + 1, one more when yscale is in 129..255 and its odd part divides the height; at
+// most 1024.
+inline uint32_t display_copy_lines(uint32_t height, uint32_t yscale) {
+    if (height == 0 || yscale == 0) return height;
+    uint32_t lines = ((height - 1) << 8) / yscale + 1;
+    if (yscale >= 129 && yscale <= 255) {
+        uint32_t odd = yscale;
+        while (!(odd & 1)) odd >>= 1;
+        if (height % odd == 0) ++lines;
+    }
+    return lines > 1024 ? 1024 : lines;
+}
 
 // GXSetScissorBoxOffset's argument as the hardware keeps it (gx.cpp): (offset + 342) / 2 in
 // 10 bits, so an odd offset is the even one below it.

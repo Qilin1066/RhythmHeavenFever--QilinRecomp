@@ -12,8 +12,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <vector>
 
+#include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
 
@@ -144,8 +146,28 @@ QILIN_NATIVE(GXSetTlutRegionCallback) {
 // ---- caches and synchronisation: no caches; the sink draws as it's called ----
 QILIN_NATIVE(GXInvalidateVtxCache) {}
 QILIN_NATIVE(GXInvalidateTexAll) {}  // the renderer follows writes itself (coherence.hpp)
-QILIN_NATIVE(GXDrawDone) {}
+// GXSetDrawDoneCallback(cb) and GXSetDrawSyncCallback(cb): the callbacks the pixel engine's
+// finish and token interrupts call; each returns the one before. They stopped the game, as
+// functions with no native code. The draw-done callback runs at GXDrawDone, as the interrupt
+// that ends the SDK's wait calls it: everything drawn is done at once here. No token is ever
+// sent (GXSetDrawSync isn't in the game), so the sync callback is only kept.
+uint32_t g_draw_done_cb = 0, g_draw_sync_cb = 0;
+QILIN_NATIVE_OPTIONAL(GXSetDrawDoneCallback) { c.r[3] = std::exchange(g_draw_done_cb, c.r[3]); }
+QILIN_NATIVE_OPTIONAL(GXSetDrawSyncCallback) { c.r[3] = std::exchange(g_draw_sync_cb, c.r[3]); }
+QILIN_NATIVE(GXDrawDone) {
+    if (const uint32_t cb = g_draw_done_cb) {
+        post_interrupt([cb](Context& ctx) { call_guest(ctx, cb); });
+        deliver_due(c);  // (with interrupts off, at the next safe point, as the console's waits for them)
+    }
+}
 QILIN_NATIVE(GXPixModeSync) {}
+// GXFlush (the write-gather pipe's last bytes to the GPU), GXResetWriteGatherPipe (its pending
+// bytes dropped) and GXAbortFrame (the GPU's work thrown away, as for a reset): every draw is
+// taken as its last vertex arrives and drawn at once here, so there is nothing to flush, drop or
+// stop. They stopped the game.
+QILIN_NATIVE_OPTIONAL(GXFlush) {}
+QILIN_NATIVE_OPTIONAL(GXResetWriteGatherPipe) {}
+QILIN_NATIVE_OPTIONAL(GXAbortFrame) {}
 
 // ---- vertex formats and arrays ----
 QILIN_NATIVE(GXClearVtxDesc) {
@@ -368,30 +390,43 @@ QILIN_NATIVE(GXLoadTexObj) {
 // The console copies the table into TMEM here: draws read that copy, not memory, until the
 // table is loaded again (they read memory at draw time, so a palette the game rewrote after
 // loading it, for the next frame or an animation, changed the draws of this one).
+namespace {
+uint64_t tlut_hash(uint32_t format, uint32_t entries, const uint8_t* bytes, size_t n) {
+    uint64_t h = 0xCBF29CE484222325ull ^ (uint64_t(format) << 32 | entries);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {  // (eight bytes a step: a 16384-entry table may be loaded every draw)
+        uint64_t w;
+        std::memcpy(&w, bytes + i, 8);
+        h = std::rotl((h ^ w) * 0x9E3779B97F4A7C15ull, 29);
+    }
+    for (; i < n; ++i) h = (h ^ bytes[i]) * 0x100000001B3ull;
+    return h;
+}
+}  // namespace
 void snapshot_tlut(Tlut& t, std::vector<uint8_t>& store) {
     const uint32_t n = 2u * t.entries;
     t.bytes = nullptr, t.hash = 0;
     if (n == 0 || !guest_range_ok(t.data, n)) return;
     store.assign(g_mem + t.data, g_mem + t.data + n);
-    uint64_t h = 0xCBF29CE484222325ull ^ (uint64_t(t.format) << 32 | t.entries);
-    size_t i = 0;
-    for (; i + 8 <= store.size(); i += 8) {  // (eight bytes a step: a 16384-entry table may be loaded every draw)
-        uint64_t w;
-        std::memcpy(&w, store.data() + i, 8);
-        h = std::rotl((h ^ w) * 0x9E3779B97F4A7C15ull, 29);
-    }
-    for (; i < store.size(); ++i) h = (h ^ store[i]) * 0x100000001B3ull;
-    t.bytes = store.data(), t.hash = h;
+    t.bytes = store.data(), t.hash = tlut_hash(t.format, t.entries, t.bytes, store.size());
+}
+void load_tlut(State& s, unsigned name) {
+    static std::array<std::vector<uint8_t>, 20> tmem;  // each name's copy (State holds a pointer to it)
+    if (name < tmem.size()) snapshot_tlut(s.tlut[name], tmem[name]);
+}
+void set_tlut_format(Tlut& t, uint32_t format) {
+    if (t.format == format) return;
+    t.format = format;
+    if (t.bytes) t.hash = tlut_hash(t.format, t.entries, t.bytes, 2u * t.entries);
 }
 QILIN_NATIVE(GXLoadTlut) {
     const uint32_t o = c.r[3], name = check(c, c.r[4], 20, "TLUT");
-    static std::array<std::vector<uint8_t>, 20> tmem;  // each name's copy (State holds a pointer to it)
     Tlut& t = g_state.tlut[name];
     t.loaded = true;
     t.format = (peek32(o) >> 10) & 3;
     t.data = virt((peek32(o + 4) & 0xFFFFFF) << 5);
     t.entries = peek16(o + 8);
-    snapshot_tlut(t, tmem[name]);
+    load_tlut(g_state, name);
 }
 
 // ---- TEV ----
@@ -507,11 +542,55 @@ QILIN_NATIVE(GXSetColorUpdate) { g_state.color_update = c.r[3] & 0xFF; }
 QILIN_NATIVE(GXSetAlphaUpdate) { g_state.alpha_update = c.r[3] & 0xFF; }
 QILIN_NATIVE(GXSetDither) { g_state.dither = c.r[3] & 0xFF; }
 QILIN_NATIVE(GXSetDstAlpha) { g_state.dst_alpha_enable = c.r[3] & 0xFF, g_state.dst_alpha = static_cast<uint8_t>(c.r[4]); }
-// (type, startz, endz, nearz, farz, color)
+// (type, startz, endz, nearz, farz, color): kept as the registers the SDK writes (fog_registers),
+// which draws and display lists read.
 QILIN_NATIVE(GXSetFog) {
     g_state.fog_type = static_cast<uint8_t>(c.r[3]);
     g_state.fog_start = arg_f(c, 1), g_state.fog_end = arg_f(c, 2), g_state.fog_near = arg_f(c, 3), g_state.fog_far = arg_f(c, 4);
     g_state.fog_color = guest_color(c.r[4]);
+    const std::array<uint32_t, 4> r = fog_registers(g_state.fog_type, g_state.fog_start, g_state.fog_end, g_state.fog_near, g_state.fog_far);
+    std::copy(r.begin(), r.end(), g_state.fog_regs);
+}
+namespace {
+// A float in the fog registers' 20 bits (sign, 8-bit exponent, the mantissa's top 11 bits), and back.
+uint32_t fog_float(float f) {
+    const uint32_t w = std::bit_cast<uint32_t>(f);
+    return ((w >> 12) & 0x7FF) | ((w >> 23) & 0xFF) << 11 | (w >> 31) << 19;
+}
+float fog_float_value(uint32_t v) { return std::bit_cast<float>(((v >> 19) & 1) << 31 | ((v >> 11) & 0xFF) << 23 | (v & 0x7FF) << 12); }
+}  // namespace
+std::array<uint32_t, 4> fog_registers(uint8_t type, float start, float end, float znear, float zfar) {
+    const bool ortho = (type >> 3) & 1;
+    const bool empty = zfar == znear || end == start;
+    float a = 0.0f, c = 0.0f;
+    uint32_t b_mag = 0;
+    int b_shift = 0;
+    if (ortho) {
+        if (!empty) a = (zfar - znear) / (end - start), c = (start - znear) / (end - start);
+    } else {
+        float b = 0.5f;
+        if (!empty) a = zfar * znear / ((zfar - znear) * (end - start)), b = zfar / (zfar - znear), c = start / (end - start);
+        // B as a fraction in [0.5, 1] and a power of two, A scaled down by it (the SDK's loops;
+        // held to the register's 5 bits, where the SDK's would never end on an infinite B).
+        float m = b;
+        b_shift = 1;
+        while (m > 1.0f && b_shift < 31) m /= 2.0f, ++b_shift;
+        while (m > 0.0f && m < 0.5f && b_shift > 0) m *= 2.0f, --b_shift;
+        a = std::ldexp(a, -b_shift);
+        b_mag = static_cast<uint32_t>(std::clamp(m, 0.0f, 1.0f) * 8388638.0f) & 0xFFFFFF;
+    }
+    return {fog_float(a), b_mag, uint32_t(b_shift) & 31, fog_float(c) | uint32_t(ortho) << 20 | uint32_t(type & 7) << 21};
+}
+std::array<float, 3> fog_constants(const State& s) {
+    const uint32_t* r = s.fog_regs;
+    const float a = fog_float_value(r[0]), c = fog_float_value(r[3]);
+    if ((r[3] >> 20) & 1) return {a, 0.0f, c};
+    const int shift = int(r[2] & 31);
+    return {std::ldexp(a, shift), std::ldexp(float(r[1] & 0xFFFFFF) / 8388638.0f, shift - 1), c};
+}
+uint8_t fog_type_of(uint32_t c_reg) {
+    const uint32_t fsel = (c_reg >> 21) & 7;
+    return fsel ? static_cast<uint8_t>(fsel | ((c_reg >> 20) & 1) << 3) : uint8_t(0);
 }
 // (enable, center, table): the table (GXFogAdjTable, ten u16 factors) is read only when
 // enabling, as the SDK does. The renderer draws fog without the adjustment (APPROX, said once
@@ -574,23 +653,18 @@ QILIN_NATIVE(GXSetTexCopyDst) {
 // its odd part divides the copy's height; at most 1024.
 QILIN_NATIVE(GXSetDispCopyYScale) {
     const float q = 256.0f / static_cast<float>(c.f[1]);
+    if (!(q >= 0.0f && q < 4294967296.0f)) bad_arg(c, "display copy scale", 0);  // (a scale of 0 or NaN: no number to convert)
     const uint32_t s = static_cast<uint32_t>(q) & 0x1FF, height = g_state.disp_src[3];
     if (s == 0 || height == 0) bad_arg(c, "display copy scale", s);
     g_state.disp_yscale = s;
-    uint32_t lines = ((height - 1) << 8) / s + 1;
-    if (s >= 129 && s <= 255) {
-        uint32_t odd = s;
-        while (!(odd & 1)) odd >>= 1;
-        if (height % odd == 0) ++lines;
-    }
-    c.r[3] = lines > 1024 ? 1024 : lines;
+    c.r[3] = display_copy_lines(height, s);
 }
 QILIN_NATIVE(GXSetCopyClamp) { g_state.copy_clamp = static_cast<uint8_t>(c.r[3]); }
 // (aa, sample_pattern[12][2], vfilter_enable, vfilter[7])
 QILIN_NATIVE(GXSetCopyFilter) {
+    // Off, the SDK writes every sample at the pixel's centre (6): the old pattern doesn't linger.
     g_state.aa = c.r[3] & 0xFF;
-    if (g_state.aa && c.r[4])
-        for (unsigned i = 0; i < 24; ++i) g_state.sample_pattern[i / 2][i % 2] = peek8(c.r[4] + i);
+    for (unsigned i = 0; i < 24; ++i) g_state.sample_pattern[i / 2][i % 2] = g_state.aa && c.r[4] ? peek8(c.r[4] + i) : uint8_t(6);
     g_state.vfilter_enable = c.r[5] & 0xFF;
     // Off, the SDK writes the plain coefficients (the line itself): the old ones don't linger.
     static constexpr uint8_t kPlain[7] = {0, 0, 21, 22, 21, 0, 0};

@@ -6,8 +6,11 @@
 // The renderer's SPIR-V variant (gx_vulkan.hpp: no Vulkan needed).
 #include "../runtime/gx_vulkan.hpp"
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -301,9 +304,9 @@ int main() {
               "BP's texture image registers");
         check(st.kcolor[0].r == 0x11 && st.kcolor[0].a == 0x22 && st.tev_color[0].r == 0, "BP's konst colour (bit 23), not the register");
         check(st.blend_type == 1 && st.blend_src == 4 && st.blend_dst == 5, "BP's blend mode");
-        // A register that isn't decoded (BP 0x52, an EFB copy) stops, naming it.
+        // A register that isn't decoded (BP 0x45, the draw-done token) stops, naming it.
         dl.clear();
-        bp(0x52, 0);
+        bp(0x45, 2);
         while (dl.size() & 31) u8(0);
         std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
         check(call_list(kList, 32), "an undecoded register load stops");
@@ -313,6 +316,136 @@ int main() {
         u8(0x61), u8(0x40), u8(0x00);
         std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
         check(call_list(kList, 32), "a BP load in the list's last bytes stops");
+        st = gx::State{};
+    }
+    // A display list recorded with state calls in it: each call becomes the register loads the
+    // SDK's setters write (they stopped the game), the state outside the list stays as it was, and
+    // the list, called, sets what they set.
+    {
+        namespace rt = qilin::rt;
+        const auto put32 = [&](uint32_t a, uint32_t v) { rt::poke32(a, v); };
+        const auto f32 = [](float f) { uint32_t w; std::memcpy(&w, &f, 4); return w; };
+        const auto via = [&](const char* name, rt::Context& c) {
+            const rt::NativeEntry e{0x80000000u, name, "gx"};
+            const rt::Fn fn = rt::registered_native(name);
+            if (rt::g_native_guard) rt::g_native_guard(c, e, fn);
+            else fn(c);
+        };
+        const auto call = [&](const char* name, std::initializer_list<uint32_t> r, std::initializer_list<double> f = {}) {
+            rt::Context c;
+            c.lr = 0x80004000u, c.r[1] = 0x80001F00u;
+            unsigned i = 3;
+            for (const uint32_t v : r) c.r[i++] = v;
+            i = 1;
+            for (const double v : f) c.f[i++] = v;
+            via(name, c);
+            return c.r[3];
+        };
+        std::memset(memory.data() + 0x1000, 0, 0x1000);
+        constexpr uint32_t kDl = 0x80001000u, kMtx = 0x80001E00u, kTlutObj = 0x80001C00u, kTexObj = 0x80001C20u,
+                           kColor = 0x80001C40u;
+        for (unsigned i = 0; i < 12; ++i) put32(kMtx + 4 * i, f32(float(i) + 0.5f));
+        put32(kTlutObj, 1u << 10), put32(kTlutObj + 4, 0x00001A00u >> 5), rt::poke16(kTlutObj + 8, 16);  // RGB565, 16 entries
+        put32(kTexObj, 1u | 1u << 2), put32(kTexObj + 4, 0), put32(kTexObj + 8, 7u | 7u << 10), put32(kTexObj + 12, 0x00001800u >> 5);
+        put32(kTexObj + 20, gx::kTexC4), put32(kTexObj + 24, 3);  // an 8 x 8 C4 texture with TLUT 3
+        put32(kColor, 0x11223344u);
+        for (unsigned i = 0; i < 32; ++i) memory[0x1A00 + i] = static_cast<uint8_t>(i);
+        gx::State& st = gx::state();
+        st = gx::State{};
+        st.num_tev_stages = 1;
+        Presenting copies;
+        gx::set_sink(&copies);
+        call("GXBeginDisplayList", {kDl, 0x800});
+        call("GXSetTevColorIn", {0, 2, 8, 10, 15});
+        call("GXSetTevColorOp", {0, 1, 1, 3, 1, 2});
+        call("GXSetTevAlphaOp", {1, 13, 0, 0, 0, 1});  // a compare op
+        call("GXSetNumTevStages", {2});
+        call("GXSetTevOrder", {1, 0, 1, 4});
+        call("GXSetTevKColor", {1, kColor});
+        call("GXSetBlendMode", {1, 4, 5, 0});
+        call("GXSetZMode", {1, 3, 0});
+        call("GXSetFog", {2, kColor}, {10.0, 100.0, 1.0, 1000.0});
+        call("GXLoadPosMtxImm", {kMtx, 3});
+        call("GXSetCurrentMtx", {3});
+        call("GXSetChanCtrl", {4, 1, 0, 1, 1, 2, 1});
+        call("GXSetTexCoordGen2", {0, 1, 4, 30, 0, 125});
+        call("GXSetViewport", {}, {10.0, 20.0, 600.0, 400.0, 0.0, 1.0});
+        call("GXSetScissor", {8, 16, 320, 240});
+        call("GXSetArray", {gx::kClr0, 0x80001800u, 4});
+        call("GXSetVtxAttrFmt", {0, gx::kClr0, 1, gx::kRgba8, 0});
+        call("GXLoadTlut", {kTlutObj, 3});
+        call("GXLoadTexObj", {kTexObj, 1});
+        call("GXSetCopyClear", {kColor, 0x123456});
+        call("GXSetTexCopySrc", {0, 0, 64, 32});
+        call("GXSetTexCopyDst", {32, 16, gx::kTexRgb565, 1});
+        call("GXCopyTex", {0x80001900u, 0});
+        call("GXSetDispCopySrc", {0, 0, 640, 456});
+        call("GXSetDispCopyDst", {640, 456});
+        call("GXSetDispCopyYScale", {}, {528.0 / 456.0});
+        call("GXCopyDisp", {0x80001980u, 1});
+        call("GXBegin", {gx::kTriangleStrip, 0, 1});
+        const uint32_t bytes = call("GXEndDisplayList", {});
+        check(bytes > 0 && bytes % 32 == 0 && !gx::g_rec.on && !rt::g_native_guard, "a list recorded with state calls ends at a 32-byte size");
+        check(st.tev[0].color_in[1] == 15 && st.blend_type == 0 && st.num_tev_stages == 1 && st.mtx[12] == 0.0f && !st.tex[1].loaded &&
+                  !st.tlut[3].loaded && copies.log.empty(),
+              "what a list's calls set stays out of the state until it is called, and its copy isn't made yet");
+        sink.draws = 0;
+        gx::set_sink(&copies);
+        rt::Context lc;
+        lc.r[3] = kDl, lc.r[4] = bytes, lc.lr = 0x80004000u;
+        bool stopped = false;
+        try {
+            gx::qilin_native_GXCallDisplayList(lc);
+        } catch (const rt::Stop&) {
+            stopped = true;
+        }
+        check(!stopped, "a list recorded with state calls is called without stopping");
+        const gx::TevStage& t0 = st.tev[0];
+        check(t0.color_in[0] == 2 && t0.color_in[1] == 8 && t0.color_in[2] == 10 && t0.color_in[3] == 15 && t0.color_op == 1 &&
+                  t0.color_bias == 1 && t0.color_scale == 3 && t0.color_clamp && t0.color_out == 2,
+              "recorded: GXSetTevColorIn and GXSetTevColorOp, as BP's combiner word");
+        check(st.tev[1].alpha_op == 13 && st.tev[1].alpha_out == 1 && st.num_tev_stages == 2 && st.tev[1].map == 1 &&
+                  st.tev[1].coord == 0 && st.tev[1].channel == 4 && !st.tev[1].tex_disabled,
+              "recorded: a compare op, the stage count and the TEV order");
+        check(st.kcolor[1].r == 0x11 && st.kcolor[1].g == 0x22 && st.kcolor[1].b == 0x33 && st.kcolor[1].a == 0x44, "recorded: a konst colour");
+        check(st.blend_type == 1 && st.blend_src == 4 && st.blend_dst == 5 && st.z_enable && st.z_func == 3 && !st.z_update,
+              "recorded: the blend and depth modes");
+        const std::array<float, 3> abc = gx::fog_constants(st);
+        const auto near_to = [](float a, float b) { return std::fabs(a - b) <= 1e-3f * std::fabs(b); };
+        check(st.fog_type == 2 && near_to(abc[0], 1000.0f / (999.0f * 90.0f)) && near_to(abc[1], 1000.0f / 999.0f) && near_to(abc[2], 10.0f / 90.0f) &&
+                  st.fog_color.r == 0x11 && st.fog_color.b == 0x33,
+              "recorded: GXSetFog's registers (A, B, C, the type, the colour)");
+        check(st.mtx[12] == 0.5f && st.mtx[23] == 11.5f && st.current_mtx == 3, "recorded: a position matrix into XF and the matrix index");
+        check(st.chan[0].enable && st.chan[0].mat_src == 1 && st.chan[0].light_mask == 1 && st.chan[0].diff_fn == 2 && st.chan[0].attn_fn == 1 &&
+                  st.chan[2].enable,
+              "recorded: a channel control, colour and alpha");
+        check(st.texgen[0].type == 1 && st.texgen[0].src == 4 && st.texgen[0].mtx == 30 && st.texgen[0].pt_mtx == 125, "recorded: a texgen");
+        check(near_to(st.viewport[2], 600.0f) && near_to(st.viewport[3], 400.0f) && near_to(st.viewport[0], 10.0f) && st.scissor[0] == 8 &&
+                  st.scissor[1] == 16 && st.scissor[2] == 320 && st.scissor[3] == 240,
+              "recorded: the viewport and the scissor");
+        check(st.arrays[gx::kClr0].base == 0x80001800u && st.arrays[gx::kClr0].stride == 4 && st.fmt[0][gx::kClr0].cnt == 1 &&
+                  st.fmt[0][gx::kClr0].type == gx::kRgba8,
+              "recorded: an array and a vertex format, as CP's");
+        check(st.tex[1].loaded && st.tex[1].width == 8 && st.tex[1].format == gx::kTexC4 && st.tex[1].image == 0x80001800u && st.tex[1].tlut == 3,
+              "recorded: GXLoadTexObj, with its TLUT register");
+        check(st.tlut[3].loaded && st.tlut[3].data == 0x80001A00u && st.tlut[3].format == 1 && st.tlut[3].entries == 256 && st.tlut[3].bytes &&
+                  st.tlut[3].bytes[5] == 5,
+              "recorded: GXLoadTlut into TMEM's region for its name, copied at the call");
+        check(st.clear_color.r == 0x11 && st.clear_color.a == 0x44 && st.clear_z == 0x123456, "recorded: GXSetCopyClear's registers");
+        check(copies.log == "tc", "recorded: GXCopyTex and GXCopyDisp made when the list is called");
+        check(st.disp_yscale == 221 && gx::display_copy_lines(456, 221) == 528,
+              "recorded: GXSetDispCopyYScale's register");
+        // A call whose effect a list can't carry stops, naming it.
+        call("GXBeginDisplayList", {kDl, 0x800});
+        bool refused = false;
+        try {
+            call("GXSetTexCoordScaleManually", {0, 1, 16, 16});
+        } catch (const rt::Stop&) {
+            refused = true;
+        }
+        call("GXEndDisplayList", {});
+        check(refused && !st.tex_scale_manual[0], "a manual coordinate scale while recording stops, and the state comes back at the list's end");
+        gx::set_sink(&sink);
         st = gx::State{};
     }
     // GXSetVtxDesc: GX_VA_NRM and GX_VA_NBT share the normal field with a flag each (the SDK's).

@@ -197,6 +197,10 @@ void vk_check(VkResult r, const char* what) {
 }
 
 constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
+// The tallest picture a display copy writes to its XFB here: VI's PAL 50 Hz frame (574 lines, made
+// from a shorter EFB by GXSetDispCopyYScale), rounded up. The XFB images, the last frame and its
+// read-back are this tall.
+constexpr uint32_t kXfbHeight = 576;
 constexpr size_t kFrameTimeWindow = 1200;  // the F3 readout's frames: 20 s at 60 a second
 constexpr VkFormat kEfbColor = VK_FORMAT_R8G8B8A8_UNORM, kEfbDepth = VK_FORMAT_D32_SFLOAT;
 constexpr unsigned kFrames = 2;
@@ -2440,28 +2444,22 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     // Destination alpha: the shader's alpha where nothing blends; under blending the pipeline
     // writes it (blend_dst_alpha). (None without alpha in the EFB: there is nothing for it to set.)
     if (s.dst_alpha_enable && !blend_dst_alpha(s) && !efb_without_alpha(s)) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
-    // Fog (GXSetFog's start, end, near and far): with the depth zs from 0
-    // at near to 1 at far, the distance into the fog (eye distance - start) /
-    // (end - start) is A / (B - zs) - C in perspective (A = far * near /
-    // ((far - near) (end - start)), B = far / (far - near), C = start /
-    // (end - start)) and A * zs - C orthographic (A = (far - near) / (end -
-    // start), C = (start - near) / (end - start)).
+    // Fog, from its registers (State::fog_regs, as GXSetFog or a display list wrote them): with
+    // the depth zs from 0 at near to 1 at far, the distance into the fog (eye distance - start) /
+    // (end - start) is A / (B - zs) - C in perspective (A = far * near / ((far - near) (end -
+    // start)), B = far / (far - near), C = start / (end - start)) and A * zs - C orthographic
+    // (A = (far - near) / (end - start), C = (start - near) / (end - start)). A and C carry the
+    // registers' 11-bit mantissas, as the hardware's do (they were full floats). An empty range
+    // is A = 0, B = 0.5, C = 0, which is no fog anywhere (a way to turn fog off with its type left
+    // set).
     if (s.fog_type != 0) {
         // GXFogType: 2, 4-7 perspective, 10, 12-15 orthographic.
         if (s.fog_type == 1 || s.fog_type == 3 || s.fog_type == 8 || s.fog_type == 9 || s.fog_type == 11 || s.fog_type > 15)
             unsupported("a fog type", s.fog_type);
-        const float n = s.fog_near, fr = s.fog_far, range = s.fog_end - s.fog_start;
         k.v[kSpecFog] = s.fog_type;
         b.misc[2] = uint32_t(s.fog_color.r) | uint32_t(s.fog_color.g) << 8 | uint32_t(s.fog_color.b) << 16;
-        if (range == 0.0f || fr == n) {
-            // An empty range: GXSetFog itself writes A = 0, B = 0.5, C = 0, which is no fog
-            // anywhere (a way to turn fog off with its type left set). It stopped the game.
-            b.fog_abc[0] = 0.0f, b.fog_abc[1] = 0.5f, b.fog_abc[2] = 0.0f;
-        } else if (s.fog_type & 8) {
-            b.fog_abc[0] = (fr - n) / range, b.fog_abc[2] = (s.fog_start - n) / range;
-        } else {
-            b.fog_abc[0] = fr * n / ((fr - n) * range), b.fog_abc[1] = fr / (fr - n), b.fog_abc[2] = s.fog_start / range;
-        }
+        const std::array<float, 3> abc = fog_constants(s);
+        b.fog_abc[0] = abc[0], b.fog_abc[1] = abc[1], b.fog_abc[2] = abc[2];
         // GXSetFogRangeAdj (it was drawn as at the screen's centre everywhere): the eye's distance
         // grows towards the sides by 1 / k, k the table's factor (256ths, 12 bits) at that distance
         // from the centre column, between its 32-pixel steps. draw() adds the centre's place.
@@ -3700,10 +3698,15 @@ void Renderer::copy_display(const State& s, uint32_t xfb, bool clear) {
         unsupported("a display copy from outside the EFB", s.disp_src[0]);
     begin_frame();
     end_rendering();
-    const uint32_t rw = s.disp_src[2] * g.scale, rh = s.disp_src[3] * g.scale;
+    // The XFB's lines: GXSetDispCopyYScale's scale stretches the source's lines (a PAL game's
+    // shorter EFB to VI's 574 or 528 lines), as the copy writes them. They were the source's:
+    // a scaled picture came out short, and the integer scaling mode took its lines for the
+    // picture's.
+    const uint32_t lines = std::min(display_copy_lines(s.disp_src[3], s.disp_yscale), kXfbHeight);
+    const uint32_t rw = s.disp_src[2] * g.scale, rh = lines * g.scale;
     const unsigned at = g.xfb_book.copy(xfb, rw, rh);
     if (!g.xfb[at].img)
-        g.xfb[at] = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
+        g.xfb[at] = make_image(kEfbWidth * g.scale, kXfbHeight * g.scale, kEfbColor,
                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
     const CopyBlock pc = copy_block(s, s.disp_src, 1, false, kQuantNone, true);  // (1: RGB, opaque: an XFB has no alpha)
     record([at, rw, rh, pc] {
@@ -3944,7 +3947,7 @@ void create_efb_images() {
     for (Frame& f : g.frames) {
         f.sampled = f.captured = false;  // its readback goes
         free_buffer(f.readback);
-        f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kEfbHeight * 4 * g.scale * g.scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kXfbHeight * 4 * g.scale * g.scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
     free_image(g.efb_color), free_image(g.efb_depth), free_image(g.last_frame);
     for (Image& im : g.xfb) free_image(im);  // (made again, at the new resolution, by the next copies)
@@ -3957,7 +3960,7 @@ void create_efb_images() {
                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                  (g.depth_sampled ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : VkImageUsageFlags(0)),
                              VK_IMAGE_ASPECT_DEPTH_BIT);  // (sampled by depth copies)
-    g.last_frame = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
+    g.last_frame = make_image(kEfbWidth * g.scale, kXfbHeight * g.scale, kEfbColor,
                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                               VK_IMAGE_ASPECT_COLOR_BIT);  // sampled by the CRT look
     g.last_w = g.last_h = 0;
