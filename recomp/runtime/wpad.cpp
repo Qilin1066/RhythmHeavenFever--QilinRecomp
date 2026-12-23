@@ -53,6 +53,7 @@ struct Wpad {
     uint32_t connect_cb[kChannels] = {}, sampling_cb[kChannels] = {}, extension_cb[kChannels] = {};
     bool connected[kChannels] = {}, present[kChannels] = {}, wait_for_release[kChannels] = {};
     bool speaker_on[kChannels] = {};
+    bool rumble_setting = true;  // the settings' rumble as last taken: the menu's change is seen (motor_on)
     uint32_t format[kChannels] = {};
     bool dpd[kChannels] = {};
     // Each channel's taps since the last report, shown by every read until the next one: a
@@ -60,6 +61,11 @@ struct Wpad {
     // (host::take_pad_taps), the keyboard's on the keyboard's channel (host::take_key_taps), and
     // on channel 0 the script's and the bot's (input_taps).
     uint16_t taps[kChannels] = {};
+    // A press of a button another input already holds (A on Space, held, and A on Right
+    // Shift, tapped): ORed into a held bit it was no new press, and KPAD saw none. Such a
+    // button reads released for one report (`release`), then pressed again in the next
+    // (`repress`), as two presses on one remote would. `shown`: what the last read gave.
+    uint16_t shown[kChannels] = {}, release[kChannels] = {}, repress[kChannels] = {};
 } wpad;
 
 void call_back(Context& c, uint32_t fn, uint32_t r3, uint32_t r4) {
@@ -107,8 +113,13 @@ void report(Context& c) {
     // read: a QILIN_INPUT press of 3 ms, or a bot's, timed to the game's clock, inside a frame.)
     const uint16_t scripted_taps = input_taps();
     for (unsigned ch = 0; ch < kChannels; ++ch)
+    {
         wpad.taps[ch] = uint16_t((host::windowed() ? host::take_pad_taps(ch) : 0) | (ch == keyboard_channel() ? key_taps : 0) |
                                  (ch == 0 ? scripted_taps : 0));
+        const uint16_t again = wpad.connected[ch] ? uint16_t(wpad.taps[ch] & wpad.shown[ch]) : uint16_t(0);
+        wpad.taps[ch] = uint16_t((wpad.taps[ch] & ~again) | wpad.repress[ch]);
+        wpad.release[ch] = again, wpad.repress[ch] = again;
+    }
     for (unsigned ch = 0; ch < kChannels; ++ch) {
         const bool present = ch == 0 ? input_source()
                                      : host::controller_connected(ch) || (host::windowed() && ch == keyboard_channel());
@@ -154,6 +165,7 @@ QILIN_NATIVE(WPADInit) {
     // The console's rumble setting (SC's BT.MOT): the settings' rumble, which the HOME Menu's switch
     // saves (WPADSaveConfig). It started on whatever the settings said.
     wpad.motor_enabled = settings().rumble;
+    wpad.rumble_setting = settings().rumble;
     if (input_source()) post_interrupt([](Context& ctx) {
         report(ctx);
         add_periodic(kReportPeriod, report);
@@ -194,7 +206,9 @@ QILIN_NATIVE(WPADRead) {
         poke8(st + kStatusErr, static_cast<uint8_t>(kErrNoController));
         return;
     }
-    poke16(st, uint16_t(input_buttons(ch) | wpad.taps[ch]));
+    const uint16_t buttons = uint16_t((input_buttons(ch) | wpad.taps[ch]) & ~wpad.release[ch]);
+    wpad.shown[ch] = buttons;
+    poke16(st, buttons);
     poke8(st + kStatusDev, kDevCore);
 }
 
@@ -227,15 +241,22 @@ constexpr uint32_t kSpeakerOff = 0, kSpeakerOn = 1;
 // The speaker's volume, one for every remote as the console keeps it (SC's BT.SPKV, 0-127): from the
 // settings, set by the HOME Menu and saved by WPADSaveConfig. It read 0 (the HOME Menu showed the
 // speaker silenced) and its changes were lost at the next start.
-int g_speaker_volume = -1;
+// A change in the settings menu (its slider) is taken as soon as it is seen, as the
+// HOME Menu's is; the HOME Menu's goes into the settings at WPADSaveConfig. Before, the
+// value was taken once, the slider was ignored and the next save wrote the old value over it.
+int g_speaker_volume = -1, g_speaker_setting = -1;
 uint8_t speaker_volume() {
-    if (g_speaker_volume < 0) g_speaker_volume = std::min<int>(settings().speaker_volume, 127);
+    const int setting = std::min<int>(settings().speaker_volume, 127);
+    if (g_speaker_volume < 0 || setting != g_speaker_setting) g_speaker_volume = g_speaker_setting = setting;
     return static_cast<uint8_t>(g_speaker_volume);
 }
 
 QILIN_NATIVE(WPADControlSpeaker) {
     const uint32_t ch = channel(c), cmd = c.r[4], cb = c.r[5];
     if (!wpad.connected[ch]) {
+        // The request completes at once with the error, through its callback too (as
+        // WPADGetInfoAsync's): KPAD's speaker steps wait for it.
+        if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController)); }, kIoLatency);
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;
     }
@@ -252,7 +273,10 @@ QILIN_NATIVE(WPADSendStreamData) {
     c.r[3] = wpad.speaker_on[ch] ? 0 : static_cast<uint32_t>(kErrNoController);
 }
 QILIN_NATIVE(WPADGetSpeakerVolume) { c.r[3] = speaker_volume(); }
-QILIN_NATIVE(WPADSetSpeakerVolume) { g_speaker_volume = std::min<int>(c.r[3] & 0xFF, 127); }
+QILIN_NATIVE(WPADSetSpeakerVolume) {
+    (void)speaker_volume();  // a menu change first, so it isn't taken over this one later
+    g_speaker_volume = std::min<int>(c.r[3] & 0xFF, 127);
+}
 
 // WPADGetInfoAsync(chan, WPADInfo*, callback): the remote's state, as the
 // Home Button menu reads it (24-byte records, the battery at +20): five
@@ -292,6 +316,7 @@ QILIN_NATIVE(WPADIsDpdEnabled) { c.r[3] = wpad.dpd[channel(c)] ? 1 : 0; }
 QILIN_NATIVE(WPADControlDpd) {
     const uint32_t ch = channel(c), cb = c.r[5];
     if (!wpad.connected[ch]) {
+        if (cb) post_interrupt([ch, cb](Context& ctx) { call_back(ctx, cb, ch, static_cast<uint32_t>(kErrNoController)); }, kIoLatency);
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;
     }
@@ -316,16 +341,24 @@ QILIN_NATIVE(WPADDisconnect) {
 // controller playing the remote (host.cpp), while rumble is enabled and the
 // remote connected (WPAD ignores a channel with none). Disabling rumble stops
 // a running motor, as WPADEnableMotor(FALSE) does.
+// The rumble switch: the settings menu's change is taken when it is seen (it did nothing
+// until the next start once the HOME Menu had turned rumble off); the HOME Menu's goes
+// into the settings at WPADSaveConfig.
+bool motor_on() {
+    if (settings().rumble != wpad.rumble_setting) wpad.motor_enabled = wpad.rumble_setting = settings().rumble;
+    return wpad.motor_enabled;
+}
 QILIN_NATIVE(WPADControlMotor) {
     const uint32_t ch = channel(c);
-    host::rumble(ch, c.r[4] == 1 && wpad.motor_enabled && wpad.connected[ch]);
+    host::rumble(ch, c.r[4] == 1 && motor_on() && wpad.connected[ch]);
 }
 QILIN_NATIVE(WPADEnableMotor) {
+    (void)motor_on();
     wpad.motor_enabled = c.r[3] & 0xFF;
     if (!wpad.motor_enabled)
         for (unsigned ch = 0; ch < kChannels; ++ch) host::rumble(ch, false);
 }
-QILIN_NATIVE(WPADIsMotorEnabled) { c.r[3] = wpad.motor_enabled ? 1 : 0; }
+QILIN_NATIVE(WPADIsMotorEnabled) { c.r[3] = motor_on() ? 1 : 0; }
 
 // ---- pairing ("simple sync": the console's SYNC button, the game's screen
 // for adding a remote, the HOME menu) ----
@@ -366,8 +399,11 @@ QILIN_NATIVE(WPADSetSimpleSyncCallback) {
 // can't happen: the runtime's SC is always ready.
 QILIN_NATIVE(WPADSaveConfig) {
     Settings& s = settings();
-    if (s.rumble != wpad.motor_enabled || s.speaker_volume != speaker_volume()) {
-        s.rumble = wpad.motor_enabled, s.speaker_volume = speaker_volume();
+    const bool rumble = motor_on();
+    const uint8_t volume = speaker_volume();
+    if (s.rumble != rumble || s.speaker_volume != volume) {
+        s.rumble = rumble, s.speaker_volume = volume;
+        wpad.rumble_setting = rumble, g_speaker_setting = volume;
         save_settings_later();
     }
     if (const uint32_t cb = c.r[3]) post_interrupt([cb](Context& ctx) { call_back(ctx, cb, 0, 0); }, kIoLatency);

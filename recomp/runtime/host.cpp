@@ -105,6 +105,7 @@ struct OpenPad {
     uint32_t idle;  // pad_bits held since it opened, not yet released
     std::array<uint32_t, 4> faces;  // the PadButton bits of its south, east, west and north buttons (face_layout)
     uint32_t axes = 0;  // the triggers' and the stick's bits as last read (pad_bits: their hysteresis)
+    uint32_t axis_taps = 0;  // the axes' press bits as their last events left them: a press is a crossing
 };
 std::vector<OpenPad> g_open;
 std::array<SDL_Gamepad*, kRemoteChannels> g_pads{};  // by channel: keep a player's slot when another pad leaves
@@ -149,6 +150,7 @@ struct AudioClock {
     SDL_AudioStream* stream = nullptr;  // the output this is for (a new one starts again)
     uint32_t serial = 0;  // and its number (g_audio_serial)
     bool primed = false;  // the device is playing (the queue reached the target once)
+    bool draining = false;  // went past the cap: frames dropped until the queue is back at the target
     double depth = 0;     // the queue's depth, smoothed (bytes)
     unsigned frames = 0;  // since the ratio was last set
     uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
@@ -340,7 +342,8 @@ void update_pad() {
         g_pads[keyboard] = nullptr;
     }
     std::array<uint32_t, kRemoteChannels> by_channel{};
-    for (auto& [pad, idle, faces, axes] : g_open) {
+    for (auto& [pad, idle, faces, axes, axis_taps] : g_open) {
+        (void)axis_taps;  // (the events' crossings: pad_event)
         const uint32_t bits = pad_bits(pad, faces, axes);
         all_bits |= bits;
         idle &= bits;
@@ -387,7 +390,16 @@ void pad_event(const SDL_Event& e) {
                 bits = button_bit(e.gbutton.button, open.faces);
                 open.idle &= ~bits;  // pressed again: whatever it held as it opened was let go first
             } else {
-                bits = axis_press_bit(e.gaxis.axis, e.gaxis.value) & ~open.idle;  // (a trigger resting past half stays no press)
+                // A press when the axis crosses into it, not at every motion event past it (a
+                // trigger's jitter held down made a tap each time: one press read as many).
+                const uint32_t axis = axis_press_bit(e.gaxis.axis, -32768) | axis_press_bit(e.gaxis.axis, 32767);
+                // With the held state's hysteresis: a bit already pressed stays so down to the
+                // release travel (a trigger hovering near half was many presses).
+                const int loose_value = int(std::clamp<int64_t>(int64_t(e.gaxis.value) * kAxisPress / kAxisRelease, -32768, 32767));
+                const uint32_t now = axis_press_bit(e.gaxis.axis, e.gaxis.value) |
+                                     (axis_press_bit(e.gaxis.axis, loose_value) & open.axis_taps);
+                bits = now & ~open.axis_taps & ~open.idle;  // (a trigger resting past half stays no press)
+                open.axis_taps = (open.axis_taps & ~axis) | now;
             }
             pressed_on = open.pad;
             break;
@@ -657,6 +669,7 @@ bool open_audio(bool retry = false) {
             std::fprintf(stderr, "qilin_run: audio%s: exclusive, %d Hz, %d channels, %s, a %.2f ms period\n",
                          retry ? " (the device is back)" : "", o.rate, o.channels, o.sample, o.period_ms);
             set_audio_floor(o.period_ms);
+            g_device_period_ms = o.period_ms;  // for the F3 readout (the device's buffer after the queue)
             g_audio_serial.fetch_add(1);
             g_audio.store(o.stream);
             return true;
@@ -929,14 +942,25 @@ SDL_Window* open_window() {
     // its surface from SDL's Vulkan support as on the desktops.
     return SDL_CreateWindow(kGameName, int(width), int(height), SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_FULLSCREEN);
 #endif
+    // Made on its display, then full screen: a full-screen window moved afterwards stays on the
+    // display it was made full screen on (the main one), and the chosen monitor was ignored.
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (hidden()) flags |= SDL_WINDOW_HIDDEN;
-    else if (settings().fullscreen) flags |= SDL_WINDOW_FULLSCREEN;  // borderless, at the desktop's mode
-    SDL_Window* w = SDL_CreateWindow(kGameName, int(width * scale), int(height * scale), flags);
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kGameName);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, at);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, at);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, int(width * scale));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, int(height * scale));
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, Sint64(flags));
+    SDL_Window* w = props ? SDL_CreateWindowWithProperties(props) : nullptr;
+    if (props) SDL_DestroyProperties(props);
+    if (!w) w = SDL_CreateWindow(kGameName, int(width * scale), int(height * scale), flags);
     if (w) {
         SDL_SetWindowMinimumSize(w, 160, 120);
-        const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
-        SDL_SetWindowPosition(w, at, at);
+        if (!hidden() && settings().fullscreen && !SDL_SetWindowFullscreen(w, true))  // borderless, at the desktop's mode
+            std::fprintf(stderr, "qilin_run: can't start full screen: %s\n", SDL_GetError());
     }
     return w;
 }
@@ -1059,7 +1083,12 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     int queued = SDL_GetAudioStreamQueued(audio);
     if (queued < 0) return;  // the device is gone
     const int padding = g_clock.recovery.silence_needed(target, queued, bytes, g_clock.primed);
-    if (queued > target + max_extra_bytes(target)) {
+    // Past the cap (a burst after a stall), frames are dropped until the queue is back at the
+    // target, not just under the cap: stopping there kept up to twice the target's lag, which
+    // the resampling took tens of seconds to take back, every beat heard late meanwhile.
+    if (queued > target + max_extra_bytes(target)) g_clock.draining = true;
+    else if (queued <= target) g_clock.draining = false;
+    if (g_clock.draining) {
         ++st.audio_frames_dropped;
         // Two seconds of the game's sound dropped in a row: the device has
         // stopped taking it (a driver that hung, an output gone quiet without
@@ -1158,6 +1187,11 @@ void controls_changed() {
     update_pad();
 }
 double audio_queued_ms() { return g_audio_ms.load(std::memory_order_relaxed); }
+#if defined(QILIN_IOS)
+double audio_device_ms() { return g_ios_device_ms; }
+#else
+double audio_device_ms() { return g_audio.load(std::memory_order_relaxed) ? g_device_period_ms : 0; }
+#endif
 double display_hz() { return g_display_hz.load(std::memory_order_relaxed); }
 #if defined(QILIN_IOS)
 int sound_path_ms() { return g_ios_path_ms.load(std::memory_order_relaxed); }
@@ -1286,6 +1320,11 @@ bool run(const std::function<void()>& game) {
         }
     auto quit = [] {
         stop_rumble_now();
+        // The game parked first (at most a second): closing the window in the middle of a save
+        // (the game's write, close and move home) ended the program with the save torn. A
+        // parked game runs no code, so no save is half done.
+        request_pause(true);
+        for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         finish_settings_saves(2000);  // an F3 or F11 just before is still kept
         std::fflush(stderr);
         flush_log();

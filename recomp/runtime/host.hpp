@@ -73,6 +73,9 @@ void controls_changed();
 // The menu's frame-time readout: the live sound lag (ms queued) and the
 // display's refresh (Hz, 0 if unknown).
 double audio_queued_ms();
+// The output device's own buffer after the queue, in ms (one period; 0 if unknown): the F3
+// readout's sound lag is the two together.
+double audio_device_ms();
 double display_hz();
 #if defined(QILIN_IOS)
 // iPadOS: what the system's sound path adds after the queue, in ms (SDL's

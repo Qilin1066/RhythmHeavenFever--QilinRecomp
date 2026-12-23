@@ -675,7 +675,13 @@ void Menu::build_frame_times() {
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     if (const double slack = gx::vblank_slack_ms(); slack > 0) ImGui::Text("presented %.1f ms before the vblank", slack);
-    ImGui::Text("sound: %.1f ms queued", host::audio_queued_ms());
+    // The queue and the device's buffer after it: what a beat is heard late by, before the
+    // system's own mixer (the queue alone read as the whole lag).
+    if (const double device = host::audio_device_ms(); device > 0)
+        ImGui::Text("sound: %.1f ms (%.1f queued + %.1f device buffer)", host::audio_queued_ms() + device,
+                    host::audio_queued_ms(), device);
+    else
+        ImGui::Text("sound: %.1f ms queued", host::audio_queued_ms());
     ImGui::End();
 }
 
@@ -865,10 +871,9 @@ void Menu::display_page() {
     Settings& s = settings();
     bool original = bool(s.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) set_original_display(s, original);
-    if (original) {
-        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
-        return;
-    }
+    // Original sets only the picture's enhancements: those are shown greyed, and the window,
+    // refresh, sound and device settings stay at hand (the whole page went).
+    if (original) ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
@@ -898,6 +903,7 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Picture");
+    ImGui::BeginDisabled(original);
     int mode = int(s.scaling);
     ImGui::RadioButton("Whole multiples (sharpest)", &mode, int(Scaling::integer));
     ImGui::SameLine();
@@ -933,7 +939,10 @@ void Menu::display_page() {
         ImGui::Checkbox("Smooth", &s.smooth);
         ImGui::SameLine();
     }
-    ImGui::Checkbox("Vsync", &s.vsync);
+    ImGui::EndDisabled();
+    // The lock to the display and the refresh mode follow vsync at once (the check below took
+    // its value after this had changed it, and so never saw a change).
+    if (ImGui::Checkbox("Vsync", &s.vsync)) host::display_settings_changed();
     ImGui::Checkbox("Frame times (F3)", &s.performance_overlay);
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
@@ -941,13 +950,13 @@ void Menu::display_page() {
 
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
-    const bool was_lock = s.lock_to_display, was_match = s.match_refresh, was_vrr = s.variable_refresh, was_vsync = s.vsync;
+    const bool was_lock = s.lock_to_display, was_match = s.match_refresh, was_vrr = s.variable_refresh;
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync, VRR: on in the driver too)", &s.variable_refresh);
     ImGui::BeginDisabled(s.variable_refresh || !s.vsync);
     ImGui::Checkbox("Lock the game to the display's refresh", &s.lock_to_display);
     ImGui::Checkbox("Full screen at a multiple of 60 Hz (120 Hz on a 144 Hz monitor)", &s.match_refresh);
     ImGui::EndDisabled();
-    if (was_lock != s.lock_to_display || was_match != s.match_refresh || was_vrr != s.variable_refresh || was_vsync != s.vsync)
+    if (was_lock != s.lock_to_display || was_match != s.match_refresh || was_vrr != s.variable_refresh)
         host::display_settings_changed();  // the mode and the lock follow at once
     if (!host::mode_note().empty()) ImGui::TextWrapped("%s", host::mode_note().c_str());
 #endif
@@ -959,6 +968,11 @@ void Menu::display_page() {
     if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s.audio_latency_ms = uint32_t(latency);
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
+#if !defined(QILIN_IOS)
+    // (SDL takes the device's buffer size only as it opens the output: said, as the setting
+    // otherwise looked to give a lag the device's longer buffer still held it above.)
+    if (s.audio_latency_ms < 30) ImGui::TextDisabled("Under 30 ms the device's short buffer is asked for at the next start.");
+#endif
 #if defined(_WIN32)
     ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag (from the next start)", &s.exclusive_audio);
 #endif
@@ -993,6 +1007,7 @@ void Menu::display_page() {
 #endif
 
     ImGui::SeparatorText("Enhancements");
+    ImGui::BeginDisabled(original);
     int scale = int(s.internal_scale);
     char label[96];
     if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", gx::internal_scale());
@@ -1025,7 +1040,8 @@ void Menu::display_page() {
     ImGui::Checkbox("Save the textures drawn", &s.dump_textures);
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <hash>_<format>_<width>x<height>.png)");
     ImGui::Checkbox("Copy filter (the console's deflicker)", &s.copy_filter);
-    ImGui::TextDisabled("The game's own filter on its frame and effect copies, as on the console; off: a little sharper.");
+    ImGui::TextDisabled("The game's own filter on the picture shown, as on the console; off: a little sharper. Effect copies keep theirs.");
+    ImGui::EndDisabled();
 
     ImGui::SeparatorText("Graphics device");
     const std::string in_use = gx::gpu_in_use();
@@ -1072,8 +1088,12 @@ void Menu::game_page() {
     ImGui::Checkbox("Sensor bar above the TV", &s.sensor_bar_above);
     int dpd = std::clamp(int(s.dpd_sensitivity), 1, 5);
     if (ImGui::SliderInt("Pointer sensitivity", &dpd, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) s.dpd_sensitivity = uint8_t(dpd);
+    // Kept for the game's own screens that show them, but nothing plays or points yet: said,
+    // rather than a control that looks as if it does something.
+    ImGui::TextDisabled("The pointer isn't played yet: these two only change what the game's settings read.");
     int speaker = std::clamp(int(s.speaker_volume), 0, 127);
     if (ImGui::SliderInt("Wii Remote speaker volume", &speaker, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speaker_volume = uint8_t(speaker);
+    ImGui::TextDisabled("The remote's speaker isn't played yet: its sound is silent whatever the volume.");
 
     ImGui::SeparatorText("Save recovery");
     // The save as it was before each of the last five changes (save_history.hpp).

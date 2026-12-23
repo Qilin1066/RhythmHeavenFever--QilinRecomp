@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -45,6 +47,12 @@ constexpr GUID kSubFloat = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA,
 #endif
 
 std::atomic<bool> g_playing{false}, g_lost{false};
+// An open the main thread stopped waiting for (a driver hung in Activate or Initialize): its
+// thread, if it gets there late, mustn't start the device and hold it (exclusively, so that
+// even the shared fallback found it in use). Under g_open_lock: each open's number, the last
+// one given up on, the last one that started the device.
+std::mutex g_open_lock;
+uint64_t g_open_number = 0, g_open_abandoned = 0, g_open_committed = 0;
 
 // A COM pointer, released when it goes.
 template <class T>
@@ -94,7 +102,7 @@ struct Result {
 
 // The device's thread: opens it (answering through `ready`), then fills each
 // period from the stream until the device goes away.
-void run(std::promise<Result> ready) {
+void run(std::promise<Result> ready, uint64_t number) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     {
         Result r;
@@ -212,7 +220,13 @@ void run(std::promise<Result> ready) {
             if (SUCCEEDED(render->GetBuffer(frames, &data))) render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
             DWORD task = 0;
             const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
-            if (FAILED(client->Start())) {
+            bool given_up = false;
+            {
+                const std::lock_guard l(g_open_lock);
+                if (g_open_abandoned == number) given_up = true;
+                else g_open_committed = number;
+            }
+            if (given_up || FAILED(client->Start())) {
                 // (Opened again after every loss of the device: nothing of a refusal may stay.)
                 SDL_DestroyAudioStream(stream);
                 if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
@@ -315,13 +329,28 @@ bool open(Opened& out, const char*& why) {
     g_playing = false, g_lost = false;
     std::promise<Result> ready;
     std::future<Result> answer = ready.get_future();
+    uint64_t number = 0;
+    {
+        const std::lock_guard l(g_open_lock);
+        number = ++g_open_number;
+    }
     // (A thread that can't be started, the process short of resources, is a refusal like any
     // other, and the shared mode is used: before, the exception ended the game.)
     try {
-        std::thread(run, std::move(ready)).detach();
+        std::thread(run, std::move(ready), number).detach();
     } catch (const std::system_error&) {
         why = "the device's thread can't be started";
         return false;
+    }
+    // At most 3 s: a driver that hangs opening the device froze the main loop (input, the
+    // menu, quitting) for good, as the output was opened again after a loss.
+    if (answer.wait_for(std::chrono::seconds(3)) != std::future_status::ready) {
+        const std::lock_guard l(g_open_lock);
+        if (g_open_committed != number) {
+            g_open_abandoned = number;
+            why = "the device isn't answering";
+            return false;
+        }
     }
     const Result r = answer.get();
     if (!r.ok) {
