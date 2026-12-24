@@ -909,7 +909,7 @@ endif()
 # Dash!!'s and Billy Hatcher's test, copied).
 add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE recomp/runtime)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)  # (F9's PNGs made on a thread, as the file thread does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # The file thread F9 captures are written on in play (recomp/runtime/file_worker.hpp).
 find_package(Threads REQUIRED)
