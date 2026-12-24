@@ -174,12 +174,19 @@ inline bool mullw_ov(uint32_t a, uint32_t b) {
     return p < INT32_MIN || p > INT32_MAX;
 }
 inline bool divw_ov(uint32_t a, uint32_t b) { return b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu); }
-// Divide by zero, or 0x80000000 / -1: all ones if the dividend is negative, else 0.
+// divw and divwu (750CL User's Manual): the quotient cut toward zero. The manual leaves a division by
+// zero and 0x80000000 / -1 undefined; the results for them here: observed, no public source.
 inline uint32_t divw(uint32_t a, uint32_t b) {
-    if (divw_ov(a, b)) return static_cast<int32_t>(a) < 0 ? 0xFFFFFFFFu : 0;
+    if (b + 1u <= 1u) [[unlikely]] {  // 0 or -1: the only divisors that can trap the host
+        if (b != 0 && a != 0x80000000u) return 0u - a;
+        return (a >> 31) ? 0xFFFFFFFFu : 0u;
+    }
     return static_cast<uint32_t>(static_cast<int32_t>(a) / static_cast<int32_t>(b));
 }
-inline uint32_t divwu(uint32_t a, uint32_t b) { return b ? a / b : 0; }
+inline uint32_t divwu(uint32_t a, uint32_t b) {
+    if (b == 0) [[unlikely]] return 0;
+    return a / b;
+}
 
 // ---- shifts ----
 inline uint32_t slw(uint32_t s, uint32_t n) { return (n & 0x20) ? 0 : s << (n & 31); }
@@ -353,17 +360,15 @@ QILIN_HOT_INLINE double frsp(double b) {
 QILIN_HOT_INLINE double fneg(double x) { return dbl(bits(x) ^ 0x8000000000000000ull); }
 QILIN_HOT_INLINE double fabs_(double x) { return dbl(bits(x) & ~0x8000000000000000ull); }
 
-// fctiwz: truncate to a signed word, saturating; NaN gives 0x80000000. The
-// high word is undefined in the architecture; the 750 family's is 0xFFF80000,
-// and 0xFFF80001 for a negative value that truncates to zero (-0.0 to -0.99...:
-// Dolphin's hardware tests, Interpreter_FPUtils.h ConvertToInteger).
+// fctiwz: the integer, cut toward zero, in the low word; a NaN and what is below the range give
+// 0x80000000, what is above it 0x7FFFFFFF (The Programming Environments). The high word, which the
+// manuals leave undefined, is 0xFFF80000, with its lowest bit set for -0 (Andrew Church's
+// ppc750cl.s); set too for a number between -1 and 0: observed, no public source.
 QILIN_HOT_INLINE double fctiwz(double b) {
-    uint32_t v;
-    if (is_nan(b)) v = 0x80000000u;
-    else if (b >= 2147483648.0) v = 0x7FFFFFFFu;
-    else if (b <= -2147483649.0) v = 0x80000000u;
-    else v = static_cast<uint32_t>(static_cast<int32_t>(b));
-    return dbl(0xFFF8000000000000ull | v | (v == 0 && sign_bit(b) ? 0x100000000ull : 0));
+    uint64_t n = 0x80000000u;
+    if (std::fabs(b) < 2147483648.0) [[likely]] n = static_cast<uint32_t>(static_cast<int32_t>(b));
+    else if (b > 0.0) n = 0x7FFFFFFFu;
+    return dbl(0xFFF8000000000000ull | ((n - 1) & bits(b)) >> 63 << 32 | n);  // (n - 1 has its top bit only for 0)
 }
 
 // The estimates (frsqrte, fres): Broadway reads them from tables no source
@@ -420,18 +425,16 @@ QILIN_HOT_INLINE double lfs(uint32_t w) {
         return dbl(uint64_t(w & 0x80000000u) << 32 | 0x7FF0000000000000ull | uint64_t(w & 0x007FFFFFu) << 29);
     return static_cast<double>(std::bit_cast<float>(w));
 }
-// stfs: double to single by the architecture's bit copy (no rounding), with
-// denormalisation for values below the single range. Smaller values, where
-// the architecture leaves the result undefined, become zero of their sign.
+// stfs moves bits, without rounding (IBM 750CL user's manual, table 2-44): the sign and the
+// exponent's top bit, then the exponent's low seven bits and the fraction's first 23. An exponent
+// field of 874 to 896 is a denormal single: the magnitude in units of 2^-149, cut. Below that the
+// manual leaves the result undefined; a zero of the sign here: observed, no public source.
 QILIN_HOT_INLINE uint32_t stfs(double d) {
-    const uint64_t x = bits(d);
-    const unsigned e = static_cast<unsigned>(x >> 52) & 0x7FF;
-    if (e > 896 || (x & 0x7FFFFFFFFFFFFFFFull) == 0)
-        return static_cast<uint32_t>((x >> 32) & 0xC0000000u) | static_cast<uint32_t>((x >> 29) & 0x3FFFFFFFu);
-    const uint32_t sign = static_cast<uint32_t>(x >> 32) & 0x80000000u;
-    if (e < 874) return sign;
-    const uint64_t frac = 0x8000000000000000ull | (x << 11);  // 1.f, left-aligned
-    return sign | static_cast<uint32_t>((frac >> (897 - e)) >> 40);
+    const uint64_t b = bits(d);
+    const uint32_t high = static_cast<uint32_t>(b >> 32), e = (high >> 20) & 0x7FFu;
+    if (e > 896) [[likely]] return (high & 0xC0000000u) | (static_cast<uint32_t>(b >> 29) & 0x3FFFFFFFu);
+    const uint32_t shift = e > 863 ? 926 - e : 63;  // (53 or more leaves nothing)
+    return (high & 0x80000000u) | static_cast<uint32_t>(((b & 0x000FFFFFFFFFFFFFull) | 0x0010000000000000ull) >> shift);
 }
 
 // ---- paired singles (slice 4) ----
