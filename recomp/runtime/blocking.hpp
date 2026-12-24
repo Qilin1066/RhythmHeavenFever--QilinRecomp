@@ -27,6 +27,7 @@
 #include <utility>
 
 #include "guest.hpp"
+#include "native.hpp"
 
 namespace qilin::rt {
 
@@ -44,6 +45,11 @@ public:
     virtual void sleep(Context& c, uint32_t queue) = 0;
     // OSWakeupThread(queue), from an interrupt handler (`c` the thread it runs on).
     virtual void wake(Context& c, uint32_t queue) = 0;
+    // From that handler, before the wake: whether the thread that opened `queue` still sleeps on
+    // it. A thread cancelled while asleep (OSCancelThread takes it off the queue) may have its
+    // stack, and the queue on it, freed and used again before its host thread hears it has
+    // ended; waking that queue would walk whatever lies there now.
+    virtual bool still_asleep(Context&, uint32_t) { return true; }
     // From any host thread: `handler` at the next safe point, on whichever guest thread runs.
     virtual void post(std::function<void(Context&)> handler) = 0;
     // The interrupt enable (MSR[EE]): off, returning what it was; back as it was.
@@ -54,6 +60,15 @@ public:
     virtual void expect(int delta) = 0;
 };
 inline Sleeper* g_sleeper = nullptr;
+
+// OSThread's fields that say what a thread sleeps on (threads.cpp has the rest of the layout).
+inline constexpr uint32_t kOsThreadState = 712, kOsThreadQueue = 732;
+inline constexpr uint16_t kOsThreadWaiting = 4;
+// Whether guest thread `thread` is waiting on `queue` (its state WAITING, its queue that one).
+inline bool thread_sleeps_on(uint32_t thread, uint32_t queue) {
+    return thread % 4 == 0 && guest_range_ok(thread, kOsThreadQueue + 4) && peek16(thread + kOsThreadState) == kOsThreadWaiting &&
+           peek32(thread + kOsThreadQueue) == queue;
+}
 
 // One piece of host work a guest thread waits for.
 class HostOp {
@@ -104,7 +119,11 @@ private:
 // Runs a blocking native's host work. `start(done)` begins it, on a host thread of its own;
 // `done()` is to be called from any host thread once the work is over. With a sleeper that lets the
 // caller sleep, the caller sleeps meanwhile and comes back with `op` finished; true. Otherwise
-// false and nothing is started: the caller does the work itself, as before.
+// false and nothing is started: the caller does the work itself, as before. A `start` that throws
+// must have handed nothing on unless `done` has already begun. Then the caller sleeps for the
+// work's interrupt as usual; otherwise false, with the stack, the interrupt enable and the idle
+// loop's count as they were. (The exception went on with interrupts off for every thread, the
+// stack 16 bytes down, and the idle loop waiting for good for an interrupt nothing would post.)
 template <class Start>
 bool sleep_for_host(Context& c, const std::shared_ptr<HostOp>& op, Start&& start, Sleeper* s = g_sleeper) {
     if (!s || !s->can_sleep(c)) return false;
@@ -113,15 +132,25 @@ bool sleep_for_host(Context& c, const std::shared_ptr<HostOp>& op, Start&& start
     // (handlers run where interrupts are on, or in the idle loop, which only a sleep reaches).
     const bool enabled = s->disable();
     s->expect(1);
-    std::forward<Start>(start)([op, queue, s] {
-        op->worked();
-        s->post([op, queue, s](Context& on) {
-            op->settle();
-            op->woken = true;
-            if (!op->abandoned.load()) s->wake(on, queue);
+    try {
+        std::forward<Start>(start)([op, queue, s] {
+            op->worked();
+            s->post([op, queue, s](Context& on) {
+                op->settle();
+                op->woken = true;
+                if (!op->abandoned.load() && s->still_asleep(on, queue)) s->wake(on, queue);
+            });
+            s->expect(-1);
         });
-        s->expect(-1);
-    });
+    } catch (...) {
+        // (Begun, the work's interrupt is posted or will be: slept for as usual.)
+        if (!op->is_worked()) {
+            s->expect(-1);
+            s->close_queue(c, queue);
+            s->restore(c, enabled);
+            return false;
+        }
+    }
     try {
         while (!op->woken) s->sleep(c, queue);
     } catch (...) {

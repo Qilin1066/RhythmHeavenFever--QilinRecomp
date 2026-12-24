@@ -342,9 +342,25 @@ public:
         poke32(sp + 4, 0);
         poke32(sp + 8, 0), poke32(sp + 12, 0);  // OSInitThreadQueue
         c.r[1] = sp;
+        owners_[sp + 8] = Owner{t_self, t_gen};
         return sp + 8;
     }
-    void close_queue(Context& c, uint32_t queue) override { c.r[1] = ld(queue - 8); }
+    void close_queue(Context& c, uint32_t queue) override {
+        owners_.erase(queue);
+        c.r[1] = queue - 8 + kQueueFrame;  // (not the back chain read back: as it was, whatever the stack holds)
+    }
+    // The thread that opened the queue, not ended or made anew since (its generation), and still
+    // waiting on it: a cancelled one's queue may be freed memory by now.
+    bool still_asleep(Context&, uint32_t queue) override {
+        const auto it = owners_.find(queue);
+        if (it == owners_.end()) return false;
+        const Owner o = it->second;  // (kept until its close: a later sleeper may have the same address)
+        {
+            std::lock_guard l(g_lock);
+            if (g_gen[o.thread] != o.gen) return false;
+        }
+        return thread_sleeps_on(o.thread, queue);
+    }
     void sleep(Context& c, uint32_t queue) override { guest_call(c, sleep_fn, queue, 0); }
     void wake(Context& c, uint32_t queue) override { guest_call(c, wake_fn, queue, 0); }
     void post(std::function<void(Context&)> handler) override {
@@ -360,6 +376,12 @@ public:
         if (enabled) deliver_due(c);  // (as OSRestoreInterrupts turning them on: a safe point)
     }
     void expect(int delta) override { expect_host_interrupt(delta); }
+
+private:
+    struct Owner {
+        uint32_t thread = 0, gen = 0;
+    };
+    std::map<uint32_t, Owner> owners_;  // queue -> the thread asleep on it (the run token's)
 };
 GuestSleeper& guest_sleeper() {
     static GuestSleeper* const s = new GuestSleeper;  // never destroyed: host threads may post through it at the end

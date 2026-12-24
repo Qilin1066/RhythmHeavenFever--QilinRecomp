@@ -877,7 +877,7 @@ bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32
     const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
         *job = start_job(std::move(plan), prio, running, std::move(done));
     });
-    if (!slept) return false;  // (can_sleep said yes above: not reached)
+    if (!slept) return false;  // (the job couldn't be queued: read() at once)
     ok = finish_job(**job);
     return true;
 }

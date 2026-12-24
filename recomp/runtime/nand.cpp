@@ -574,15 +574,20 @@ void settle_nand() {
     g_unfinished.clear();
 }
 
-void host_work(Context& c, std::function<void()> work, std::function<void()> finish) {
+void host_work(Context& c, std::function<void()> work_in, std::function<void()> finish) {
     auto op = std::make_shared<HostOp>();
     op->finish = std::move(finish);
+    // Shared, not moved into the job: a post that fails (sleep_for_host then false) leaves it here.
+    const auto work = std::make_shared<std::function<void()>>(std::move(work_in));
     if (!g_at_once) {
-        g_unfinished.push_back(op);
+        // Listed once posted, so another thread's call settles it; not before: if the post fails, the
+        // interrupts sleep_for_host then delivers may run a callback whose NAND call would wait for
+        // ever on work that never runs. (The room made first: the listing after the post can't fail.)
+        g_unfinished.reserve(g_unfinished.size() + 1);
         const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
-            commits().post([w = std::move(work), d = std::move(done)] {
+            commits().post([w = work, d = std::move(done)] {
                 try {
-                    w();
+                    (*w)();
                 } catch (const std::exception& e) {  // (said; the caller still wakes, with the call's failure)
                     std::fprintf(stderr, "qilin_run: NAND: %s\n", e.what());
                 } catch (...) {
@@ -591,11 +596,11 @@ void host_work(Context& c, std::function<void()> work, std::function<void()> fin
                 d();
                 return std::string();
             });
+            g_unfinished.push_back(op);
         });
-        if (slept) return;
-        g_unfinished.pop_back();  // (this thread can't sleep here: at once)
+        if (slept) return;  // (else this thread can't sleep here, or the post failed: at once)
     }
-    work();
+    (*work)();
     op->worked();
     op->settle();
 }
