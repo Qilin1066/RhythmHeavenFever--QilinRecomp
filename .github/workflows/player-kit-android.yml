@@ -23,7 +23,7 @@ env:
 jobs:
   android:
     timeout-minutes: 60
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
@@ -105,7 +105,7 @@ jobs:
   windows-builder:
     needs: android
     timeout-minutes: 30
-    runs-on: avrea-windows-2025-8-vcpu
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
         with:
