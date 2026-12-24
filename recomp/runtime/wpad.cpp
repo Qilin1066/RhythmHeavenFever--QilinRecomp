@@ -85,8 +85,8 @@ struct Wpad {
     // The press that woke a remote: a console's remote connects on a press of any button, and
     // that press is never input (the remote sends its first report a moment later, once the
     // connection is up). Here the press was given to the game in the report that connected the
-    // remote, before KPAD had the remote's type, so player two's join at Dual Play's game select
-    // also chose there, on a remote the game was still setting up (#4). Each bit stays masked
+    // remote, before KPAD had the remote's type, on a remote the game was still setting up. (Not
+    // what stopped Dual Play's game card, #4: WPADGetInfoAsync says.) Each bit stays masked
     // until it is let go of; its late tap is the same press. Remotes connected at the first
     // report were already there when the game started, as a console's are, and keep what is held.
     uint16_t wake[kChannels] = {};
@@ -386,8 +386,10 @@ QILIN_NATIVE(WPADSetSpeakerVolume) {
 QILIN_NATIVE(WPADGetInfoAsync) {
     const uint32_t ch = channel(c), info = c.r[4], cb = c.r[5];
     if (!wpad.connected[ch]) {
-        // The SDK completes a rejected request immediately. Extra Games queries both
-        // channels and waits for both callbacks, even with only one remote connected.
+        // The SDK completes a rejected request immediately. Extra Games and Dual Play's game
+        // card query both channels and wait for both callbacks, even with only one remote
+        // connected. Without this one the card opened on its title alone and never went on, not
+        // even back with B, and player two joining then changed nothing (#4, up to v0.22.0).
         if (cb) call_back(c, cb, ch, static_cast<uint32_t>(kErrNoController));
         c.r[3] = static_cast<uint32_t>(kErrNoController);
         return;

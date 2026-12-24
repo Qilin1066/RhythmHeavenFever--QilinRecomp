@@ -299,6 +299,38 @@ int main() {
           "a missing remote reports failure in the callback before returning");
     check(peek32(status) == 0x12345678u && !pending, "a failed request leaves the info buffer and interrupt queue alone");
 
+    // Dual Play's game card (#4), as the game's code goes: it asks both remotes for their info and
+    // shows its pictures, and takes any button, only once both have answered. With player two
+    // missing it must open; A then waits for player two, B goes back; both waits ask again.
+    {
+        std::array<bool, 2> asked{};
+        const auto ask_both = [&] {
+            for (unsigned ch = 0; ch < 2; ++ch) {
+                asked[ch] = true;
+                events.clear();
+                c.r[3] = ch, c.r[4] = status, c.r[5] = info_cb;
+                qilin_native_WPADGetInfoAsync(c);
+                if (pending) deliver(c);
+                if (events.size() == 1 && events[0].callback == info_cb && events[0].channel == ch) asked[ch] = false;
+            }
+            return !asked[0] && !asked[1];
+        };
+        check(ask_both(), "Dual Play's card opens with player two missing: both requests are answered");
+        // Player two joins while the card waits for them.
+        plugged[1] = true;
+        host::pad_taps[1] = kButtonA;
+        periodic(c);
+        if (pending) deliver(c);
+        check(wpad.connected[1] && probe(1) == std::pair<uint32_t, uint32_t>{0, kDevCore} && read(1) == 0 && peek8(status + kStatusErr) == 0 &&
+                  peek8(status + kStatusDev) == kDevCore,
+              "player two joining late is there for the card, their joining press no choice");
+        check(ask_both() && events.back().result == 0, "and the card goes on: both requests are answered again");
+        // Player two leaves again before the card asks: B's way back asks too.
+        plugged[1] = false;
+        periodic(c);
+        check(ask_both() && events.back().result == absent, "going back without player two is answered as well");
+    }
+
     // A remote joining tells the extension callback it is a core remote, after the connect callback.
     constexpr uint32_t extension_cb = 5;
     c.r[3] = 1, c.r[4] = extension_cb;
