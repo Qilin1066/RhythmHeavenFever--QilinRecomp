@@ -1025,15 +1025,47 @@ void save_pipelines() {
                      utf8_path(pipeline_cache_path().parent_path()).c_str());
 }
 
+// The precompiling thread, followed so a start-up that fails after it began (the copy pipeline,
+// the swapchain: init_vulkan) stops it and waits for it before returning: the program then ended
+// with it still making pipelines on the device, its static destructors run under it. Never
+// destroyed (the program ends by _Exit with the thread perhaps still going).
+struct Precompiling {
+    std::mutex lock;
+    std::condition_variable ended;
+    bool running = false;
+    std::atomic<bool> stop{false};
+};
+Precompiling& precompiling() {
+    static Precompiling* const p = new Precompiling;
+    return *p;
+}
+void stop_precompiling() {
+    Precompiling& p = precompiling();
+    p.stop.store(true);
+    std::unique_lock l(p.lock);
+    p.ended.wait(l, [&p] { return !p.running; });
+}
+
 void start_precompiling() {
     load_pipeline_keys();
     std::vector<PipelineKey> known = g_pipeline_keys.known();
     if (known.empty()) return;
     auto precompile = [keys = std::move(known)] {
+        struct Ended {
+            ~Ended() {
+                Precompiling& p = precompiling();
+                {
+                    const std::lock_guard l(p.lock);
+                    p.running = false;
+                }
+                p.ended.notify_all();
+            }
+        } ended;
         const auto start = std::chrono::steady_clock::now();
         size_t made = 0;
         try {
             for (const PipelineKey& k : keys) {
+                if (precompiling().stop.load(std::memory_order_relaxed)) break;  // (the start-up failed)
                 if ((k.blend & 3) == 2 && !g.logic_ops) continue;  // (a logic op met on another GPU: this one stops there)
                 if (((k.blend >> 24) & 1) && !g.frag_ztex) continue;  // (a Z texture met with other shaders)
                 {
@@ -1054,14 +1086,24 @@ void start_precompiling() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "qilin_run: %zu pipelines made ahead in %.0f ms\n", made, ms);
     };
+    {
+        const std::lock_guard l(precompiling().lock);
+        precompiling().running = true;
+    }
+    try {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-    // MoltenVK translates each pipeline's shaders on the thread that makes
-    // it; a thread of our own here, not the system's 512 KB one. Android's
-    // drivers compile them there too, and its threads get about 1 MB.
-    start_guest_thread(std::move(precompile));
+        // MoltenVK translates each pipeline's shaders on the thread that makes
+        // it; a thread of our own here, not the system's 512 KB one. Android's
+        // drivers compile them there too, and its threads get about 1 MB.
+        start_guest_thread(std::move(precompile));
 #else
-    std::thread(std::move(precompile)).detach();
+        std::thread(std::move(precompile)).detach();
 #endif
+    } catch (...) {
+        const std::lock_guard l(precompiling().lock);
+        precompiling().running = false;  // (never started)
+        throw;
+    }
 }
 
 VkPipeline pipeline(const PipelineKey& pk) {
@@ -4395,10 +4437,16 @@ bool init_vulkan(SDL_Window* window) {
         return false;
     }
 #endif
+    // A start-up failing past create_resources' start of the precompiling thread waits for it to
+    // stop first (Precompiling): the caller returns from main.
     try {
-        if (!create_device() || !create_resources()) return false;
+        if (!create_device() || !create_resources()) {
+            stop_precompiling();
+            return false;
+        }
         make_swapchain();
     } catch (const Stop&) {
+        stop_precompiling();
         return false;
     }
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
