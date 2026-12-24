@@ -973,6 +973,10 @@ std::filesystem::path pipeline_keys_path() {
 
 // The list as read at start, plus what this run made: written with the cache.
 std::vector<PipelineKey> g_known_keys;
+// g_known_keys and the dirty flags after start, and one save at a time: the game thread's every
+// 5 s, and the one as the program ends (save_pipelines_at_exit), on the main thread for a window
+// closed or on whichever game thread ended the game.
+std::mutex g_pipeline_save_lock;
 // The background thread's pipelines, taken into g.pipelines when first used.
 std::mutex g_prebuilt_lock;
 std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> g_prebuilt;
@@ -1012,6 +1016,7 @@ bool save_pipeline_keys() {
 // Both, when there's something new; after three failures in a row (a read-only or full folder)
 // it's said once and not tried again.
 void save_pipelines() {
+    const std::lock_guard l(g_pipeline_save_lock);
     if (g.pipeline_saves.given_up() || (!g.pipeline_keys_dirty && !g.pipeline_cache_dirty)) return;
     const bool keys = save_pipeline_keys(), cache = save_pipeline_cache();
     if (g.pipeline_saves.record(keys && cache))
@@ -1075,6 +1080,7 @@ VkPipeline pipeline(const PipelineKey& pk) {
         std::lock_guard l(g_prebuilt_lock);
         g_prebuilt.emplace(pk, p);
     }
+    const std::lock_guard l(g_pipeline_save_lock);
     if (std::find(g_known_keys.begin(), g_known_keys.end(), pk) == g_known_keys.end()) {
         g_known_keys.push_back(pk);
         g.pipeline_keys_dirty = true;
@@ -4058,6 +4064,15 @@ bool create_resources() {
 
 }  // namespace
 
+void save_pipelines_at_exit() {
+    if (g.device == VK_NULL_HANDLE || g.pipeline_cache == VK_NULL_HANDLE) return;  // (no renderer: nothing made)
+    try {
+        save_pipelines();
+    } catch (...) {
+        // The program is ending: what could not be written is made again next time.
+    }
+}
+
 void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
 
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
@@ -4065,6 +4080,9 @@ void wait_gpu_idle() {
     try {
         drain();
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        // The system may end an app in the background without a word: the pipelines made since
+        // the last save are written now, as a quit writes them.
+        save_pipelines();
     } catch (...) {
         // A failure here (a Stop, or what the render thread threw) shows
         // again at the next frame, which stops the game; nothing may be

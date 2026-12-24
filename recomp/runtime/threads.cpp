@@ -90,6 +90,7 @@ void wait_turn() {
     // remote's speaker volume from WPADSaveConfig) is written first; a controller left rumbling
     // stops; OSRestart's status starts the game again (restart.hpp).
     host::stop_rumble();
+    host::save_pipelines();  // (the pipelines made since the renderer's last save)
     finish_settings_saves(2000);
     std::fflush(stdout);
     std::fflush(stderr);

@@ -18,6 +18,9 @@ namespace qilin::rt::gx {
 bool init_vulkan(SDL_Window* window);
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
+// The pipelines made since the last periodic save (every 5 s) written to pipelines.keys and
+// pipelines.bin now, as the program ends (any thread; nothing if the renderer never started).
+void save_pipelines_at_exit();
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 // The app is going to the background (iPadOS allows no GPU work there, and
 // Android takes the window's surface away), with the game parked: what was

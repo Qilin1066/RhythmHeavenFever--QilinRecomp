@@ -28,11 +28,15 @@ inline bool controller_connected(unsigned) { return false; }
 inline uint16_t controller_buttons(unsigned) { return 0; }
 inline void rumble(unsigned, bool) {}
 inline void stop_rumble() {}
+inline void save_pipelines() {}
 inline void show_fatal(const char*) {}
 #else
 // Every controller's motors off now, from any thread: as the program ends
 // (no teardown runs), so none goes on buzzing after the game has gone.
 void stop_rumble();
+// The renderer's pipelines made since its last save written now, as the program ends (any thread):
+// without it those of the last seconds were compiled again, with a stutter, at the next start.
+void save_pipelines();
 // The Wii Remote's rumble, on the controller playing it (if it can).
 void rumble(unsigned channel, bool on);
 // Whether this run has a window, audio and the keyboard.

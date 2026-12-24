@@ -1361,6 +1361,8 @@ void show_fatal(const char* message) {
 #endif
 }
 
+void save_pipelines() { gx::save_pipelines_at_exit(); }
+
 void stop_rumble() {
     // Through SDL's own list of opened pads (it locks them): any thread, while the main
     // thread may be attaching or dropping one.
@@ -1492,6 +1494,7 @@ bool run(const std::function<void()>& game) {
         // parked game runs no code, so no save is half done.
         request_pause(true);
         for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        save_pipelines();  // those made in the last seconds, not compiled again at the next start
         finish_settings_saves(2000);  // an F3 or F11 just before is still kept
         std::fflush(stderr);
         flush_log();

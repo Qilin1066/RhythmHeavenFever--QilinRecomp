@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Graphics: the pipelines made since the last save (every 5 s) are written as the program ends (the window closed, the menu's quit, the game's own end or reset) and, on Android and iPadOS, as the app goes to the background; they were lost, and compiled again with a stutter at the next start. The two saves take turns.
 - Loading: the disc's files stay open while reads follow one another (the eight used last, all closed once the disc has been idle for 2 s), instead of each read opening its file again, and the files after it for a read past its end. The reader thread reads the asynchronous requests in the drive's order (by priority, the request under way first), so a request that goes ahead on the drive also has its bytes read first. `QILIN_DVD_TRACE=1` adds each read's wait and read time and the files opened.
 - Graphics: an indirect texture matrix's scale (GXSetIndTexMtx) is read in all six of its bits. The top bit was dropped, so a scale of 2^15 or more drew as about 2^-17 (no offset) and the largest scales wrapped. `qilin_gx_fifo_test` checks the decode.
 - Graphics: range fog (GXSetFogRangeAdj) thickens toward the screen's sides as on the console: the table's factors (256 and up) multiply the fog's distance, where they divided it and thinned the fog there. GXSetFog with an orthographic type of no function (8) is no fog, as the registers say, and the two fog functions the SDK doesn't name (1, 3) draw as linear: each of these stopped the game.

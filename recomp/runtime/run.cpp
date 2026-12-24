@@ -113,6 +113,7 @@ std::string folder_advice(const std::filesystem::path& folder) {
     // A controller the game left rumbling stops: SDL ends a request's time from its own updates,
     // which a process that has gone never runs (a stop or the game's own end buzzed on).
     rt::host::stop_rumble();
+    rt::host::save_pipelines();  // (the pipelines made since the renderer's last save)
     rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
     std::fflush(stdout);
     std::fflush(stderr);
