@@ -88,9 +88,11 @@ public:
     void reload();
 
     // ---- The game's GX thread (the one that decodes textures) ----
-    // Takes up a change: the load folder indexed again, what was read dropped.
-    // True when anything changed (every texture is then looked at again:
-    // generation()).
+    // Takes up a change: what was read dropped, and the load folder indexed again on the worker
+    // (a folder of thousands of files on a slow disk held up the game's frame for the walk); its
+    // index is taken up at a later update(), once read. True when anything changed (every texture
+    // is then looked at again: generation()): at the change, and again when the index read differs
+    // from the one in use (a reload of the same folder keeps the old one meanwhile).
     bool update();
     uint64_t generation() const { return generation_; }
     bool active() const { return !index_.empty() || !dump_.empty(); }
@@ -110,6 +112,13 @@ public:
 
 private:
     void run();
+    // The worker's part of update(): the load folder's names, the dump folder made.
+    struct Index {
+        uint64_t generation = 0;
+        std::unordered_map<std::string, std::filesystem::path> names;
+        bool dolphin = false, dump_failed = false;
+    };
+    static void read_index(const std::filesystem::path& load, const std::filesystem::path& dump, Index& out);
 
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
@@ -131,6 +140,8 @@ private:
         bool mipmapped = false, save = false;
         uint32_t width = 0, height = 0;
         std::vector<uint32_t> pixels;
+        bool index = false;  // the load folder (`file`) to index, and the dump folder to make
+        std::filesystem::path dump;
     };
     std::mutex m_;
     std::condition_variable work_, idle_;
@@ -141,6 +152,7 @@ private:
     size_t dump_bytes_ = 0; // Queued PNG snapshots and the active write.
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done_;
     std::vector<uint64_t> done_generation_;
+    std::unique_ptr<Index> indexed_;  // the newest index read, until update() takes it
     bool stop_ = false, busy_ = false;
     std::thread thread_;  // last: it starts once the rest is made
 };

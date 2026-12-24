@@ -62,6 +62,8 @@
 
 #include "coherence.hpp"
 #include "texture_packs.hpp"
+#include "file_worker.hpp"
+#include "pipeline_saves.hpp"
 #include "console.hpp"
 #include "gx.hpp"
 #include "machine.hpp"
@@ -418,8 +420,7 @@ struct Vk {
     VkShaderModule frag_ztex = VK_NULL_HANDLE;   // gx_ztex.frag: depth from a Z texture (pipeline_key's bit 24)
     std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> pipelines;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;  // kept on disk (save_pipeline_cache)
-    bool pipeline_cache_dirty = false, pipeline_keys_dirty = false;
-    gx::SaveFailures pipeline_saves;  // (given up: neither is written again)
+    gx::SaveFailures pipeline_saves;  // (given up: neither is written again; under g_pipeline_save_lock)
     std::unordered_map<uint64_t, VkSampler> samplers;
     std::unordered_map<uint64_t, Texture> textures;
     // copies from the EFB to textures (shaders/copy.*)
@@ -866,8 +867,8 @@ void create_pipeline_cache() {
 
 // Writes the cache out when it has new pipelines (through a temporary file,
 // so a crash mid-write leaves the old one). False: the file couldn't be written.
+// Any thread: the driver keeps the cache safe across threads (it isn't made externally synchronised).
 bool save_pipeline_cache() {
-    if (!g.pipeline_cache_dirty) return true;
     const std::filesystem::path path = pipeline_cache_path();
     if (path.empty()) return true;
     size_t size = 0;
@@ -875,9 +876,7 @@ bool save_pipeline_cache() {
     std::vector<uint8_t> data(size);
     const VkResult result = vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data());
     if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
-    if (!write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size})) return false;
-    g.pipeline_cache_dirty = false;
-    return true;
+    return write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size});
 }
 
 // Makes a pipeline. Thread-safe: it reads only what start-up made (the
@@ -971,11 +970,12 @@ std::filesystem::path pipeline_keys_path() {
     return dir.empty() ? dir : dir / "pipelines.keys";
 }
 
-// The list as read at start, plus what this run made: written with the cache.
-std::vector<PipelineKey> g_known_keys;
-// g_known_keys and the dirty flags after start, and one save at a time: the game thread's every
-// 5 s, and the one as the program ends (save_pipelines_at_exit), on the main thread for a window
-// closed or on whichever game thread ended the game.
+// The list as read at start, plus what this run made, and what is new since the last save:
+// written with the cache (pipeline_saves.hpp).
+PipelineSaves<PipelineKey> g_pipeline_keys;
+// One save at a time: the file thread's every 5 s, and the one as the program ends
+// (save_pipelines_at_exit), on the main thread for a window closed or on whichever game thread
+// ended the game. Held while the files are written; the game's thread never takes it.
 std::mutex g_pipeline_save_lock;
 // The background thread's pipelines, taken into g.pipelines when first used.
 std::mutex g_prebuilt_lock;
@@ -988,50 +988,84 @@ void load_pipeline_keys() {
     uint32_t head[2] = {};
     if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != kKeysMagic || head[1] != kKeyWords) return;
     std::array<uint32_t, kKeyWords> w;
+    std::vector<PipelineKey> read;
     while (f.read(reinterpret_cast<char*>(w.data()), sizeof w)) {
         PipelineKey k;
         k.blend = w[0];
         std::copy(w.begin() + 1, w.end(), k.spec.v.begin());
-        g_known_keys.push_back(k);
+        read.push_back(k);
     }
+    g_pipeline_keys.load(std::move(read));
 }
 
-bool save_pipeline_keys() {
-    if (!g.pipeline_keys_dirty) return true;
+bool save_pipeline_keys(const std::vector<PipelineKey>& list) {
     const std::filesystem::path path = pipeline_keys_path();
     if (path.empty()) return true;
     const uint32_t head[2] = {kKeysMagic, uint32_t(kKeyWords)};
     std::string bytes(reinterpret_cast<const char*>(head), sizeof head);
-    for (const PipelineKey& k : g_known_keys) {
+    for (const PipelineKey& k : list) {
         std::array<uint32_t, kKeyWords> w;
         w[0] = k.blend;
         std::copy(k.spec.v.begin(), k.spec.v.end(), w.begin() + 1);
         bytes.append(reinterpret_cast<const char*>(w.data()), sizeof w);
     }
-    if (!write_data_file_atomically(path, bytes)) return false;
-    g.pipeline_keys_dirty = false;
-    return true;
+    return write_data_file_atomically(path, bytes);
 }
 
 // Both, when there's something new; after three failures in a row (a read-only or full folder)
 // it's said once and not tried again.
 void save_pipelines() {
     const std::lock_guard l(g_pipeline_save_lock);
-    if (g.pipeline_saves.given_up() || (!g.pipeline_keys_dirty && !g.pipeline_cache_dirty)) return;
-    const bool keys = save_pipeline_keys(), cache = save_pipeline_cache();
+    PipelineSaves<PipelineKey>::Taken taken;
+    if (g.pipeline_saves.given_up() || !g_pipeline_keys.take(taken)) return;
+    const bool keys = !taken.keys || save_pipeline_keys(taken.list), cache = !taken.cache || save_pipeline_cache();
+    g_pipeline_keys.written(taken, keys, cache);
     if (g.pipeline_saves.record(keys && cache))
         std::fprintf(stderr, "qilin_run: Vulkan: the pipelines can't be saved in %s (a read-only or full folder?): not tried again this session\n",
                      utf8_path(pipeline_cache_path().parent_path()).c_str());
 }
 
+// The precompiling thread, followed so a start-up that fails after it began (the copy pipeline,
+// the swapchain: init_vulkan) stops it and waits for it before returning: the program then ended
+// with it still making pipelines on the device, its static destructors run under it. Never
+// destroyed (the program ends by _Exit with the thread perhaps still going).
+struct Precompiling {
+    std::mutex lock;
+    std::condition_variable ended;
+    bool running = false;
+    std::atomic<bool> stop{false};
+};
+Precompiling& precompiling() {
+    static Precompiling* const p = new Precompiling;
+    return *p;
+}
+void stop_precompiling() {
+    Precompiling& p = precompiling();
+    p.stop.store(true);
+    std::unique_lock l(p.lock);
+    p.ended.wait(l, [&p] { return !p.running; });
+}
+
 void start_precompiling() {
     load_pipeline_keys();
-    if (g_known_keys.empty()) return;
-    auto precompile = [keys = g_known_keys] {
+    std::vector<PipelineKey> known = g_pipeline_keys.known();
+    if (known.empty()) return;
+    auto precompile = [keys = std::move(known)] {
+        struct Ended {
+            ~Ended() {
+                Precompiling& p = precompiling();
+                {
+                    const std::lock_guard l(p.lock);
+                    p.running = false;
+                }
+                p.ended.notify_all();
+            }
+        } ended;
         const auto start = std::chrono::steady_clock::now();
         size_t made = 0;
         try {
             for (const PipelineKey& k : keys) {
+                if (precompiling().stop.load(std::memory_order_relaxed)) break;  // (the start-up failed)
                 if ((k.blend & 3) == 2 && !g.logic_ops) continue;  // (a logic op met on another GPU: this one stops there)
                 if (((k.blend >> 24) & 1) && !g.frag_ztex) continue;  // (a Z texture met with other shaders)
                 {
@@ -1052,14 +1086,24 @@ void start_precompiling() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "qilin_run: %zu pipelines made ahead in %.0f ms\n", made, ms);
     };
+    {
+        const std::lock_guard l(precompiling().lock);
+        precompiling().running = true;
+    }
+    try {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
-    // MoltenVK translates each pipeline's shaders on the thread that makes
-    // it; a thread of our own here, not the system's 512 KB one. Android's
-    // drivers compile them there too, and its threads get about 1 MB.
-    start_guest_thread(std::move(precompile));
+        // MoltenVK translates each pipeline's shaders on the thread that makes
+        // it; a thread of our own here, not the system's 512 KB one. Android's
+        // drivers compile them there too, and its threads get about 1 MB.
+        start_guest_thread(std::move(precompile));
 #else
-    std::thread(std::move(precompile)).detach();
+        std::thread(std::move(precompile)).detach();
 #endif
+    } catch (...) {
+        const std::lock_guard l(precompiling().lock);
+        precompiling().running = false;  // (never started)
+        throw;
+    }
 }
 
 VkPipeline pipeline(const PipelineKey& pk) {
@@ -1080,12 +1124,7 @@ VkPipeline pipeline(const PipelineKey& pk) {
         std::lock_guard l(g_prebuilt_lock);
         g_prebuilt.emplace(pk, p);
     }
-    const std::lock_guard l(g_pipeline_save_lock);
-    if (std::find(g_known_keys.begin(), g_known_keys.end(), pk) == g_known_keys.end()) {
-        g_known_keys.push_back(pk);
-        g.pipeline_keys_dirty = true;
-    }
-    g.pipeline_cache_dirty = true;
+    g_pipeline_keys.made(pk);  // (a moment's lock: a save in progress doesn't hold it)
     return p;
 }
 
@@ -3828,9 +3867,13 @@ void Renderer::show_display(uint32_t xfb, bool black) {
         g.frame = (g.frame + 1) % kFrames;
         ++g.frame_number;
         packs().update();  // (texture packs: the settings' changes, and the replacements read since)
-        if (g.frame_number % 300 == 0) {  // every 5 s, retry any failed save
-            save_pipelines();
-        }
+        // Every 5 s, what is new (or a save that failed), on the file thread: the files are
+        // synced to the disk, which held up the game's frame here.
+        if (g.frame_number % 300 == 0 && g_pipeline_keys.dirty())
+            qilin::host::file_writes().post([] {
+                save_pipelines();
+                return std::string();
+            }, qilin::host::kPipelinesSlot);
     }
     // The settings menu: the render thread finishes what it was given, then
     // the main thread has the renderer while the game is parked.
@@ -4394,10 +4437,16 @@ bool init_vulkan(SDL_Window* window) {
         return false;
     }
 #endif
+    // A start-up failing past create_resources' start of the precompiling thread waits for it to
+    // stop first (Precompiling): the caller returns from main.
     try {
-        if (!create_device() || !create_resources()) return false;
+        if (!create_device() || !create_resources()) {
+            stop_precompiling();
+            return false;
+        }
         make_swapchain();
     } catch (const Stop&) {
+        stop_precompiling();
         return false;
     }
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)

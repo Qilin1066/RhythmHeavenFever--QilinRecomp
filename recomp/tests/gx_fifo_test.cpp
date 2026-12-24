@@ -331,6 +331,34 @@ int main() {
         std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
         check(call_list(kList, 32), "a BP load in the list's last bytes stops");
         st = gx::State{};
+
+        // CP loads through the command processor's address aliases write the register they alias
+        // (the low bits it doesn't decode); each stopped the list as an undecoded register.
+        check(gx::load_cp(st, 0x3C, 5u | 7u << 6) && st.current_mtx == 5 && st.texgen[0].mtx == 7, "CP 0x3C writes matrix index A (0x30)");
+        check(gx::load_cp(st, 0x47, 9u) && st.texgen[4].mtx == 9, "CP 0x47 writes matrix index B (0x40)");
+        check(gx::load_cp(st, 0x58, 1u << 9 | 2u << 13) && st.desc[gx::kPos] == gx::kDirect && st.desc[gx::kClr0] == gx::kIndex8,
+              "CP 0x58 writes the vertex descriptor's low word (0x50)");
+        check(gx::load_cp(st, 0x6F, 3u << 2) && st.desc[gx::kTex0 + 1] == gx::kIndex16, "CP 0x6F writes its high word (0x60)");
+        check(gx::load_cp(st, 0x7B, 1u | 4u << 1) && st.fmt[3][gx::kPos].cnt == 1 && st.fmt[3][gx::kPos].type == gx::kF32,
+              "CP 0x7B writes vertex format 3's first word (0x73)");
+        check(gx::load_cp(st, 0x8F, 1u | 3u << 1) && st.fmt[7][gx::kTex0 + 1].cnt == 1 && st.fmt[7][gx::kTex0 + 1].type == gx::kS16,
+              "CP 0x8F writes format 7's second word (0x87)");
+        check(gx::load_cp(st, 0x9C, 9u) && st.fmt[4][gx::kTex0 + 4].frac == 9, "CP 0x9C writes format 4's third word (0x94)");
+        check(!gx::load_cp(st, 0x20, 0) && !gx::load_cp(st, 0xC0, 0), "registers outside the decoded ranges still aren't taken");
+        // In a list: the descriptor and format set through aliases size the draw that follows.
+        dl.clear();
+        cp(0x5C, 1u << 9);           // position direct, through 0x5C
+        cp(0x78, 1u | 4u << 1);      // format 0: XYZ F32, through 0x78
+        u8(0x90), u8(0x00), u8(0x01);  // a triangle list of one vertex: 12 bytes
+        for (int i = 0; i < 12; ++i) u8(0);
+        while (dl.size() & 31) u8(0);
+        std::memset(memory.data() + 0x1000, 0, 0x1000);
+        std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
+        st = gx::State{};
+        sink.draws = 0;
+        check(!call_list(kList, static_cast<uint32_t>(dl.size())) && sink.draws == 1 && gx::vertex_size(st, 0) == 12,
+              "a list setting its vertex format through CP aliases draws with that format");
+        st = gx::State{};
     }
     // A display list recorded with state calls in it: each call becomes the register loads the
     // SDK's setters write (they stopped the game), the state outside the list stays as it was, and

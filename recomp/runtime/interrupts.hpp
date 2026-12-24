@@ -30,6 +30,10 @@ void set_interrupts_enabled(bool on);
 // one, so a completion must not overtake the caller's next instructions.
 inline constexpr uint64_t kIoLatency = kTimeBaseHz / 1000;  // 1 ms
 void post_interrupt(std::function<void(Context&)> handler, uint64_t delay = 0);
+// Host work that will post an interrupt when it ends (+1 as it starts, -1 once it has posted):
+// while any is under way the idle loop waits for it, rather than stopping because nothing queued
+// could ever make a thread ready (a thread asleep in a blocking read: blocking.hpp).
+void expect_host_interrupt(int delta);
 
 // The decrementer (PPCMtdec): an interrupt `ticks` + 1 time-base ticks from
 // now. Writing it again replaces the deadline, as on the hardware.
@@ -65,5 +69,7 @@ bool wait_and_deliver(Context& c);
 // the handler back to the delivery (the call never returns on the console).
 struct Resume {};
 bool delivering();
+// Whether this host thread is inside a delivery (an interrupt or alarm handler runs).
+bool in_interrupt();
 
 }  // namespace qilin::rt

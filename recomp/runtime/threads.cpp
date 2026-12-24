@@ -23,10 +23,12 @@
 #include <thread>
 #include <vector>
 
+#include "blocking.hpp"
 #include "file_worker.hpp"
 #include "host.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
+#include "nand.hpp"
 #include "native.hpp"
 #include "restart.hpp"
 #include "settings.hpp"
@@ -93,6 +95,7 @@ void wait_turn() {
     host::stop_rumble();
     host::save_pipelines();  // (the pipelines made since the renderer's last save)
     finish_settings_saves(2000);
+    (void)finish_nand_commits(5000);  // (a save the game just closed, still going to the disk)
     (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (an F9 capture being written)
     std::fflush(stdout);
     std::fflush(stderr);
@@ -311,6 +314,80 @@ uint32_t select_thread(Context& c, bool yield) {
     return 0;
 }
 
+// ---- blocking natives (blocking.hpp) ----
+// The calling guest thread sleeps through the SDK's own OSSleepThread on a thread queue it keeps
+// on its stack (a frame of its own below the native's caller, its back chain kept, so a report
+// walks past it), and an interrupt wakes it through OSWakeupThread: its state, its queue and its
+// priority are the scheduler's own, as for any thread the SDK puts to sleep.
+constexpr uint32_t kQueueFrame = 16;  // back chain, a pad word, then the OSThreadQueue (head, tail)
+class GuestSleeper final : public Sleeper {
+public:
+    uint32_t sleep_fn = 0, wake_fn = 0;
+
+    bool can_sleep(const Context& c) override {
+#ifdef QILIN_DETERMINISTIC_TIME
+        (void)c;
+        return false;  // (the deterministic build keeps every read on the caller's thread, as before)
+#else
+        if (!sleep_fn || !wake_fn || !t_self || in_interrupt() || delivering()) return false;
+        if (static_cast<int32_t>(ld(g.reschedule)) > 0) return false;  // the scheduler off (a posted handler among them)
+        const uint32_t cur = ld(kCurrentThread);
+        if (cur != t_self || ld(kCurrentContext) != cur || peek16(cur + kState) != kRunning) return false;
+        return c.r[1] % 8 == 0 && c.r[1] > kQueueFrame && guest_range_ok(c.r[1] - kQueueFrame, kQueueFrame);
+#endif
+    }
+    uint32_t open_queue(Context& c) override {
+        const uint32_t sp = c.r[1] - kQueueFrame;
+        poke32(sp, c.r[1]);
+        poke32(sp + 4, 0);
+        poke32(sp + 8, 0), poke32(sp + 12, 0);  // OSInitThreadQueue
+        c.r[1] = sp;
+        owners_[sp + 8] = Owner{t_self, t_gen};
+        return sp + 8;
+    }
+    void close_queue(Context& c, uint32_t queue) override {
+        owners_.erase(queue);
+        c.r[1] = queue - 8 + kQueueFrame;  // (not the back chain read back: as it was, whatever the stack holds)
+    }
+    // The thread that opened the queue, not ended or made anew since (its generation), and still
+    // waiting on it: a cancelled one's queue may be freed memory by now.
+    bool still_asleep(Context&, uint32_t queue) override {
+        const auto it = owners_.find(queue);
+        if (it == owners_.end()) return false;
+        const Owner o = it->second;  // (kept until its close: a later sleeper may have the same address)
+        {
+            std::lock_guard l(g_lock);
+            if (g_gen[o.thread] != o.gen) return false;
+        }
+        return thread_sleeps_on(o.thread, queue);
+    }
+    void sleep(Context& c, uint32_t queue) override { guest_call(c, sleep_fn, queue, 0); }
+    void wake(Context& c, uint32_t queue) override { guest_call(c, wake_fn, queue, 0); }
+    void post(std::function<void(Context&)> handler) override {
+        post_interrupt(std::move(handler), 1);  // (not 0: that is an "at once" answer, interrupts.hpp)
+    }
+    bool disable() override {
+        const bool was = interrupts_enabled();
+        set_interrupts_enabled(false);
+        return was;
+    }
+    void restore(Context& c, bool enabled) override {
+        set_interrupts_enabled(enabled);
+        if (enabled) deliver_due(c);  // (as OSRestoreInterrupts turning them on: a safe point)
+    }
+    void expect(int delta) override { expect_host_interrupt(delta); }
+
+private:
+    struct Owner {
+        uint32_t thread = 0, gen = 0;
+    };
+    std::map<uint32_t, Owner> owners_;  // queue -> the thread asleep on it (the run token's)
+};
+GuestSleeper& guest_sleeper() {
+    static GuestSleeper* const s = new GuestSleeper;  // never destroyed: host threads may post through it at the end
+    return *s;
+}
+
 // ---- SelectThread's globals, from its instructions ----
 // D-form: opcode, rD/rS, rA, signed 16-bit displacement.
 bool dform(uint32_t w, unsigned op, unsigned rd, unsigned ra, int32_t& d) {
@@ -351,6 +428,11 @@ bool init_threads(const Context& boot) {
     g.callback = r13 + static_cast<uint32_t>(d[5]);
     g.idle = static_cast<uint32_t>(d[6]) * 0x10000u + static_cast<uint32_t>(d[7]);
     g_report_threads = report_threads;
+    // Blocking natives sleep through the SDK's own calls (both lifted in the supported build).
+    GuestSleeper& s = guest_sleeper();
+    s.sleep_fn = symbol_address("OSSleepThread");
+    s.wake_fn = symbol_address("OSWakeupThread");
+    if (s.sleep_fn && s.wake_fn) g_sleeper = &s;
     return true;
 }
 

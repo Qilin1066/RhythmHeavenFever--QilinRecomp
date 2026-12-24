@@ -16,5 +16,8 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code = {});
 // The flash's folder on the host (QILIN_NAND, or the data folder's nand);
 // empty if there is none.
 const std::filesystem::path& nand_root();
+// Waits (up to `timeout_ms`) for the saves asynchronous closes are still committing to the disk;
+// false if one is still going. The program's ends call it before they exit.
+bool finish_nand_commits(unsigned timeout_ms);
 
 }  // namespace qilin::rt

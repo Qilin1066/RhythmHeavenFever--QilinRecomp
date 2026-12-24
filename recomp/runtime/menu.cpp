@@ -608,6 +608,14 @@ bool Menu::busy() const {
     return open_ || opening_ || hint_ || settings().performance_overlay || frames_wanted_ || SDL_GetTicks() < banner_until_;
 }
 
+// F9's pictures kept as read back: the PNG is made on the file thread with the archive (capture.hpp's
+// CaptureFrames); encoding it here held up this thread's input and menu for each picture.
+static void keep_capture_picture(qilin::host::CaptureFrames& frames, gx::Picture& picture) {
+    if (frames.add(std::move(picture.rgba), picture.width, picture.height) == qilin::host::CaptureFrames::Kept::first_encoded)
+        std::fprintf(stderr, "qilin_run: F9: the pictures are large: the rest are made into PNGs as they are taken (%zu MB kept raw)\n",
+                     frames.raw_bytes() >> 20);
+}
+
 // F9: the next frames the game shows (read back with them by the renderer);
 // with the menu open, the paused picture.
 void Menu::request_capture() {
@@ -619,12 +627,9 @@ void Menu::request_capture() {
 }
 
 void Menu::capture_tick() {
-    const auto append_picture = [this](const gx::Picture& p) {
-        auto png = qilin::host::png_rgb(p.rgba, p.width, p.height);
-        if (!png.empty()) frames_.push_back(std::move(png));
-    };
-    const auto append_ready = [&](const std::vector<gx::Picture>& ready) {
-        for (const gx::Picture& p : ready) {
+    const auto append_picture = [this](gx::Picture& p) { keep_capture_picture(frames_, p); };
+    const auto append_ready = [&](std::vector<gx::Picture> ready) {
+        for (gx::Picture& p : ready) {
             if (frames_.size() >= frames_wanted_) break;
             append_picture(p);
         }
@@ -658,10 +663,9 @@ void Menu::capture_tick() {
 // Mario Kart: Double Dash!!'s and Ridge Racer 7's).
 void Menu::finish_pending_capture() {
     if (!frames_wanted_) return;
-    for (const auto& picture : gx::take_captured(true)) {
+    for (auto& picture : gx::take_captured(true)) {
         if (frames_.size() >= frames_wanted_) break;
-        auto png = qilin::host::png_rgb(picture.rgba, picture.width, picture.height);
-        if (!png.empty()) frames_.push_back(std::move(png));
+        keep_capture_picture(frames_, picture);
     }
     finish_capture(true);
 }
@@ -695,16 +699,17 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";
-    qilin::host::file_writes().post([dir = game_data_dir() / "captures", frames = std::move(frames_), ini = settings_text(settings()),
-                                     log_path = log_to_file(), text = std::move(info)]() -> std::string {
+    qilin::host::file_writes().post([dir = game_data_dir() / "captures", frames = std::exchange(frames_, {}), ini = settings_text(settings()),
+                                     log_path = log_to_file(), text = std::move(info)]() mutable -> std::string {
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         const std::string folder_problem = ec ? ec.message() : std::string();
         const std::string name = qilin::host::capture_archive_name();
         const std::filesystem::path file = dir / (name + ".tar");
+        const std::vector<std::vector<uint8_t>> pngs = frames.take_pngs();
         qilin::host::TarWriter tar(file);
-        for (size_t i = 0; i < frames.size(); ++i)
-            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        for (size_t i = 0; i < pngs.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", pngs[i].data(), pngs[i].size());
         tar.add_text(name + "/beatthebeat.ini", ini);
         // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
         if (!log_path.empty()) tar.add_text_file(name + "/qilin_run.log", qilin::native_path(log_path));
@@ -717,7 +722,6 @@ void Menu::finish_capture(bool exiting) {
         std::fprintf(stderr, "qilin_run: %s\n", banner.c_str());
         return banner;
     });
-    frames_.clear();
 }
 
 void Menu::build_hint() {

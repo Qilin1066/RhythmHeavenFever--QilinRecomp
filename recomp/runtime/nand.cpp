@@ -17,13 +17,17 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #include <fcntl.h>
@@ -33,7 +37,9 @@
 #include <unistd.h>
 #endif
 
+#include "blocking.hpp"
 #include "coherence.hpp"
+#include "file_worker.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
@@ -179,8 +185,43 @@ std::string guest_string(const Context& c, uint32_t addr) { return guest_cstring
 // home directory (a game's current directory). Empty (the callers' INVALID)
 // if it could leave the flash's folder: a ".." component, or one a host
 // would read as a separator or a drive ('\\', ':').
+void wait_for_commits();
+void settle_nand();
+// A synchronous call's disk work, the calling guest thread asleep meanwhile where it may sleep
+// (below, with the commit thread).
+void host_work(Context& c, std::function<void()> work, std::function<void()> finish = {});
+
+// One call, in the parts its synchronous and asynchronous forms run apart. What the call asks is
+// read at the call, on the guest's thread (its arguments, its path, the checks that stop the game);
+// `work` is the host's part (the disk, the open files' streams; no guest state), on the commit
+// thread; `finish` puts in guest memory what the work brought (a read's bytes), at its interrupt,
+// and never stops; `answer` is the rest of the guest's part (the output pointers: it may stop,
+// naming the call), after. Any of them sets the NAND result.
+struct Plan {
+    std::shared_ptr<int32_t> result = std::make_shared<int32_t>(kUnknown);
+    std::function<void()> work, finish, answer;
+};
+Plan answered(int32_t result) {
+    Plan p;
+    *p.result = result;
+    return p;
+}
+// The synchronous form: the work with the caller asleep where it may sleep (host_work); the result.
+int32_t run_sync(Context& c, Plan p);
+// The asynchronous form: accepted at once (OK in r3); the work on the commit thread, after what was
+// asked before it; callback(result, block) as an interrupt once it is done.
+void run_async(Context& c, Plan p, uint32_t callback, uint32_t block);
+template <Plan (*Make)(Context&)>
+void async_form(Context& c, unsigned callback_reg) {
+    const uint32_t callback = c.r[callback_reg], block = c.r[callback_reg + 1];
+    Plan p = Make(c);
+    run_async(c, std::move(p), callback, block);
+}
+
 std::filesystem::path host_path(const Context& c, const std::string& path) {
     if (nand.root.empty()) no_root(c);
+    wait_for_commits();  // (a save an asynchronous close is still committing is the file's first)
+    settle_nand();
     std::string full = path.starts_with("/") ? path : nand.home + "/" + path;
     // The game's own title folder is the shared save's (init_nand).
     if (nand.title != nand.save_title && full.starts_with(nand.title) &&
@@ -246,13 +287,22 @@ QILIN_NATIVE(NANDCheck) {
     out_range(c, c.r[5], 4, "NANDCheck's answer");
     constexpr uint64_t kBlockBytes = 16 * 1024;  // NAND_FSBLOCK_SIZE
     constexpr uint32_t kSystemFull = 0x4;        // NAND_CHECK_SYS_INSSPACE
-    std::error_code ec;
-    const std::filesystem::space_info room = std::filesystem::space(nand.root, ec);
-    // Writing a save here takes twice its room for a while: the copy written beside it (committed
-    // at the close) and the save as it was, kept in the history, before the old file goes. A save
-    // that fit only once was said to fit, then failed partway (MAXBLOCKS at a write).
-    poke32(c.r[5], !ec && room.available / kBlockBytes < 2ull * c.r[3] ? kSystemFull : 0);
-    c.r[3] = static_cast<uint32_t>(kOk);
+    // (The disk asked on the commit thread: a network folder or a sleeping disk can take a while.)
+    Plan plan;
+    const auto full = std::make_shared<bool>(false);
+    plan.work = [full, blocks = c.r[3]] {
+        std::error_code ec;
+        const std::filesystem::space_info room = std::filesystem::space(nand.root, ec);
+        // Writing a save here takes twice its room for a while: the copy written beside it (committed
+        // at the close) and the save as it was, kept in the history, before the old file goes. A save
+        // that fit only once was said to fit, then failed partway (MAXBLOCKS at a write).
+        *full = !ec && room.available / kBlockBytes < 2ull * blocks;
+    };
+    plan.answer = [full, out = c.r[5], result = plan.result] {
+        poke32(out, *full ? kSystemFull : 0);
+        *result = kOk;
+    };
+    c.r[3] = static_cast<uint32_t>(run_sync(c, std::move(plan)));
 }
 
 // NANDGetStatus(path, NANDStatus*): owner ID (u32), group ID (u16),
@@ -261,46 +311,40 @@ QILIN_NATIVE(NANDCheck) {
 // folder doesn't keep owners or groups (0 here); the permission is owner
 // read/write, as the game creates its files.
 constexpr uint8_t kPermOwnerReadWrite = 0x30;
-QILIN_NATIVE(NANDGetStatus) {
+Plan plan_get_status(Context& c) {
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
-    if (p.empty()) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-    } else if (kind == Kind::error) {
-        c.r[3] = static_cast<uint32_t>(kUnknown);
-    } else if (kind != Kind::missing) {
-        const uint32_t st = c.r[4];
-        out_range(c, st, 8, "NANDGetStatus's status");
-        poke32(st, 0);
-        poke16(st + 4, 0);
-        poke8(st + 6, 0);
-        poke8(st + 7, kPermOwnerReadWrite);
-        c.r[3] = static_cast<uint32_t>(kOk);
-    } else {
-        c.r[3] = static_cast<uint32_t>(kNoExists);
-    }
+    if (p.empty()) return answered(kInvalid);
+    Plan plan;
+    const auto kind = std::make_shared<Kind>(Kind::missing);
+    plan.work = [p, kind] { *kind = kind_of(p); };
+    plan.answer = [kind, st = c.r[4], at = c.lr - 4, result = plan.result] {
+        if (*kind == Kind::error) {
+            *result = kUnknown;
+        } else if (*kind != Kind::missing) {
+            require_guest_range(st, 8, at, "NANDGetStatus's status");
+            poke32(st, 0);
+            poke16(st + 4, 0);
+            poke8(st + 6, 0);
+            poke8(st + 7, kPermOwnerReadWrite);
+            *result = kOk;
+        } else {
+            *result = kNoExists;
+        }
+    };
+    return plan;
 }
+QILIN_NATIVE(NANDGetStatus) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_get_status(c))); }
 
 // NANDCreate(path, permission, attribute): a new empty file; EXISTS if it's
 // there already. Permissions and attributes aren't kept by the host folder.
-QILIN_NATIVE(NANDCreate) {
-    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+// The work on the disk (any thread): the NAND result.
+int32_t create_file(const std::filesystem::path& p) {
     std::error_code ec;
-    if (p.empty()) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
-    if (const Kind kind = kind_of(p); kind != Kind::missing) {
-        c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kExists);
-        return;
-    }
+    if (const Kind kind = kind_of(p); kind != Kind::missing) return kind == Kind::error ? kUnknown : kExists;
     // The file's folder must be there, as IOS's create needs it (NOEXISTS): every missing folder
     // on the way was made, however deep, where NANDCreateDir already refused one. The title's own
     // folders are there from the start (init_nand), as on a console.
-    if (const Kind parent = kind_of(p.parent_path()); parent != Kind::dir) {
-        c.r[3] = static_cast<uint32_t>(parent == Kind::error ? kUnknown : kNoExists);
-        return;
-    }
+    if (const Kind parent = kind_of(p.parent_path()); parent != Kind::dir) return parent == Kind::error ? kUnknown : kNoExists;
 #if defined(_WIN32)
     std::FILE* file = _wfopen(p.c_str(), L"wbxN");  // (N: not inherited by a program started meanwhile)
 #else
@@ -308,27 +352,36 @@ QILIN_NATIVE(NANDCreate) {
 #endif
     // Other failures as the other calls map them (a disk error or a read-only disk is UNKNOWN, not
     // ACCESS); a close that fails (a full disk found late) leaves no file behind.
-    if (!file) {
-        c.r[3] = static_cast<uint32_t>(errno == EEXIST ? kExists : host_error(std::error_code(errno, std::generic_category())));
-        return;
-    }
+    if (!file) return errno == EEXIST ? kExists : host_error(std::error_code(errno, std::generic_category()));
     if (std::fclose(file) != 0) {
         const std::error_code why(errno, std::generic_category());
         std::filesystem::remove(p, ec);
-        c.r[3] = static_cast<uint32_t>(host_error(why));
-        return;
+        return host_error(why);
     }
-    c.r[3] = static_cast<uint32_t>(kOk);
     sync_parent(p);
+    return kOk;
 }
+Plan plan_create(Context& c) {
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    if (p.empty()) return answered(kInvalid);
+    Plan plan;
+    plan.work = [p, result = plan.result] { *result = create_file(p); };
+    return plan;
+}
+QILIN_NATIVE(NANDCreate) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_create(c))); }
 
 int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode);
 
 // NANDOpen(path, fileInfo, mode): 1 read, 2 write, 3 both. Writing keeps the
 // contents, as NAND does.
-QILIN_NATIVE(NANDOpen) {
-    c.r[3] = static_cast<uint32_t>(open_at(host_path(c, guest_string(c, c.r[3])), c.r[4], c.r[5]));
+Plan plan_open(Context& c) {
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    // (Writing, the open copies the file: the copy that is written, OpenFile::stage.)
+    Plan plan;
+    plan.work = [p, fi = c.r[4], mode = c.r[5], result = plan.result] { *result = open_at(p, fi, mode); };
+    return plan;
 }
+QILIN_NATIVE(NANDOpen) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_open(c))); }
 
 // The file a call names. One the runtime hasn't open (never opened, closed
 // already, or an open that failed) stops: on a console the call goes to IOS
@@ -336,6 +389,7 @@ QILIN_NATIVE(NANDOpen) {
 // closed, or another file's), and what IOS answers to that isn't pinned
 // down; the game only uses file infos its own opens filled.
 OpenFile& open_file(const Context& c) {
+    settle_nand();  // (another guest thread's call on the files, asleep in it, is done first)
     const auto it = g_open.find(c.r[3]);
     if (it == g_open.end()) {
         std::fprintf(stderr, "qilin_run: NAND: file info %08X isn't open\n", c.r[3]);
@@ -345,68 +399,74 @@ OpenFile& open_file(const Context& c) {
 }
 
 // NANDRead / NANDWrite(fileInfo, buffer, length): the bytes moved, or an error.
-QILIN_NATIVE(NANDRead) {
+Plan plan_read(Context& c) {
     OpenFile* const f = &open_file(c);
-    if (!(f->mode & kModeRead)) {
-        c.r[3] = static_cast<uint32_t>(kAccess);
-        return;
-    }
-    if (c.r[5] == 0) {
-        c.r[3] = 0;
-        return;
-    }
-    require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDRead's buffer");
-    if ((f->mode & kModeWrite) && !position_for_read(f->stream)) {
-        c.r[3] = static_cast<uint32_t>(kUnknown);
-        return;
-    }
-    const int32_t result = nand_read(f->stream, reinterpret_cast<char*>(g_mem + c.r[4]), c.r[5]);
-    // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
-    // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
-    if (result < 0) f->stream.clear();
-    // A hard failure may have changed part of the buffer without reporting
-    // its size. Invalidate conservatively then; EOF reports an exact count.
-    note_guest_write(c.r[4], result < 0 ? c.r[5] : static_cast<uint32_t>(result));
-    c.r[3] = static_cast<uint32_t>(result);
+    if (!(f->mode & kModeRead)) return answered(kAccess);
+    if (c.r[5] == 0) return answered(0);
+    const uint32_t addr = c.r[4], length = c.r[5];
+    require_guest_range(addr, length, c.lr - 4, "NANDRead's buffer");
+    // Read into a buffer of the call's own (host_work: the file read without the run token), then
+    // into the game's, as IOS hands it the bytes when the read is done. A read that fails leaves
+    // the game's buffer as it was.
+    const auto got = std::make_shared<std::vector<char>>(length);
+    Plan plan;
+    plan.work = [f, got, result = plan.result] {
+        if ((f->mode & kModeWrite) && !position_for_read(f->stream)) return;
+        *result = nand_read(f->stream, got->data(), static_cast<uint32_t>(got->size()));
+        // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
+        // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
+        if (*result < 0) f->stream.clear();
+    };
+    plan.finish = [got, result = plan.result, addr] {
+        if (*result <= 0) return;
+        std::memcpy(g_mem + addr, got->data(), static_cast<size_t>(*result));
+        note_guest_write(addr, static_cast<uint32_t>(*result));
+    };
+    return plan;
 }
-QILIN_NATIVE(NANDWrite) {
+QILIN_NATIVE(NANDRead) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_read(c))); }
+Plan plan_write(Context& c) {
     OpenFile* const f = &open_file(c);
-    if (!(f->mode & kModeWrite)) {
-        c.r[3] = static_cast<uint32_t>(kAccess);
-        return;
-    }
-    if (c.r[5] == 0) {
-        c.r[3] = 0;
-        return;
-    }
-    require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
-    // The file as it was goes to the save history first (save_history.hpp), once for each opening;
-    // a file that can't be kept isn't written.
-    if (!f->written) {
-        std::string error;
-        if (!keep_before_change(nand.root, f->path, error)) {
-            // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
-            const std::error_code why = keep_before_change_error();
-            std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
-            c.r[3] = static_cast<uint32_t>(why && host_error(why) == kMaxBlocks ? kMaxBlocks : kAccess);
-            return;
+    if (!(f->mode & kModeWrite)) return answered(kAccess);
+    if (c.r[5] == 0) return answered(0);
+    const uint32_t length = c.r[5];
+    require_guest_range(c.r[4], length, c.lr - 4, "NANDWrite's buffer");
+    // The game's bytes as they are at the call (IOS takes them then), written without the run token
+    // (host_work), with the save history's copy of the file before it.
+    const auto bytes = std::make_shared<std::vector<char>>(length);
+    std::memcpy(bytes->data(), g_mem + c.r[4], length);
+    Plan plan;
+    plan.work = [f, bytes, result = plan.result] {
+        // The file as it was goes to the save history first (save_history.hpp), once for each opening;
+        // a file that can't be kept isn't written.
+        if (!f->written) {
+            std::string error;
+            if (!keep_before_change(nand.root, f->path, error)) {
+                // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
+                const std::error_code why = keep_before_change_error();
+                std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
+                *result = why && host_error(why) == kMaxBlocks ? kMaxBlocks : kAccess;
+                return;
+            }
         }
-    }
-    f->stream.clear();
-    // A write after a read needs the file positioned between them (the C
-    // library's rule, which a file stream's buffer keeps): put where the read
-    // left it, or the write may land elsewhere (Punch-Out's fix).
-    f->stream.seekp(f->stream.tellg());
-    errno = 0;
-    f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
-    f->stream.flush();  // (a full disk shows here, not at the close, and is said as one)
-    const bool full = !f->stream && (errno == ENOSPC || errno == EFBIG);
-    f->written = true;
-    // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
-    // write after a failed one could otherwise leave a file with a hole that closes as saved.
-    if (!f->stream) f->failed = true;
-    c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(full ? kMaxBlocks : kUnknown);
+        f->stream.clear();
+        // A write after a read needs the file positioned between them (the C
+        // library's rule, which a file stream's buffer keeps): put where the read
+        // left it, or the write may land elsewhere (Punch-Out's fix).
+        f->stream.seekp(f->stream.tellg());
+        errno = 0;
+        f->stream.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+        f->stream.flush();  // (a full disk shows here, not at the close, and is said as one)
+        const bool full = !f->stream && (errno == ENOSPC || errno == EFBIG);
+        f->written = true;
+        // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
+        // write after a failed one could otherwise leave a file with a hole that closes as saved.
+        if (!f->stream) f->failed = true;
+        *result = f->stream ? static_cast<int32_t>(bytes->size()) : full ? kMaxBlocks : kUnknown;
+    };
+    return plan;
 }
+QILIN_NATIVE(NANDWrite) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_write(c))); }
 
 struct FileBounds {
     int64_t position, length;
@@ -425,115 +485,300 @@ std::optional<FileBounds> file_bounds(std::fstream& file) {
 
 // NANDSeek(fileInfo, offset, whence): 0 from the start, 1 from here, 2 from
 // the end; the new position.
-QILIN_NATIVE(NANDSeek) {
+// (At the call, synchronous or not: the stream's position and its length, which a write flushed
+// already leaves in the host's file table, not on the disk.)
+Plan plan_seek(Context& c) {
     OpenFile* const f = &open_file(c);
     const auto offset = static_cast<int32_t>(c.r[4]);
     const uint32_t whence = c.r[5];
-    if (whence > 2) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    if (whence > 2) return answered(kInvalid);
     // A position outside the file: host streams allow one past the end, the
     // console's file system doesn't. IOS's ISFS_Seek refuses it and keeps
     // the position (Dolphin's HostFileSystem::SeekFile, "differs from
     // POSIX"), and the SDK passes that on as INVALID; so does this (it
     // stopped the game before, when the answer wasn't pinned down).
     const auto bounds = file_bounds(f->stream);
-    if (!bounds) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
+    if (!bounds) return answered(kInvalid);
     const int64_t base = whence == 0 ? 0 : whence == 1 ? bounds->position : bounds->length;
     if (base > int64_t{std::numeric_limits<int32_t>::max()} - offset || base + offset < 0 || base + offset > bounds->length) {
         std::fprintf(stderr, "qilin_run: NAND: a seek to %lld in a file of %lld bytes: refused, as the console does\n",
                      static_cast<long long>(base) + offset, static_cast<long long>(bounds->length));
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
+        return answered(kInvalid);
     }
     const int64_t target = base + offset;
     if (!f->stream.seekg(target)) {
         f->stream.clear();
         f->stream.seekg(bounds->position);
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
+        return answered(kInvalid);
     }
-    c.r[3] = static_cast<uint32_t>(target);
+    return answered(static_cast<int32_t>(target));
 }
-// NANDGetLength(fileInfo, u32* length)
-QILIN_NATIVE(NANDGetLength) {
+QILIN_NATIVE(NANDSeek) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_seek(c))); }
+// NANDGetLength(fileInfo, u32* length). (At the call, as a seek.)
+Plan plan_get_length(Context& c) {
     OpenFile* const f = &open_file(c);
     out_range(c, c.r[4], 4, "NANDGetLength's length");
     const auto bounds = file_bounds(f->stream);
-    if (!bounds || uint64_t(bounds->length) > std::numeric_limits<uint32_t>::max()) {
-        c.r[3] = static_cast<uint32_t>(kAccess);
-        return;
-    }
+    if (!bounds || uint64_t(bounds->length) > std::numeric_limits<uint32_t>::max()) return answered(kAccess);
     poke32(c.r[4], static_cast<uint32_t>(bounds->length));
-    c.r[3] = static_cast<uint32_t>(kOk);
+    return answered(kOk);
 }
-QILIN_NATIVE(NANDClose) {
-    OpenFile* const f = &open_file(c);
+QILIN_NATIVE(NANDGetLength) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_get_length(c))); }
+// What a close leaves to do on the host: the copy written becomes the file, or is dropped.
+struct Commit {
+    std::filesystem::path path, stage;
+    bool ok = false, written = false;
+};
+
+// Closes the game's file `fi` (its stream and its file info; host state only, on the commit
+// thread): what is left to do.
+Commit close_stream(uint32_t fi) {
+    const auto it = g_open.find(fi);
+    if (it == g_open.end()) return {};
+    OpenFile* const f = &it->second;
     f->stream.flush();
     bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();
     ok = !f->stream.fail() && ok;
-    int32_t result = ok ? kOk : kUnknown;
-    if (!f->stage.empty()) {
-        // The copy written becomes the file: on the disk first, then renamed over it (the rename
-        // on the disk too, move_data_file), so a power cut or a crash of the PC just after
-        // "saved" doesn't take it (Punch-Out's), and one before it leaves the save as it was.
-        // One whose writing failed (a full disk) is dropped and the file is kept as it was, as
-        // the console's is when a write fails; the game hears the failure.
-        std::error_code ec;
-        if (ok && f->written) {
-            if (!sync_path(f->stage)) result = kUnknown;
-            else if (!move_data_file(f->stage, f->path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
-            if (result != kOk)
-                std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(f->path).c_str(),
-                             ec ? ec.message().c_str() : "its bytes didn't reach the disk");
-        } else if (f->written) {
-            std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(f->path).c_str());
-        }
-        if (result != kOk || !f->written) std::filesystem::remove(f->stage, ec);
+    Commit k{f->path, f->stage, ok, f->written};
+    g_open.erase(it);
+    return k;
+}
+
+// The close's work on the disk, on any thread (no guest state): the NAND result.
+int32_t commit(const Commit& k) {
+    int32_t result = k.ok ? kOk : kUnknown;
+    if (k.stage.empty()) return result;
+    // The copy written becomes the file: on the disk first, then renamed over it (the rename
+    // on the disk too, move_data_file), so a power cut or a crash of the PC just after
+    // "saved" doesn't take it (Punch-Out's), and one before it leaves the save as it was.
+    // One whose writing failed (a full disk) is dropped and the file is kept as it was, as
+    // the console's is when a write fails; the game hears the failure.
+    std::error_code ec;
+    if (k.ok && k.written) {
+        if (!sync_path(k.stage)) result = kUnknown;
+        else if (!move_data_file(k.stage, k.path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
+        if (result != kOk)
+            std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(k.path).c_str(),
+                         ec ? ec.message().c_str() : "its bytes didn't reach the disk");
+    } else if (k.written) {
+        std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(k.path).c_str());
     }
-    g_open.erase(c.r[3]);
-    c.r[3] = static_cast<uint32_t>(result);
+    if (result != kOk || !k.written) std::filesystem::remove(k.stage, ec);
+    return result;
+}
+
+// The asynchronous closes' commits, in the order asked. Never destroyed: the program ends by _Exit.
+qilin::host::FileWorker& commits() {
+    static qilin::host::FileWorker* const worker = new qilin::host::FileWorker;
+    return *worker;
+}
+void wait_for_commits() { (void)commits().wait(); }
+
+// ---- the calls' host work, without the run token (blocking.hpp) ----
+// Every call that goes to the disk (the open's copy, a read, a write with the save history's copy,
+// the close's flush, sync and rename, a create, a delete with its history copy, a move, a
+// directory made, a status or a type looked up, the free space asked) did its disk work with the
+// run token held: every guest thread waited for the disk, the music's and the frames' interrupts
+// with them. On the console only the caller waits for IOS, and an asynchronous request not even it.
+// The work now runs on the commit thread, in the order asked (after any asynchronous close's
+// commit): a synchronous call's caller sleeps meanwhile; an asynchronous one goes on, its callback
+// an interrupt once the work is done.
+//
+// The work touches the flash's host state (the open files, their streams) and nothing of the
+// guest's; `finish` and `answer` do the guest's part on a guest thread. Another guest thread's NAND
+// call meanwhile settles what is under way first (settle_nand, from host_path and open_file): it
+// waits for the commit thread (with the run token, which the work never needs: no deadlock) and
+// finishes the work itself, so no call sees the files half changed, and every call sees the ones
+// asked before it done, as IOS takes a title's requests one after another.
+std::vector<std::shared_ptr<HostOp>> g_unfinished;  // the run token's
+
+void settle_nand() {
+    for (const std::shared_ptr<HostOp>& op : g_unfinished) op->settle();
+    g_unfinished.clear();
+}
+
+// A call's work, on whichever thread: a failure (bad_alloc, a host library's exception) is said and
+// leaves the call's failure as its result; the caller still wakes, the callback still comes.
+void run_work(const std::function<void()>& work) {
+    try {
+        work();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "qilin_run: NAND: %s\n", e.what());
+    } catch (...) {
+        std::fprintf(stderr, "qilin_run: NAND: a call's work failed\n");
+    }
+}
+
+void host_work(Context& c, std::function<void()> work_in, std::function<void()> finish) {
+    auto op = std::make_shared<HostOp>();
+    op->finish = std::move(finish);
+    // Shared, not moved into the job: a post that fails (sleep_for_host then false) leaves it here.
+    const auto work = std::make_shared<std::function<void()>>(std::move(work_in));
+    // Listed once posted, so another thread's call settles it; not before: if the post fails, the
+    // interrupts sleep_for_host then delivers may run a callback whose NAND call would wait for
+    // ever on work that never runs. (The room made first: the listing after the post can't fail.)
+    g_unfinished.reserve(g_unfinished.size() + 1);
+    const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
+        commits().post([w = work, d = std::move(done)] {
+            run_work(*w);
+            d();
+            return std::string();
+        });
+        g_unfinished.push_back(op);
+    });
+    if (slept) return;  // (else this thread can't sleep here, or the post failed: at once)
+    run_work(*work);
+    op->worked();
+    op->settle();
+}
+
+int32_t run_sync(Context& c, Plan p) {
+    if (p.work) host_work(c, std::move(p.work), std::move(p.finish));
+    else if (p.finish) p.finish();
+    if (p.answer) p.answer();
+    return *p.result;
+}
+
+// ---- asynchronous requests ----
+// The request is accepted at once (NAND_RESULT_OK) and its result comes through callback(result,
+// block) as an interrupt, after the call returns and no sooner than kIoLatency, as on the console.
+// Callbacks come in the order the requests were made: every one is posted from the commit thread,
+// in its order, the ones answered at the call (a seek, a bad path) too, so a quick request never
+// overtakes a slow one asked before it.
+#ifdef QILIN_DETERMINISTIC_TIME
+// The differential build: everything at the call, the callback kIoLatency later, as before (a host
+// thread's timing would make the time base's reads differ from run to run).
+constexpr bool kThreadedAsync = false;
+#else
+constexpr bool kThreadedAsync = true;
+#endif
+// (A test's: run on the commit thread before each asynchronous request's work.)
+void (*g_async_gate)() = nullptr;
+
+std::function<void(Context&)> callback_handler(uint32_t callback, uint32_t block, std::shared_ptr<int32_t> answer_of,
+                                               std::shared_ptr<HostOp> op) {
+    return [callback, block, answer_of, op](Context& ctx) {
+        if (op) op->settle();  // (its guest part, unless a later call did it first)
+        ctx.r[3] = static_cast<uint32_t>(*answer_of);
+        ctx.r[4] = block;
+        call_guest(ctx, callback);
+    };
+}
+// From the commit thread: the callback at `due` (not before the next tick: 0 is an "at once"
+// answer, interrupts.hpp).
+void post_callback(uint32_t callback, uint32_t block, std::shared_ptr<int32_t> answer_of, std::shared_ptr<HostOp> op, uint64_t due) {
+    const uint64_t now = time_base();
+    post_interrupt(callback_handler(callback, block, std::move(answer_of), std::move(op)), due > now ? due - now : 1);
+}
+
+// An answer known at the call.
+void complete(uint32_t callback, int32_t result, uint32_t block) {
+    const auto answer_of = std::make_shared<int32_t>(result);
+    if (kThreadedAsync) {
+        const uint64_t due = time_base() + kIoLatency;
+        expect_host_interrupt(1);
+        bool posted = false;
+        try {
+            commits().post([callback, block, answer_of, due] {
+                post_callback(callback, block, answer_of, nullptr, due);
+                expect_host_interrupt(-1);
+                return std::string();
+            });
+            posted = true;
+        } catch (const std::exception&) {  // (no room for the job: posted from here)
+        }
+        if (posted) return;
+        expect_host_interrupt(-1);
+    }
+    post_interrupt(callback_handler(callback, block, answer_of, nullptr), kIoLatency);
+}
+
+void run_async(Context& c, Plan p, uint32_t callback, uint32_t block) {
+    c.r[3] = static_cast<uint32_t>(kOk);
+    if (!kThreadedAsync || !p.work) {
+        if (p.work) run_work(p.work);
+        if (p.finish) p.finish();
+        if (p.answer) p.answer();
+        complete(callback, *p.result, block);
+        return;
+    }
+    auto op = std::make_shared<HostOp>();
+    op->finish = [finish = std::move(p.finish), answer = std::move(p.answer)] {
+        if (finish) finish();
+        if (answer) answer();
+    };
+    const auto work = std::make_shared<std::function<void()>>(std::move(p.work));
+    const std::shared_ptr<int32_t> answer_of = p.result;
+    const uint64_t due = time_base() + kIoLatency;
+    // (Listed once posted, the room made first: as host_work.)
+    g_unfinished.reserve(g_unfinished.size() + 1);
+    expect_host_interrupt(1);  // (the idle loop waits for the callback rather than calling the game stuck)
+    bool posted = false;
+    try {
+        commits().post([work, op, answer_of, callback, block, due] {
+            if (g_async_gate) g_async_gate();
+            run_work(*work);
+            op->worked();
+            post_callback(callback, block, answer_of, op, due);
+            expect_host_interrupt(-1);
+            return std::string();
+        });
+        posted = true;
+    } catch (const std::exception&) {
+    }
+    if (!posted && !op->is_worked()) {  // (never handed on: done here, the callback as before)
+        expect_host_interrupt(-1);
+        run_work(*work);
+        op->worked();
+        op->settle();
+        complete(callback, *answer_of, block);
+        return;
+    }
+    g_unfinished.push_back(op);
+}
+
+// A close: the stream's flush and close, and the commit of what was written (the copy synced to the
+// disk and renamed over the file, tens of milliseconds and more on a hard disk or a busy one), on
+// the commit thread. Asked asynchronously (the game's own saves) the callback comes when it is done,
+// as the console's file system works while the game goes on: it held up the game's thread, its
+// music and its frames with it, after each save. A later NAND call waits for it first.
+Plan plan_close(Context& c) {
+    (void)open_file(c);  // (one not open stops, at the call)
+    Plan plan;
+    plan.work = [fi = c.r[3], result = plan.result] { *result = commit(close_stream(fi)); };
+    return plan;
+}
+QILIN_NATIVE(NANDClose) {
+    wait_for_commits();  // (after an asynchronous close asked before it)
+    c.r[3] = static_cast<uint32_t>(run_sync(c, plan_close(c)));
 }
 
 // NANDMove(path, directory): the file goes into the directory, keeping its
 // name (a safe save's last step, from /tmp). EXISTS if the destination is
 // there already, as on the console: a game deletes the old save first.
-QILIN_NATIVE(NANDMove) {
-    const std::string from_path = guest_string(c, c.r[3]);
-    const std::filesystem::path from = host_path(c, from_path), dir = host_path(c, guest_string(c, c.r[4]));
+int32_t move_into(const std::filesystem::path& from, const std::filesystem::path& dir) {
     std::error_code ec;
-    if (from.empty() || dir.empty()) {
-        c.r[3] = static_cast<uint32_t>(kInvalid);
-        return;
-    }
     const Kind from_kind = kind_of(from), dir_kind = kind_of(dir);
-    if (from_kind == Kind::error || dir_kind == Kind::error) {
-        c.r[3] = static_cast<uint32_t>(kUnknown);
-        return;
-    }
-    if (from_kind == Kind::missing || dir_kind != Kind::dir) {
-        c.r[3] = static_cast<uint32_t>(kNoExists);
-        return;
-    }
-    if (holds_open_file(from)) {
-        c.r[3] = static_cast<uint32_t>(kOpenFd);
-        return;
-    }
+    if (from_kind == Kind::error || dir_kind == Kind::error) return kUnknown;
+    if (from_kind == Kind::missing || dir_kind != Kind::dir) return kNoExists;
+    if (holds_open_file(from)) return kOpenFd;
     const std::filesystem::path to = dir / from.filename();
-    if (const Kind to_kind = kind_of(to); to_kind != Kind::missing) {
-        c.r[3] = static_cast<uint32_t>(to_kind == Kind::error ? kUnknown : kExists);
-        return;
-    }
+    if (const Kind to_kind = kind_of(to); to_kind != Kind::missing) return to_kind == Kind::error ? kUnknown : kExists;
     // On the disk before the game hears it: the move is the save's last step
     // (the file was synced at its close), and a power cut just after it
     // could otherwise leave the save in /tmp, where the next start doesn't look.
-    c.r[3] = static_cast<uint32_t>(move_data_file(from, to, false, &ec) ? kOk : host_error(ec));
+    return move_data_file(from, to, false, &ec) ? kOk : host_error(ec);
 }
+Plan plan_move(Context& c) {
+    const std::string from_path = guest_string(c, c.r[3]);
+    const std::filesystem::path from = host_path(c, from_path), dir = host_path(c, guest_string(c, c.r[4]));
+    if (from.empty() || dir.empty()) return answered(kInvalid);
+    Plan plan;
+    plan.work = [from, dir, result = plan.result] { *result = move_into(from, dir); };
+    return plan;
+}
+QILIN_NATIVE(NANDMove) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_move(c))); }
 
 bool holds_open_file(const std::filesystem::path& p) {
     const std::filesystem::path under = p.lexically_normal();
@@ -544,18 +789,6 @@ bool holds_open_file(const std::filesystem::path& p) {
         if (a == under.end()) return true;  // p itself, or a folder holding it
     }
     return false;
-}
-
-// ---- asynchronous requests ----
-// The request is accepted at once (NAND_RESULT_OK) and its result comes
-// through callback(result, block) as an interrupt, after the call returns,
-// as on the console. The work itself is done here at once.
-void complete(uint32_t callback, int32_t result, uint32_t block) {
-    post_interrupt([callback, result, block](Context& ctx) {
-        ctx.r[3] = static_cast<uint32_t>(result);
-        ctx.r[4] = block;
-        call_guest(ctx, callback);
-    }, kIoLatency);
 }
 
 // Opens `path` for `fi` (the work of NANDOpen); the NAND result.
@@ -603,61 +836,56 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
 // does here (OpenFile::stage), so it is an open too. (It stopped the game
 // before.) The SDK's buffer for its copy isn't needed.
 QILIN_NATIVE(NANDPrivateSafeOpenAsync) {
-    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    complete(c.r[8], open_at(p, c.r[4], c.r[5]), c.r[9]);
-    c.r[3] = static_cast<uint32_t>(kOk);
+    const uint32_t callback = c.r[8], block = c.r[9];
+    Plan p = plan_open(c);
+    run_async(c, std::move(p), callback, block);
 }
 
-// The other asynchronous requests: the synchronous call's work and result
-// (arguments first, then callback and block), through the callback. The
-// Mii library (RFL) reads its database this way.
-template <void (*Sync)(Context&)>
-void async_of(Context& c, unsigned callback_reg) {
-    const uint32_t callback = c.r[callback_reg], block = c.r[callback_reg + 1];
-    Sync(c);
-    complete(callback, static_cast<int32_t>(c.r[3]), block);
-    c.r[3] = static_cast<uint32_t>(kOk);
-}
-QILIN_NATIVE(NANDReadAsync) { async_of<qilin_native_NANDRead>(c, 6); }            // (info, buffer, length, cb, block)
-QILIN_NATIVE(NANDSeekAsync) { async_of<qilin_native_NANDSeek>(c, 6); }            // (info, offset, whence, cb, block)
-QILIN_NATIVE(NANDGetLengthAsync) { async_of<qilin_native_NANDGetLength>(c, 5); }  // (info, u32* length, cb, block)
-// A safe close commits the copy that was written, as every close of a file
-// opened for writing does here (NANDClose).
-QILIN_NATIVE(NANDSafeCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }  // (info, cb, block)
+// The other asynchronous requests: the synchronous call's work (arguments first, then callback and
+// block), its result through the callback. The Mii library (RFL) reads its database this way.
+QILIN_NATIVE(NANDReadAsync) { async_form<plan_read>(c, 6); }            // (info, buffer, length, cb, block)
+QILIN_NATIVE(NANDSeekAsync) { async_form<plan_seek>(c, 6); }            // (info, offset, whence, cb, block)
+QILIN_NATIVE(NANDGetLengthAsync) { async_form<plan_get_length>(c, 5); }  // (info, u32* length, cb, block)
+// A safe close commits the copy that was written, as every close of a file opened for writing does
+// here (NANDClose).
+QILIN_NATIVE(NANDSafeCloseAsync) { async_form<plan_close>(c, 4); }  // (info, cb, block)
 // "Private" versions take any path in the flash, not only the title's.
 QILIN_NATIVE(NANDPrivateOpen) { qilin_native_NANDOpen(c); }
-QILIN_NATIVE(NANDPrivateCreateAsync) { async_of<qilin_native_NANDCreate>(c, 6); }  // (path, perm, attr, cb, block)
+QILIN_NATIVE(NANDPrivateCreateAsync) { async_form<plan_create>(c, 6); }  // (path, perm, attr, cb, block)
 // The rest of the library's asynchronous and private forms, which stopped the game ("no native
-// code yet") wherever it reached one: the synchronous work, the result through the callback.
-QILIN_NATIVE_OPTIONAL(NANDOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }         // (path, info, mode, cb, block)
-QILIN_NATIVE_OPTIONAL(NANDPrivateOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }  // (path, info, mode, cb, block)
-QILIN_NATIVE_OPTIONAL(NANDWriteAsync) { async_of<qilin_native_NANDWrite>(c, 6); }       // (info, buffer, length, cb, block)
-QILIN_NATIVE_OPTIONAL(NANDCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }       // (info, cb, block)
+// code yet") wherever it reached one.
+QILIN_NATIVE_OPTIONAL(NANDOpenAsync) { async_form<plan_open>(c, 6); }         // (path, info, mode, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateOpenAsync) { async_form<plan_open>(c, 6); }  // (path, info, mode, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDWriteAsync) { async_form<plan_write>(c, 6); }       // (info, buffer, length, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDCloseAsync) { async_form<plan_close>(c, 4); }       // (info, cb, block)
 QILIN_NATIVE_OPTIONAL(NANDPrivateCreate) { qilin_native_NANDCreate(c); }
 QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatus) { qilin_native_NANDGetStatus(c); }
-QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatusAsync) { async_of<qilin_native_NANDGetStatus>(c, 5); }  // (path, status, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatusAsync) { async_form<plan_get_status>(c, 5); }  // (path, status, cb, block)
 
 // NANDCreateDir's work (path, permission, attribute): a new directory. EXISTS if something of
 // that name is there, NOEXISTS if the directory it would be in isn't (the console's file system
 // makes one level at a time), INVALID for a path outside the flash or a name too long.
-void create_dir(Context& c) {
-    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    if (p.empty() || p == nand.root) {
-        c.r[3] = static_cast<uint32_t>(p.empty() ? kInvalid : kExists);
-        return;
-    }
+int32_t make_dir(const std::filesystem::path& p) {
     const Kind kind = kind_of(p), parent = kind == Kind::missing ? kind_of(p.parent_path()) : Kind::dir;
     std::error_code ec;
-    if (kind == Kind::error || parent == Kind::error) c.r[3] = static_cast<uint32_t>(kUnknown);
-    else if (kind != Kind::missing) c.r[3] = static_cast<uint32_t>(kExists);
-    else if (parent != Kind::dir) c.r[3] = static_cast<uint32_t>(kNoExists);
-    else if (!std::filesystem::create_directory(p, ec) && !ec) c.r[3] = static_cast<uint32_t>(kExists);
-    else {
-        c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);
-        if (!ec) sync_parent(p);
-    }
+    if (kind == Kind::error || parent == Kind::error) return kUnknown;
+    if (kind != Kind::missing) return kExists;
+    if (parent != Kind::dir) return kNoExists;
+    if (!std::filesystem::create_directory(p, ec) && !ec) return kExists;
+    if (ec) return host_error(ec);
+    sync_parent(p);
+    return kOk;
 }
-QILIN_NATIVE_OPTIONAL(NANDPrivateCreateDirAsync) { async_of<create_dir>(c, 6); }  // (path, perm, attr, cb, block)
+Plan plan_create_dir(Context& c) {
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    if (p.empty() || p == nand.root) return answered(p.empty() ? kInvalid : kExists);
+    Plan plan;
+    plan.work = [p, result = plan.result] { *result = make_dir(p); };
+    return plan;
+}
+// (The synchronous form: the tests'.)
+[[maybe_unused]] void create_dir(Context& c) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_create_dir(c))); }
+QILIN_NATIVE_OPTIONAL(NANDPrivateCreateDirAsync) { async_form<plan_create_dir>(c, 6); }  // (path, perm, attr, cb, block)
 
 // NANDSetAutoErrorMessaging(enable): whether the SDK shows its own NAND error screen on a
 // broken flash; the previous setting. There is no such screen here (the log says what failed):
@@ -670,47 +898,63 @@ QILIN_NATIVE_OPTIONAL(NANDSetAutoErrorMessaging) {
 }
 // NANDDelete(path): a file, or a directory with what's in it; NOEXISTS if
 // it isn't there.
-QILIN_NATIVE(NANDDelete) {
-    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+int32_t delete_path(const std::filesystem::path& p) {
     std::error_code ec;
-    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
-    if (p.empty() || p == nand.root) c.r[3] = static_cast<uint32_t>(kInvalid);
-    else if (kind == Kind::error) c.r[3] = static_cast<uint32_t>(kUnknown);
-    else if (kind == Kind::missing) c.r[3] = static_cast<uint32_t>(kNoExists);
-    else if (holds_open_file(p)) c.r[3] = static_cast<uint32_t>(kOpenFd);
-    else if (std::string error; !keep_before_change(nand.root, p, error) && host_error(keep_before_change_error()) != kMaxBlocks) {
+    const Kind kind = kind_of(p);
+    if (kind == Kind::error) return kUnknown;
+    if (kind == Kind::missing) return kNoExists;
+    if (holds_open_file(p)) return kOpenFd;
+    if (std::string error; !keep_before_change(nand.root, p, error) && host_error(keep_before_change_error()) != kMaxBlocks) {
         // What is deleted goes to the save history first; what can't be kept isn't deleted. On a
         // full disk it is deleted all the same, said (a delete frees room on the console, and the
         // game deletes to make room: refusing it left a full disk with no way out).
         std::fprintf(stderr, "qilin_run: saves: %s: %s isn't deleted\n", error.c_str(), qilin::utf8_path(p).c_str());
-        c.r[3] = static_cast<uint32_t>(kAccess);
-    } else {
-        if (!error.empty())
-            std::fprintf(stderr, "qilin_run: saves: %s: %s is deleted without a backup (the disk is full)\n", error.c_str(),
-                         qilin::utf8_path(p).c_str());
-        std::filesystem::remove_all(p, ec);
-        if (!ec) sync_parent(p);
-        c.r[3] = static_cast<uint32_t>(ec ? host_error(ec) : kOk);
+        return kAccess;
+    } else if (!error.empty()) {
+        std::fprintf(stderr, "qilin_run: saves: %s: %s is deleted without a backup (the disk is full)\n", error.c_str(),
+                     qilin::utf8_path(p).c_str());
     }
+    std::filesystem::remove_all(p, ec);
+    if (!ec) sync_parent(p);
+    return ec ? host_error(ec) : kOk;
 }
+Plan plan_delete(Context& c) {
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    if (p.empty() || p == nand.root) return answered(kInvalid);
+    Plan plan;
+    plan.work = [p, result = plan.result] { *result = delete_path(p); };
+    return plan;
+}
+QILIN_NATIVE(NANDDelete) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_delete(c))); }
 
 // NANDGetType(path, u8* type): file 1, directory 2; NOEXISTS if neither.
-QILIN_NATIVE(NANDGetType) {
+Plan plan_get_type(Context& c) {
     const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
-    const Kind kind = p.empty() ? Kind::missing : kind_of(p);
-    if (kind == Kind::dir || kind == Kind::file) out_range(c, c.r[4], 1, "NANDGetType's type");
-    if (p.empty()) c.r[3] = static_cast<uint32_t>(kInvalid);
-    else if (kind == Kind::dir) poke8(c.r[4], kTypeDir), c.r[3] = kOk;
-    else if (kind == Kind::file) poke8(c.r[4], kTypeFile), c.r[3] = kOk;
-    else c.r[3] = static_cast<uint32_t>(kind == Kind::error ? kUnknown : kNoExists);
+    if (p.empty()) return answered(kInvalid);
+    Plan plan;
+    const auto kind = std::make_shared<Kind>(Kind::missing);
+    plan.work = [p, kind] { *kind = kind_of(p); };
+    plan.answer = [kind, type = c.r[4], at = c.lr - 4, result = plan.result] {
+        if (*kind == Kind::dir || *kind == Kind::file) {
+            require_guest_range(type, 1, at, "NANDGetType's type");
+            poke8(type, *kind == Kind::dir ? kTypeDir : kTypeFile);
+            *result = kOk;
+        } else {
+            *result = *kind == Kind::error ? kUnknown : kNoExists;
+        }
+    };
+    return plan;
 }
+QILIN_NATIVE(NANDGetType) { c.r[3] = static_cast<uint32_t>(run_sync(c, plan_get_type(c))); }
 QILIN_NATIVE_OPTIONAL(NANDPrivateDelete) { qilin_native_NANDDelete(c); }
-QILIN_NATIVE_OPTIONAL(NANDPrivateDeleteAsync) { async_of<qilin_native_NANDDelete>(c, 4); }    // (path, cb, block)
-QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_of<qilin_native_NANDGetType>(c, 5); }  // (path, u8* type, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateDeleteAsync) { async_form<plan_delete>(c, 4); }    // (path, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_form<plan_get_type>(c, 5); }  // (path, u8* type, cb, block)
 
 }  // namespace
 
 const std::filesystem::path& nand_root() { return nand.root; }
+
+bool finish_nand_commits(unsigned timeout_ms) { return commits().wait(std::chrono::milliseconds(timeout_ms)); }
 
 void init_nand(std::string_view disc_id, std::string_view save_game_code) {
     // The title ID's low half is the game code's four characters, in hex.

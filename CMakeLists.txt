@@ -909,7 +909,7 @@ endif()
 # Dash!!'s and Billy Hatcher's test, copied).
 add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/capture.cpp)
 target_include_directories(qilin_capture_test PRIVATE recomp/runtime)
-target_link_libraries(qilin_capture_test PRIVATE qilin_warnings)
+target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)  # (F9's PNGs made on a thread, as the file thread does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
 # The file thread F9 captures are written on in play (recomp/runtime/file_worker.hpp).
 find_package(Threads REQUIRED)
@@ -918,6 +918,18 @@ target_include_directories(qilin_file_worker_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_file_worker_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_file_worker_test COMMAND qilin_file_worker_test)
 set_tests_properties(qilin_file_worker_test PROPERTIES TIMEOUT 60)
+# The pipelines' save bookkeeping (pipeline_saves.hpp): a save on the file thread, the game's thread not held by it.
+add_executable(qilin_pipeline_saves_test recomp/tests/pipeline_saves_test.cpp)
+target_include_directories(qilin_pipeline_saves_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_pipeline_saves_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_pipeline_saves_test COMMAND qilin_pipeline_saves_test)
+set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 30)
+# Blocking natives (blocking.hpp): the run token given up while the host works, the caller woken by
+# an interrupt on another guest thread; two guest threads on host threads stand in for the SDK's.
+add_executable(qilin_blocking_test recomp/tests/blocking_test.cpp)
+target_link_libraries(qilin_blocking_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
+add_test(NAME qilin_blocking_test COMMAND qilin_blocking_test)
+set_tests_properties(qilin_blocking_test PROPERTIES TIMEOUT 30)
 # The data folder (BEATTHEBEAT_SAVE_DIR, QILIN_SAVE_DIR) and its lock (settings.cpp), a case a
 # process: the folder is worked out once a run (Punch-Out's paths and folder lock tests).
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
@@ -940,7 +952,7 @@ add_test(NAME qilin_save_history_test COMMAND qilin_save_history_test)
 # The flash's replacements (nand.cpp) called as the game calls them, on a temporary folder.
 add_executable(qilin_nand_test recomp/tests/nand_test.cpp recomp/runtime/native.cpp recomp/runtime/interrupts.cpp
     recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp recomp/runtime/save_history.cpp)
-target_link_libraries(qilin_nand_test PRIVATE qilin_core qilin_runtime qilin_warnings)
+target_link_libraries(qilin_nand_test PRIVATE qilin_core qilin_runtime qilin_warnings Threads::Threads)  # (asynchronous closes commit on a thread)
 qilin_tool(qilin_nand_test)
 add_test(NAME qilin_nand_test COMMAND qilin_nand_test)
 if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths in any script, and long ones

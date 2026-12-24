@@ -160,5 +160,7 @@ inline FileWorker& file_writes() {
 
 // The slot the settings file's saves share (newest wins).
 inline constexpr int kSettingsFileSlot = 1;
+// The renderer's pipeline cache and keys (one save waiting at most: it writes whatever is new then).
+inline constexpr int kPipelinesSlot = 2;
 
 }  // namespace qilin::host

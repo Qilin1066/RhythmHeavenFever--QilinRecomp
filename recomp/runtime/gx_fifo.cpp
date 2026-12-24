@@ -479,7 +479,23 @@ bool load_xf(State& s, uint32_t addr, uint32_t v) {
     return false;
 }
 
-bool load_cp(State& s, uint8_t reg, uint32_t v) {
+// The register a CP load writes. The command processor decodes only part of the address: 0x30-0x3F
+// all write matrix index A, 0x40-0x4F B, 0x50-0x5F and 0x60-0x6F the two vertex descriptor words,
+// and in each attribute-format table (0x70, 0x80, 0x90) the low three bits pick the format, so
+// 0x7B writes format 3's 0x73. A list loading one through such an alias stopped the game as an
+// undecoded register (Mario Kart's and Billy Hatcher's decoders lost the vertex size it set).
+constexpr uint8_t cp_register(uint8_t reg) {
+    switch (reg & 0xF0u) {
+    case 0x30: case 0x40: case 0x50: case 0x60: return static_cast<uint8_t>(reg & 0xF0u);
+    case 0x70: case 0x80: case 0x90: return static_cast<uint8_t>((reg & 0xF0u) | (reg & 7u));
+    default: return reg;
+    }
+}
+static_assert(cp_register(0x58) == 0x50 && cp_register(0x7B) == 0x73 && cp_register(0x9F) == 0x97 && cp_register(0x3C) == 0x30 &&
+              cp_register(0xA5) == 0xA5 && cp_register(0xBF) == 0xBF);
+
+bool load_cp(State& s, uint8_t written, uint32_t v) {
+    const uint8_t reg = cp_register(written);
     const auto desc = [](uint32_t bits) { return static_cast<uint8_t>(bits & 3); };
     if (reg == 0x30 || reg == 0x40) return matrix_index(s, reg == 0x40, v), true;
     if (reg == 0x50) {  // matrix indices (a bit each: direct), position, normal, colours

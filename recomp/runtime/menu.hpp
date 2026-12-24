@@ -30,6 +30,7 @@
 #include <string>
 #include <vector>
 
+#include "capture.hpp"
 #include "save_history.hpp"
 
 union SDL_Event;
@@ -111,7 +112,7 @@ private:
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place until banner_until_).
     unsigned frames_wanted_ = 0;
-    std::vector<std::vector<uint8_t>> frames_;
+    qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file thread)
     std::string banner_;
     uint64_t banner_until_ = 0;
     // The game's frames shown at the last look, and when that count last

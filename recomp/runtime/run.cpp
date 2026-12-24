@@ -116,6 +116,7 @@ std::string folder_advice(const std::filesystem::path& folder) {
     rt::host::stop_rumble();
     rt::host::save_pipelines();  // (the pipelines made since the renderer's last save)
     rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
+    (void)rt::finish_nand_commits(5000);  // (a save the game just closed, still going to the disk)
     (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (and an F9 capture)
     std::fflush(stdout);
     std::fflush(stderr);

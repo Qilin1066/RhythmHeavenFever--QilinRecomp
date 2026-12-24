@@ -3,10 +3,18 @@
 #include "../runtime/nand.cpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <fstream>
+#include <future>
+#include <initializer_list>
+#include <mutex>
 #include <random>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -18,18 +26,29 @@
 #include <windows.h>
 #endif
 
-// What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
+// What `qilin lift --runtime` and the rest of qilin_run would supply. The scheduler calls an
+// interrupt's delivery makes do nothing; any other guest function called is a callback, noted with
+// its arguments.
 namespace qilin::rt {
 extern const NativeEntry g_natives[] = {{0, "", ""}};
 extern const size_t g_native_count = 0;
-extern const Symbol g_symbols[] = {{0, ""}};
-extern const size_t g_symbol_count = 0;
-void call(Context&, uint32_t target, uint32_t from) { bad_jump(from, target); }
+extern const Symbol g_symbols[] = {{0x80200000u, "OSDisableScheduler"}, {0x80200010u, "OSEnableScheduler"}, {0x80200020u, "__OSReschedule"}};
+extern const size_t g_symbol_count = 3;
+struct Called {
+    uint32_t fn, r3, r4;
+    bool operator==(const Called&) const = default;
+};
+std::vector<Called> g_calls;
+void call(Context& c, uint32_t target, uint32_t from) {
+    if (target < 0x80200000u || target > 0x80200020u) g_calls.push_back({target, c.r[3], c.r[4]});
+    c.ret = from;
+}
 void report_profile() {}
 }  // namespace qilin::rt
 
 namespace {
 int failures = 0;
+std::shared_future<void> g_gate_open;  // (the asynchronous requests' work held until the test lets it go)
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
     if (!ok) ++failures;
@@ -205,13 +224,44 @@ int main() {
         poke8(buffer, 'S');
         c.r[3] = name, c.r[4] = info, c.r[5] = 3, c.r[6] = buffer, c.r[7] = 0x20, c.r[8] = 0, c.r[9] = 0;
         qilin_native_NANDPrivateSafeOpenAsync(c);
-        const bool safe_opened = c.r[3] == 0 && g_open.contains(info);
-        check(safe_opened && call(qilin_native_NANDWrite, info, buffer, 1) == 1 && contents(home / "staged.dat") == "Nefore",
+        const bool safe_opened = c.r[3] == 0;
+        check(safe_opened && call(qilin_native_NANDWrite, info, buffer, 1) == 1 && g_open.contains(info) && contents(home / "staged.dat") == "Nefore",
               "a safe open for writing is accepted, its writes in a copy");
         c.r[3] = info, c.r[4] = 0, c.r[5] = 0;
         qilin_native_NANDSafeCloseAsync(c);
-        check(c.r[3] == 0 && !g_open.contains(info) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 0,
+        const bool accepted = c.r[3] == 0;
+        check(accepted && finish_nand_commits(5000) && !g_open.contains(info) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 0,
               "and the safe close puts the copy in the file's place");
+        // The commit (sync and rename) runs off the game's thread: the call returns while the disk is
+        // still busy with it (here a commit held up on purpose), and the next call naming a path, or a
+        // synchronous close, waits for it, so the game never sees the file half saved.
+        {
+            poke8(buffer, 'A');
+            c.r[3] = name, c.r[4] = info, c.r[5] = 3, c.r[6] = buffer, c.r[7] = 0x20, c.r[8] = 0, c.r[9] = 0;
+            qilin_native_NANDPrivateSafeOpenAsync(c);
+            check(c.r[3] == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == 1, "a second save is written");
+            std::promise<void> go;
+            std::shared_future<void> released = go.get_future().share();
+            commits().post([released] {
+                released.wait();  // a disk slow to answer
+                return std::string();
+            });
+            c.r[3] = info, c.r[4] = 0, c.r[5] = 0;
+            const auto before = std::chrono::steady_clock::now();
+            qilin_native_NANDSafeCloseAsync(c);
+            const bool returned = std::chrono::steady_clock::now() - before < std::chrono::seconds(2);
+            check(c.r[3] == 0 && returned && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 1,
+                  "an asynchronous safe close returns at once, its commit still waiting for the disk");
+            std::thread disk([&go] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                go.set_value();
+            });
+            const int32_t opened = call(qilin_native_NANDOpen, name, info, 1);  // waits for the commit
+            const bool read_new = opened == 0 && call(qilin_native_NANDRead, info, buffer, 6) == 6 && std::string(reinterpret_cast<const char*>(memory.data() + (buffer - 0x80000000u)), 6) == "Aefore";
+            check(read_new && call(qilin_native_NANDClose, info) == 0 && stages_in(home) == 0,
+                  "the next open waits for the commit and reads the save as written");
+            disk.join();
+        }
         fs::remove(home / "staged.dat");
     }
     // Directories (NANDPrivateCreateDirAsync's work): one level at a time, EXISTS if there.
@@ -253,6 +303,225 @@ int main() {
     c.r[3] = buffer;
     qilin_native_NANDGetHomeDir(c);
     check(guest_text(buffer, 64) == "/title/00010000/534f4d50/data", "the PAL release's home is unchanged");
+
+    // The synchronous calls from a guest thread that may sleep (blocking.hpp): the open's copy, the
+    // write, the read and the close's commit done on the commit thread while it sleeps. Another
+    // guest thread's call on the files meanwhile settles the one under way first: it sees the
+    // write made, and a read's bytes reach the game's buffer only when it is finished.
+    {
+        struct Asleep final : Sleeper {
+            std::mutex m;
+            std::condition_variable cv;
+            std::deque<std::function<void(Context&)>> posted;
+            std::function<void()> meanwhile;  // another guest thread's calls, while the caller sleeps
+            int sleeps = 0, wakes = 0;
+            bool can_sleep(const Context&) override { return true; }
+            uint32_t open_queue(Context& ctx) override {
+                ctx.r[1] -= 16;
+                return ctx.r[1] + 8;
+            }
+            void close_queue(Context& ctx, uint32_t queue) override { ctx.r[1] = queue + 8; }
+            void sleep(Context& ctx, uint32_t) override {
+                ++sleeps;
+                if (meanwhile) std::exchange(meanwhile, nullptr)();
+                std::function<void(Context&)> handler;
+                {
+                    std::unique_lock l(m);
+                    cv.wait(l, [this] { return !posted.empty(); });
+                    handler = std::move(posted.front());
+                    posted.pop_front();
+                }
+                handler(ctx);  // (the interrupt, at a safe point)
+            }
+            void wake(Context&, uint32_t) override { ++wakes; }
+            void post(std::function<void(Context&)> handler) override {
+                const std::lock_guard l(m);
+                posted.push_back(std::move(handler));
+                cv.notify_all();
+            }
+            bool disable() override { return true; }
+            void restore(Context&, bool) override {}
+            void expect(int) override {}
+        } asleep;
+        constexpr uint32_t length_at = 0x80000600u, back = 0x80000700u, stack = 0x80000F00u;
+        Context other;
+        uint32_t seen_length = 0;
+        bool untouched = false;
+        c.r[1] = stack;
+        poke_string(name, "asleep.dat");
+        const bool made = call(qilin_native_NANDCreate, name) == 0;
+        g_sleeper = &asleep;
+        const bool opened = call(qilin_native_NANDOpen, name, info, 3) == 0;
+        poke_string(buffer, "WXYZ");
+        asleep.meanwhile = [&] {
+            other.r[3] = info, other.r[4] = length_at;
+            qilin_native_NANDGetLength(other);
+            seen_length = other.r[3] == 0 ? peek32(length_at) : ~0u;
+        };
+        const bool wrote = call(qilin_native_NANDWrite, info, buffer, 4) == 4;
+        const bool sought = call(qilin_native_NANDSeek, info, 0, 0) == 0;
+        for (uint32_t k = 0; k < 4; ++k) poke8(back + k, 0xEE);
+        asleep.meanwhile = [&] { untouched = peek32(back) == 0xEEEEEEEEu; };
+        const bool got_back = call(qilin_native_NANDRead, info, back, 4) == 4 && guest_text(back, 4) == "WXYZ";
+        const bool closed = call(qilin_native_NANDClose, info) == 0;
+        g_sleeper = nullptr;
+        std::ifstream saved(home / "asleep.dat", std::ios::binary);
+        const std::string on_disk((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+        check(made && opened && wrote && sought && got_back && closed && on_disk == "WXYZ", "the synchronous calls asleep do what they do at once");
+        check(asleep.sleeps == 4 && asleep.wakes == 4 && c.r[1] == stack, "the open, the write, the read and the close each sleep until their interrupt");
+        check(seen_length == 4, "another thread's call meanwhile waits for the write under way (settled), and sees it made");
+        check(untouched, "a read's bytes reach the game's buffer only when it is finished, not while the host reads");
+
+        // The path calls asleep too: a create, a type and a status looked up, a move, a delete, a
+        // directory made and the free space asked each go to the disk on the commit thread while the
+        // caller sleeps (they did their disk work with every guest thread held up). Another guest
+        // thread's path call meanwhile (here one that can't sleep, as an interrupt handler's) sees the
+        // call under way done.
+        const auto meanwhile_type = [&](const char* path, int32_t& seen) {
+            asleep.meanwhile = [&, path] {
+                g_sleeper = nullptr;  // (that thread can't sleep)
+                poke_string(0x80000800u, path);
+                other.r[3] = 0x80000800u, other.r[4] = 0x80000880u;
+                qilin_native_NANDGetType(other);
+                seen = other.r[3] == 0 ? peek8(0x80000880u) : static_cast<int32_t>(other.r[3]);
+                g_sleeper = &asleep;
+            };
+        };
+        asleep.sleeps = asleep.wakes = 0;
+        g_sleeper = &asleep;
+        int32_t seen_create = 0, seen_move = 0, seen_delete = 0;
+        poke_string(name, "made.dat");
+        meanwhile_type("made.dat", seen_create);
+        const bool created = call(qilin_native_NANDCreate, name) == 0 && fs::is_regular_file(home / "made.dat");
+        check(created && asleep.sleeps == 1 && asleep.wakes == 1 && c.r[1] == stack, "NANDCreate sleeps until its interrupt and makes the file");
+        check(seen_create == 1, "another thread's call meanwhile sees the file made");
+        const bool typed = call(qilin_native_NANDGetType, name, length_at) == 0 && peek8(length_at) == 1;
+        const bool status = call(qilin_native_NANDGetStatus, name, length_at) == 0 && peek8(length_at + 7) == 0x30;
+        poke_string(back, "nothere.dat");
+        const bool no_status = call(qilin_native_NANDGetStatus, back, length_at) == -12;
+        check(typed && status && no_status && asleep.sleeps == 4 && asleep.wakes == 4 && c.r[1] == stack,
+              "NANDGetType and NANDGetStatus sleep for their look at the disk, their answers as before");
+        poke_string(name, "made.dat");
+        poke_string(back, "/tmp");
+        meanwhile_type("/tmp/made.dat", seen_move);
+        const bool moved = call(qilin_native_NANDMove, name, back) == 0 && fs::is_regular_file(flash / "tmp" / "made.dat") &&
+                           !fs::exists(home / "made.dat");
+        check(moved && asleep.sleeps == 5 && asleep.wakes == 5 && seen_move == 1, "NANDMove sleeps until its interrupt; another call meanwhile sees it moved");
+        poke_string(name, "/tmp/made.dat");
+        meanwhile_type("/tmp/made.dat", seen_delete);
+        const bool deleted = call(qilin_native_NANDDelete, name) == 0 && !fs::exists(flash / "tmp" / "made.dat");
+        check(deleted && asleep.sleeps == 6 && asleep.wakes == 6 && seen_delete == -12, "NANDDelete sleeps until its interrupt; another call meanwhile sees it gone");
+        poke_string(name, "sleepdir");
+        const bool dir_made = call(create_dir, name) == 0 && fs::is_directory(home / "sleepdir");
+        c.r[3] = 1, c.r[4] = 1, c.r[5] = answer;
+        qilin_native_NANDCheck(c);
+        const bool fits = c.r[3] == 0 && peek32(answer) == 0;
+        check(dir_made && fits && asleep.sleeps == 8 && asleep.wakes == 8 && c.r[1] == stack,
+              "a directory made and NANDCheck's free space sleep too");
+        // What is answered from the call alone doesn't sleep: a path the flash can't have, a seek.
+        poke_string(name, "thirteen.char");
+        check(call(qilin_native_NANDCreate, name) == -8 && call(qilin_native_NANDDelete, name) == -8 && asleep.sleeps == 8,
+              "a call refused for its path is answered at once");
+        g_sleeper = nullptr;
+        std::error_code gone;
+        fs::remove(home / "sleepdir", gone);
+    }
+
+    // The asynchronous forms: accepted at once, their work on the commit thread (held here until
+    // the check at the call is made), their callbacks (result, block) as interrupts once it is done,
+    // in the order asked. Before, the work was done at the call and only the callback came later.
+    {
+        const auto deliver_all = [&] {
+            while (wait_and_deliver(c)) {
+            }
+        };
+        (void)finish_nand_commits(5000);
+        deliver_all();  // (the callbacks of the requests above)
+        g_calls.clear();
+        constexpr uint32_t cb = 0x80300000u, out = 0x80000600u, data = 0x80000700u;
+        // `at_call` makes one request and says whether it is accepted, its work not done yet; then the
+        // work goes on and its callback is delivered: the callback heard.
+        const auto held = [&](const std::function<bool()>& at_call) {
+            std::promise<void> go;
+            g_gate_open = go.get_future().share();
+            g_async_gate = [] { g_gate_open.wait(); };
+            const bool ok = at_call() && g_calls.empty();
+            go.set_value();
+            (void)finish_nand_commits(5000);
+            g_async_gate = nullptr;
+            deliver_all();
+            return ok;
+        };
+        const auto heard = [&](uint32_t fn, int32_t result, uint32_t block) {
+            const bool ok = g_calls == std::vector<Called>{{fn, static_cast<uint32_t>(result), block}};
+            g_calls.clear();
+            return ok;
+        };
+        const auto request = [&](void (*native)(Context&), std::initializer_list<uint32_t> args) {
+            unsigned r = 3;
+            for (const uint32_t a : args) c.r[r++] = a;
+            native(c);
+            return c.r[3] == 0;
+        };
+        poke_string(name, "async.dat");
+        check(held([&] { return request(qilin_native_NANDPrivateCreateAsync, {name, 0x30, 0, cb, 0x11}) && !fs::exists(home / "async.dat"); }) &&
+                  heard(cb, 0, 0x11) && fs::is_regular_file(home / "async.dat"),
+              "NANDPrivateCreateAsync: made on the commit thread, the callback (OK, block) after");
+        check(held([&] { return request(qilin_native_NANDPrivateGetTypeAsync, {name, out, cb + 4, 0x12}) && peek8(out) != 1; }) &&
+                  heard(cb + 4, 0, 0x12) && peek8(out) == 1,
+              "NANDPrivateGetTypeAsync: the type written when its work is done, then the callback");
+        poke32(out, 0xEEEEEEEEu), poke32(out + 4, 0xEEEEEEEEu);
+        check(held([&] { return request(qilin_native_NANDPrivateGetStatusAsync, {name, out, cb + 8, 0x13}) && peek8(out + 7) == 0xEE; }) &&
+                  heard(cb + 8, 0, 0x13) && peek8(out + 7) == 0x30,
+              "NANDPrivateGetStatusAsync: the status written when its work is done, then the callback");
+        check(held([&] { return request(qilin_native_NANDOpenAsync, {name, info, 3, cb + 12, 0x14}) && !g_open.contains(info); }) &&
+                  heard(cb + 12, 0, 0x14) && g_open.contains(info),
+              "NANDOpenAsync: opened on the commit thread, then the callback");
+        poke_string(data, "QRST");
+        check(held([&] { return request(qilin_native_NANDWriteAsync, {info, data, 4, cb + 16, 0x15}) && !g_open.at(info).written; }) &&
+                  heard(cb + 16, 4, 0x15) && g_open.at(info).written,
+              "NANDWriteAsync: written on the commit thread, the callback the bytes written");
+        check(request(qilin_native_NANDSeekAsync, {info, 0, 0, cb + 20, 0x16}) && (deliver_all(), heard(cb + 20, 0, 0x16)),
+              "NANDSeekAsync: the callback the new position");
+        poke32(data, 0xEEEEEEEEu);
+        check(held([&] { return request(qilin_native_NANDReadAsync, {info, data, 4, cb + 24, 0x17}) && peek32(data) == 0xEEEEEEEEu; }) &&
+                  heard(cb + 24, 4, 0x17) && guest_text(data, 4) == "QRST",
+              "NANDReadAsync: the bytes in the game's buffer when its work is done, then the callback");
+        check(held([&] { return request(qilin_native_NANDCloseAsync, {info, cb + 28, 0x18}) && g_open.contains(info); }) &&
+                  heard(cb + 28, 0, 0x18) && !g_open.contains(info) && fs::file_size(home / "async.dat") == 4,
+              "NANDCloseAsync: closed and committed on the commit thread, then the callback");
+        poke_string(name, "/tmp/adir");
+        check(held([&] { return request(qilin_native_NANDPrivateCreateDirAsync, {name, 0x30, 0, cb + 32, 0x19}) && !fs::exists(flash / "tmp" / "adir"); }) &&
+                  heard(cb + 32, 0, 0x19) && fs::is_directory(flash / "tmp" / "adir"),
+              "NANDPrivateCreateDirAsync: made on the commit thread, then the callback");
+        check(held([&] { return request(qilin_native_NANDPrivateDeleteAsync, {name, cb + 36, 0x1A}) && fs::exists(flash / "tmp" / "adir"); }) &&
+                  heard(cb + 36, 0, 0x1A) && !fs::exists(flash / "tmp" / "adir"),
+              "NANDPrivateDeleteAsync: deleted on the commit thread, then the callback");
+        poke_string(name, "async.dat");
+        check(held([&] { return request(qilin_native_NANDPrivateSafeOpenAsync, {name, info, 1, 0, 0, cb + 40, 0x1B}) && !g_open.contains(info); }) &&
+                  heard(cb + 40, 0, 0x1B) && g_open.contains(info),
+              "NANDPrivateSafeOpenAsync: opened on the commit thread, then the callback");
+        // A failure is the callback's result, as the synchronous call's: a file that isn't there.
+        constexpr uint32_t missing = 0x80000800u;
+        poke_string(missing, "missing.dat");
+        check(held([&] { return request(qilin_native_NANDPrivateGetTypeAsync, {missing, out, cb + 44, 0x1C}); }) && heard(cb + 44, -12, 0x1C),
+              "a request that fails: its result through the callback");
+
+        // In the order asked, the quick ones too: a chain made without waiting, its callbacks after.
+        poke32(data, 0xEEEEEEEEu);
+        const bool chain = request(qilin_native_NANDGetLengthAsync, {info, out, cb + 48, 0x21}) &&
+                           request(qilin_native_NANDReadAsync, {info, data, 4, cb + 52, 0x22}) &&
+                           request(qilin_native_NANDSeekAsync, {info, 1, 0, cb + 56, 0x23}) &&
+                           request(qilin_native_NANDSafeCloseAsync, {info, cb + 60, 0x24}) &&
+                           request(qilin_native_NANDPrivateDeleteAsync, {name, cb + 64, 0x25}) &&
+                           request(qilin_native_NANDPrivateGetTypeAsync, {name, out + 8, cb + 68, 0x26});
+        deliver_all();
+        check(chain && g_calls == std::vector<Called>{{cb + 48, 0, 0x21}, {cb + 52, 4, 0x22}, {cb + 56, 1, 0x23}, {cb + 60, 0, 0x24},
+                                                      {cb + 64, 0, 0x25}, {cb + 68, static_cast<uint32_t>(-12), 0x26}} &&
+                  peek32(out) == 4 && guest_text(data, 4) == "QRST" && !fs::exists(home / "async.dat"),
+              "a chain of requests: each sees the one before it done, the callbacks in the order asked");
+        g_calls.clear();
+    }
 
     std::error_code ec;
     fs::remove_all(root, ec);
