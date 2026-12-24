@@ -47,7 +47,10 @@ Settings& settings() {
     return defaults;
 }
 unsigned settings_saves = 0;
-void save_settings_later() { ++settings_saves; }
+bool save_settings_later() {
+    ++settings_saves;
+    return true;
+}
 uint64_t g_now = 0;  // the time base, for QILIN_INPUT's schedule
 uint64_t time_base() { return g_now; }
 
