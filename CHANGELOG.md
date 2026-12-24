@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Sound (#13): when the sound keeps running dry (three times in ten seconds: a laptop whose charger or power plan changes how promptly the system wakes programs, or a latency set too low), 10 ms more is held ahead, up to 40 ms over the setting, and taken back after a quiet minute. Sound coming back after a gap fades in over 10 ms instead of clicking a second time.
+- The log says what tells crackling's causes apart (#13): the charger plugged in or out (Windows, Linux), a new sound device, format or display refresh, each with how the sound went for the 30 s after it; how often the device found too little sound, how far apart the game's sound and the device's reads came; and the whole run's sum as the game closes. Send `qilin_run.log` after hearing it.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
 - Captures and settings: an F9 capture's archive (megabytes, flushed to the disc) is written on a thread of its own instead of the main thread, whose input and menu waited for it. Closing the settings menu writes the settings on the settings' writer thread, as F3 and F11 already did. A failure is still said on screen, and the writes are waited for when the program ends or stops.
 - Graphics: the pipelines made since the last save (every 5 s) are written as the program ends (the window closed, the menu's quit, the game's own end or reset) and, on Android and iPadOS, as the app goes to the background; they were lost, and compiled again with a stutter at the next start. The two saves take turns.

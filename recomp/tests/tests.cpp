@@ -31,6 +31,7 @@
 #include <sys/wait.h>
 #endif
 
+#include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
@@ -3517,6 +3518,42 @@ void test_audio_queue_recovery() {
     CHECK(recovery.silence_needed(new_target, new_target, incoming, true) == 0);
 }
 
+void test_audio_health() {
+    // Three dry moments within ten seconds add 10 ms, four times at most.
+    rt::host::AudioCushion cushion;
+    CHECK(cushion.ms(0) == 0);
+    CHECK(!cushion.dry(1'000, 60) && !cushion.dry(5'000, 60) && cushion.ms(5'000) == 0);
+    CHECK(cushion.dry(9'000, 60) && cushion.ms(9'000) == 10);
+    CHECK(!cushion.dry(9'100, 60) && !cushion.dry(9'200, 60) && cushion.dry(9'300, 60));  // (counted afresh after each)
+    for (int i = 0; i < 20; ++i) cushion.dry(9'400 + i, 60);
+    CHECK(cushion.ms(9'500) == rt::host::AudioCushion::kMostMs);
+    // A minute with none takes 10 ms back; one that proves too soon makes the next wait longer.
+    CHECK(cushion.ms(69'000) == 40 && cushion.ms(69'500) == 30 && cushion.ms(100'000) == 30);
+    cushion.dry(100'000, 60), cushion.dry(100'100, 60);
+    CHECK(cushion.dry(100'200, 60) && cushion.ms(100'200) == 40);
+    CHECK(cushion.ms(161'000) == 40 && cushion.ms(220'200) == 30);
+    // Apart, or a stall no queue covers (a load): nothing is added.
+    rt::host::AudioCushion apart;
+    for (uint64_t t = 0; t < 100'000; t += 6'000) CHECK(!apart.dry(t, 60));
+    for (uint64_t t = 200'000; t < 201'000; t += 100) CHECK(!apart.dry(t, 400));
+    CHECK(apart.ms(201'000) == 0);
+
+    rt::host::SoundWatch watch;
+    constexpr uint64_t ms = 1'000'000;
+    watch.device_read(5 * ms, true);  // before the game's first block: empty by right
+    CHECK(watch.game_block(10 * ms) == -1);
+    CHECK(watch.game_block(13 * ms) == 3.0 && watch.game_block(43 * ms) == 30.0);
+    watch.device_read(15 * ms, false), watch.device_read(50 * ms, true);
+    auto seen = watch.take();
+    CHECK(seen.reads == 3 && seen.short_reads == 1 && seen.game_wait_ms == 30.0 && seen.device_wait_ms == 35.0);
+    // A pause is no wait, and its empty queue no gap.
+    watch.restart();
+    watch.device_read(9'000 * ms, true);
+    CHECK(watch.game_block(9'001 * ms) == -1);
+    seen = watch.take();
+    CHECK(seen.reads == 1 && seen.short_reads == 0 && seen.game_wait_ms == 0 && seen.device_wait_ms == 0);
+}
+
 int main(int argc, char** argv) {
     // qilin_tests --identify-unicode <qilin>: the one test that runs the program.
     if (argc == 3 && std::string_view(argv[1]) == "--identify-unicode") {
@@ -3529,6 +3566,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--paired-model") return run_paired_model(argv[2]);
     test_dpl2();
     test_audio_queue_recovery();
+    test_audio_health();
     test_settings();
     test_settings_later();
     test_textures();

@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
 #include "env_flag.hpp"
 #include "file_worker.hpp"
@@ -47,6 +48,7 @@
 #include "restart.hpp"
 #include "pause.hpp"
 #include "settings.hpp"
+#include "power_source.hpp"  // (last: Windows' macros reach none of the others)
 
 namespace qilin::rt::host {
 
@@ -84,6 +86,18 @@ void reap_audio() {
     }
     for (SDL_AudioStream* stream : done) SDL_DestroyAudioStream(stream);
 }
+// How late the game's sound and the device's reads come, and the reads that found too little: said
+// in the log by the main thread (report_sound).
+SoundWatch g_watch;
+std::atomic<int> g_held_ms{0};    // the sound queued ahead as play_audio holds it now (the setting, the floor, the cushion)
+std::atomic<int> g_cushion_ms{0};  // of it, what crackling added (AudioCushion)
+std::atomic<PowerSource> g_power{PowerSource::unknown};  // read by run()'s watching thread
+// The device's thread, before each read of the output's stream (SDL's, or wasapi.cpp's): `missing`,
+// the bytes it wants beyond what is queued.
+void SDLCALL on_device_read(void*, SDL_AudioStream*, int missing, int) {
+    if (pause_requested()) g_watch.restart();  // (parked, the game makes none)
+    else g_watch.device_read(SDL_GetTicksNS(), missing > 0);
+}
 std::atomic<int> g_floor_ms{0};  // the least latency the open device can be held at (open_audio)
 // The output is on the settings' sound device by name (main thread; open_audio): false while it
 // is on the default because that device wasn't there, so its return can be followed.
@@ -96,6 +110,8 @@ bool g_opened_short = false, g_opened_exclusive = false;
 bool g_settings_reopen = false;  // the output is being opened again for the settings (its log says so)
 #if !defined(QILIN_IOS)  // (iOS follows its audio session's routes instead: g_ios_device_ms)
 double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
+int g_device_hz = 0;             // its rate and name, read with it
+std::string g_device_name;
 #endif
 std::atomic<double> g_audio_ms{0};    // the sound queued, smoothed (the F3 readout)
 std::atomic<double> g_display_hz{0};  // the window's display's refresh now (the F3 readout)
@@ -166,6 +182,7 @@ struct AudioClock {
     float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
     AudioQueueRecovery recovery;
 } g_clock;
+AudioCushion g_cushion;  // the game's thread (play_audio), kept from one output to the next
 
 bool hidden();
 
@@ -677,6 +694,21 @@ void ios_audio_tick() {
 }
 #endif
 
+double seconds_in() { return double(SDL_GetTicks()) / 1000.0; }
+// The next line of the log after a change that can bring crackling (the charger, the refresh, the
+// device): how the sound went for the 30 s from here (report_sound), clean or not.
+uint64_t g_sound_after_at = 0;      // when it is due (SDL_GetTicks; 0: none)
+const char* g_sound_after = "";     // the change
+SoundWatch::Seen g_seen_run, g_seen_after;  // the whole run's, and since the change
+void follow_sound(const char* change) {
+    g_sound_after = change, g_sound_after_at = SDL_GetTicks() + 30'000;
+    const SoundWatch::Seen before = g_watch.take();  // (what came before isn't the change's)
+    g_seen_run.add(before);
+    if (before.short_reads)
+        std::fprintf(stderr, "qilin_run: audio: just before that, the device found too little sound %u times\n", before.short_reads);
+    g_seen_after = {};
+}
+
 bool open_audio(bool retry = false) {
     // An output opened again because the menu changed its settings says what it does as the
     // first one did (a device not there, exclusive mode refused): a retry after a loss is quiet.
@@ -694,6 +726,8 @@ bool open_audio(bool retry = false) {
         wasapi::Opened o;
         const char* why = "";
         if (wasapi::open(o, why)) {
+            g_watch.restart();
+            SDL_SetAudioStreamGetCallback(o.stream, on_device_read, nullptr);
             g_exclusive.store(true, std::memory_order_relaxed);
             std::fprintf(stderr, "qilin_run: audio%s: exclusive, %d Hz, %d channels, %s, a %.2f ms period\n",
                          again, o.rate, o.channels, o.sample, o.period_ms);
@@ -757,6 +791,8 @@ bool open_audio(bool retry = false) {
                                  "trying again every 2 s\n", SDL_GetError());
         return false;
     }
+    g_watch.restart();
+    SDL_SetAudioStreamGetCallback(stream, on_device_read, nullptr);
     // The device starts paused: it plays once the queue has reached the
     // target (play_audio).
     SDL_AudioSpec out{};
@@ -768,6 +804,9 @@ bool open_audio(bool retry = false) {
     ios_audio_output("");
 #else
     g_device_period_ms = known && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    g_device_hz = known ? out.freq : 0;
+    const char* const device_name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
+    g_device_name = device_name ? device_name : "";
     if (g_device_period_ms > 0) set_audio_floor(g_device_period_ms);
 #endif
     // What is queued ahead as play_audio holds it: the setting, or the device's floor where that
@@ -822,10 +861,17 @@ void follow_audio_period(bool format_changed = false) {
     int frames = 0;
     if (!audio || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &out, &frames) || out.freq <= 0 || frames <= 0) return;
     const double period = 1000.0 * frames / out.freq;
-    if (std::ceil(period) == std::ceil(g_device_period_ms)) return;
-    std::fprintf(stderr, "qilin_run: audio: the device's buffer is now %d samples (%.1f ms, was %.1f)\n", frames, period, g_device_period_ms);
-    g_device_period_ms = period;
-    set_audio_floor(period);
+    // (Its rate and name too, for the log: a dock or a screen that came with the charger, a driver
+    // that changes its format with the power source.)
+    const char* const name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(audio));
+    const bool longer = std::ceil(period) != std::ceil(g_device_period_ms);
+    if (!longer && out.freq == g_device_hz && (!name || g_device_name == name)) return;
+    std::fprintf(stderr, "qilin_run: audio: %.0f s in: the device is now \"%s\", %d Hz, a %d-sample buffer (%.1f ms; was \"%s\", %d Hz, %.1f ms)\n",
+                 seconds_in(), name ? name : "", out.freq, frames, period, g_device_name.c_str(), g_device_hz, g_device_period_ms);
+    g_device_period_ms = period, g_device_hz = out.freq;
+    if (name) g_device_name = name;
+    if (longer) set_audio_floor(period);
+    follow_sound("the sound device's change");
 }
 #endif
 
@@ -951,7 +997,10 @@ void apply_display_mode() {
             std::snprintf(note, sizeof note, "%.3f Hz: not a whole multiple of the game's %.2f Hz, so frames are shown unevenly%s.", hz,
                           field_hz(), full ? "" : g_have_fullscreen_mode ? " (full screen switches to a mode that suits)" : "");
     }
-    if (g_mode_note != note) std::fprintf(stderr, "qilin_run: display %s\n", note);
+    if (g_mode_note != note) {
+        if (g_mode_note.empty()) std::fprintf(stderr, "qilin_run: display %s\n", note);
+        else std::fprintf(stderr, "qilin_run: display, %.0f s in: %s\n", seconds_in(), note), follow_sound("the display's change");
+    }
     g_mode_note = note;
 }
 // QILIN_HIDDEN=1: the renderer runs as with a window, but the window isn't
@@ -1126,7 +1175,10 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     // its sound piled up against the paused device until two seconds of it were dropped, the
     // output was taken for stalled and opened again, and the new one, not paused, played in the
     // background. Not queued, it's as if the device had taken it.
-    if (g_background.load(std::memory_order_relaxed)) return;
+    if (g_background.load(std::memory_order_relaxed)) {
+        g_watch.restart();
+        return;
+    }
     const uint32_t serial = g_audio_serial.load();
     if (g_clock.stream != audio || g_clock.serial != serial) {  // a new output (opened again): fill it first
         g_clock = {};
@@ -1134,10 +1186,22 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         g_clock.serial = serial;
     }
     Stats& st = stats();
-    const int target_ms = std::max(int(settings().audio_latency_ms), g_floor_ms.load(std::memory_order_relaxed));
-    const int target = target_ms * kBytesPerMs, bytes = int(frames * 4);
+    const double waited_ms = g_watch.game_block(SDL_GetTicksNS());  // (-1: the first since a pause or the opening)
     int queued = SDL_GetAudioStreamQueued(audio);
     if (queued < 0) return;  // the device is gone
+    // (SDL keeps a few input frames back for its resampler, so a drained queue never reads 0:
+    // counted as SDL's dry, as the refill below takes it.)
+    const bool ran_dry = g_clock.primed && AudioQueueRecovery::dry(queued);
+    const uint64_t now_ms = SDL_GetTicks();
+    if (ran_dry && waited_ms >= 0) {
+        ++st.audio_underruns;
+        g_cushion.dry(now_ms, waited_ms);  // often: more is held ahead from here (said by report_sound)
+    }
+    const int cushion_ms = g_cushion.ms(now_ms);
+    const int target_ms = std::max(int(settings().audio_latency_ms), g_floor_ms.load(std::memory_order_relaxed)) + cushion_ms;
+    g_held_ms.store(target_ms, std::memory_order_relaxed);
+    g_cushion_ms.store(cushion_ms, std::memory_order_relaxed);
+    const int target = target_ms * kBytesPerMs, bytes = int(frames * 4);
     const int padding = g_clock.recovery.silence_needed(target, queued, bytes, g_clock.primed);
     // Past the cap (a burst after a stall), frames are dropped until the queue is back at the
     // target, not just under the cap: stopping there kept up to twice the target's lag, which
@@ -1167,9 +1231,9 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         return;
     }
     g_clock.dropped_in_row = 0;
-    // (SDL keeps a few input frames back for its resampler, so a drained queue never reads 0:
-    // counted as SDL's dry, as the refill above takes it.)
-    if (g_clock.primed && AudioQueueRecovery::dry(queued)) ++st.audio_underruns;
+    // After a gap the sound comes back over 10 ms (the volume's ramp, below): begun in the middle
+    // of a waveform it clicked, once more after the gap's own.
+    if (ran_dry) g_clock.gain = 0;
     if (padding > 0) {
         // Refill immediately after an underrun or a higher target. The usual
         // drift correction is too slow to fill a larger device buffer.
@@ -1235,6 +1299,63 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     st.audio_ratio = ratio;
     SDL_SetAudioStreamFrequencyRatio(audio, float(ratio));
 }
+
+namespace {
+// The main thread, each pass: what the log says of the sound. Reads that found too little are said
+// 5 s after they begin, then less and less often (every minute at most) while they go on; the
+// cushion's changes; the power source's, with how the sound went for the 30 s after it, so a log
+// tells crackling made here (the game late: a busy or sleepy processor; the device's reads far
+// apart: its driver) from noise that isn't (none of either, while the player hears it).
+void report_sound() {
+    static uint64_t next = 0, wait = 5000;
+    static int cushion = 0;
+    static PowerSource power = PowerSource::unknown;
+    const uint64_t now = SDL_GetTicks();
+    if (const PowerSource p = g_power.load(std::memory_order_relaxed); p != power) {
+        const char* const name = p == PowerSource::charger ? "on the charger" : p == PowerSource::battery ? "on the battery" : "not known any more";
+        std::fprintf(stderr, "qilin_run: power: %.0f s in: %s\n", seconds_in(), name);
+        if (std::exchange(power, p) != PowerSource::unknown) follow_sound("the power source's change");
+    }
+    if (const int c = g_cushion_ms.load(std::memory_order_relaxed); c != cushion) {
+        std::fprintf(stderr, "qilin_run: audio: %.0f s in: %s: %d ms queued ahead now\n", seconds_in(),
+                     c > cushion ? "the queue keeps running dry, so more is held" : "no gap for a while, so less is held again",
+                     g_held_ms.load(std::memory_order_relaxed));
+        cushion = c;
+    }
+    const bool after_due = g_sound_after_at != 0 && now >= g_sound_after_at;
+    if (now < next && !after_due) return;
+    static SoundWatch::Seen seen;  // since the last line
+    const SoundWatch::Seen s = g_watch.take();
+    seen.add(s), g_seen_run.add(s), g_seen_after.add(s);
+    if (after_due) {
+        g_sound_after_at = 0;
+        if (g_seen_after.reads)
+            std::fprintf(stderr, "qilin_run: audio: the 30 s after %s: the device found too little sound at %u of %u reads (the game's sound came "
+                                 "up to %.0f ms apart, the reads up to %.0f ms)%s\n",
+                         g_sound_after, g_seen_after.short_reads, g_seen_after.reads, g_seen_after.game_wait_ms, g_seen_after.device_wait_ms,
+                         g_seen_after.short_reads ? "" : ": crackling heard then didn't come from a gap in the game's sound");
+    }
+    if (now < next) return;
+    if (seen.short_reads) {
+        std::fprintf(stderr, "qilin_run: audio: %.0f s in: the device found too little sound at %u of %u reads (a gap or crackle each): the game's sound "
+                             "came up to %.0f ms apart, the reads up to %.0f ms, %d ms queued ahead%s\n",
+                     seconds_in(), seen.short_reads, seen.reads, seen.game_wait_ms, seen.device_wait_ms, g_held_ms.load(std::memory_order_relaxed),
+                     power == PowerSource::charger ? ", on the charger" : power == PowerSource::battery ? ", on the battery" : "");
+        next = now + wait, wait = std::min<uint64_t>(2 * wait, 60'000);
+    } else {
+        next = now + 5000, wait = 5000;
+    }
+    seen = {};
+}
+// As the game is closed.
+void report_sound_whole() {
+    g_seen_run.add(g_watch.take());
+    if (!g_seen_run.reads) return;
+    std::fprintf(stderr, "qilin_run: audio: in all, the device found too little sound at %u of %u reads (the game's sound came up to %.0f ms apart, "
+                         "the reads up to %.0f ms)\n",
+                 g_seen_run.short_reads, g_seen_run.reads, g_seen_run.game_wait_ms, g_seen_run.device_wait_ms);
+}
+}  // namespace
 
 uint32_t pad_bits_held() { return g_pad_bits.load(std::memory_order_relaxed); }
 void controls_changed() {
@@ -1490,6 +1611,7 @@ bool run(const std::function<void()>& game) {
     for (uint64_t& at : toggles) at += SDL_GetTicks();  // (from now)
     auto quit = [] {
         stop_rumble_now();
+        report_sound_whole();
         // The game parked first (at most a second): closing the window in the middle of a save
         // (the game's write, close and move home) ended the program with the save torn. A
         // parked game runs no code, so no save is half done.
@@ -1503,17 +1625,19 @@ bool run(const std::function<void()>& game) {
         std::_Exit(0);
     };
     // A thread that only watches, as Mario Kart, Billy Hatcher and Punch-Out
-    // have: it says in the log when the game ends no frame for 10 s while
+    // have (it also reads the power source, for report_sound): it says in the log when the game ends no frame for 10 s while
     // not paused (stuck, or a long load), when this loop (input, the menu)
     // stops for 5 s, and when each goes again. It changes nothing: the log
     // is for working out what happened. Not under the bot, which holds the
     // game between frames for as long as it likes.
     static std::atomic<uint64_t> main_passes{0};
     if (!bot::active()) std::thread([] {
+        g_power.store(power_source(), std::memory_order_relaxed);
         uint64_t seen_frames = frames_ended(), seen_passes = main_passes.load();
         unsigned game_still = 0, main_still = 0;
         for (;;) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
+            g_power.store(power_source(), std::memory_order_relaxed);
             if (const uint64_t f = frames_ended(); f != seen_frames || pause_requested()) {
                 if (game_still >= 10) std::fprintf(stderr, "qilin_run: watchdog: the game ends frames again, after %u s without one\n", game_still);
                 seen_frames = f, game_still = 0;
@@ -1722,6 +1846,7 @@ bool run(const std::function<void()>& game) {
         }
 #endif
         reap_audio();
+        report_sound();
 #if defined(QILIN_IOS)
         ios_audio_tick();  // an interruption parks the game; a changed output is measured again
 #else
