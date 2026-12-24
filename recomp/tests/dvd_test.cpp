@@ -160,6 +160,7 @@ int main() {
     check(c.r[3] == 32, "the read reports its length");
     check(qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 32, "a synchronous read records the transferred bytes");
     check(std::memcmp(memory.data() + 0x1000, want.data(), 32) == 0, "a read past a file's end gets what follows it on the disc");
+    qilin::rt::g_open_files.close_all();  // (the files the reads keep open, before the folder moves)
     fs::rename(root / "files", root / "root");
     check(qilin::rt::open_disc(root), "a disc with assets under root opens");
     std::memset(memory.data() + 0x1000, 0xEE, 32);
@@ -167,6 +168,7 @@ int main() {
     qilin::rt::qilin_native_DVDReadPrio(c);
     check(c.r[3] == 32 && std::memcmp(memory.data() + 0x1000, want.data(), 32) == 0,
           "assets under root use the same offsets and padding");
+    qilin::rt::g_open_files.close_all();  // (the files the reads keep open, before the folder moves)
     fs::rename(root / "root", root / "files");
     check(qilin::rt::open_disc(root), "a disc with assets under files opens again");
     // From inside the tail only.
@@ -377,6 +379,7 @@ int main() {
 
     // A file the table lists but the folder lacks (an extraction cut short): the read fails at
     // once (no retries, which are for a drive that stopped answering) and reports -1.
+    rt::g_open_files.close_all();  // (the files the reads keep open, before one goes)
     fs::remove(root / "files" / "b.dat", ec);
     constexpr uint32_t fi4 = 0x80000400u;
     c.r[3] = 2, c.r[4] = fi4;  // b.dat
@@ -422,6 +425,63 @@ int main() {
         check(c.r[3] == 8 && std::memcmp(memory.data() + 0x1000, "A\0\0\0BBBB", 8) == 0, "a read from inside a file reads the disc there");
     }
 
+    // The reader's queue, in the drive's order: behind the running request's job while that waits
+    // to be read, then behind every job of the same or a higher priority.
+    {
+        std::deque<std::shared_ptr<rt::Job>> queue;
+        const auto job = [](uint32_t prio) {
+            auto j = std::make_shared<rt::Job>();
+            j->prio = prio;
+            return j;
+        };
+        const auto running = job(3);
+        queue.push_back(running);
+        const auto ask = [&](uint32_t prio) {
+            auto j = job(prio);
+            queue.insert(queue.begin() + static_cast<std::ptrdiff_t>(rt::reader_place(queue, prio, running.get())), j);
+        };
+        ask(2), ask(3), ask(1), ask(0), ask(1);
+        std::vector<uint32_t> order;
+        for (const auto& j : queue) order.push_back(j->prio);
+        check(order == std::vector<uint32_t>{3, 0, 1, 1, 2, 3}, "the reader takes the jobs in the drive's order: the running one's, then by priority");
+        check(rt::reader_place(queue, 0, nullptr) == 0, "with nothing running, the best job goes first");
+    }
+    // The files kept open: a file read again is taken from them, not opened again; past eight the
+    // least recently used is closed; a failed read's is dropped and opened afresh.
+    {
+        rt::g_open_files.close_all();
+        const uint64_t opens_before = rt::g_open_files.opens(), reopens_before = rt::g_open_files.reopens();
+        std::vector<fs::path> paths;
+        for (int k = 0; k < 10; ++k) {
+            paths.push_back(root / ("keep" + std::to_string(k) + ".dat"));
+            std::ofstream(paths.back(), std::ios::binary) << "KEEP";
+        }
+        bool opened = false, ok = true;
+        for (int k = 0; k < 4; ++k) {
+            FILE* f = rt::g_open_files.take(paths[0], opened);
+            uint8_t got[4] = {};
+            ok = ok && f && opened == (k == 0) && rt::read_at(f, 0, got, 4) && std::memcmp(got, "KEEP", 4) == 0;
+            if (f) rt::g_open_files.give_back(paths[0], f, false);
+        }
+        for (size_t k = 1; k < paths.size(); ++k) {
+            FILE* f = rt::g_open_files.take(paths[k], opened);
+            ok = ok && f && opened;
+            if (f) rt::g_open_files.give_back(paths[k], f, false);
+        }
+        const size_t kept = rt::g_open_files.size();
+        FILE* failed = rt::g_open_files.take(paths[9], opened);
+        ok = ok && failed && !opened;
+        if (failed) rt::g_open_files.give_back(paths[9], failed, true);
+        FILE* afresh = rt::g_open_files.take(paths[9], opened);
+        ok = ok && afresh && opened;
+        if (afresh) rt::g_open_files.give_back(paths[9], afresh, false);
+        const uint64_t opens = rt::g_open_files.opens() - opens_before, reopens = rt::g_open_files.reopens() - reopens_before;
+        rt::g_open_files.close_all();
+        check(ok && kept == rt::OpenFiles::kMost && opens == 11 && reopens == 1 && rt::g_open_files.size() == 0,
+              "the files kept open: taken again without opening, eight at most, a failed read's opened afresh");
+    }
+
+    rt::g_open_files.close_all();
     fs::remove_all(root, ec);
     return failures ? 1 : 0;
 }

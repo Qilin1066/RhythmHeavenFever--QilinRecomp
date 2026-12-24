@@ -26,6 +26,18 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#endif
+
 #include "coherence.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
@@ -261,23 +273,150 @@ bool plan_read(uint32_t fi, uint32_t start, uint32_t addr, uint32_t length, uint
     return true;
 }
 
+// A disc file opened for reading. On Windows through its UTF-16 name, and shared for writing,
+// deletion and renaming as well (the C runtime's fopen shares only reading and writing): a file
+// kept open between reads (OpenFiles) doesn't stop the disc folder being replaced.
+FILE* open_disc_file(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    FILE* f = _fdopen(fd, "rb");
+    if (!f) _close(fd);
+    return f;
+#else
+    return std::fopen(path.c_str(), "rb");
+#endif
+}
+// `count` bytes at `from` in an open file, into `out`.
+bool read_at(FILE* f, uint64_t from, uint8_t* out, uint32_t count) {
+#if defined(_WIN32)
+    const bool sought = _fseeki64(f, static_cast<int64_t>(from), SEEK_SET) == 0;
+#else
+    const bool sought = fseeko(f, static_cast<off_t>(from), SEEK_SET) == 0;
+#endif
+    const bool ok = sought && std::fread(out, 1, count, f) == count;
+    if (!ok) std::clearerr(f);
+    return ok;
+}
+
+// The disc's files kept open between reads. Each read opened its file and closed it again (and a
+// read past a file's end the next files too): a scene's loads read a few archives in many pieces,
+// and the music streams one file a block at a time, so nearly every open was of the file the read
+// before had just closed, each going through the path lookup and the virus scanner's look at an
+// opened file again (a fraction of a millisecond to tens of milliseconds a time). Now a reader
+// takes a file out while it reads (another thread reading the same file meanwhile opens one of its
+// own), puts it back after, and the kMost used last stay open, the least recently used closed
+// first; all are closed once the drive has been idle for kIdle (the reader thread's wait), so
+// between scenes nothing is held. A read that fails drops its file, so the retry opens it afresh.
+// Any thread (the reader, and the guest's for a synchronous read).
+class OpenFiles {
+public:
+    static constexpr size_t kMost = 8;
+    static constexpr auto kIdle = std::chrono::seconds(2);
+    // The file at `path` for one read: one kept open, or opened now (`opened`).
+    FILE* take(const std::filesystem::path& path, bool& opened) {
+        {
+            const std::lock_guard l(lock_);
+            for (auto it = files_.begin(); it != files_.end(); ++it)
+                if (it->path == path) {
+                    FILE* f = it->file;
+                    files_.erase(it);
+                    opened = false;
+                    return f;
+                }
+        }
+        opened = true;
+        FILE* f = open_disc_file(path);
+        if (f) {
+            const std::lock_guard l(lock_);
+            ++opens_;
+            if (path == last_closed_) ++reopens_;
+        }
+        return f;
+    }
+    // The read is done with it: kept, unless it failed (`drop`: closed, the retry opens it afresh).
+    void give_back(const std::filesystem::path& path, FILE* f, bool drop) {
+        const std::lock_guard l(lock_);
+        if (drop) return close(path, f);
+        if (files_.size() >= kMost) {
+            const auto oldest = std::min_element(files_.begin(), files_.end(), [](const Open& a, const Open& b) { return a.used < b.used; });
+            close(oldest->path, oldest->file);
+            files_.erase(oldest);
+        }
+        files_.push_back({path, f, std::chrono::steady_clock::now()});
+    }
+    void close_idle() {
+        const std::lock_guard l(lock_);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = files_.begin(); it != files_.end();)
+            if (now - it->used >= kIdle) close(it->path, it->file), it = files_.erase(it);
+            else ++it;
+    }
+    void close_all() {
+        const std::lock_guard l(lock_);
+        for (const Open& o : files_) close(o.path, o.file);
+        files_.clear();
+    }
+    size_t size() {
+        const std::lock_guard l(lock_);
+        return files_.size();
+    }
+    uint64_t opens() {
+        const std::lock_guard l(lock_);
+        return opens_;
+    }
+    uint64_t reopens() {  // opens of the file closed last: what keeping them open spares
+        const std::lock_guard l(lock_);
+        return reopens_;
+    }
+
+private:
+    struct Open {
+        std::filesystem::path path;
+        FILE* file;
+        std::chrono::steady_clock::time_point used;
+    };
+    void close(const std::filesystem::path& path, FILE* f) {
+        std::fclose(f);
+        last_closed_ = path;
+    }
+    std::mutex lock_;
+    std::vector<Open> files_;
+    std::filesystem::path last_closed_;
+    uint64_t opens_ = 0, reopens_ = 0;
+};
+// Never destroyed: the reader thread may be reading as the program ends.
+OpenFiles& g_open_files = *new OpenFiles;
+
 // Carries out a read into `out` (its length bytes): host file reads only, no guest state, so any
 // thread may. False, said, if the file's own part can't be read.
 bool run_plan(const Plan& plan, uint8_t* out) {
     std::memset(out, 0, plan.length);
     for (const Piece& f : plan.following) {
-        std::ifstream in(f.host, std::ios::binary);
-        if (!in.seekg(static_cast<std::streamoff>(f.from)) || !in.read(reinterpret_cast<char*>(out + f.at), static_cast<std::streamsize>(f.count)))
-            std::memset(out + f.at, 0, f.count);
+        bool opened = false;
+        FILE* in = g_open_files.take(f.host, opened);
+        const bool ok = in && read_at(in, f.from, out + f.at, f.count);
+        if (!ok) std::memset(out + f.at, 0, f.count);
+        if (in) g_open_files.give_back(f.host, in, !ok);
     }
     if (!plan.has_main) return true;
     const uint32_t n = plan.main.count, offset = plan.offset;
     const std::filesystem::path& host = plan.main.host;
     const char* const name = plan.path.c_str();
-    // One try at the read (the file is opened for each, as before).
+    // One try at the read.
     const auto once = [&] {
-        std::ifstream f(host, std::ios::binary);
-        return f.seekg(offset) && f.read(reinterpret_cast<char*>(out), n);
+        bool opened = false;
+        FILE* f = g_open_files.take(host, opened);
+        if (!f) return false;
+        const bool ok = read_at(f, offset, out, n);
+        g_open_files.give_back(host, f, !ok);  // (a failed read's file opened afresh for the retry)
+        return ok;
     };
     bool ok = once();
     // A file shorter than the disc's table says (an extraction cut short, a copy that stopped)
@@ -318,11 +457,14 @@ bool run_plan(const Plan& plan, uint8_t* out) {
     return true;
 }
 
+void start_reader();
+
 // A synchronous read: the file's bytes straight into guest memory (DMA: the GPU sees them without
 // a flush). Its thread would wait for the drive either way.
 bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     Plan plan;
     if (!plan_read(fi, peek32(fi + kStart), addr, length, offset, plan)) return false;
+    start_reader();  // (whose wait closes the files kept open once the drive is idle)
     const bool ok = run_plan(plan, g_mem + addr);
     note_guest_write(addr, length);
     if (ok && plan.has_main) stats().bytes_read += plan.main.count;
@@ -339,8 +481,10 @@ bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
 // cancelled request leaves the game's buffer as it was.
 struct Job {
     Plan plan;
+    uint32_t prio = 2;  // the request's priority (DVDReadAsyncPrio's): the reader takes them in the drive's order
     std::vector<uint8_t> bytes;
     bool done = false, ok = false;  // (under the reader's lock)
+    std::chrono::steady_clock::time_point queued{};
 };
 struct Reader {
     std::mutex lock;
@@ -360,12 +504,28 @@ void reader_main() {
         std::shared_ptr<Job> job;
         {
             std::unique_lock l(r.lock);
-            r.work.wait(l, [&] { return !r.queue.empty(); });
+            // Idle: the files kept open are closed once it has been so for a while.
+            while (r.queue.empty()) {
+                if (g_open_files.size() == 0) {
+                    r.work.wait(l, [&] { return !r.queue.empty(); });
+                } else if (!r.work.wait_for(l, OpenFiles::kIdle, [&] { return !r.queue.empty(); })) {
+                    l.unlock();
+                    g_open_files.close_idle();
+                    l.lock();
+                }
+            }
             job = std::move(r.queue.front());
             r.queue.pop_front();
         }
+        const auto began = std::chrono::steady_clock::now();
         std::vector<uint8_t> bytes(job->plan.length);
         const bool ok = run_plan(job->plan, bytes.data());
+        if (tracing())
+            std::fprintf(stderr, "[dvd] read of %s (%u bytes, priority %u): %.1f ms waiting for other reads, %.1f ms reading; %llu files opened (%llu the file closed last)\n",
+                         job->plan.path.c_str(), job->plan.length, job->prio,
+                         std::chrono::duration<double, std::milli>(began - job->queued).count(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(),
+                         static_cast<unsigned long long>(g_open_files.opens()), static_cast<unsigned long long>(g_open_files.reopens()));
         {
             std::lock_guard l(r.lock);
             job->bytes = std::move(bytes);
@@ -375,17 +535,42 @@ void reader_main() {
     }
 }
 
-std::shared_ptr<Job> start_job(Plan plan) {
+void start_reader() {
+    Reader& r = reader();
+    std::lock_guard l(r.lock);
+    if (!r.started) {
+        r.started = true;
+        std::thread(reader_main).detach();
+    }
+}
+
+// Where a job of priority `prio` goes in the reader's queue: in the drive's order (complete), so a
+// request the drive takes first has its bytes read first. Behind the running request's job (the
+// drive never stops the request it is running) if that is still waiting to be read, and behind
+// every job waiting of `prio` or a higher priority. They were read in the order asked, so the
+// bytes of a request that went ahead of a large waiting load on the drive were read after that
+// load's, and its interrupt waited for them (finish_job).
+size_t reader_place(const std::deque<std::shared_ptr<Job>>& queue, uint32_t prio, const Job* running) {
+    size_t at = 0;
+    if (running)
+        if (const auto it = std::find_if(queue.begin(), queue.end(), [&](const std::shared_ptr<Job>& j) { return j.get() == running; });
+            it != queue.end())
+            at = static_cast<size_t>(it - queue.begin()) + 1;
+    while (at < queue.size() && queue[at]->prio <= prio) ++at;
+    return at;
+}
+
+// `running`: the job of the request the drive is running, if any.
+std::shared_ptr<Job> start_job(Plan plan, uint32_t prio, const Job* running) {
     auto job = std::make_shared<Job>();
     job->plan = std::move(plan);
+    job->prio = std::min(prio, 3u);
+    job->queued = std::chrono::steady_clock::now();
+    start_reader();
     Reader& r = reader();
     {
         std::lock_guard l(r.lock);
-        if (!r.started) {
-            r.started = true;
-            std::thread(reader_main).detach();
-        }
-        r.queue.push_back(job);
+        r.queue.insert(r.queue.begin() + static_cast<std::ptrdiff_t>(reader_place(r.queue, job->prio, running)), job);
     }
     r.work.notify_one();
     return job;
@@ -701,7 +886,10 @@ QILIN_NATIVE(DVDReadAsyncPrio) {
     const uint32_t addr = c.r[4], length = c.r[5];
     Plan plan;
     std::shared_ptr<Job> job;
-    if (plan_read(fi, peek32(fi + kStart), addr, length, c.r[6], plan)) job = start_job(std::move(plan));
+    if (plan_read(fi, peek32(fi + kStart), addr, length, c.r[6], plan)) {
+        const auto running = g_slots.find(executing());
+        job = start_job(std::move(plan), c.r[8], running != g_slots.end() && running->first != fi ? running->second.job.get() : nullptr);
+    }
     poke32(fi + kCallback, callback);
     poke32(fi + kCbTransferred, 0);
     complete(fi, job ? static_cast<int32_t>(length) : kResultFatal, callback, length, c.r[8], addr, std::move(job));
