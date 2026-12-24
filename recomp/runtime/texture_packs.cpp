@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <system_error>
 
 #include "path.hpp"
@@ -328,8 +329,10 @@ bool TexturePacks::update() {
                 dumped_.clear();
                 dump_config_changed_ = false;
             }
+            const bool same_load = load_ == asked_load_;
             load_ = asked_load_, dump_ = asked_dump_;
             ++generation_;
+            const bool look = !load_.empty() || !dump_.empty();
             // A reload makes pending replacements obsolete. Keep queued saves for the current dump folder.
             // Stop spending I/O and decode time on the old load generation.
             {
@@ -340,59 +343,92 @@ bool TexturePacks::update() {
                     retry_failed_dumps_ = false;
                 }
                 std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
+                indexed_.reset();  // (one read for an earlier change)
+                // The folders on the worker, first: the walk of a pack of thousands of files (on a slow
+                // or sleeping disk, or a network folder) held up the game's frame here, at the start and
+                // at each Reload. The dump folder is made there too, before the dumps queued after it.
+                Job index{generation_, {}, load_, false, false, 0, 0, {}, true, dump_};
+                if (look) queue_.push_front(std::move(index));
                 if (queue_.empty() && !busy_) idle_.notify_all();
             }
-
-            index_.clear(), ready_.clear(), requested_.clear();
-            has_dolphin_names_ = false;
-            // The load folder's native or Dolphin PNG names, in it or
-            // in folders in it. (Two for one texture: the first found is used,
-            // and both are named in the log.)
-            std::error_code ec;
-            if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                const auto options = std::filesystem::directory_options::skip_permission_denied;
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, options, ec);
-                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                    if (!it->is_regular_file(ec)) continue;
-                    std::string name;
-                    if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
-                    has_dolphin_names_ |= name.starts_with("tex1_");
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
-                        auto ignored = it->path();
-                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
-                            std::swap(at->second, ignored);
-                        std::fprintf(stderr, "qilin_run: texture packs: using %s; ignoring duplicate %s\n",
-                                       qilin::utf8_path(at->second).c_str(), qilin::utf8_path(ignored).c_str());
-                    }
-                }
-                if (ec)
-                    std::fprintf(stderr, "qilin_run: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
-                std::fprintf(stderr, "qilin_run: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
-            }
-            if (!dump_.empty()) {
-                ec.clear();
-                std::filesystem::create_directories(dump_, ec);
-                if (ec) {
-                    std::fprintf(stderr, "qilin_run: texture packs: can't make %s: %s; not dumping\n", qilin::utf8_path(dump_).c_str(),
-                                 ec.message().c_str());
-                    dump_.clear();
-                } else {
-                    std::fprintf(stderr, "qilin_run: texture packs: dumping the textures drawn to %s\n", qilin::utf8_path(dump_).c_str());
-                }
+            if (look) work_.notify_one();
+            ready_.clear(), requested_.clear();
+            // A reload of the same folder keeps the index in use until the new one is read (its
+            // replacements go on being found meanwhile); another folder's is dropped at once.
+            if (!same_load || load_.empty()) {
+                index_.clear();
+                has_dolphin_names_ = false;
             }
             return true;
         }
     }
-    // Replacements read since: kept for their names (those read for an earlier generation dropped).
+    // The index read since, and the replacements read since: kept for their names (those read for
+    // an earlier generation dropped).
+    std::unique_ptr<Index> fresh;
     std::vector<std::pair<std::string, std::unique_ptr<PackImage>>> done;
     std::vector<uint64_t> generations;
     {
         const std::lock_guard lock(m_);
+        fresh = std::move(indexed_);
         done.swap(done_), generations.swap(done_generation_);
+    }
+    if (fresh && fresh->generation == generation_) {
+        bool changed = false;
+        if (fresh->dump_failed && !dump_.empty()) dump_.clear(), changed = true;  // (said by the worker)
+        if (fresh->names != index_ || fresh->dolphin != has_dolphin_names_) {
+            index_ = std::move(fresh->names);
+            has_dolphin_names_ = fresh->dolphin;
+            changed = true;
+        }
+        if (changed) {
+            // Every texture looked at again, with the new names; what was read or asked for under
+            // the old ones dropped.
+            ++generation_;
+            ready_.clear(), requested_.clear();
+            const std::lock_guard jobs(m_);
+            std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
+            if (queue_.empty() && !busy_) idle_.notify_all();
+            return true;
+        }
     }
     for (size_t i = 0; i < done.size(); ++i)
         if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
     return false;
+}
+
+// The worker's: the load folder's native or Dolphin PNG names, in it or in folders in it (two for one
+// texture: the first in name order is used, and both are named in the log), and the dump folder made.
+void TexturePacks::read_index(const std::filesystem::path& load, const std::filesystem::path& dump, Index& out) {
+    std::error_code ec;
+    if (!load.empty() && std::filesystem::is_directory(load, ec)) {
+        const auto options = std::filesystem::directory_options::skip_permission_denied;
+        for (auto it = std::filesystem::recursive_directory_iterator(load, options, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            if (!it->is_regular_file(ec)) continue;
+            std::string name;
+            if (!parse_pack_name(qilin::utf8_path(it->path().filename()), name)) continue;
+            out.dolphin |= name.starts_with("tex1_");
+            if (const auto [at, fresh] = out.names.emplace(name, it->path()); !fresh) {
+                auto ignored = it->path();
+                if (ignored.lexically_relative(load).generic_u8string() < at->second.lexically_relative(load).generic_u8string())
+                    std::swap(at->second, ignored);
+                std::fprintf(stderr, "qilin_run: texture packs: using %s; ignoring duplicate %s\n", qilin::utf8_path(at->second).c_str(),
+                             qilin::utf8_path(ignored).c_str());
+            }
+        }
+        if (ec) std::fprintf(stderr, "qilin_run: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load).c_str(), ec.message().c_str());
+        std::fprintf(stderr, "qilin_run: texture packs: %zu replacements in %s\n", out.names.size(), qilin::utf8_path(load).c_str());
+    }
+    if (!dump.empty()) {
+        ec.clear();
+        std::filesystem::create_directories(dump, ec);
+        if (ec) {
+            std::fprintf(stderr, "qilin_run: texture packs: can't make %s: %s; not dumping\n", qilin::utf8_path(dump).c_str(), ec.message().c_str());
+            out.dump_failed = true;
+        } else {
+            std::fprintf(stderr, "qilin_run: texture packs: dumping the textures drawn to %s\n", qilin::utf8_path(dump).c_str());
+        }
+    }
 }
 
 const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
@@ -401,7 +437,7 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
     if (file == index_.end() || !requested_.insert(name).second) return nullptr;
     {
         const std::lock_guard lock(m_);
-        queue_.push_back(Job{generation_, name, file->second, mipmapped, false, 0, 0, {}});
+        queue_.push_back(Job{generation_, name, file->second, mipmapped, false, 0, 0, {}, false, {}});
     }
     work_.notify_one();
     return nullptr;
@@ -419,7 +455,7 @@ void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height
         // A single large snapshot can still be written when the queue is empty.
         if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
         dumped_.insert(name);
-        queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
+        queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba), false, {}});
         dump_bytes_ += bytes;
     }
     work_.notify_one();
@@ -442,6 +478,19 @@ void TexturePacks::run() {
             job = std::move(queue_.front());
             queue_.pop_front();
             busy_ = true;
+        }
+        if (job.index) {
+            auto index = std::make_unique<Index>();
+            index->generation = job.generation;
+            try {  // (out of memory: no index, rather than the program ended)
+                read_index(job.file, job.dump, *index);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "qilin_run: texture packs: %s can't be indexed: %s\n", qilin::utf8_path(job.file).c_str(), e.what());
+                index->names.clear();
+            }
+            const std::lock_guard lock(m_);
+            if (!indexed_ || indexed_->generation <= index->generation) indexed_ = std::move(index);
+            continue;
         }
         std::string error;
         if (job.save) {

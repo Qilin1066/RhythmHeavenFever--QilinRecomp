@@ -3311,7 +3311,10 @@ void test_texture_packs() {
         fs::copy_file(dir / "dump" / name, dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
         fs::copy_file(dir / "dump" / name, dir / "load" / "sub" / dolphin, ec);
         packs.configure(dir / "load", {});
-        CHECK(packs.update() && packs.has(name) && packs.has(dolphin) && packs.has_dolphin_names() && !packs.dumping());
+        // The folder is indexed on the worker, not in update() on the game's thread: its names come at a later update().
+        CHECK(packs.update() && !packs.has(name) && !packs.dumping() && packs.generation() == 2);
+        packs.wait_idle();
+        CHECK(packs.update() && packs.has(name) && packs.has(dolphin) && packs.has_dolphin_names() && packs.generation() == 3);
         CHECK(packs.replacement(name, true) == nullptr);  // asked for
         packs.wait_idle();
         CHECK(!packs.update() && packs.ready(name));
@@ -3322,15 +3325,21 @@ void test_texture_packs() {
         CHECK(!packs.update() && packs.ready(dolphin));
         const auto* alias = packs.replacement(dolphin, false);
         CHECK(alias && alias->pixels.size() == 8 && std::equal(alias->pixels.begin(), alias->pixels.end(), px.begin()));
-        // Reload: what was read is dropped, the folder read again.
+        // Reload: what was read is dropped, the folder read again; the names in use are kept until then,
+        // and the same names read again change nothing more.
         packs.reload();
-        CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
+        CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 4);
+        packs.wait_idle();
+        CHECK(!packs.update() && packs.has(name) && packs.generation() == 4);
         // A file that can't be read: the game's own texture stays, nothing stops.
         fs::remove(dir / "load" / "sub" / "F281725135C725FC_I8_4X2.PNG", ec);
         fs::remove(dir / "load" / "sub" / dolphin, ec);
         std::ofstream(dir / "load" / name, std::ios::binary) << "no";
         packs.reload();
-        CHECK(packs.update() && packs.has(name) && !packs.has_dolphin_names() && packs.replacement(name, false) == nullptr);
+        CHECK(packs.update() && packs.has(name) && packs.has_dolphin_names());  // (the names in use, until the folder is read)
+        packs.wait_idle();
+        CHECK(packs.update() && packs.has(name) && !packs.has(dolphin) && !packs.has_dolphin_names() && packs.generation() == 6 &&
+              packs.replacement(name, false) == nullptr);
         packs.wait_idle();
         CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
     }

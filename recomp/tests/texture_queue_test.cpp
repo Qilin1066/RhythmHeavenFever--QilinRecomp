@@ -66,6 +66,9 @@ int main(int argc, char** argv) {
     // This guard unblocks I/O even if an assertion fails, before joining the worker.
     struct Release { ~Release() { std::lock_guard lock(mutex); release_first = true; changed.notify_all(); } } release;
     packs.configure(root / "load", root / "dump-a"); (void)packs.update();
+    // (The folder is indexed on the worker: its names are taken up at the update after.)
+    packs.wait_idle();
+    if (!packs.update() || !packs.active()) { ++failures; std::fprintf(stderr, "the load folder's index wasn't taken up\n"); }
     (void)packs.replacement(first_name, false);
     {
         std::unique_lock lock(mutex);
