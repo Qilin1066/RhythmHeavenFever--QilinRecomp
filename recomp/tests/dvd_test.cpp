@@ -6,10 +6,12 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
@@ -236,6 +238,7 @@ int main() {
             int sleeps = 0, wakes = 0;
             bool untouched = true, busy = true;
             uint32_t block = 0;
+            std::function<void()> during;  // once, at the first sleep: another guest thread's call
             bool can_sleep(const rt::Context&) override { return true; }
             uint32_t open_queue(rt::Context& ctx) override {
                 ctx.r[1] -= 16;
@@ -246,6 +249,7 @@ int main() {
                 ++sleeps;
                 untouched = untouched && rt::peek32(buffer) == 0xEEEEEEEEu;
                 busy = busy && rt::peek32(block + rt::kCbState) == rt::kStateBusy;
+                if (during) std::exchange(during, nullptr)();
                 (void)rt::wait_and_deliver(ctx);  // (another thread's safe point, or the idle loop)
             }
             void wake(rt::Context&, uint32_t) override { ++wakes; }
@@ -273,6 +277,67 @@ int main() {
               "a synchronous read asleep reads what one at once does");
         check(one.sleeps >= 1 && one.wakes == 1 && one.untouched && one.busy && c.r[1] == stack,
               "it sleeps until its interrupt wakes it; the buffer untouched and the block busy meanwhile");
+
+        // Cancelled by another guest thread while it sleeps, as the SDK's: the block CANCELED,
+        // DVDReadPrio CANCELED (-3), the game's buffer as it was (the host's bytes dropped), the
+        // cancel's callback (0, block) with interrupts off, and the caller woken once. It read on
+        // and ended as END with its length.
+        const auto cancelled_while_asleep = [&](const std::function<uint32_t(rt::Context&)>& cancel, uint32_t& answer) {
+            std::memset(memory.data() + 0x1800, 0xEE, 16);
+            rt::poke32(asleep_fi + rt::kCbTransferred, 123);
+            rt::g_calls.clear();
+            one.sleeps = 0, one.wakes = 0, one.untouched = true, one.busy = true;
+            one.during = [&] {
+                rt::Context other;
+                answer = cancel(other);
+            };
+            rt::g_sleeper = &one;
+            c.r[1] = stack;
+            c.r[3] = asleep_fi, c.r[4] = asleep_buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 2;
+            rt::qilin_native_DVDReadPrio(c);
+            rt::g_sleeper = nullptr;
+            return c.r[3] == 0xFFFFFFFDu && rt::peek32(asleep_fi + rt::kCbState) == rt::kStateCanceled &&
+                   rt::peek32(asleep_fi + rt::kCbTransferred) == 0 && rt::peek32(asleep_buffer) == 0xEEEEEEEEu &&
+                   rt::peek32(asleep_buffer + 4) == 0xEEEEEEEEu && one.wakes == 1 && one.untouched && c.r[1] == stack && rt::g_sync_reads.empty();
+        };
+        uint32_t answer = ~0u;
+        check(cancelled_while_asleep(
+                  [&](rt::Context& other) {
+                      other.r[3] = asleep_fi, other.r[4] = rt::kTestCallback + 24;
+                      rt::qilin_native_DVDCancelAsync(other);
+                      return other.r[3];
+                  },
+                  answer) &&
+                  answer == 1 && rt::g_calls == std::vector<rt::Called>{{rt::kTestCallback + 24, 0, asleep_fi, false}},
+              "DVDCancelAsync of a synchronous read asleep: TRUE, the cancel's callback (0, block), and the read answers CANCELED");
+        check(cancelled_while_asleep(
+                  [&](rt::Context& other) {
+                      other.r[3] = asleep_fi;
+                      rt::qilin_native_DVDCancel(other);
+                      return other.r[3];
+                  },
+                  answer) &&
+                  answer == 0 && rt::g_calls.empty(),
+              "DVDCancel of a synchronous read asleep: 0, and the read answers CANCELED");
+        check(cancelled_while_asleep(
+                  [&](rt::Context& other) {
+                      other.r[3] = rt::kTestCallback + 28;
+                      rt::qilin_native_DVDCancelAllAsync(other);
+                      return other.r[3];
+                  },
+                  answer) &&
+                  answer == 1 && rt::g_calls == std::vector<rt::Called>{{rt::kTestCallback + 28, 0, 0, false}},
+              "DVDCancelAllAsync with a synchronous read asleep: it is cancelled too, the callback (0, NULL)");
+        // The block reads again as usual afterwards.
+        rt::g_sleeper = &one;
+        c.r[1] = stack;
+        c.r[3] = asleep_fi, c.r[4] = asleep_buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 2;
+        rt::qilin_native_DVDReadPrio(c);
+        rt::g_sleeper = nullptr;
+        check(c.r[3] == 8 && rt::peek32(asleep_fi + rt::kCbState) == rt::kStateEnd && std::memcmp(memory.data() + 0x1800, "AAAAA\0\0\0", 8) == 0,
+              "and a later read of the block ends as usual");
+        rt::g_calls.clear();
+        rt::g_called = 0, rt::g_called_r3 = ~0u, rt::g_called_r4 = 0, rt::g_called_enabled = true;
     }
 
     // DVDCancelAsync of a block with nothing pending: the callback (0, block) before the call returns, interrupts off.

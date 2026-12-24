@@ -631,6 +631,57 @@ bool finish_job(Job& job) {
     return job.ok;
 }
 
+// A job the reader hasn't taken yet, taken back (its request cancelled): ended unread, its on_done
+// called here. False once the reader has it: it reads on, and its bytes are dropped.
+bool withdraw_job(const std::shared_ptr<Job>& job) {
+    Reader& r = reader();
+    std::function<void()> on_done;
+    {
+        std::lock_guard l(r.lock);
+        const auto it = std::find(r.queue.begin(), r.queue.end(), job);
+        if (it == r.queue.end()) return false;
+        r.queue.erase(it);
+        on_done = std::move(job->on_done);
+        job->ok = false, job->done = true;
+    }
+    r.finished.notify_all();
+    if (on_done) on_done();
+    return true;
+}
+
+// The synchronous reads asleep (read_asleep), by command block, so that a cancel from another
+// guest thread (DVDCancel, DVDCancelAsync, DVDCancelAll, DVDClose) reaches them. On the console the
+// read is a request on the drive's queue like any other: the cancel sets the block CANCELED and
+// calls its callback, the SDK's own cbForReadSync, which wakes the reader; its DVDReadPrio then
+// answers CANCELED (-3). Here the cancel went past it (nothing pending on the block): the read went
+// on, filled the buffer and ended as END with its length. The run token's.
+struct SyncRead {
+    std::weak_ptr<HostOp> op;  // (weak: the op's finish holds this)
+    std::shared_ptr<Job> job;  // once queued
+    bool canceled = false;
+};
+std::map<uint32_t, std::shared_ptr<SyncRead>> g_sync_reads;
+
+// A cancel of `block`'s synchronous read asleep, if it has one: the block CANCELED at once (a
+// synchronous read has no place in the drive's time here, so it is cancelled as a waiting request
+// is), and the caller woken as soon as the host lets go of the read: at once if the reader hasn't
+// taken it yet, else once its host read ends (a file read can't be stopped partway), its bytes
+// then dropped, the game's buffer left as it was. False with no such read.
+bool cancel_sync_read(uint32_t block) {
+    const auto it = g_sync_reads.find(block);
+    if (it == g_sync_reads.end()) return false;
+    const std::shared_ptr<SyncRead> listed = it->second;
+    if (const auto op = listed->op.lock(); !op || op->abandoned.load()) {  // (its thread ended asleep: nobody reads it)
+        g_sync_reads.erase(it);
+        return false;
+    }
+    if (listed->canceled) return false;
+    listed->canceled = true;
+    poke32(block + kCbState, kStateCanceled);
+    if (listed->job) withdraw_job(listed->job);
+    return true;
+}
+
 // Asynchronous requests not yet completed, by command block, each with its
 // request's number: a completion finds its own request still there, or
 // does nothing (it was cancelled and finished, or the block reused).
@@ -839,8 +890,12 @@ void release_drive(uint32_t block) {
 // finds nothing to do.
 void cancel_now(Context& c, uint32_t block) {
     if (g_canceling && g_canceling_block == block) return;  // DVDCancelAsync's stop ends it
+    if (!g_pending.contains(block)) {
+        cancel_sync_read(block);  // (its callback is the SDK's own, which wakes its reader)
+        return;
+    }
     release_drive(block);
-    if (!g_pending.erase(block)) return;
+    g_pending.erase(block);
     stats().dvd_pending = g_pending.size();
     poke32(block + kCbState, kStateCanceled);
     if (const uint32_t callback = peek32(block + kCallback)) call_off(c, callback, static_cast<uint32_t>(kResultCanceled), block);
@@ -853,6 +908,7 @@ void cancel_now(Context& c, uint32_t block) {
 // which tells the read's callback -3, then the cancel's 0, in that order.
 bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
     if (!g_pending.contains(block)) {
+        cancel_sync_read(block);  // (the read's callback first: its reader's wake; then the cancel's)
         if (callback) call_off(c, callback, 0, block);
         return true;
     }
@@ -881,8 +937,9 @@ bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
 // other guest thread sees them land partway. The other guest threads (and their interrupts: the
 // audio's, the retrace's) run meanwhile, as on the console, where only the caller waits for the
 // drive. False, with nothing done, where the caller can't sleep (read() then, as before); else
-// `ok` is the read's.
-bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset, uint32_t prio, bool& ok) {
+// `ok` is the read's, and `canceled` whether another thread cancelled it meanwhile
+// (cancel_sync_read: its bytes then dropped).
+bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset, uint32_t prio, bool& ok, bool& canceled) {
     if (!g_sleeper || !g_sleeper->can_sleep(c)) return false;
     if (!start_reader()) return false;  // (no reader thread: read() at once, without a sleep)
     Plan plan;
@@ -897,17 +954,24 @@ bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32
         if (const auto it = g_slots.find(block); it != g_slots.end()) running = it->second.job.get();
     auto op = std::make_shared<HostOp>();
     auto job = std::make_shared<std::shared_ptr<Job>>();  // (the job, once queued: the finish needs it)
-    op->finish = [job, addr, length] {
+    auto listed = std::make_shared<SyncRead>();
+    listed->op = op;
+    op->finish = [job, listed, addr, length] {
+        if (listed->canceled) return;  // (cancelled meanwhile: the game's buffer as it was)
         const Job& j = **job;  // (done: the reader calls on_done after it has set it)
         if (length) std::memcpy(g_mem + addr, j.bytes.data(), length);  // (a failed read's too, as read() leaves it)
         note_guest_write(addr, length);
         if (j.ok && j.plan.has_main) stats().bytes_read += j.plan.main.count;
     };
+    g_sync_reads[fi] = listed;  // (listed before the sleep: a cancel can come only while it sleeps)
     const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
         *job = start_job(std::move(plan), prio, running, std::move(done));
+        listed->job = *job;
     });
+    if (const auto it = g_sync_reads.find(fi); it != g_sync_reads.end() && it->second == listed) g_sync_reads.erase(it);
     if (!slept) return false;  // (the job couldn't be queued: read() at once)
     ok = finish_job(**job);
+    canceled = listed->canceled;
     return true;
 }
 
@@ -946,8 +1010,13 @@ QILIN_NATIVE(DVDReadPrio) {
         return;
     }
     // (Asleep, the other guest threads run meanwhile; where this thread can't sleep, at once.)
-    bool ok = false;
-    if (!read_asleep(c, fi, addr, length, offset, prio, ok)) ok = read(fi, addr, length, offset);
+    bool ok = false, canceled = false;
+    if (!read_asleep(c, fi, addr, length, offset, prio, ok, canceled)) ok = read(fi, addr, length, offset);
+    if (canceled) {  // cancelled while it slept: CANCELED, the block left cancelled, as the SDK's
+        poke32(fi + kCbTransferred, 0);
+        c.r[3] = static_cast<uint32_t>(kResultCanceled);
+        return;
+    }
     poke32(fi + kCbTransferred, ok ? length : 0);
     // The block as the SDK leaves it: ended, or FATAL_ERROR (one cancelled before no longer reads as
     // cancelled after a read that worked). A block with an asynchronous read still pending keeps
@@ -1028,6 +1097,11 @@ QILIN_NATIVE(DVDCancelAsync) { c.r[3] = cancel_async(c, c.r[3], c.r[4]) ? 1 : 0;
 // (0, NULL) at once (800EDDE8). Its answer is DVDCancelAsync's.
 QILIN_NATIVE(DVDCancelAllAsync) {
     const uint32_t callback = c.r[3];
+    // The synchronous reads asleep first: they are cancelled as waiting requests are (cancel_sync_read).
+    std::vector<uint32_t> asleep;
+    for (const auto& entry : g_sync_reads)
+        if (!g_pending.contains(entry.first)) asleep.push_back(entry.first);
+    for (const uint32_t block : asleep) cancel_sync_read(block);
     const uint32_t running = executing();
     std::vector<std::pair<uint64_t, uint32_t>> waiting;
     for (const auto& [block, request] : g_pending)
