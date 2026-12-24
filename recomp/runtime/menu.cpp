@@ -335,6 +335,7 @@ void Menu::save() {
 
 bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
+    idle_cursor_.event(e);
     const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
                             e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
     if (lost_focus) {
@@ -508,6 +509,10 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
 
 void Menu::tick() {
     if (!ok_) return;
+    idle_cursor_.update(window_);
+    // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
+    if (idle_cursor_.hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     if (settings_save_failed()) {  // an F3 or F11 written in the background (save_settings_later)
         banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
         banner_until_ = SDL_GetTicks() + kBannerMs;

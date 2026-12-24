@@ -22,6 +22,7 @@
 // draw data, which the renderer's thread does. Runtime code: no std::format.
 #pragma once
 
+#include "idle_cursor.hpp"
 #include "menu_shortcut.hpp"
 #include "menu_preview_input.hpp"
 
@@ -85,6 +86,7 @@ private:
     void finish_capture(bool exiting = false);
 
     SDL_Window* window_;
+    IdleCursor idle_cursor_;
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
