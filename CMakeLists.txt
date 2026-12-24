@@ -924,6 +924,12 @@ target_include_directories(qilin_pipeline_saves_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_pipeline_saves_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_pipeline_saves_test COMMAND qilin_pipeline_saves_test)
 set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 30)
+# Blocking natives (blocking.hpp): the run token given up while the host works, the caller woken by
+# an interrupt on another guest thread; two guest threads on host threads stand in for the SDK's.
+add_executable(qilin_blocking_test recomp/tests/blocking_test.cpp)
+target_link_libraries(qilin_blocking_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
+add_test(NAME qilin_blocking_test COMMAND qilin_blocking_test)
+set_tests_properties(qilin_blocking_test PROPERTIES TIMEOUT 30)
 # The data folder (BEATTHEBEAT_SAVE_DIR, QILIN_SAVE_DIR) and its lock (settings.cpp), a case a
 # process: the folder is worked out once a run (Punch-Out's paths and folder lock tests).
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)

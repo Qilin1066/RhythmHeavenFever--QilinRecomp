@@ -41,6 +41,7 @@
 #include <unistd.h>
 #endif
 
+#include "blocking.hpp"
 #include "coherence.hpp"
 #include "interrupts.hpp"
 #include "native.hpp"
@@ -498,6 +499,8 @@ struct Job {
     std::vector<uint8_t> bytes;
     bool done = false, ok = false;  // (under the reader's lock)
     std::chrono::steady_clock::time_point queued{};
+    // Called by the reader once the bytes are read (a synchronous read asleep meanwhile: blocking.hpp).
+    std::function<void()> on_done;
 };
 struct Reader {
     std::mutex lock;
@@ -539,12 +542,14 @@ void reader_main() {
                          std::chrono::duration<double, std::milli>(began - job->queued).count(),
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count(),
                          static_cast<unsigned long long>(g_open_files.opens()), static_cast<unsigned long long>(g_open_files.reopens()));
+        std::function<void()> on_done = std::move(job->on_done);  // (set before it was queued: the reader's alone now)
         {
             std::lock_guard l(r.lock);
             job->bytes = std::move(bytes);
             job->ok = ok, job->done = true;
         }
         r.finished.notify_all();
+        if (on_done) on_done();
     }
 }
 
@@ -574,9 +579,10 @@ size_t reader_place(const std::deque<std::shared_ptr<Job>>& queue, uint32_t prio
 }
 
 // `running`: the job of the request the drive is running, if any.
-std::shared_ptr<Job> start_job(Plan plan, uint32_t prio, const Job* running) {
+std::shared_ptr<Job> start_job(Plan plan, uint32_t prio, const Job* running, std::function<void()> on_done = {}) {
     auto job = std::make_shared<Job>();
     job->plan = std::move(plan);
+    job->on_done = std::move(on_done);
     job->prio = std::min(prio, 3u);
     job->queued = std::chrono::steady_clock::now();
     start_reader();
@@ -841,6 +847,41 @@ bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
     return true;
 }
 
+// A synchronous read with the calling guest thread asleep (blocking.hpp): the reader reads it in
+// the drive's order with the asynchronous ones, into a buffer of its own; the bytes reach the
+// game's buffer at the interrupt that wakes the caller, as the drive's DMA puts them there, so no
+// other guest thread sees them land partway. The other guest threads (and their interrupts: the
+// audio's, the retrace's) run meanwhile, as on the console, where only the caller waits for the
+// drive. False, with nothing done, where the caller can't sleep (read() then, as before); else
+// `ok` is the read's.
+bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset, uint32_t prio, bool& ok) {
+    if (!g_sleeper || !g_sleeper->can_sleep(c)) return false;
+    Plan plan;
+    if (!plan_read(fi, peek32(fi + kStart), addr, length, offset, plan)) {
+        ok = false;
+        return true;
+    }
+    // The block is busy while it reads, as the SDK's (DVDGetCommandBlockStatus from another thread).
+    if (!g_pending.contains(fi)) poke32(fi + kCbState, kStateBusy);
+    const Job* running = nullptr;
+    if (const uint32_t block = executing(); block != fi)
+        if (const auto it = g_slots.find(block); it != g_slots.end()) running = it->second.job.get();
+    auto op = std::make_shared<HostOp>();
+    auto job = std::make_shared<std::shared_ptr<Job>>();  // (the job, once queued: the finish needs it)
+    op->finish = [job, addr, length] {
+        const Job& j = **job;  // (done: the reader calls on_done after it has set it)
+        if (length) std::memcpy(g_mem + addr, j.bytes.data(), length);  // (a failed read's too, as read() leaves it)
+        note_guest_write(addr, length);
+        if (j.ok && j.plan.has_main) stats().bytes_read += j.plan.main.count;
+    };
+    const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
+        *job = start_job(std::move(plan), prio, running, std::move(done));
+    });
+    if (!slept) return false;  // (can_sleep said yes above: not reached)
+    ok = finish_job(**job);
+    return true;
+}
+
 // __DVDTestAlarm(alarm): whether an OS alarm is one of DVD's own (OSAlarm's
 // reset handling leaves those alone). The native DVD sets no OS alarms, so
 // none is.
@@ -870,12 +911,14 @@ QILIN_NATIVE(DVDClose) {
 // DVDReadPrio(fileInfo, addr, length, offset, prio): the bytes read, or a
 // negative result.
 QILIN_NATIVE(DVDReadPrio) {
-    const uint32_t fi = c.r[3], length = c.r[5];
+    const uint32_t fi = c.r[3], addr = c.r[4], length = c.r[5], offset = c.r[6], prio = c.r[7];
     if (!guest_range_ok(fi, kStart + sizeof(uint32_t))) {
         c.r[3] = static_cast<uint32_t>(kResultFatal);
         return;
     }
-    const bool ok = read(fi, c.r[4], length, c.r[6]);
+    // (Asleep, the other guest threads run meanwhile; where this thread can't sleep, at once.)
+    bool ok = false;
+    if (!read_asleep(c, fi, addr, length, offset, prio, ok)) ok = read(fi, addr, length, offset);
     poke32(fi + kCbTransferred, ok ? length : 0);
     // The block as the SDK leaves it: ended, or FATAL_ERROR (one cancelled before no longer reads as
     // cancelled after a read that worked). A block with an asynchronous read still pending keeps

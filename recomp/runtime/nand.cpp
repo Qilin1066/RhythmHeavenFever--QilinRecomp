@@ -17,10 +17,13 @@
 #include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -33,6 +36,7 @@
 #include <unistd.h>
 #endif
 
+#include "blocking.hpp"
 #include "coherence.hpp"
 #include "file_worker.hpp"
 #include "interrupts.hpp"
@@ -181,10 +185,15 @@ std::string guest_string(const Context& c, uint32_t addr) { return guest_cstring
 // if it could leave the flash's folder: a ".." component, or one a host
 // would read as a separator or a drive ('\\', ':').
 void wait_for_commits();
+void settle_nand();
+// A synchronous call's disk work, the calling guest thread asleep meanwhile where it may sleep
+// (below, with the commit thread).
+void host_work(Context& c, std::function<void()> work, std::function<void()> finish = {});
 
 std::filesystem::path host_path(const Context& c, const std::string& path) {
     if (nand.root.empty()) no_root(c);
     wait_for_commits();  // (a save an asynchronous close is still committing is the file's first)
+    settle_nand();
     std::string full = path.starts_with("/") ? path : nand.home + "/" + path;
     // The game's own title folder is the shared save's (init_nand).
     if (nand.title != nand.save_title && full.starts_with(nand.title) &&
@@ -331,7 +340,12 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode);
 // NANDOpen(path, fileInfo, mode): 1 read, 2 write, 3 both. Writing keeps the
 // contents, as NAND does.
 QILIN_NATIVE(NANDOpen) {
-    c.r[3] = static_cast<uint32_t>(open_at(host_path(c, guest_string(c, c.r[3])), c.r[4], c.r[5]));
+    const std::filesystem::path p = host_path(c, guest_string(c, c.r[3]));
+    const uint32_t fi = c.r[4], mode = c.r[5];
+    // (Writing, the open copies the file: the copy that is written, OpenFile::stage.)
+    const auto result = std::make_shared<int32_t>(kUnknown);
+    host_work(c, [p, fi, mode, result] { *result = open_at(p, fi, mode); });
+    c.r[3] = static_cast<uint32_t>(*result);
 }
 
 // The file a call names. One the runtime hasn't open (never opened, closed
@@ -340,6 +354,7 @@ QILIN_NATIVE(NANDOpen) {
 // closed, or another file's), and what IOS answers to that isn't pinned
 // down; the game only uses file infos its own opens filled.
 OpenFile& open_file(const Context& c) {
+    settle_nand();  // (another guest thread's call on the files, asleep in it, is done first)
     const auto it = g_open.find(c.r[3]);
     if (it == g_open.end()) {
         std::fprintf(stderr, "qilin_run: NAND: file info %08X isn't open\n", c.r[3]);
@@ -359,19 +374,25 @@ QILIN_NATIVE(NANDRead) {
         c.r[3] = 0;
         return;
     }
-    require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDRead's buffer");
-    if ((f->mode & kModeWrite) && !position_for_read(f->stream)) {
-        c.r[3] = static_cast<uint32_t>(kUnknown);
-        return;
-    }
-    const int32_t result = nand_read(f->stream, reinterpret_cast<char*>(g_mem + c.r[4]), c.r[5]);
-    // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
-    // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
-    if (result < 0) f->stream.clear();
-    // A hard failure may have changed part of the buffer without reporting
-    // its size. Invalidate conservatively then; EOF reports an exact count.
-    note_guest_write(c.r[4], result < 0 ? c.r[5] : static_cast<uint32_t>(result));
-    c.r[3] = static_cast<uint32_t>(result);
+    const uint32_t addr = c.r[4], length = c.r[5];
+    require_guest_range(addr, length, c.lr - 4, "NANDRead's buffer");
+    // Read into a buffer of the call's own (host_work: the file read without the run token), then
+    // into the game's, as IOS hands it the bytes when the read is done. A read that fails leaves
+    // the game's buffer as it was.
+    const auto got = std::make_shared<std::vector<char>>(length);
+    const auto result = std::make_shared<int32_t>(kUnknown);
+    host_work(c, [f, got, result] {
+        if ((f->mode & kModeWrite) && !position_for_read(f->stream)) return;
+        *result = nand_read(f->stream, got->data(), static_cast<uint32_t>(got->size()));
+        // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
+        // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
+        if (*result < 0) f->stream.clear();
+    }, [got, result, addr] {
+        if (*result <= 0) return;
+        std::memcpy(g_mem + addr, got->data(), static_cast<size_t>(*result));
+        note_guest_write(addr, static_cast<uint32_t>(*result));
+    });
+    c.r[3] = static_cast<uint32_t>(*result);
 }
 QILIN_NATIVE(NANDWrite) {
     OpenFile* const f = &open_file(c);
@@ -383,33 +404,42 @@ QILIN_NATIVE(NANDWrite) {
         c.r[3] = 0;
         return;
     }
-    require_guest_range(c.r[4], c.r[5], c.lr - 4, "NANDWrite's buffer");
-    // The file as it was goes to the save history first (save_history.hpp), once for each opening;
-    // a file that can't be kept isn't written.
-    if (!f->written) {
-        std::string error;
-        if (!keep_before_change(nand.root, f->path, error)) {
-            // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
-            const std::error_code why = keep_before_change_error();
-            std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
-            c.r[3] = static_cast<uint32_t>(why && host_error(why) == kMaxBlocks ? kMaxBlocks : kAccess);
-            return;
+    const uint32_t length = c.r[5];
+    require_guest_range(c.r[4], length, c.lr - 4, "NANDWrite's buffer");
+    // The game's bytes as they are at the call (IOS takes them then), written without the run token
+    // (host_work), with the save history's copy of the file before it.
+    const auto bytes = std::make_shared<std::vector<char>>(length);
+    std::memcpy(bytes->data(), g_mem + c.r[4], length);
+    const auto result = std::make_shared<int32_t>(kUnknown);
+    host_work(c, [f, bytes, result] {
+        // The file as it was goes to the save history first (save_history.hpp), once for each opening;
+        // a file that can't be kept isn't written.
+        if (!f->written) {
+            std::string error;
+            if (!keep_before_change(nand.root, f->path, error)) {
+                // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
+                const std::error_code why = keep_before_change_error();
+                std::fprintf(stderr, "qilin_run: saves: %s: %s isn't written\n", error.c_str(), qilin::utf8_path(f->path).c_str());
+                *result = why && host_error(why) == kMaxBlocks ? kMaxBlocks : kAccess;
+                return;
+            }
         }
-    }
-    f->stream.clear();
-    // A write after a read needs the file positioned between them (the C
-    // library's rule, which a file stream's buffer keeps): put where the read
-    // left it, or the write may land elsewhere (Punch-Out's fix).
-    f->stream.seekp(f->stream.tellg());
-    errno = 0;
-    f->stream.write(reinterpret_cast<const char*>(g_mem + c.r[4]), c.r[5]);
-    f->stream.flush();  // (a full disk shows here, not at the close, and is said as one)
-    const bool full = !f->stream && (errno == ENOSPC || errno == EFBIG);
-    f->written = true;
-    // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
-    // write after a failed one could otherwise leave a file with a hole that closes as saved.
-    if (!f->stream) f->failed = true;
-    c.r[3] = f->stream ? c.r[5] : static_cast<uint32_t>(full ? kMaxBlocks : kUnknown);
+        f->stream.clear();
+        // A write after a read needs the file positioned between them (the C
+        // library's rule, which a file stream's buffer keeps): put where the read
+        // left it, or the write may land elsewhere (Punch-Out's fix).
+        f->stream.seekp(f->stream.tellg());
+        errno = 0;
+        f->stream.write(bytes->data(), static_cast<std::streamsize>(bytes->size()));
+        f->stream.flush();  // (a full disk shows here, not at the close, and is said as one)
+        const bool full = !f->stream && (errno == ENOSPC || errno == EFBIG);
+        f->written = true;
+        // A failure stays with the file (Punch-Out's): the stream is cleared for the next call, and a
+        // write after a failed one could otherwise leave a file with a hole that closes as saved.
+        if (!f->stream) f->failed = true;
+        *result = f->stream ? static_cast<int32_t>(bytes->size()) : full ? kMaxBlocks : kUnknown;
+    });
+    c.r[3] = static_cast<uint32_t>(*result);
 }
 
 struct FileBounds {
@@ -523,9 +553,58 @@ qilin::host::FileWorker& commits() {
 }
 void wait_for_commits() { (void)commits().wait(); }
 
+// ---- the synchronous calls' host work, without the run token (blocking.hpp) ----
+// NANDOpen (the copy a file opened for writing is written in), NANDRead, NANDWrite (the save
+// history's copy of the file first) and NANDClose (the sync and the rename) did their disk work
+// with the run token held: every guest thread waited for the disk, the music's and the frames'
+// interrupts with them. On the console only the caller waits for IOS. The work now runs on the
+// commit thread (in the order asked, after any asynchronous close's commit) while the caller sleeps.
+//
+// The work touches the flash's host state (the open files, their streams) and nothing of the
+// guest's; `finish` does the guest's part (a read's bytes into the game's buffer) on a guest
+// thread. Another guest thread's NAND call meanwhile settles it first (settle_nand, from
+// host_path and open_file): it waits for the commit thread (with the run token, which the work
+// never needs: no deadlock) and finishes the work itself, so no call sees the files half changed.
+std::vector<std::shared_ptr<HostOp>> g_unfinished;  // the run token's
+// An asynchronous form's synchronous work (async_of): done at once, as before; its callback says when.
+bool g_at_once = false;
+
+void settle_nand() {
+    for (const std::shared_ptr<HostOp>& op : g_unfinished) op->settle();
+    g_unfinished.clear();
+}
+
+void host_work(Context& c, std::function<void()> work, std::function<void()> finish) {
+    auto op = std::make_shared<HostOp>();
+    op->finish = std::move(finish);
+    if (!g_at_once) {
+        g_unfinished.push_back(op);
+        const bool slept = sleep_for_host(c, op, [&](std::function<void()> done) {
+            commits().post([w = std::move(work), d = std::move(done)] {
+                try {
+                    w();
+                } catch (const std::exception& e) {  // (said; the caller still wakes, with the call's failure)
+                    std::fprintf(stderr, "qilin_run: NAND: %s\n", e.what());
+                } catch (...) {
+                    std::fprintf(stderr, "qilin_run: NAND: a call's work failed\n");
+                }
+                d();
+                return std::string();
+            });
+        });
+        if (slept) return;
+        g_unfinished.pop_back();  // (this thread can't sleep here: at once)
+    }
+    work();
+    op->worked();
+    op->settle();
+}
+
 QILIN_NATIVE(NANDClose) {
     wait_for_commits();  // (after an asynchronous close asked before it)
-    c.r[3] = static_cast<uint32_t>(commit(close_stream(c)));
+    const auto result = std::make_shared<int32_t>(kUnknown);
+    host_work(c, [job = close_stream(c), result] { *result = commit(job); });
+    c.r[3] = static_cast<uint32_t>(*result);
 }
 
 // NANDMove(path, directory): the file goes into the directory, keeping its
@@ -642,6 +721,10 @@ QILIN_NATIVE(NANDPrivateSafeOpenAsync) {
 template <void (*Sync)(Context&)>
 void async_of(Context& c, unsigned callback_reg) {
     const uint32_t callback = c.r[callback_reg], block = c.r[callback_reg + 1];
+    g_at_once = true;
+    struct Again {
+        ~Again() { g_at_once = false; }
+    } again;
     Sync(c);
     complete(callback, static_cast<int32_t>(c.r[3]), block);
     c.r[3] = static_cast<uint32_t>(kOk);

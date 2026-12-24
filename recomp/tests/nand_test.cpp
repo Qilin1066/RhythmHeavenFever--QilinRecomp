@@ -3,12 +3,17 @@
 #include "../runtime/nand.cpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
+#include <functional>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -286,6 +291,75 @@ int main() {
     c.r[3] = buffer;
     qilin_native_NANDGetHomeDir(c);
     check(guest_text(buffer, 64) == "/title/00010000/534f4d50/data", "the PAL release's home is unchanged");
+
+    // The synchronous calls from a guest thread that may sleep (blocking.hpp): the open's copy, the
+    // write, the read and the close's commit done on the commit thread while it sleeps. Another
+    // guest thread's call on the files meanwhile settles the one under way first: it sees the
+    // write made, and a read's bytes reach the game's buffer only when it is finished.
+    {
+        struct Asleep final : Sleeper {
+            std::mutex m;
+            std::condition_variable cv;
+            std::deque<std::function<void(Context&)>> posted;
+            std::function<void()> meanwhile;  // another guest thread's calls, while the caller sleeps
+            int sleeps = 0, wakes = 0;
+            bool can_sleep(const Context&) override { return true; }
+            uint32_t open_queue(Context& ctx) override {
+                ctx.r[1] -= 16;
+                return ctx.r[1] + 8;
+            }
+            void close_queue(Context& ctx, uint32_t queue) override { ctx.r[1] = queue + 8; }
+            void sleep(Context& ctx, uint32_t) override {
+                ++sleeps;
+                if (meanwhile) std::exchange(meanwhile, nullptr)();
+                std::function<void(Context&)> handler;
+                {
+                    std::unique_lock l(m);
+                    cv.wait(l, [this] { return !posted.empty(); });
+                    handler = std::move(posted.front());
+                    posted.pop_front();
+                }
+                handler(ctx);  // (the interrupt, at a safe point)
+            }
+            void wake(Context&, uint32_t) override { ++wakes; }
+            void post(std::function<void(Context&)> handler) override {
+                const std::lock_guard l(m);
+                posted.push_back(std::move(handler));
+                cv.notify_all();
+            }
+            bool disable() override { return true; }
+            void restore(Context&, bool) override {}
+            void expect(int) override {}
+        } asleep;
+        constexpr uint32_t length_at = 0x80000600u, back = 0x80000700u, stack = 0x80000F00u;
+        Context other;
+        uint32_t seen_length = 0;
+        bool untouched = false;
+        c.r[1] = stack;
+        poke_string(name, "asleep.dat");
+        const bool made = call(qilin_native_NANDCreate, name) == 0;
+        g_sleeper = &asleep;
+        const bool opened = call(qilin_native_NANDOpen, name, info, 3) == 0;
+        poke_string(buffer, "WXYZ");
+        asleep.meanwhile = [&] {
+            other.r[3] = info, other.r[4] = length_at;
+            qilin_native_NANDGetLength(other);
+            seen_length = other.r[3] == 0 ? peek32(length_at) : ~0u;
+        };
+        const bool wrote = call(qilin_native_NANDWrite, info, buffer, 4) == 4;
+        const bool sought = call(qilin_native_NANDSeek, info, 0, 0) == 0;
+        for (uint32_t k = 0; k < 4; ++k) poke8(back + k, 0xEE);
+        asleep.meanwhile = [&] { untouched = peek32(back) == 0xEEEEEEEEu; };
+        const bool got_back = call(qilin_native_NANDRead, info, back, 4) == 4 && guest_text(back, 4) == "WXYZ";
+        const bool closed = call(qilin_native_NANDClose, info) == 0;
+        g_sleeper = nullptr;
+        std::ifstream saved(home / "asleep.dat", std::ios::binary);
+        const std::string on_disk((std::istreambuf_iterator<char>(saved)), std::istreambuf_iterator<char>());
+        check(made && opened && wrote && sought && got_back && closed && on_disk == "WXYZ", "the synchronous calls asleep do what they do at once");
+        check(asleep.sleeps == 4 && asleep.wakes == 4 && c.r[1] == stack, "the open, the write, the read and the close each sleep until their interrupt");
+        check(seen_length == 4, "another thread's call meanwhile waits for the write under way (settled), and sees it made");
+        check(untouched, "a read's bytes reach the game's buffer only when it is finished, not while the host reads");
+    }
 
     std::error_code ec;
     fs::remove_all(root, ec);

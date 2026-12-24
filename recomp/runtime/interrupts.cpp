@@ -76,6 +76,7 @@ std::mutex g_mutex;
 std::condition_variable g_wake;
 std::deque<Queued> g_queue;
 std::atomic<uint64_t> g_next_due{kNever};
+std::atomic<int> g_host_expected{0};  // host work that will post an interrupt (expect_host_interrupt)
 
 #if defined(_WIN32)
 // Windows: the idle wait sleeps on a high-resolution waitable timer (Windows
@@ -287,6 +288,9 @@ void deliver(Context& c) {
 bool interrupts_enabled() { return g_enabled; }
 void set_interrupts_enabled(bool on) { g_enabled = on; }
 bool delivering() { return t_in_decrementer; }
+bool in_interrupt() { return t_delivering; }
+
+void expect_host_interrupt(int delta) { g_host_expected.fetch_add(delta, std::memory_order_acq_rel); }
 
 void post_interrupt(std::function<void(Context&)> handler, uint64_t delay) {
     {
@@ -359,7 +363,13 @@ bool wait_and_deliver(Context& c) {
             if (g_dec_armed && (!any || g_dec_deadline < next)) next = g_dec_deadline, any = true;
             for (const Periodic& p : g_periodic)
                 if (!any || p.due < next) next = p.due, any = true;
-            if (!any) return false;  // nothing queued, no timer, and nothing can queue one yet
+            if (!any) {
+                // Nothing queued and no timer: stuck, unless host work will post one (blocking.hpp),
+                // which is waited for (its post wakes this wait).
+                if (g_host_expected.load(std::memory_order_acquire) <= 0) return false;
+                idle_wait(l, 50'000'000);
+                continue;
+            }
             const uint64_t now = time_base();
             if (now >= next) break;
             idle_wait(l, host_ns_for_ticks(next - now));

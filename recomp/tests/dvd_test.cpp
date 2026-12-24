@@ -2,11 +2,13 @@
 #include "../runtime/dvd.cpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 // What `qilin lift --runtime` and the rest of qilin_run would supply: nothing is called here.
@@ -183,6 +185,69 @@ int main() {
     c.r[3] = 0xFFFFFFD0u, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0;
     qilin::rt::qilin_native_DVDReadPrio(c);
     check(c.r[3] == 0xFFFFFFFFu, "a wrapped command block is rejected");
+
+    // The idle loop with nothing queued and no timer, while host work will post an interrupt
+    // (blocking.hpp): it waits for that interrupt, rather than finding nothing could wake a thread.
+    {
+        bool ran = false;
+        qilin::rt::expect_host_interrupt(1);
+        std::thread poster([&ran] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            qilin::rt::post_interrupt([&ran](qilin::rt::Context&) { ran = true; }, 1);
+            qilin::rt::expect_host_interrupt(-1);
+        });
+        const bool waited = qilin::rt::wait_and_deliver(c);
+        poster.join();
+        check(waited && ran && !qilin::rt::wait_and_deliver(c), "the idle loop waits for an interrupt host work will post, and only then");
+    }
+    // DVDReadPrio from a guest thread that may sleep: the reader reads it while the caller sleeps
+    // (the other guest threads run); its bytes land in the game's buffer at the interrupt that
+    // wakes the caller, not while the host reads; the block reads as busy meanwhile.
+    {
+        namespace rt = qilin::rt;
+        struct OneThread final : rt::Sleeper {
+            uint32_t buffer = 0;
+            int sleeps = 0, wakes = 0;
+            bool untouched = true, busy = true;
+            uint32_t block = 0;
+            bool can_sleep(const rt::Context&) override { return true; }
+            uint32_t open_queue(rt::Context& ctx) override {
+                ctx.r[1] -= 16;
+                return ctx.r[1] + 8;
+            }
+            void close_queue(rt::Context& ctx, uint32_t queue) override { ctx.r[1] = queue + 8; }
+            void sleep(rt::Context& ctx, uint32_t) override {
+                ++sleeps;
+                untouched = untouched && rt::peek32(buffer) == 0xEEEEEEEEu;
+                busy = busy && rt::peek32(block + rt::kCbState) == rt::kStateBusy;
+                (void)rt::wait_and_deliver(ctx);  // (another thread's safe point, or the idle loop)
+            }
+            void wake(rt::Context&, uint32_t) override { ++wakes; }
+            void post(std::function<void(rt::Context&)> handler) override { rt::post_interrupt(std::move(handler), 1); }
+            bool disable() override {
+                const bool was = rt::interrupts_enabled();
+                rt::set_interrupts_enabled(false);
+                return was;
+            }
+            void restore(rt::Context&, bool on) override { rt::set_interrupts_enabled(on); }
+            void expect(int delta) override { rt::expect_host_interrupt(delta); }
+        } one;
+        constexpr uint32_t asleep_fi = 0x80000500u, asleep_buffer = 0x80001800u, stack = 0x80001F00u;
+        one.buffer = asleep_buffer, one.block = asleep_fi;
+        std::memset(memory.data() + 0x1800, 0xEE, 16);
+        c.r[3] = 1, c.r[4] = asleep_fi;  // a.dat
+        rt::qilin_native_DVDFastOpen(c);
+        rt::g_sleeper = &one;
+        c.r[1] = stack;
+        c.r[3] = asleep_fi, c.r[4] = asleep_buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = 2;
+        rt::qilin_native_DVDReadPrio(c);
+        rt::g_sleeper = nullptr;
+        check(c.r[3] == 8 && std::memcmp(memory.data() + 0x1800, "AAAAA\0\0\0", 8) == 0 && rt::peek32(asleep_fi + rt::kCbTransferred) == 8 &&
+                  rt::peek32(asleep_fi + rt::kCbState) == rt::kStateEnd,
+              "a synchronous read asleep reads what one at once does");
+        check(one.sleeps >= 1 && one.wakes == 1 && one.untouched && one.busy && c.r[1] == stack,
+              "it sleeps until its interrupt wakes it; the buffer untouched and the block busy meanwhile");
+    }
 
     // DVDCancelAsync of a block with nothing pending: the callback (0, block) before the call returns, interrupts off.
     namespace rt = qilin::rt;
