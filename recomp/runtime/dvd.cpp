@@ -471,14 +471,14 @@ bool run_plan(const Plan& plan, uint8_t* out) {
     return true;
 }
 
-void start_reader();
+bool start_reader();
 
 // A synchronous read: the file's bytes straight into guest memory (DMA: the GPU sees them without
 // a flush). Its thread would wait for the drive either way.
 bool read(uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset) {
     Plan plan;
     if (!plan_read(fi, peek32(fi + kStart), addr, length, offset, plan)) return false;
-    start_reader();  // (whose wait closes the files kept open once the drive is idle)
+    (void)start_reader();  // (whose wait closes the files kept open once the drive is idle)
     const bool ok = run_plan(plan, g_mem + addr);
     note_guest_write(addr, length);
     if (ok && plan.has_main) stats().bytes_read += plan.main.count;
@@ -506,7 +506,8 @@ struct Reader {
     std::mutex lock;
     std::condition_variable work, finished;
     std::deque<std::shared_ptr<Job>> queue;
-    bool started = false;
+    bool started = false;  // once its thread exists
+    bool told = false;     // that the thread could not be made (said once)
 };
 // Never destroyed: its thread may still wait on it as the program ends.
 Reader& reader() {
@@ -553,13 +554,29 @@ void reader_main() {
     }
 }
 
-void start_reader() {
+// How the reader's thread is made (a test makes it fail).
+void (*g_spawn_reader)() = [] { std::thread(reader_main).detach(); };
+
+// Whether the reader runs: its thread made at the first read. It was marked started before the
+// thread was made, so a thread that could not be made (std::system_error: the process out of
+// threads or memory) left it marked started with nobody reading: every later asynchronous read
+// waited for good. It is marked so only once the thread exists; until then (it is tried again at
+// each read) the reads are made at once, on the game's thread, as they were before the reader.
+bool start_reader() {
     Reader& r = reader();
     std::lock_guard l(r.lock);
-    if (!r.started) {
+    if (r.started) return true;
+    try {
+        g_spawn_reader();
         r.started = true;
-        std::thread(reader_main).detach();
+    } catch (const std::exception& e) {
+        if (!r.told) {
+            r.told = true;
+            std::fprintf(stderr, "qilin_run: the disc's reader thread could not be made (%s): the disc's reads are made at once, on the game's thread\n",
+                         e.what());
+        }
     }
+    return r.started;
 }
 
 // Where a job of priority `prio` goes in the reader's queue: in the drive's order (complete), so a
@@ -585,8 +602,19 @@ std::shared_ptr<Job> start_job(Plan plan, uint32_t prio, const Job* running, std
     job->on_done = std::move(on_done);
     job->prio = std::min(prio, 3u);
     job->queued = std::chrono::steady_clock::now();
-    start_reader();
     Reader& r = reader();
+    if (!start_reader()) {  // no reader: read here, at once (on_done as the reader calls it)
+        std::vector<uint8_t> bytes(job->plan.length);
+        const bool ok = run_plan(job->plan, bytes.data());
+        std::function<void()> done = std::move(job->on_done);
+        {
+            std::lock_guard l(r.lock);
+            job->bytes = std::move(bytes);
+            job->ok = ok, job->done = true;
+        }
+        if (done) done();
+        return job;
+    }
     {
         std::lock_guard l(r.lock);
         r.queue.insert(r.queue.begin() + static_cast<std::ptrdiff_t>(reader_place(r.queue, job->prio, running)), job);
@@ -856,6 +884,7 @@ bool cancel_async(Context& c, uint32_t block, uint32_t callback) {
 // `ok` is the read's.
 bool read_asleep(Context& c, uint32_t fi, uint32_t addr, uint32_t length, uint32_t offset, uint32_t prio, bool& ok) {
     if (!g_sleeper || !g_sleeper->can_sleep(c)) return false;
+    if (!start_reader()) return false;  // (no reader thread: read() at once, without a sleep)
     Plan plan;
     if (!plan_read(fi, peek32(fi + kStart), addr, length, offset, plan)) {
         ok = false;

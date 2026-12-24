@@ -8,6 +8,7 @@
 #include <fstream>
 #include <random>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -155,6 +156,31 @@ int main() {
     qilin::rt::qilin_native_DVDFastOpen(c);
     check(c.r[3] == 1, "a.dat opens");
     check(qilin::rt::peek32(fi + qilin::rt::kCbTransferred) == 0, "opening a file clears the previous byte count");
+    // The reader's thread can't be made (the first read starts it): an asynchronous read is made at
+    // once and completes, and the reader isn't taken as started; once a thread can be made, it is.
+    {
+        namespace rt = qilin::rt;
+        const auto spawn = rt::g_spawn_reader;
+        rt::g_spawn_reader = [] { throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again)); };
+        rt::set_interrupts_enabled(true);
+        const auto read_once = [&](uint32_t callback) {
+            std::memset(memory.data() + 0x1000, 0xEE, 8);
+            rt::g_calls.clear();
+            c.r[3] = fi, c.r[4] = buffer, c.r[5] = 8, c.r[6] = 0, c.r[7] = callback, c.r[8] = 2;
+            rt::qilin_native_DVDReadAsyncPrio(c);
+            const bool asked = c.r[3] == 1;
+            while (rt::wait_and_deliver(c)) {
+            }
+            return asked && rt::g_calls.size() == 1 && rt::g_calls[0].fn == callback && rt::g_calls[0].r3 == 8 && rt::g_calls[0].r4 == fi &&
+                   std::memcmp(memory.data() + 0x1000, "AAAAA\0\0\0", 8) == 0 && rt::peek32(fi + rt::kCbState) == rt::kStateEnd;
+        };
+        check(read_once(rt::kTestCallback) && !rt::reader().started, "without a reader thread an asynchronous read is made at once and completes");
+        check(read_once(rt::kTestCallback + 4) && !rt::reader().started, "and so is the next (no read left waiting for a reader that never ran)");
+        rt::g_spawn_reader = spawn;
+        check(read_once(rt::kTestCallback) && rt::reader().started, "the reader starts at a later read once its thread can be made");
+        rt::g_calls.clear();
+        rt::g_called = 0, rt::g_called_r3 = ~0u, rt::g_called_r4 = 0, rt::g_called_enabled = true;
+    }
     // 32 bytes from a.dat (the drive's unit): its five, the gap's three (zeros), b.dat's eight, then nothing.
     c.r[3] = fi, c.r[4] = buffer, c.r[5] = 32, c.r[6] = 0, c.r[7] = 2;
     qilin::rt::qilin_native_DVDReadPrio(c);
