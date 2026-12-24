@@ -49,6 +49,9 @@ enum PadButton : uint32_t {
     kPadLB = 1u << 12, kPadRB = 1u << 13,  // the shoulder buttons
     kPadLT = 1u << 14, kPadRT = 1u << 15,  // the triggers
     kPadL3 = 1u << 16, kPadR3 = 1u << 17,  // the sticks, pressed in
+    // Where the controller has them: Share (a Switch pad's Capture), the paddles at the back (P1 and
+    // P3 on the right, P2 and P4 on the left) and a PlayStation pad's touchpad, pressed.
+    kPadMisc = 1u << 18, kPadP1 = 1u << 19, kPadP2 = 1u << 20, kPadP3 = 1u << 21, kPadP4 = 1u << 22, kPadTouchpad = 1u << 23,
 };
 
 // The letter printed on a face button, as SDL reads it off the controller
@@ -124,6 +127,14 @@ struct Settings {
     bool match_refresh = true;        // with vsync: fullscreen switches to a refresh that suits the game (60/120 Hz) if the desktop's doesn't
     bool variable_refresh = false;    // G-Sync/FreeSync/VRR on: the display follows the game's frames (no lock, no mode switch; read at start)
     std::string gpu;                  // the graphics device's name (empty: the best one)
+    // The window as it was left, not in full screen: its size (0: the largest whole multiple of the
+    // picture that fits), its place (kCentred: in the middle of its display) and whether maximized.
+    static constexpr int kCentred = -100'000;
+    uint32_t window_width = 0, window_height = 0;
+    int window_x = kCentred, window_y = kCentred;
+    bool window_maximized = false;
+    bool pause_unfocused = false;     // the game stands still while another window has the focus
+    bool pause_asleep = false;        // the settings menu opens when the computer has slept
     // [audio]
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
     // Windows defaults to shared output with extra queue headroom for scheduling stalls.
@@ -138,6 +149,7 @@ struct Settings {
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
     uint32_t rumble_strength = 100;  // 0-100
+    bool pause_on_disconnect = false;  // the settings menu opens when a controller that plays is disconnected
     // The Wii Remote the keyboard and mouse play: 1 (with the first controller pressed, merged), or 2
     // (Dual Play with one controller: the controllers then take Wii Remote 1, 3 and 4).
     uint32_t keyboard_remote = 1;
@@ -190,6 +202,11 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
 bool save_settings_file(const std::filesystem::path& path, const Settings& s);
 // The file's text, with its comments, for these values (what save writes).
 std::string settings_text(const Settings& s);
+// The settings that aren't the defaults, "section.key = value, ..." ("none" if none is), for the log
+// and for a report. A display's and a sound device's name are the player's own: "(set)".
+std::string changed_settings(const Settings& s);
+// Whether this start wrote the settings file for the first time: the player hasn't seen the hint.
+bool first_start();
 const char* scaling_name(Scaling s);
 void set_original_display(Settings& s, bool original);
 // Where the file is.

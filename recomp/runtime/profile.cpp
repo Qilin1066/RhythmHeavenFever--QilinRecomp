@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -335,7 +336,12 @@ bool profiling() {
 
 void start_sampling() {
 #if defined(_WIN32)
-    if (sampling()) std::thread(sample_forever).detach();
+    if (!sampling()) return;
+    try {
+        std::thread(sample_forever).detach();
+    } catch (const std::system_error&) {
+        std::fprintf(stderr, "qilin_run: QILIN_SAMPLE: the system gives no thread for it\n");
+    }
 #else
     // The sampler is Windows' (it suspends and reads each thread): said, where it was silently
     // nothing. QILIN_PROFILE's sections work everywhere; perf (Linux) or Instruments (macOS) sample.

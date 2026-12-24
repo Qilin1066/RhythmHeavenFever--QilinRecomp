@@ -1193,6 +1193,31 @@ void test_cfg_table_bounds() {
         const Function* f = cfg_function(cfg, 0x80003260);
         CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2);
     }
+    {  // lwzx r0,r0,r4 with the index in its rA slot (r5) and the table in rB
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x5465103A);  // slwi r5,r3,2
+        p.word(0x80003264, 0x28030001);  // cmplwi r3,1
+        p.word(0x80003268, 0x3C808000);  // lis r4,0x8000
+        p.word(0x8000326C, Program::bc(0x8000326C, 12, 1, 0x8000328C));  // bgt default
+        p.word(0x80003270, 0x38845040);  // addi r4,r4,0x5040
+        p.word(0x80003274, 0x7C05202E);  // lwzx r0,r5,r4
+        p.word(0x80003278, 0x7C0903A6);  // mtctr r0
+        p.word(0x8000327C, 0x4E800420);  // bctr
+        p.word(0x80003280, Program::li(3, 0));
+        p.word(0x80003284, 0x4E800020);
+        p.word(0x80003288, Program::li(3, 1));
+        p.word(0x8000328C, 0x4E800020);
+        p.word(0x80005040, 0x80003280);
+        p.word(0x80005044, 0x80003288);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2);
+    }
     {  // cmplwi r3,1; cmpwi r5,0; bgt: the branch tests r5's compare
         Program p;
         put_be32(p.bytes, 0xE0, 0x80003260);

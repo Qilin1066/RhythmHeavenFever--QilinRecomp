@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "guest.hpp"
+#include "host_gap.hpp"
 
 namespace qilin::rt {
 
@@ -39,9 +40,17 @@ void change_pause(F&& f) {
     g_pause_seq.store(s + 2, std::memory_order_release);
 }
 
+std::atomic<uint64_t> g_slept{0};  // the last gap found, for take_sleep (ns)
 uint64_t host_ns() {
     using namespace std::chrono;
-    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+    static HostGap clock;  // (the computer asleep isn't the game's time: host_gap.hpp)
+    uint64_t gap = 0;
+    const uint64_t ns = clock.read([] { return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()); }, gap);
+    if (gap) g_slept.store(gap, std::memory_order_relaxed);
+    if (gap)
+        std::fprintf(stderr, "qilin_run: the computer slept, or the game was stopped, for %.0f s: the game's clock goes on from where it was\n",
+                     double(gap) / 1e9);
+    return ns;
 }
 uint64_t ticks_of(uint64_t ns) {
     return ns / kNsPerSecond * kTimeBaseHz + ns % kNsPerSecond * kTimeBaseHz / kNsPerSecond;  // no overflow for centuries
@@ -111,6 +120,8 @@ void skip_time_base(uint64_t ticks) {
     std::lock_guard l(g_pause_lock);
     change_pause([ticks] { g_skipped.store(g_skipped.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed); });
 }
+
+uint64_t take_sleep() { return g_slept.exchange(0, std::memory_order_relaxed); }
 
 void freeze_time_base() {
     std::lock_guard l(g_pause_lock);

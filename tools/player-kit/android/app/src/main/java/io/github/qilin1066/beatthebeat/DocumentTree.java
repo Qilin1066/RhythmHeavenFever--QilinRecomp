@@ -3,12 +3,16 @@ package io.github.qilin1066.beatthebeat;
 import android.content.ContentResolver;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
+import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
@@ -32,45 +36,102 @@ final class DocumentTree {
         }
     }
 
+    private static final long LISTING = 60_000;  // how long a folder may take to be listed, in milliseconds
+
     private DocumentTree() {}
 
     static List<Entry> children(ContentResolver resolver, Uri tree, String parent, boolean ignoreHidden) throws IOException {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
+        // A folder kept online may be given in part, with a mark that the rest is still being fetched: taken as it was,
+        // the disc was copied without those files, or had no sys folder.
+        for (long end = SystemClock.elapsedRealtime() + LISTING;;) {
+            try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
+                if (cursor == null) throw new IOException("Cannot read the chosen folder.");
+                Bundle about = cursor.getExtras();
+                String error = about == null ? null : about.getString(DocumentsContract.EXTRA_ERROR);
+                if (error != null) throw new IOException("The chosen folder can't be read whole: " + error);
+                if (about == null || !about.getBoolean(DocumentsContract.EXTRA_LOADING)) return entries(cursor, ignoreHidden);
+            }
+            if (SystemClock.elapsedRealtime() > end)
+                throw new IOException("The app this folder is in is still fetching its list of files. Check your connection, or copy the folder to this device first, then try again.");
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Stopped.");
+            }
+        }
+    }
+
+    // By the columns' names: some apps give their own columns in their own order, whatever is asked for.
+    private static List<Entry> entries(Cursor cursor, boolean ignoreHidden) throws IOException {
         List<Entry> entries = new ArrayList<>();
         Set<String> names = new HashSet<>();
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
-                             Document.COLUMN_SIZE };
-        try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
-            if (cursor == null) throw new IOException("Cannot read the chosen folder.");
-            while (cursor.moveToNext()) {
-                String id = cursor.getString(0), name = cursor.getString(1), mime = cursor.getString(2);
-                if (ignoreHidden && name != null && name.startsWith(".") && !name.equals(".") && !name.equals("..")) continue;
-                if (id == null || id.isEmpty() || mime == null || mime.isEmpty() || name == null || name.isEmpty() ||
-                    name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
-                    throw new IOException("The chosen folder contains an invalid file or directory entry.");
-                if (!names.add(name)) throw new IOException("The chosen folder contains duplicate entries named " + name + ".");
-                long size = cursor.isNull(3) ? -1 : cursor.getLong(3);
-                entries.add(new Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size));
-            }
+        int idAt = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID), nameAt = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME),
+            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE);
+        if (idAt < 0 || nameAt < 0 || mimeAt < 0) throw new IOException("The app this folder is in doesn't list its files. Copy the folder to this device first, then choose it there.");
+        while (cursor.moveToNext()) {
+            String id = cursor.getString(idAt), name = cursor.getString(nameAt), mime = cursor.getString(mimeAt);
+            if (ignoreHidden && name != null && name.startsWith(".") && !name.equals(".") && !name.equals("..")) continue;
+            if (id == null || id.isEmpty() || mime == null || mime.isEmpty() || name == null || name.isEmpty() ||
+                name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
+                throw new IOException("The chosen folder contains an invalid file or directory entry.");
+            // (This device's storage doesn't tell capitals apart: "Art" and "art" would be one folder.)
+            if (!names.add(name.toLowerCase(java.util.Locale.ROOT)))
+                throw new IOException("The chosen folder contains two entries named " + name + " (in capitals or not), which this device can't keep apart.");
+            long size = sizeAt < 0 || cursor.isNull(sizeAt) ? -1 : cursor.getLong(sizeAt);
+            entries.add(new Entry(id, name, Document.MIME_TYPE_DIR.equals(mime), size));
         }
         return entries;
     }
 
+    private static void stopIfAsked() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Stopped.");
+    }
+
     // The bytes of every file under `parent` (as the provider gives their sizes; one it doesn't counts 0).
     static long size(ContentResolver resolver, Uri tree, String parent) throws IOException {
+        return size(resolver, tree, parent, new HashSet<>());
+    }
+
+    private static long size(ContentResolver resolver, Uri tree, String parent, Set<String> seen) throws IOException {
+        if (!seen.add(parent)) throw new IOException("The chosen folder contains a directory loop.");
+        stopIfAsked();
         long total = 0;
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-        String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_MIME_TYPE, Document.COLUMN_SIZE };
-        List<String> folders = new ArrayList<>();
-        try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
-            if (cursor == null) throw new IOException("Cannot read the chosen folder.");
-            while (cursor.moveToNext()) {
-                if (Document.MIME_TYPE_DIR.equals(cursor.getString(1))) folders.add(cursor.getString(0));
-                else if (!cursor.isNull(2)) total += Math.max(0, cursor.getLong(2));
+        for (Entry entry : children(resolver, tree, parent, false))
+            total += entry.folder ? size(resolver, tree, entry.id, seen) : Math.max(0, entry.size);
+        return total;
+    }
+
+    // A chosen file's size, 0 where its provider doesn't say.
+    static long fileSize(ContentResolver resolver, Uri document) {
+        try (Cursor cursor = resolver.query(document, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            int at = cursor == null ? -1 : cursor.getColumnIndex(OpenableColumns.SIZE);
+            return at >= 0 && cursor.moveToFirst() && !cursor.isNull(at) ? Math.max(0, cursor.getLong(at)) : 0;
+        } catch (RuntimeException e) {
+            return 0;
+        }
+    }
+
+    static void copyFile(ContentResolver resolver, Uri document, File target, long interval, LongConsumer progress) throws IOException {
+        byte[] buffer = new byte[1024 * 1024];
+        long copied = 0, expected = fileSize(resolver, document);
+        try (InputStream input = resolver.openInputStream(document)) {
+            if (input == null) throw new IOException("Cannot open the chosen file.");
+            try (OutputStream stream = Files.newOutputStream(target.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
+                for (int size; (size = input.read(buffer)) != -1;) {
+                    stopIfAsked();
+                    stream.write(buffer, 0, size);
+                    long before = copied / interval;
+                    copied += size;
+                    if (copied / interval != before) progress.accept(copied);
+                }
             }
         }
-        for (String folder : folders) total += size(resolver, tree, folder);
-        return total;
+        if (expected > 0 && copied != expected)
+            throw new IOException("The chosen file came through cut short (" + (copied >> 20) + " of " + (expected >> 20)
+                + " MB). Check it is fully downloaded to this device, then try again.");
     }
 
     static long copy(ContentResolver resolver, Uri tree, String parent, File target, long copied, boolean ignoreHidden,
@@ -95,6 +156,7 @@ final class DocumentTree {
                     long written = 0;
                     try (OutputStream stream = Files.newOutputStream(output.toPath(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
                         for (int size; (size = input.read(buffer)) != -1;) {
+                            stopIfAsked();
                             stream.write(buffer, 0, size);
                             long before = copied / interval;
                             copied += size;

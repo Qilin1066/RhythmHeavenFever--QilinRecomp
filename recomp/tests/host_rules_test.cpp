@@ -1,0 +1,153 @@
+// The host side's small rules, without a window, a graphics card or a game: the steady clock's gaps
+// (host_gap.hpp), a sealed cache file (sealed_file.hpp), the renderer's choices (gpu_rules.hpp),
+// threads and memory asked for again (short_memory.hpp), where the window goes and devices of one
+// name (window_place.hpp), Linux's list of controllers (linux_pads.hpp) and a folder's address
+// (folder_url.hpp).
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include "folder_url.hpp"
+#include "gpu_rules.hpp"
+#include "host_gap.hpp"
+#include "linux_pads.hpp"
+#include "sealed_file.hpp"
+#include "short_memory.hpp"
+#include "window_place.hpp"
+
+namespace {
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++g_failures;
+}
+
+void clock_gaps() {
+    constexpr uint64_t kMs = 1'000'000, kSecond = 1'000'000'000;
+    qilin::rt::HostGap clock;
+    uint64_t host = 50 * kSecond, gap = 1;
+    const auto read = [&] { return clock.read([&] { return host; }, gap); };
+    check(read() == 50 * kSecond && gap == 0, "the first reading is the host's, and no gap");
+    host += 1900 * kMs;
+    check(read() == 50 * kSecond + 1900 * kMs && gap == 0, "a stall under two seconds stays in the clock");
+    host += 3600 * kSecond;
+    const uint64_t woke = read();
+    check(woke == 50 * kSecond + 1901 * kMs && gap == 3600 * kSecond - kMs, "an hour asleep is a millisecond");
+    host += 5 * kMs;
+    check(read() == woke + 5 * kMs && gap == 0, "and the clock goes on from there");
+    host -= 2 * kMs;
+    check(read() >= woke, "a host clock a little behind never takes it back past a published reading");
+}
+
+void seals() {
+    using qilin::rt::sealed;
+    using qilin::rt::unsealed;
+    const std::string bytes = "a pipeline cache, not a multiple of eight";
+    std::string file = sealed(bytes);
+    check(file.size() == bytes.size() + qilin::rt::kSealBytes && unsealed(file) == bytes, "a sealed file gives its bytes back");
+    check(unsealed(sealed("")) == "", "an empty one too");
+    check(!unsealed(std::string_view(file).substr(0, file.size() - 1)), "cut short: refused");
+    check(!unsealed(std::string_view(file).substr(0, 12)), "cut within the seal: refused");
+    check(!unsealed(file + "x"), "longer: refused");
+    bool all = true;
+    for (size_t i = qilin::rt::kSeal.size(); i < file.size(); ++i) {
+        if (i >= 24 && i < 32) continue;  // the spare zeros
+        file[i] = char(file[i] ^ 0x10);
+        all &= !unsealed(file);
+        file[i] = char(file[i] ^ 0x10);
+    }
+    check(all, "any changed byte of the length, the hash or the contents: refused");
+    check(unsealed(bytes) == bytes, "a file an earlier version wrote is taken as it is");
+}
+
+void renderer_rules() {
+    namespace gx = qilin::rt::gx;
+    check(gx::gpu_rank(true, 4) > gx::gpu_rank(false, 2), "the card named in the settings is first");
+    check(gx::gpu_rank(false, 2) > gx::gpu_rank(false, 1) && gx::gpu_rank(false, 1) > gx::gpu_rank(false, 3) &&
+              gx::gpu_rank(false, 3) > gx::gpu_rank(false, 4),
+          "then a card of its own, the processor's, a virtual one, and a software renderer last");
+    check(gx::overlay_layer("VK_LAYER_VALVE_steam_overlay_64") && gx::overlay_layer("vk_layer_obs_hook"), "overlays by name, any case");
+    check(!gx::overlay_layer("VK_LAYER_KHRONOS_validation") && !gx::overlay_layer("VK_LAYER_NV_optimus") && !gx::overlay_layer(""),
+          "other layers stay");
+
+    using Next = gx::SurfaceWait::Next;
+    gx::SurfaceWait wait;
+    check(wait.lost(1000) == Next::Try && wait.lost(1100) == Next::Wait && wait.lost(1250) == Next::Try,
+          "a lost surface is asked for at once, then every quarter second");
+    check(wait.lost(9'000'000) == Next::Try, "hours asleep meanwhile count as a second");
+    Next next = Next::Try;
+    uint64_t now = 9'000'000, tries = 0;
+    for (; next != Next::GiveUp && now < 9'100'000; now += 50) {
+        next = wait.lost(now + 50);
+        tries += next == Next::Try;
+    }
+    check(next == Next::GiveUp && now > 9'027'000 && now < 9'031'000 && tries > 50, "given up after half a minute of tries");
+    wait.shown();
+    check(wait.lost(9'200'000) == Next::Try, "a picture shown: the next loss starts afresh");
+
+    gx::BlockSpace block(1024);
+    const auto a = block.take(100, 1), b = block.take(200, 256), c = block.take(300, 64);
+    check(a == 0u && b == 256u && c == 512u, "images at their alignment, first fit");
+    check(block.take(100, 4) == 100u, "a gap before an aligned one is used");
+    check(!block.take(300, 1), "none where the ranges are too small");
+    block.give(256, 200), block.give(100, 100), block.give(0, 100), block.give(512, 300);
+    check(block.empty() && block.ranges() == 1 && block.take(1024, 256) == 0u, "given back in any order: one range again");
+    check(!gx::BlockSpace(0).take(1, 1) && !block.take(1, 1), "a full block and an empty one have no room");
+}
+
+std::atomic<bool> g_ran{false};
+void threads() {
+    int value = 0;
+    std::thread t = qilin::rt::needed_thread([&value] { value = 7; });
+    t.join();
+    check(value == 7, "a needed thread runs its body");
+    check(qilin::rt::started_aside("test", [] { g_ran = true; }), "one the game can go without starts");
+    for (int i = 0; i < 500 && !g_ran; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(g_ran, "and runs");
+}
+
+void windows_and_names() {
+    using qilin::rt::Area;
+    using qilin::rt::place_on_screen;
+    const std::vector<Area> displays{{0, 0, 1920, 1080}, {-1280, 0, 1280, 1024}};
+    check(place_on_screen({100, 100, 854, 480}, displays) && place_on_screen({-1200, 50, 854, 480}, displays), "on either display");
+    check(!place_on_screen({2000, 100, 854, 480}, displays), "not on a display unplugged since");
+    check(!place_on_screen({1800, 100, 854, 480}, displays), "not with only its corner showing");
+    check(!place_on_screen({100, -40, 854, 480}, displays), "not with its title bar above the display");
+    check(!place_on_screen({0, 0, 854, 480}, {}), "not without a display");
+    using V = std::vector<std::string>;
+    check(qilin::rt::numbered_names({"Headset", "Speakers", "Headset", "Headset"}) == V{"Headset", "Speakers", "Headset (2)", "Headset (3)"},
+          "devices of one name are told apart, the first by its plain name");
+}
+
+void pads_and_addresses() {
+    const auto pads = qilin::rt::listed_pads(
+        "I: Bus=0003 Vendor=045e Product=028e Version=0114\nN: Name=\"Microsoft X-Box 360 pad\"\nH: Handlers=event7 js0 \n"
+        "B: EV=20000b\nB: KEY=7cdb000000000000 0 0 0 0\n\n"
+        "I: Bus=0003 Vendor=1b1c Product=1b13 Version=0111\nN: Name=\"A \"gaming\" keyboard\"\nH: Handlers=sysrq kbd event3 js1 \n"
+        "B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe\n\n"
+        "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
+    check(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7",
+          "Linux's list: the gamepad, not a keyboard that says it is a joystick, nor a mouse");
+    check(qilin::rt::listed_pads("").empty() && qilin::rt::listed_pads("N: Name=\"\nH: Handlers=js0").empty(), "an empty or broken list: none");
+    using qilin::rt::folder_url;
+    check(folder_url("/home/a b/qilin") == "file:///home/a%20b/qilin", "a folder with a space");
+    check(folder_url("C:\\Users\\Zo\xC3\xAB\\qilin") == "file:///C:/Users/Zo%C3%AB/qilin", "Windows' drive, a name beyond ASCII");
+    check(folder_url("\\\\server\\share") == "file://server/share", "a network share");
+}
+}  // namespace
+
+int main() {
+    clock_gaps();
+    seals();
+    renderer_rules();
+    threads();
+    windows_and_names();
+    pads_and_addresses();
+    std::puts(g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}

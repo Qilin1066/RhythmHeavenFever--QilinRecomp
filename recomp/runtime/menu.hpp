@@ -83,6 +83,10 @@ private:
     void bind(int control, unsigned kind, uint32_t pad, const std::string& key);
     void save();
     void request_capture();
+    void request_screenshot();  // F12
+    void screenshot_tick();
+    void save_screenshot(std::vector<uint8_t> rgba, uint32_t width, uint32_t height);
+    void show_banner(std::string text);
     void capture_tick();
     void finish_capture(bool exiting = false);
 
@@ -102,6 +106,7 @@ private:
     bool wait_release_ = false;   // after one was taken: the mouse and the pad's navigation back once it's let go
     std::string note_;            // said under the table (what moved where)
     std::string report_note_;     // said under "Write a report"
+    std::string details_note_;    // said under "Open the data folder" and "Copy details"
     // Save recovery: the backups as last listed (save_history.hpp), and why a restore wasn't asked for.
     std::vector<SaveBackup> save_history_;
     bool history_loaded_ = false;
@@ -112,6 +117,7 @@ private:
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place until banner_until_).
     unsigned frames_wanted_ = 0;
+    uint64_t shot_since_ = 0;  // F12: when the picture was asked for (SDL ticks; 0: none is)
     qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file thread)
     std::string banner_;
     uint64_t banner_until_ = 0;

@@ -46,6 +46,8 @@ using compressed::Result;
 constexpr uint32_t kBootSize = 0x440, kBi2Offset = 0x440, kBi2Size = 0x2000, kApploaderOffset = 0x2440;
 constexpr uint32_t kDolHeaderSize = 0x100;
 constexpr uint32_t kMaxSystemFile = 64u << 20;  // more than any apploader, DOL or FST the console can load
+constexpr size_t kMaxPathBytes = 4096;           // one file's path on the disc; more is a damaged table
+constexpr size_t kMaxPathsBytes = 64u << 20;     // all of them together (directories in directories, long names)
 constexpr size_t kPiece = 4u << 20;             // what a file is copied in
 
 uint32_t be32(const uint8_t* p) { return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 | uint32_t{p[2]} << 8 | uint32_t{p[3]}; }
@@ -183,10 +185,13 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
     std::vector<Item> items;
     std::vector<std::pair<uint32_t, fs::path>> open{{count, fs::path()}};  // directories being walked: their end, their path
     std::vector<std::set<std::string>> seen(1);
+    std::vector<size_t> lengths{0};  // of the open directories' paths, in bytes
+    size_t paths = 0;                // of all paths so far
     for (uint32_t i = 1; i < count; ++i) {
         while (open.size() > 1 && open.back().first <= i) {
             open.pop_back();
             seen.pop_back();
+            lengths.pop_back();
         }
         const uint8_t* e = fst.data() + size_t{i} * 12;
         const uint32_t name_at = be32(e) & 0xFFFFFF;
@@ -199,6 +204,11 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
         if (!host_safe(name)) return fail(std::format("its file system table names a file \"{}\", which can't be a file's name here", name));
         if (!seen.back().insert(lower(name)).second)
             return fail(std::format("its file system table has two entries called \"{}\" in one folder", name));
+        const size_t path_bytes = lengths.back() + 1 + name.size();
+        if (path_bytes > kMaxPathBytes)
+            return fail(std::format("its file system table's entry {} has a path longer than {} bytes", i, kMaxPathBytes));
+        paths += path_bytes;
+        if (paths > kMaxPathsBytes) return fail("its file system table's paths are impossibly long together: it is damaged");
         Item item;
         item.directory = e[0] == 1;
         item.path = open.back().second / name;
@@ -208,6 +218,7 @@ Result<std::vector<Item>> parse_fst(std::span<const uint8_t> fst, unsigned shift
                 return fail(std::format("its file system table's directory {} is malformed", name));
             open.emplace_back(next, item.path);
             seen.emplace_back();
+            lengths.push_back(path_bytes);
         } else {
             item.offset = uint64_t{be32(e + 4)} << shift;
             item.size = be32(e + 8);

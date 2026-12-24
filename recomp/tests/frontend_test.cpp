@@ -254,6 +254,55 @@ void test_cfg() {
     check(!Cfg::is_terminator(ppc::decode(0x42800009u)), "bcl 20,0,+8 (a call) doesn't");
 }
 
+// Images with bytes changed at random (a fixed seed): opened or refused, never a crash, a read
+// out of place or gigabytes of tables; and sizes no disc has, refused by name.
+void test_damaged_images(const fs::path& root) {
+    namespace t = compressed::testing;
+    const Cube cube = make_cube();
+    const t::Spec specs[] = {{.rvz = true, .method = 5}, {.rvz = false, .method = 0}};
+    std::vector<std::pair<Bytes, bool>> images;  // the image; whether its headers have hashes
+    images.emplace_back(t::write_ciso(cube.iso, 0x8000), false);
+    images.emplace_back(t::write_gcz(cube.iso, 0x4000), false);
+    for (const t::Spec& spec : specs) images.emplace_back(t::write_wia(t::gamecube_sample(), spec), true);
+    std::mt19937 random(20261224);
+    for (const auto& [image, hashed] : images)
+        for (int round = 0; round < 200; ++round) {
+            Bytes b = image;
+            for (uint32_t n = random() % 4 + 1; n; --n) b[random() % (round % 2 ? b.size() : 0x140)] = static_cast<uint8_t>(random());
+            if (round % 5 == 0) b.resize(random() % b.size());
+            else if (hashed) t::rehash(b);
+            const auto opened = compressed::Image::open(t::reader(b), b.size());
+            if (!opened) {
+                check(!opened.error().empty(), "a refused image says why");
+                continue;
+            }
+            Bytes part(0x9000);
+            const uint64_t size = opened->disc_size();
+            for (const uint64_t at : {uint64_t{0}, uint64_t{0x7FF1}, size / 2}) (void)opened->read_disc(at, part);
+        }
+    {
+        Bytes b = t::write_gcz(cube.iso, 0x4000);
+        b[21] = 0x10;  // 2^44 bytes
+        const auto opened = compressed::Image::open(t::reader(b), b.size());
+        check(!opened && opened.error().contains("more than any disc holds"), "a GCZ of 17 TB is refused");
+    }
+    {
+        Bytes b = t::write_wia(t::gamecube_sample(), specs[0]);
+        put32(b, 0x48 + 0xC4, 0x00FFFFFF);
+        t::rehash(b);
+        const auto opened = compressed::Image::open(t::reader(b), b.size());
+        check(!opened && opened.error().contains("has room for"), "an RVZ of 16 million chunks is refused");
+    }
+    // The file system table of a plain image.
+    for (int round = 0; round < 25; ++round) {
+        Bytes b = cube.iso;
+        for (int n = 0; n < 3; ++n) b[0x6000 + random() % 0x100] = static_cast<uint8_t>(random());
+        spill(root / "damaged.iso", b);
+        const Extracted e = extract_image(root / "damaged.iso", root / ("from-damaged-" + std::to_string(round)));
+        check(e.code == 0 || !e.message.empty(), "a damaged table says why");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -264,6 +313,7 @@ int main() {
     failures += compressed::testing::run_compressed_disc_tests();
     test_gamecube_images(root);
     test_wii_images(root);
+    test_damaged_images(root);
     test_cfg();
     fs::remove_all(reachable(root), ec);
     if (failures) std::fprintf(stderr, "frontend_test: %d failed\n", failures);

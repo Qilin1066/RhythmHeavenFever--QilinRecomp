@@ -43,6 +43,7 @@
 #include "restart.hpp"
 #include "save_history.hpp"
 #include "settings.hpp"
+#include "short_memory.hpp"
 #include "threads.hpp"
 #if !defined(QILIN_IOS) && !defined(QILIN_HEADLESS_ONLY)
 #include <SDL3/SDL_messagebox.h>
@@ -141,6 +142,7 @@ void start_time_limit() {
         std::fprintf(stderr, "qilin_run: QILIN_RUN_SECONDS=%s isn't a whole number of seconds from 1 to 31622400: no time limit\n", v);
         return;
     }
+    try {
     std::thread([seconds] {
         // The game's time: a pause for the settings menu doesn't count.
         const uint64_t until = rt::time_base() + uint64_t(seconds) * rt::kTimeBaseHz;
@@ -161,6 +163,9 @@ void start_time_limit() {
         rt::report_stats();
         end(3);
     }).detach();
+    } catch (const std::system_error&) {
+        std::fprintf(stderr, "qilin_run: the system gives no thread for QILIN_RUN_SECONDS: no time limit\n");
+    }
 }
 
 [[noreturn]] void run_game(rt::Context& c);
@@ -244,6 +249,7 @@ int main(int argc, char** argv) {
     };
     rt::set_thread_role("the main thread");
     rt::install_crash_handler();
+    rt::watch_memory();
     // The extracted disc's folder (Dolphin: Extract Entire Disc) gives the
     // game and its files; main.dol alone runs until the game reads the disc.
     const std::filesystem::path arg = native_path(argv[1]);

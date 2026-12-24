@@ -47,6 +47,11 @@ with zipfile.ZipFile(a.kit) as z:
     assert game.get(ns + 'process') != restart.get(ns + 'process')
     activity = z.read(top + 'app/src/main/java/io/github/qilin1066/beatthebeat/GameActivity.java').decode()
     assert re.search(r'\bint restartGame\(\)', activity), 'GameActivity.restartGame() is missing'
+    # A copy or a build goes on while the player is in another app: Android refuses the service without these.
+    asked = {x.get(ns + 'name').rsplit('.', 1)[-1] for x in manifest.findall('uses-permission')}
+    assert {'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC', 'POST_NOTIFICATIONS', 'WAKE_LOCK'} <= asked, asked
+    service = next(x for x in manifest.iter('service') if x.get(ns + 'name') == '.WorkService')
+    assert service.get(ns + 'foregroundServiceType') == 'dataSync' and service.get(ns + 'exported') == 'false', service.attrib
     gradle = z.read(top + 'app/build.gradle').decode()
     assert "getOrElse('arm64-v8a') }" in gradle and 'minSdk 33' in gradle  # arm64-v8a unless -PqilinAbi says
     assert "applicationId 'io.github.qilin1066.beatthebeat'" in gradle

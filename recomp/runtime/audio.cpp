@@ -298,112 +298,101 @@ uint32_t sample_memory(uint32_t phys, uint32_t pb_addr) {
     unsupported("sample data outside MEM1 and MEM2", pb_addr);
 }
 
-// A voice's sample source: decodes one sample at a time, following loops, as
-// the DSP's accelerator does.
+// A voice's samples, one at a time, from its parameter block at p. Addresses count the format's units:
+// nibbles, bytes or 16-bit words; one outside MEM1 and MEM2 stops the game (sample_memory).
+// ADPCM is Nintendo's DSP-ADPCM: frames of 16 nibbles, two for a predictor and a scale and 14 samples,
+// each predicted from the two samples before. PCM goes through the block's gain and coefficients, and
+// wraps where ADPCM saturates; with the library's gains (0x0800 for 16 bits, 0x0100 for 8) and no
+// coefficients it comes out as it is.
+// The sample at the end address is played, and then the end is handled at once: the voice stops, or
+// starts again at its loop address. An end address on a frame's header counts when the header is
+// reached, without reading it: it may lie past the sound. No header is ever played. At a loop the predictor and the history are the block's loop words; a
+// stream's history goes on, since what follows in its buffer is the same sound's next part.
 struct Source {
-    uint32_t pb_addr;
-    uint16_t format;
-    uint32_t cur, end, loop;
-    bool looping, stream, ended = false;
-    int16_t coefs[16];
-    uint16_t gain, ps;
-    int16_t yn1, yn2;
+    bool ended = false;  // the voice came to its end without a loop
 
-    explicit Source(uint32_t p) : pb_addr(p) {
-        format = peek16(p + pb::kFormat);
-        if (format != pb::kAdpcm && format != pb::kPcm16 && format != pb::kPcm8) unsupported("a sample format", p);
-        cur = half_pair(p + pb::kCurAddr), end = half_pair(p + pb::kEndAddr), loop = half_pair(p + pb::kLoopAddr);
-        looping = peek16(p + pb::kLoopFlag) != 0;
-        stream = peek16(p + pb::kType) == pb::kTypeStream;
-        for (unsigned i = 0; i < 16; ++i) coefs[i] = int16_t(peek16(p + pb::kAdpcmCoefs + 2 * i));
-        gain = peek16(p + pb::kGain);
-        ps = peek16(p + pb::kPredScale);
-        yn1 = int16_t(peek16(p + pb::kYn1)), yn2 = int16_t(peek16(p + pb::kYn2));
+    explicit Source(uint32_t p)
+        : pb_(p), format_(peek16(p + pb::kFormat)), start_(half_pair(p + pb::kLoopAddr)),
+          end_(half_pair(p + pb::kEndAddr)), at_(half_pair(p + pb::kCurAddr)),
+          gain_(peek16(p + pb::kGain)), predictor_(peek16(p + pb::kPredScale)),
+          y1_(int16_t(peek16(p + pb::kYn1))), y2_(int16_t(peek16(p + pb::kYn2))) {
+        if (format_ != pb::kAdpcm && format_ != pb::kPcm16 && format_ != pb::kPcm8) unsupported("a sample format", p);
+        for (unsigned i = 0; i < 16; ++i) coefs_[i] = int16_t(peek16(p + pb::kAdpcmCoefs + 2 * i));
     }
-    // PCM through the accelerator: the sample times the PB's gain, plus the
-    // predictor's two terms (each shifted on its own), wrapping to 16 bits,
-    // as ADPCM's history is kept. The shift is the format's gain scale: 11
-    // for PCM16 (AX's gain 0x0800 is 1.0), none for PCM8, whose byte is signed
-    // (AX's gain 0x0100 puts it in the high byte: 0x80 is -32768).
-    // AX zeroes the coefficients for PCM, so with its gains the sample comes
-    // out as stored; a voice given another gain is scaled by it, as on the
-    // console, where before the gain was ignored.
-    int16_t pcm(int64_t x, unsigned shift) {
-        const unsigned pred = (ps >> 4) & 7;
-        const int64_t v = ((int64_t(gain) * x) >> shift) + ((int64_t(coefs[2 * pred]) * yn1) >> shift) +
-                          ((int64_t(coefs[2 * pred + 1]) * yn2) >> shift);
-        const int16_t s = int16_t(uint16_t(v));
-        yn2 = yn1, yn1 = s;
-        return s;
+
+    // The next sample; silence once the voice has ended.
+    int16_t next() {
+        // A voice may start on a header, and if it ends on that one, its loop may too. If the loop also
+        // ends where it starts, there is nothing in it to play.
+        for (int i = 0; i < 2 && !ended && at_header(); ++i) skip_header();
+        if (at_header()) ended = true;
+        if (ended) return 0;
+        const int16_t y = decode();
+        y2_ = y1_, y1_ = y;
+        const bool last = at_ == end_;
+        ++at_;
+        if (last) finish();
+        else if (at_header()) skip_header();
+        return y;
     }
-    // The end: a sound stops; a loop goes on from the loop address with the loop context.
-    void wrap() {
-        if (!looping) {
+
+    // The place, the predictor and the history, into the block.
+    void write_back() const {
+        put_half_pair(pb_ + pb::kCurAddr, at_);
+        poke16(pb_ + pb::kPredScale, predictor_);
+        poke16(pb_ + pb::kYn1, uint16_t(y1_));
+        poke16(pb_ + pb::kYn2, uint16_t(y2_));
+    }
+
+private:
+    uint8_t byte_at(uint32_t address) const { return peek8(sample_memory(address, pb_)); }
+    uint16_t word_at(uint32_t address) const {  // (one past 32 bits as a byte address is no memory either)
+        return peek16(sample_memory(address < 0x80000000u ? address * 2 : UINT32_MAX, pb_));
+    }
+
+    int16_t decode() const {
+        const unsigned pair = ((predictor_ >> 4) & 7u) * 2;
+        const int64_t from_y1 = int64_t(coefs_[pair]) * y1_, from_y2 = int64_t(coefs_[pair + 1]) * y2_;
+        if (format_ == pb::kAdpcm) {
+            const uint8_t two = byte_at(at_ / 2);
+            const int nibble = (at_ & 1u) != 0 ? two & 15 : two >> 4;
+            const int n = nibble < 8 ? nibble : nibble - 16;
+            return clamp16((int64_t(n) << (predictor_ & 15u)) + ((1024 + from_y1 + from_y2) >> 11));
+        }
+        const bool wide = format_ == pb::kPcm16;
+        const int16_t x = wide ? int16_t(word_at(at_)) : int16_t(int8_t(byte_at(at_)));
+        const unsigned shift = wide ? 11 : 0;
+        // (Each term is rounded down by itself.)
+        return int16_t(uint16_t(((int64_t(gain_) * x) >> shift) + (from_y1 >> shift) + (from_y2 >> shift)));
+    }
+
+    bool at_header() const { return format_ == pb::kAdpcm && at_ % 16 == 0; }
+    void skip_header() {
+        if (end_ - at_ < 2) return finish();  // the end address is one of the header's two
+        predictor_ = byte_at(at_ / 2) & 0x7F;
+        at_ += 2;
+    }
+
+    // Past the end: again from the loop's start, or no more.
+    void finish() {
+        at_ = start_;
+        if (peek16(pb_ + pb::kLoopFlag) == 0) {
             ended = true;
             return;
         }
-        cur = loop;
-        // The loop context: the predictor and scale at the loop start,
-        // and for a sound its history there. A stream's history isn't
-        // taken (the DSP checks the PB's type): its ring buffer goes on
-        // from the end to the start in one piece of sound, so the history
-        // is the samples just decoded, which the loop's history (set for
-        // the stream's start) is not. Before, each wrap of a stream's
-        // ring put that history in: a click at every turn of the buffer.
-        ps = peek16(pb_addr + pb::kLoopPredScale);
-        if (!stream) yn1 = int16_t(peek16(pb_addr + pb::kLoopYn1)), yn2 = int16_t(peek16(pb_addr + pb::kLoopYn2));
+        predictor_ = peek16(pb_ + pb::kLoopPredScale);
+        if (peek16(pb_ + pb::kType) == pb::kTypeStream) return;
+        y1_ = int16_t(peek16(pb_ + pb::kLoopYn1));
+        y2_ = int16_t(peek16(pb_ + pb::kLoopYn2));
     }
-    int16_t next() {
-        if (ended) return 0;
-        int16_t s = 0;
-        switch (format) {
-        case pb::kAdpcm: {
-            // DSP-ADPCM: 8-byte frames, a header byte (predictor, scale) then
-            // 14 four-bit samples. Nibble addresses; a frame's first two
-            // nibbles are its header. An end address on a header's nibbles
-            // (no sample there) ends at the header: before, the header's skip
-            // stepped over it, and the voice played on through memory until
-            // it left MEM1 and stopped the game.
-            if ((cur & 15) == 0 && (end == cur || end == cur + 1)) {
-                wrap();
-                if (ended) return 0;
-                if ((cur & 15) == 0 && (end == cur || end == cur + 1)) {  // a loop onto the same header: silence
-                    ended = true;
-                    return 0;
-                }
-            }
-            if ((cur & 15) == 0) {
-                ps = peek8(sample_memory(cur >> 1, pb_addr)) & 0x7F;  // (the register keeps seven bits)
-                cur += 2;
-            }
-            const uint8_t byte = peek8(sample_memory(cur >> 1, pb_addr));
-            int nibble = (cur & 1) ? byte & 15 : byte >> 4;
-            if (nibble >= 8) nibble -= 16;
-            const unsigned pred = (ps >> 4) & 7;
-            const int64_t v = (int64_t(nibble * (1 << (ps & 15))) << 11) + 1024 + int64_t(coefs[2 * pred]) * yn1 +
-                              int64_t(coefs[2 * pred + 1]) * yn2;
-            s = clamp16(v >> 11);
-            yn2 = yn1, yn1 = s;
-            break;
-        }
-        case pb::kPcm16: s = pcm(int16_t(peek16(sample_memory(cur * 2, pb_addr))), 11); break;
-        // PCM8 is signed: with AX's gain 0x0100 an unsigned byte wrapped to the same sample, but
-        // with any other gain a negative one came out near full scale of the other sign.
-        default: s = pcm(int8_t(peek8(sample_memory(cur, pb_addr))), 0); break;
-        }
-        if (cur == end) {
-            wrap();
-        } else {
-            ++cur;
-        }
-        return s;
-    }
-    void write_back() const {
-        put_half_pair(pb_addr + pb::kCurAddr, cur);
-        poke16(pb_addr + pb::kPredScale, ps);
-        poke16(pb_addr + pb::kYn1, uint16_t(yn1));
-        poke16(pb_addr + pb::kYn2, uint16_t(yn2));
-    }
+
+    uint32_t pb_;
+    uint16_t format_;
+    uint32_t start_, end_, at_;
+    uint16_t gain_;
+    uint16_t predictor_;  // the scale in bits 0-3, the pair of coefficients in 4-6
+    int16_t y1_, y2_;     // the last sample and the one before
+    int16_t coefs_[16];
 };
 
 // APPROX: the DSP's polyphase filter (its coefficient tables are in the DSP's

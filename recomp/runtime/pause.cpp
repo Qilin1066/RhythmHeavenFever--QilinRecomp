@@ -26,6 +26,7 @@ constexpr unsigned kForBackground = 2;
 #if defined(QILIN_IOS)
 constexpr unsigned kForInterruption = 4;
 #endif
+constexpr unsigned kForFocus = 8;
 unsigned g_askers = 0;
 
 void ask(unsigned who, bool on) {
@@ -41,6 +42,7 @@ void ask(unsigned who, bool on) {
 }  // namespace
 
 void request_pause(bool on) { ask(kForMenu, on); }
+void request_focus_pause(bool on) { ask(kForFocus, on); }
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 void request_background_pause(bool on) { ask(kForBackground, on); }
 #endif

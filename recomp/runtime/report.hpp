@@ -64,6 +64,9 @@ inline void (*g_last_words)() = nullptr;
 // parts that end the program with std::_Exit and don't link machine.cpp themselves (native.cpp
 // in the unit tests). Null where there is no copy.
 inline void (*g_flush_log)() = nullptr;
+// Called last, once a crash's report is written: Windows' box for a player who started the game
+// without the launcher (host_end.cpp). Null where nobody is to be shown one.
+inline void (*g_show_crash)() = nullptr;
 // The game, its version and the platform (run.cpp: "Beat the Beat: Rhythm Paradise QilinRecomp
 // 0.21.5 (Windows x86-64)"), the log's first line and named in a crash's and a stop's report: one
 // sent on its own says which build it came from.

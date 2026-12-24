@@ -13,6 +13,9 @@ namespace qilin::rt {
 
 // The main thread: ask for the pause, or end it.
 void request_pause(bool on);
+// The main thread: another window has the focus and the settings ask to pause then (pause_unfocused).
+// Apart from the menu's: the game parks while either asks.
+void request_focus_pause(bool on);
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 // The main thread, on iPadOS and Android: the app went to the background
 // (true) or came back (false). Apart from the menu's: the game parks while

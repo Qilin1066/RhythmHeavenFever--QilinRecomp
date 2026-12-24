@@ -15,6 +15,8 @@ namespace qilin::rt::gx {
 // Creates the renderer on the window (on the main thread) and makes it GX's
 // sink. False, with the reason on stderr, if Vulkan 1.3 or a feature the
 // renderer needs is missing: there is no fallback.
+// Why init_vulkan failed, for the player.
+std::string init_problem();
 bool init_vulkan(SDL_Window* window);
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
@@ -75,6 +77,12 @@ void present_paused();
 // While the game is parked: the settings' internal resolution, anisotropic
 // filtering and vsync take effect.
 void apply_display_settings();
+// What the graphics card had no memory for (an internal resolution, SMAA, FSR), for the menu;
+// empty: nothing.
+std::string graphics_memory_note();
+// Other programs' overlays and recorders kept out of the game, before init_vulkan (the start file
+// of a game that didn't start last time: run.cpp; QILIN_VULKAN_LAYERS=off asks for it itself).
+void leave_out_overlays();
 // ---- F9's capture for a report (menu.cpp) ----
 // A picture as RGBA8 rows, top first: the EFB's display copy, at the
 // internal resolution (as QILIN_FRAME_DUMP writes them).

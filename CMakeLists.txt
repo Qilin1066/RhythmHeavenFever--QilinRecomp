@@ -169,8 +169,8 @@ set_target_properties(qilin_compressed PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # miniz's notice at the top of miniz.c are in ${libchdr_SOURCE_DIR}).
 set(QILIN_ZSTD_LICENSE "${CMAKE_BINARY_DIR}/_deps/zstd-LICENSE.txt")
 if(NOT EXISTS "${QILIN_ZSTD_LICENSE}")
-    file(DOWNLOAD https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE "${QILIN_ZSTD_LICENSE}"
-         EXPECTED_HASH SHA256=7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8)
+    qilin_fetch_file(https://raw.githubusercontent.com/facebook/zstd/v1.5.7/LICENSE
+                     7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8 "${QILIN_ZSTD_LICENSE}")
 endif()
 
 # ---- Recompiler core ----
@@ -284,8 +284,9 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/bot.cpp
     recomp/runtime/report.cpp
     recomp/runtime/restart.cpp
+    recomp/runtime/short_memory.cpp
 )
-set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
+set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
                            recomp/runtime/capture.cpp recomp/runtime/fsr_constants.cpp)
 # AMD's FSR 1 header, built for the CPU as its sample does: its warnings aren't ours.
@@ -399,7 +400,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # The shaders: GLSL in recomp/runtime/shaders, SPIR-V headers
     # (uint32_t arrays) in its spirv folder, and the GLSL's SHA-256
     # (line endings normalised) in spirv/sources.sha256.
-    set(QILIN_SHADERS gx.vert gx.frag gx_ztex.frag copy.vert copy.frag clear.frag present.vert crt.frag)
+    set(QILIN_SHADERS gx.vert gx.frag gx_ztex.frag copy.vert copy.frag clear.frag present.vert crt.frag plain.frag)
     set(QILIN_SHADER_SRC "${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime/shaders")
     set(QILIN_SHADER_DIR "${QILIN_SHADER_SRC}/spirv")
     # The passes before the picture is shown (settings: smaa, fsr): SMAA 1x's
@@ -945,6 +946,10 @@ add_executable(qilin_settings_test recomp/tests/settings_test.cpp recomp/runtime
 target_include_directories(qilin_settings_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_settings_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
 add_test(NAME qilin_settings_test COMMAND qilin_settings_test)
+add_executable(qilin_host_rules_test recomp/tests/host_rules_test.cpp recomp/runtime/short_memory.cpp)
+target_include_directories(qilin_host_rules_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_host_rules_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_host_rules_test COMMAND qilin_host_rules_test)
 add_executable(qilin_save_history_test recomp/tests/save_history_test.cpp recomp/runtime/save_history.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_save_history_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_save_history_test PRIVATE qilin_runtime qilin_warnings)

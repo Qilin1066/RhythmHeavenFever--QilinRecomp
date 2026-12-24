@@ -214,7 +214,18 @@ Say "  The disc is a supported one ($($DolSha256[$hash]))."
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $StepDir | Out-Null
 Set-Content -LiteralPath $Log -Encoding UTF8 -Value "$GameName installation, $(Get-Date -Format s)"
-$parallel = @('--parallel'); if ($Jobs -gt 0) { $parallel = @('--parallel', "$Jobs") }
+# How many files to compile at once: one for each processor, and no more than the free memory holds
+# at 800 MB each (the largest file's figure, tools/player-kit/games.sh). -Jobs and
+# CMAKE_BUILD_PARALLEL_LEVEL win.
+if ($Jobs -le 0 -and $env:CMAKE_BUILD_PARALLEL_LEVEL -match '^[1-9]\d{0,3}$') { $Jobs = [int]$env:CMAKE_BUILD_PARALLEL_LEVEL }
+if ($Jobs -le 0) {
+    $Jobs = [Environment]::ProcessorCount
+    try {
+        $room = [int][math]::Floor((Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).FreePhysicalMemory / 1KB / 800)
+        $Jobs = [math]::Max(1, [math]::Min($Jobs, $room))
+    } catch { }  # the memory isn't known: the processors alone decide
+}
+$parallel = @('--parallel', "$Jobs")
 $tools = Join-Path $Work 'tools'; $game = Join-Path $Work 'game'; $gen = Join-Path $Work 'gen-rt'; $symbols = Join-Path $Work 'pal_symbols.txt'
 
 Step 'Building the recompiler (1 of 4)'

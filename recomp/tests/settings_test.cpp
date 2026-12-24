@@ -4,9 +4,13 @@
 // settings menu and a setting written under the wrong section (settings.hpp), and the profile's
 // counters noted from two threads at once.
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -125,6 +129,68 @@ void wrong_section() {
     check(p.empty(), "in its own section it reads");
 }
 
+void new_settings() {
+    using qilin::rt::Settings;
+    const auto read = [](const std::string& text, std::vector<std::string>& problems) {
+        std::istringstream in(text);
+        Settings s;
+        problems.clear();
+        qilin::rt::parse_settings_keeping_going(in, s, problems);
+        return s;
+    };
+    std::vector<std::string> problems;
+    const Settings usual;
+    check(!usual.pause_unfocused && !usual.pause_asleep && !usual.pause_on_disconnect && usual.window_width == 0 && usual.window_x == Settings::kCentred,
+          "an existing player's file without the new settings plays as before");
+    Settings s;
+    s.window_width = 1281, s.window_height = 721, s.window_x = -1500, s.window_y = 40;
+    s.window_maximized = s.pause_unfocused = s.pause_asleep = s.pause_on_disconnect = true;
+    const Settings back = read(qilin::rt::settings_text(s), problems);
+    check(problems.empty() && back.window_width == 1281 && back.window_height == 721 && back.window_x == -1500 && back.window_y == 40 &&
+              back.window_maximized && back.pause_unfocused && back.pause_asleep && back.pause_on_disconnect,
+          "the window's place and the pauses come back from the file");
+    const Settings centred = read(qilin::rt::settings_text(usual), problems);
+    check(problems.empty() && centred.window_x == Settings::kCentred && centred.window_y == Settings::kCentred, "center comes back as center");
+    for (const char* bad : {"[display]\nwindow_x = left\n", "[display]\nwindow_x = 99999\n", "[display]\nwindow_width = 5\n"}) {
+        const Settings t = read(bad, problems);
+        check(problems.size() == 1 && t.window_x == Settings::kCentred && t.window_width == 0, bad);
+    }
+    (void)read("[controls]\na = pad:P1, pad:P4, pad:Misc, pad:Touchpad\n", problems);
+    check(problems.empty(), "the paddles, Share and the touchpad are buttons");
+
+    check(qilin::rt::changed_settings(usual) == "none", "nothing changed: none");
+    Settings c;
+    c.audio_volume = 50;
+    c.sound_device = "Somebody's headset";
+    const std::string changed = qilin::rt::changed_settings(c);
+    check(changed.find("audio.volume = 50") != std::string::npos && changed.find("audio.device = (set)") != std::string::npos &&
+              changed.find("Somebody") == std::string::npos,
+          "the changed ones are listed, a device's name left out");
+}
+
+void saved_file() {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("qilin-settings-" + std::to_string(std::random_device{}()));
+    fs::create_directories(folder);
+    const fs::path file = folder / "beatthebeat.ini", edited = folder / "beatthebeat.ini.edited";
+    const auto text = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), {});
+    };
+    qilin::rt::Settings s;
+    check(qilin::rt::save_settings_file(file, s), "the settings are written");
+    const auto old = fs::last_write_time(file) - std::chrono::hours(1);
+    fs::last_write_time(file, old);
+    check(qilin::rt::save_settings_file(file, s) && fs::last_write_time(file) == old, "unchanged: the file isn't written again");
+    std::ofstream(file, std::ios::binary | std::ios::app) << "# my own note\n";
+    const std::string mine = text(file);
+    s.audio_volume = 40;
+    check(qilin::rt::save_settings_file(file, s) && text(file) == qilin::rt::settings_text(s), "a changed setting is written");
+    check(text(edited) == mine, "and the file as somebody edited it meanwhile is kept as .edited");
+    std::error_code ec;
+    fs::remove_all(folder, ec);
+}
+
 void profile_counters() {
     // The render thread notes while another reads; the peaks are the largest, the sums whole.
     constexpr uint64_t kEach = 20000;
@@ -150,6 +216,8 @@ int main() {
     toggles();
     pad_layouts();
     wrong_section();
+    new_settings();
+    saved_file();
     profile_counters();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

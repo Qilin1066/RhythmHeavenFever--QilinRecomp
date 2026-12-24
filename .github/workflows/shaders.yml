@@ -1,0 +1,28 @@
+name: Shaders
+
+# The SPIR-V headers in recomp/runtime/shaders/spirv made again from the GLSL with the pinned
+# glslang (QILIN_BUILD_SHADERS), as an artifact to commit: for an edited shader, without building
+# glslang on one's own computer.
+on:
+  push:
+    paths: ['recomp/runtime/shaders/**', '.github/workflows/shaders.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shaders:
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq g++-14 ninja-build
+      - run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 -DQILIN_BUILD_SHADERS=ON
+      - run: cmake --build build --target qilin_shaders --parallel "$(nproc)"
+      - run: git status --short recomp/runtime/shaders
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spirv
+          path: recomp/runtime/shaders/spirv
+          retention-days: 3

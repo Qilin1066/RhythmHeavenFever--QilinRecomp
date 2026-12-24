@@ -17,15 +17,23 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include "bot.hpp"
 #include "console.hpp"
@@ -39,16 +47,22 @@
 #if defined(QILIN_ANDROID)
 #include "android_touch.hpp"
 #endif
+#include "guest.hpp"
 #include "gx_vulkan.hpp"
+#include "host_end.hpp"
 #include "input.hpp"
+#include "linux_pads.hpp"
 #include "machine.hpp"
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "report.hpp"
 #include "restart.hpp"
 #include "pause.hpp"
 #include "nand.hpp"
 #include "settings.hpp"
+#include "short_memory.hpp"
+#include "window_place.hpp"
 #include "power_source.hpp"  // (last: Windows' macros reach none of the others)
 
 namespace qilin::rt::host {
@@ -294,6 +308,12 @@ uint32_t pad_bits(SDL_Gamepad* pad, const std::array<uint32_t, 4>& faces, uint32
     if (button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) held |= kPadRB;
     if (button(SDL_GAMEPAD_BUTTON_LEFT_STICK)) held |= kPadL3;
     if (button(SDL_GAMEPAD_BUTTON_RIGHT_STICK)) held |= kPadR3;
+    if (button(SDL_GAMEPAD_BUTTON_MISC1)) held |= kPadMisc;
+    if (button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1)) held |= kPadP1;
+    if (button(SDL_GAMEPAD_BUTTON_LEFT_PADDLE1)) held |= kPadP2;
+    if (button(SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2)) held |= kPadP3;
+    if (button(SDL_GAMEPAD_BUTTON_LEFT_PADDLE2)) held |= kPadP4;
+    if (button(SDL_GAMEPAD_BUTTON_TOUCHPAD)) held |= kPadTouchpad;
     return held;
 }
 
@@ -316,6 +336,12 @@ uint32_t button_bit(uint8_t b, const std::array<uint32_t, 4>& faces) {
     case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return kPadRB;
     case SDL_GAMEPAD_BUTTON_LEFT_STICK: return kPadL3;
     case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return kPadR3;
+    case SDL_GAMEPAD_BUTTON_MISC1: return kPadMisc;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1: return kPadP1;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1: return kPadP2;
+    case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2: return kPadP3;
+    case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2: return kPadP4;
+    case SDL_GAMEPAD_BUTTON_TOUCHPAD: return kPadTouchpad;
     default: return 0;
     }
 }
@@ -554,6 +580,9 @@ void attach_connected() {
         for (int i = 0; i < n; ++i) note_joystick(ids[i]);
         SDL_free(ids);
     }
+    for (const std::string& name : refused_pads())
+        std::fprintf(stderr, "qilin_run: controller: %s is connected, but this account may not read it, so it isn't used: the steam-devices "
+                             "package has the udev rules that allow it\n", name.c_str());
 }
 
 // The rumble is asked for a short while at a time and renewed by the main
@@ -765,12 +794,8 @@ bool open_audio(bool retry = false) {
     // there, or won't open, gives the default.
     SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     if (const std::string& want = settings().sound_device; !want.empty()) {
-        int n = 0;
-        if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-            for (int i = 0; i < n; ++i)
-                if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && want == name) device = ids[i];
-            SDL_free(ids);
-        }
+        for (const auto& [id, name] : sound_devices())
+            if (name == want) device = id;
         if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !quiet)
             std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" isn't connected: the system's default\n", want.c_str());
     }
@@ -822,6 +847,32 @@ bool open_audio(bool retry = false) {
     return true;
 }
 
+// No device could be opened: the next tries are made on a thread of their own, each output opened
+// and closed again, and open_audio follows once one worked. A driver that is stuck takes seconds to
+// refuse, every 2 s, and the main loop (input, the menu, closing the window) stood still for it.
+std::atomic<int> g_audio_try{0};  // 0 none, 1 under way, 2 it worked, 3 it didn't
+bool audio_tried() {
+    switch (g_audio_try.load()) {
+    case 1: return false;
+    case 2: g_audio_try.store(0); return true;
+    case 3: g_audio_try.store(0); return false;
+    default: break;
+    }
+    g_audio_try.store(1);
+    try {
+        std::thread([] {
+            const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kSampleRate};
+            SDL_AudioStream* const stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+            if (stream) SDL_DestroyAudioStream(stream);
+            g_audio_try.store(stream ? 2 : 3);
+        }).detach();
+    } catch (const std::system_error&) {
+        g_audio_try.store(0);
+        return true;  // (no thread to be had: opened here, as before)
+    }
+    return false;
+}
+
 // A playback device plugged in (SDL_EVENT_AUDIO_DEVICE_ADDED): the settings' sound device, which
 // wasn't there when the output opened (a USB headset plugged in after the game started), takes
 // the sound over from the system's default, as it would have at start; before, the default kept
@@ -833,11 +884,11 @@ void follow_chosen_device(SDL_AudioDeviceID added) {
 #if defined(_WIN32)
     if (g_exclusive.load(std::memory_order_relaxed)) return;  // (exclusive is the default's only)
 #endif
-    const char* name = SDL_GetAudioDeviceName(added);
-    if (!name || want != name) return;
+    const auto devices = sound_devices();
+    if (std::none_of(devices.begin(), devices.end(), [&](const auto& d) { return d.first == added && d.second == want; })) return;
     SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed);
     if (!stream) return;  // (none open: the main loop's next try finds it)
-    std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" is connected: the sound moves to it\n", name);
+    std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" is connected: the sound moves to it\n", want.c_str());
     if (g_audio.compare_exchange_strong(stream, nullptr)) retire_audio(stream);
 }
 
@@ -1053,10 +1104,27 @@ SDL_Window* open_window() {
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (hidden()) flags |= SDL_WINDOW_HIDDEN;
     const SDL_PropertiesID props = SDL_CreateProperties();
-    const int at = int(SDL_WINDOWPOS_CENTERED_DISPLAY(display));
+    int at_x = int(SDL_WINDOWPOS_CENTERED_DISPLAY(display)), at_y = at_x;
+    // As it was left, where it still fits: the size on the display it opens on, the place if a
+    // display still shows it there (and it is the settings' display, when one is chosen).
+    if (const Settings& s = settings(); !hidden() && s.window_width && s.window_height) {
+        const Area kept{s.window_x, s.window_y, int(s.window_width), int(s.window_height)};
+        std::vector<Area> areas;
+        int n = 0;
+        if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+            for (int i = 0; i < n; ++i)
+                if (SDL_Rect r{}; (s.monitor.empty() || ids[i] == display) && SDL_GetDisplayBounds(ids[i], &r)) areas.push_back({r.x, r.y, r.w, r.h});
+            SDL_free(ids);
+        }
+        const bool placed = s.window_x != Settings::kCentred && s.window_y != Settings::kCentred && place_on_screen(kept, areas);
+        SDL_Rect usable{};
+        if (placed || (SDL_GetDisplayUsableBounds(display, &usable) && kept.w <= usable.w && kept.h <= usable.h)) size_w = kept.w, size_h = kept.h;
+        if (placed) at_x = kept.x, at_y = kept.y;
+        if (s.window_maximized) flags |= SDL_WINDOW_MAXIMIZED;
+    }
     SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, kGameName);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, at);
-    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, at);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_X_NUMBER, at_x);
+    SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_Y_NUMBER, at_y);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, size_w);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, size_h);
     SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_FLAGS_NUMBER, Sint64(flags));
@@ -1070,6 +1138,63 @@ SDL_Window* open_window() {
     }
     return w;
 }
+
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+// The window as the player leaves it (its size, its place, whether maximized), into the settings for
+// the next start: looked at once a second, written with them or as the game is closed. True when it
+// differs from the settings. One never moved or sized keeps opening as before, at the largest whole
+// multiple that fits, in the middle of its display. Not from full screen or minimized: the sizes
+// then aren't the window's own; maximized, only that is kept.
+bool follow_window() {
+    static bool looked = false;
+    static Area opened;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(g_window);
+    if (hidden() || (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MINIMIZED))) return false;
+    Settings& s = settings();
+    const bool maximized = (flags & SDL_WINDOW_MAXIMIZED) != 0;
+    bool changed = std::exchange(s.window_maximized, maximized) != maximized;
+    Area now;
+    if (maximized || !SDL_GetWindowPosition(g_window, &now.x, &now.y) || !SDL_GetWindowSize(g_window, &now.w, &now.h) || now.w < 160 || now.h < 120)
+        return changed;
+    const auto same = [](const Area& a, const Area& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    if (!std::exchange(looked, true)) opened = now;
+    if (s.window_width == 0 && same(now, opened)) return changed;
+    // (Wayland tells no program where its window is.)
+    const char* const driver = SDL_GetCurrentVideoDriver();
+    if (driver && std::strcmp(driver, "wayland") == 0) now.x = now.y = Settings::kCentred;
+    if (same(now, {s.window_x, s.window_y, int(s.window_width), int(s.window_height)})) return changed;
+    s.window_x = now.x, s.window_y = now.y, s.window_width = uint32_t(now.w), s.window_height = uint32_t(now.h);
+    return true;
+}
+
+// The file a start leaves in the data folder until the game's first picture. The start after one
+// that never got there leaves other programs' Vulkan layers out of the game: an overlay, a recorder
+// or a shader cache that misbehaves can keep a window black, or end the game, with nothing said.
+std::filesystem::path starting_file() {
+    const std::filesystem::path folder = game_data_dir();
+    return folder.empty() || hidden() || bot::active() ? std::filesystem::path() : folder / "beatthebeat.starting";
+}
+void note_starting() {
+    const std::filesystem::path file = starting_file();
+    if (file.empty()) return;
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec) && !std::getenv("QILIN_VULKAN_LAYERS")) {
+        std::fprintf(stderr, "qilin_run: the last start didn't get as far as the game's first picture: other programs' Vulkan overlays are left "
+                             "out of this one (QILIN_VULKAN_LAYERS=on keeps them)\n");
+        gx::leave_out_overlays();
+    }
+    write_data_file_atomically(file, "The game started and hasn't shown its first picture yet (or it never did: then the next start leaves other\n"
+                                     "programs' Vulkan overlays out of the game). The game deletes this file at its first picture.\n");
+}
+bool g_starting = false;  // the file is there (main thread)
+void started() {
+    if (!std::exchange(g_starting, false)) return;
+    std::error_code ec;
+    std::filesystem::remove(starting_file(), ec);
+}
+#else
+void started() {}
+#endif
 
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 // iPadOS: the app's lifecycle. From "will enter background" (the app no
@@ -1124,6 +1249,42 @@ bool SDLCALL on_app_event(void*, SDL_Event* e) {
 #endif
 
 }  // namespace
+
+std::vector<std::pair<uint32_t, std::string>> sound_devices() {
+    std::vector<uint32_t> numbers;
+    std::vector<std::string> names;
+    int n = 0;
+    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        for (int i = 0; i < n; ++i)
+            if (const char* name = SDL_GetAudioDeviceName(ids[i])) numbers.push_back(ids[i]), names.emplace_back(name);
+        SDL_free(ids);
+    }
+    names = numbered_names(names);
+    std::vector<std::pair<uint32_t, std::string>> out;
+    for (size_t i = 0; i < names.size(); ++i) out.emplace_back(numbers[i], std::move(names[i]));
+    return out;
+}
+
+std::vector<std::string> refused_pads() {
+    std::vector<std::string> out;
+#if defined(__linux__) && !defined(__ANDROID__)
+    // (One SDL reads another way, through its hidraw device, is there all the same.)
+    int n = 0;
+    SDL_JoystickID* const known = SDL_GetJoysticks(&n);
+    SDL_free(known);
+    if (n > 0) return out;
+    std::string list;
+    if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
+        char part[4096];
+        for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
+        std::fclose(f);
+    }
+    for (const ListedPad& pad : listed_pads(list))
+        if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES && std::find(out.begin(), out.end(), pad.name) == out.end())
+            out.push_back(pad.name);
+#endif
+    return out;
+}
 
 bool windowed() {
     static const bool w = !env_flag("QILIN_HEADLESS");
@@ -1562,6 +1723,10 @@ bool test_controllers(unsigned seconds) {
     return true;
 }
 
+// What a player can do when the graphics can't be started.
+constexpr const char* kVulkanAdvice = ".\n\nThe game needs a graphics card with Vulkan 1.3. Install the newest driver from the card's maker (NVIDIA, "
+                                      "AMD or Intel; on Linux the distribution's Mesa or NVIDIA packages), then start the game again.";
+
 bool run(const std::function<void()>& game) {
     // QILIN_MENU_TOGGLE=<seconds>,...: the menu opened or closed at those times after start
     // (scripted runs: the pause, the overlay). Read before anything starts: a list that didn't
@@ -1585,17 +1750,37 @@ bool run(const std::function<void()>& game) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     SDL_AddEventWatch(on_app_event, nullptr);
 #endif
+    {
+        int percent = -1;
+        const bool battery = SDL_GetPowerInfo(nullptr, &percent) == SDL_POWERSTATE_ON_BATTERY;
+        std::fprintf(stderr, "qilin_run: the computer: %s, %d processor threads, %d MB of memory%s\n", SDL_GetPlatform(), SDL_GetNumLogicalCPUCores(),
+                     SDL_GetSystemRAM(), battery ? ", on its battery" : "");
+        std::fprintf(stderr, "qilin_run: settings changed from the defaults: %s\n", changed_settings(settings()).c_str());
+    }
     g_window = open_window();
     if (!g_window) {
-        std::fprintf(stderr, "qilin_run: no window: %s\n", SDL_GetError());
+        const std::string why = SDL_GetError();
+        std::fprintf(stderr, "qilin_run: no window: %s\n", why.c_str());
+        show_fatal(("The game's window can't be opened: " + why + kVulkanAdvice).c_str());
         return false;
     }
     g_show_stop = show_fatal;  // a stop is said in a box from here (show_fatal says when not)
+    if (!bot::active() && !hidden()) {
+        catch_host_quits();
+        if (!started_by_launcher()) show_crashes(log_to_file());
+    }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    note_starting();
+    g_starting = true;
+#endif
     // The focus as the window opens: its events only say a change, so a window that opened behind
     // another (started from the launcher, or the player went elsewhere while it loaded) played
     // its sound with "mute when not in front" on until it had been in front once.
     g_unfocused.store((SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !hidden(), std::memory_order_relaxed);
-    if (!gx::init_vulkan(g_window)) return false;
+    if (!gx::init_vulkan(g_window)) {
+        show_fatal(("The game's picture can't be started: " + gx::init_problem() + kVulkanAdvice).c_str());
+        return false;
+    }
     if (!hidden()) open_audio();
     rebuild_controls();
     attach_connected();
@@ -1611,17 +1796,23 @@ bool run(const std::function<void()>& game) {
     Menu menu(g_window);
     for (uint64_t& at : toggles) at += SDL_GetTicks();  // (from now)
     auto quit = [] {
+        // (The system ends the process itself within 5 s when the session ends or the console closes.)
+        const bool soon = host_quit_soon();
         stop_rumble_now();
         report_sound_whole();
+        started();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        if (follow_window()) save_settings_later();
+#endif
         // The game parked first (at most a second): closing the window in the middle of a save
         // (the game's write, close and move home) ended the program with the save torn. A
         // parked game runs no code, so no save is half done.
         request_pause(true);
         for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         save_pipelines();  // those made in the last seconds, not compiled again at the next start
-        finish_settings_saves(2000);  // an F3 or F11 just before is still kept
-        (void)finish_nand_commits(5000);  // and a save the game just closed, still going to the disk
-        (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // and an F9 capture
+        (void)finish_nand_commits(soon ? 2500 : 5000);  // and a save the game just closed, still going to the disk
+        finish_settings_saves(soon ? 500 : 2000);  // an F3 or F11 just before is still kept
+        (void)qilin::host::file_writes().wait(std::chrono::milliseconds(soon ? 500 : 10'000));  // and an F9 capture
         std::fflush(stderr);
         flush_log();
         std::_Exit(0);
@@ -1633,7 +1824,7 @@ bool run(const std::function<void()>& game) {
     // is for working out what happened. Not under the bot, which holds the
     // game between frames for as long as it likes.
     static std::atomic<uint64_t> main_passes{0};
-    if (!bot::active()) std::thread([] {
+    if (!bot::active()) started_aside("the watchdog's look at the game", [] {
         g_power.store(power_source(), std::memory_order_relaxed);
         uint64_t seen_frames = frames_ended(), seen_passes = main_passes.load();
         unsigned game_still = 0, main_still = 0;
@@ -1654,7 +1845,7 @@ bool run(const std::function<void()>& game) {
                 std::fprintf(stderr, "qilin_run: watchdog: the main loop (input, the menu) has been stopped for 5 s (held by the system while the window is moved or sized, or stuck)\n");
             }
         }
-    }).detach();
+    });
     for (;;) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         SDL_Event e;
@@ -1753,7 +1944,15 @@ bool run(const std::function<void()>& game) {
                 break;
             case SDL_EVENT_GAMEPAD_ADDED: attach_pad(e.gdevice.which); break;
             case SDL_EVENT_JOYSTICK_ADDED: note_joystick(e.jdevice.which); break;
-            case SDL_EVENT_GAMEPAD_REMOVED: detach_pad(e.gdevice.which); break;
+            case SDL_EVENT_GAMEPAD_REMOVED: {
+                const bool played = controller_channel(e.gdevice.which) >= 0;
+                detach_pad(e.gdevice.which);
+                if (played && settings().pause_on_disconnect && !menu.is_active()) {
+                    std::fprintf(stderr, "qilin_run: a controller that was playing was disconnected: the settings menu opens (pause_on_disconnect)\n");
+                    menu.toggle();
+                }
+                break;
+            }
             case SDL_EVENT_GAMEPAD_REMAPPED: remap_pad(e.gdevice.which); break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_BUTTON_UP:
@@ -1807,6 +2006,36 @@ bool run(const std::function<void()>& game) {
                 break;
             }
             got = SDL_PollEvent(&e);
+        }
+        // Asked to end by the system, or from the console the game was started in: as the window's close.
+        if (host_quits() > 0) {
+            std::fprintf(stderr, "qilin_run: %s: the game closes\n", host_quit_soon() ? "the system or the console is closing" : "asked to end from the console");
+            if (menu.is_open()) save_settings();
+            if (!host_quit_soon()) menu.finish_pending_capture();
+            quit();
+        }
+        if (gx::frames_shown() > 0) started();
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // The settings' pause while another window is in front. Only once this one has been: started
+        // behind another, the game stood still before its first picture.
+        if (!hidden() && !bot::active()) {
+            static bool had_focus = false, asked = false;
+            static uint64_t next_look = 0;
+            const bool away = g_unfocused.load(std::memory_order_relaxed);
+            had_focus |= !away;
+            if (const bool now = settings().pause_unfocused && had_focus && away; now != asked) {
+                asked = now;
+                request_focus_pause(now);
+                std::fprintf(stderr, "qilin_run: %s\n", now ? "the window lost the focus: the game is paused (pause_unfocused)"
+                                                            : "the window has the focus: the game goes on");
+            }
+            if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 1000, follow_window();
+        }
+#endif
+        // (Ten seconds and more: a shorter stretch without the clock read is a stall, not the lid shut.)
+        if (take_sleep() >= 10'000'000'000 && settings().pause_asleep && !menu.is_active() && !hidden() && !bot::active()) {
+            std::fprintf(stderr, "qilin_run: the computer slept: the settings menu opens (pause_asleep)\n");
+            menu.toggle();
         }
         try {  // the renderer can stop on this thread too while the menu has it
             if (!toggles.empty() && SDL_GetTicks() >= toggles.front()) {
@@ -1864,8 +2093,9 @@ bool run(const std::function<void()>& game) {
             static uint64_t next_try = 0;
             if (g_audio.load(std::memory_order_relaxed)) {
                 next_try = 0;
-            } else if (const uint64_t now = SDL_GetTicks(); now >= next_try && !open_audio(true)) {
-                next_try = now + 2000;
+            } else if (const uint64_t now = SDL_GetTicks(); now >= next_try) {
+                // (The first try is made here at once; after one in vain, a thread's.)
+                if (next_try == 0 ? !open_audio(true) : audio_tried() ? !open_audio(true) : g_audio_try.load() != 1) next_try = now + 2000;
             }
         }
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again

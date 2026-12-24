@@ -38,6 +38,7 @@ constexpr size_t kCacheEntries = 16;
 constexpr uint64_t kCacheBytes = 96ull << 20;
 constexpr uint64_t kMaxChunk = 64ull << 20;    // larger chunks than any tool makes are refused
 constexpr uint64_t kMaxTable = 256ull << 20;   // the same for the tables
+constexpr uint64_t kMaxDisc = 16ull << 30;     // the largest disc, a Wii's of two layers, is 8.5 GB
 
 enum Method : uint32_t { kNone = 0, kPurge = 1, kBzip2 = 2, kLzma = 3, kLzma2 = 4, kZstd = 5 };
 
@@ -673,6 +674,7 @@ Result<void> Image::Impl::open_gcz() {
     block_size = le32(h + 24);
     const uint32_t count = le32(h + 28);
     if (block_size == 0 || block_size > kMaxChunk) return fail("a GCZ image with a block size of " + num(block_size) + " bytes");
+    if (disc_size > kMaxDisc) return fail("it says its disc is " + num(disc_size) + " bytes, more than any disc holds: its header is damaged");
     if (uint64_t{count} * block_size < disc_size || (count && uint64_t{count - 1} * block_size >= disc_size))
         return fail("a GCZ image whose " + num(count) + " blocks of " + num(block_size) + " bytes don't make its " + num(disc_size) +
                     " bytes");
@@ -715,6 +717,7 @@ Result<void> Image::Impl::open_wia() {
         return fail(std::string("an ") + (rvz ? "RVZ" : "WIA") + " image of a newer version (" + hex(compatible) +
                     ") than this reads");
     disc_size = be64(h + 0x24);
+    if (disc_size > kMaxDisc) return fail("it says its disc is " + num(disc_size) + " bytes, more than any disc holds: its header is damaged");
     // The image's own size, as its writer recorded it: a file shorter than that is a download or
     // copy that stopped, said now rather than at the first chunk past its end (minutes into an
     // extraction). 0: not recorded.
@@ -753,6 +756,10 @@ Result<void> Image::Impl::open_wia() {
     // (A partition entry is 0x30 bytes; a damaged size made the reader take gigabytes for 64 of them.)
     if (n_groups > (1u << 24) || n_raw > (1u << 20) || n_parts > 64 || (n_parts && (part_size < 0x30 || part_size > 0x1000)))
         return fail("a " + kind + " image with implausible table sizes");
+    // (Each group of a real image holds some of the disc; millions of empty ones took gigabytes of tables.)
+    if (n_groups > 2 * (disc_size / chunk_size) + 2 * uint64_t{n_raw} + 4 * uint64_t{n_parts} + 16)
+        return fail("it lists " + num(n_groups) + " chunks, more than its disc of " + num(disc_size) +
+                    " bytes has room for: its header is damaged");
 
     // The groups.
     const uint32_t group_size = rvz ? 12 : 8;
@@ -872,6 +879,8 @@ Result<void> Image::Impl::open_ciso() {
         last = k + 1;
     }
     if (last == 0 || ciso_blocks[0] == kAbsent) return fail("a CISO image without the disc's first block");
+    const uint64_t extent = last * block_size;
+    if (extent > kMaxDisc) return fail("it says its disc is " + num(extent) + " bytes, more than any disc holds: its header is damaged");
     ciso_blocks.resize(last);
     // Every stored block but the last whole in the file, and some of the last: shorter is a
     // download or copy that stopped.

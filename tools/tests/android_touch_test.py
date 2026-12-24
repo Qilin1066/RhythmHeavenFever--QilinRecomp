@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the Android overlay's own pointer model (TouchLayout.java) on a desktop JVM."""
+"""Run the Android app's plain Java classes (TouchLayout, SaveArchive, VulkanSupport, DiscImage) on a desktop JVM."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -11,7 +11,8 @@ p.add_argument('--java', default='java')
 a = p.parse_args()
 root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as tmp:
-    subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', tmp,
-                    str(root / 'tools/player-kit/android/app/src/main/java/io/github/qilin1066/beatthebeat/TouchLayout.java'),
-                    str(root / 'tools/tests/android/TouchLayoutTest.java')], check=True)
-    subprocess.run([a.java, '-cp', tmp, 'io.github.qilin1066.beatthebeat.TouchLayoutTest'], check=True)
+    app = root / 'tools/player-kit/android/app/src/main/java/io/github/qilin1066/beatthebeat'
+    for name in ('TouchLayout', 'SaveArchive', 'VulkanSupport', 'DiscImage'):
+        subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', tmp, str(app / (name + '.java')),
+                        str(root / 'tools/tests/android' / (name + 'Test.java'))], check=True)
+        subprocess.run([a.java, '-cp', tmp, 'io.github.qilin1066.beatthebeat.' + name + 'Test'], check=True)

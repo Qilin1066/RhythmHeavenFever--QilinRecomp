@@ -41,7 +41,12 @@ std::expected<void, std::string> stage_log(const fs::path& source, const fs::pat
     std::string tail(static_cast<std::size_t>(count), '\0');
     if (!in.seekg(size - count) || !in.read(tail.data(), count)) return std::unexpected("Can't read " + show(source.filename()));
     privacy.redact(tail);
-    if (tail.size() > static_cast<std::size_t>(limit)) tail.erase(0, tail.size() - static_cast<std::size_t>(limit));
+    if (tail.size() > static_cast<std::size_t>(limit)) {
+        std::size_t start = tail.size() - static_cast<std::size_t>(limit);
+        // (Not from the middle of a character: some readers then take the whole file for another encoding.)
+        for (int more = 0; more < 3 && start < tail.size() && (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80; ++more) ++start;
+        tail.erase(0, start);
+    }
     return write_file(long_path(stage / source.filename()), tail);
 }
 
@@ -207,7 +212,7 @@ struct ReportStage {
     fs::path directory;
     ~ReportStage() {
         std::error_code ec;
-        fs::remove_all(long_path(directory), ec);
+        remove_tree(directory, ec);
     }
 };
 

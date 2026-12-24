@@ -583,6 +583,9 @@ void skip_time_base(uint64_t ticks);
 // skipped). Pauses may overlap: the clock runs again when the last ends.
 void freeze_time_base();
 void thaw_time_base();
+// The last stretch the clock left out since the previous call, in ns (0: none): the computer slept
+// (host_gap.hpp). For the settings' pause_asleep.
+uint64_t take_sleep();
 // The game's clock may run a little faster or slower than the host's, by
 // `speed`: the display lock sets it at start (host.cpp), the vblank lock
 // steers it by a little while the game runs (gx_vulkan.cpp). Any thread may

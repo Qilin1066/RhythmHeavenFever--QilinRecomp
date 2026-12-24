@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace qilin::rt::host {
 
@@ -113,6 +115,12 @@ struct AudioOutput {
     int floor_ms = 0;
 };
 AudioOutput audio_output();
+// The playback devices connected now, by SDL's number, each named as the settings keep it (two of
+// one name listed apart: window_place.hpp).
+std::vector<std::pair<uint32_t, std::string>> sound_devices();
+// Linux: the controllers connected that this account may not read, so SDL doesn't mention them (the
+// menu says what to do). Empty elsewhere.
+std::vector<std::string> refused_pads();
 // The menu closing (the game still parked): the output is opened again if its device, the short
 // device buffer (a latency under 30 ms) or exclusive mode changed. An exclusive output open now
 // is kept until the next start.

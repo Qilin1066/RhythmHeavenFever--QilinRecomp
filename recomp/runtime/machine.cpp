@@ -205,6 +205,7 @@ void watch_log_size(int console) {
     g_last_words = [] {  // (dup2 only: a crash handler's call)
         if (g_log_full.load(std::memory_order_acquire)) os_dup2(g_log_file, stderr_fd());
     };
+    try {  // (no thread to be had: the log is unwatched, and the game starts all the same)
     std::thread([] {
         while (file_size(g_log_file) < kLogMost) pause_ms(100);
         static constexpr char kNotice[] = "qilin_run: the log has reached 64 MiB: what follows is only on the console (where there is one), but for a stop or a crash\n";
@@ -212,6 +213,8 @@ void watch_log_size(int console) {
         g_log_full.store(true, std::memory_order_release);
         os_dup2(g_log_elsewhere, stderr_fd());
     }).detach();
+    } catch (const std::system_error&) {
+    }
 }
 
 // The log file, written from the start (truncated), or after the run
@@ -331,12 +334,15 @@ std::string log_to_file() {
             g_console = console, g_log_read = read_fd;
             g_flush_log = flush_log;
             std::atexit(flush_log);  // a return from main; the program's own ends call flush_log
-            std::thread([] {
-                for (;;) {
-                    copy_to_console();
-                    pause_ms(10);
-                }
-            }).detach();
+            try {
+                std::thread([] {
+                    for (;;) {
+                        copy_to_console();
+                        pause_ms(10);
+                    }
+                }).detach();
+            } catch (const std::system_error&) {  // (the console gets it all as the game ends: flush_log)
+            }
         }
         return qilin::utf8_path(path);
     }();

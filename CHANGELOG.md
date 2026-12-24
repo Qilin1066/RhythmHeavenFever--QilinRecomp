@@ -11,6 +11,31 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Graphics: AMD FSR 1's sharpening no longer reads past the picture's edge, which drew a dark or coloured line along it on some graphics drivers.
+- Graphics: with no graphics card named in the settings, a real card is always chosen before a software renderer; the log lists every card with its driver's version. If the best card's driver doesn't start, the next card is tried. The message for a missing or old Vulkan 1.3 driver says what to update.
+- Graphics: a graphics driver that stops answering is said in the log after 5 s, and after 30 s the game ends with what to try, instead of a still picture for good.
+- Graphics: with the graphics card's memory full, SMAA, FSR or a texture pack's picture is left out, the internal resolution goes down, and textures go to the computer's memory; the game ended. The menu says what was left out.
+- Graphics: a picture drawn larger than it is shown (a high internal resolution in a small window) is averaged down, so thin lines no longer flicker.
+- Graphics: a window surface lost while the display is off or a remote session begins is waited for up to half a minute; the game ended after about a second.
+- Graphics: the driver's pipeline cache carries a checksum: one damaged on the disk is left out instead of being given to the driver, which could crash at every start.
+- Graphics: images share larger blocks of graphics memory, so long sessions with texture packs no longer run into the driver's limit of allocations.
+- When memory or a thread is refused for a moment, the game tries again for up to two seconds before it gives up, and says what to close.
+- After the computer has slept, the game goes on where it was instead of rushing to catch up the hours.
+- On Windows a crash shows a message that says where the log is, instead of the window vanishing (the launcher has its own). The report in the log names the module and the place in it, on Windows, Linux and macOS.
+- Closing the console window, Ctrl+C, or the computer shutting down ends the game properly, its saves finished first.
+- When a start doesn't get as far as the game's first picture, the next one leaves out other programs' Vulkan overlays and recorders (Steam, OBS, RivaTuner, Overwolf, ReShade and others), and the log says so. `QILIN_VULKAN_LAYERS=on` keeps them, `off` always leaves them out.
+- The window opens where you left it, at the size you left it, if a display still shows that place.
+- F12 saves a screenshot to `screenshots` in the data folder (not if you have bound F12 to a button of the game).
+- New settings, all off: pause while another window has the focus, open the menu when a playing controller is disconnected, open the menu when the computer has slept.
+- Controllers: the paddles, the Share or Capture button and a PlayStation pad's touchpad can be bound. On Linux, a controller the system lists but doesn't let the game open is named, with what to do.
+- Sound: two devices of the same name are listed apart ("Headset", "Headset (2)") and either can be chosen. A sound system that hangs no longer holds up the start.
+- The menu can open the data folder and copy the details a bug report needs. The hint about F1 is shown at the first start only.
+- Settings: the file isn't written again when nothing changed, and a copy you edited while the game ran is kept as `beatthebeat.ini.edited` instead of being lost.
+- The log begins with the computer, and the settings that differ from the defaults (device names left out).
+- Disc images: a damaged GCZ, WIA, RVZ or CISO header, or a damaged file table, is refused at once with the reason instead of asking for gigabytes of memory.
+- Recompiler: a switch whose table address is in the second register of its load is recognised.
+- Android: **Export saves** and **Import saves** on the start screen keep the saves, their history and the settings in one zip, for a new phone or a reinstall. The files an import replaces are kept.
+- The Windows installer script compiles no more files at once than the free memory holds.
 - Sound (#13): when the sound keeps running dry (three times in ten seconds: a laptop whose charger or power plan changes how promptly the system wakes programs, or a latency set too low), 10 ms more is held ahead, up to 40 ms over the setting, and taken back after a quiet minute. Sound coming back after a gap fades in over 10 ms instead of clicking a second time.
 - The log says what tells crackling's causes apart (#13): the charger plugged in or out (Windows, Linux), a new sound device, format or display refresh, each with how the sound went for the 30 s after it; how often the device found too little sound, how far apart the game's sound and the device's reads came; and the whole run's sum as the game closes. Send `qilin_run.log` after hearing it.
 - The mouse cursor hides after three seconds without the mouse over the game's window, and comes back when it moves, clicks or scrolls, or leaves the window.
@@ -80,6 +105,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Display and sound settings: Vsync takes effect at once (the display lock and refresh mode followed only a full-screen toggle); with Original ticked the window, refresh, sound and device settings stay at hand; full screen opens on the chosen monitor; a field-0 jittered viewport reads back as the console keeps it and is drawn without the half line; a flipped (negative-height) viewport is drawn; a sound device that hangs opening in exclusive mode falls back to shared after 3 s instead of freezing the game.
 - Saves: closing the window lets the game finish the save in hand first; a new save the game hadn't yet moved home is never deleted at the next start, even if it can't be moved aside.
 - Launcher: the disc is no longer read in full again at the end of each build and at the next start; the progress bar doesn't jump back after the recompile; a failed rebuild offers to play the previous build; the "game stopped" screen has a Show run.log button. `qilin lift --symbols` without `--runtime` and `qilin identify` with `--build` twice are refused. Unmodelled GX states (clip off, coplanar, cylindrical wrap, field mode, frame-to-field copies, depth scale) are logged once.
+- Android: the game can be added from its `.rvz` or `.wia` disc image as well as from an extracted folder; the app unpacks the image itself.
+- Android: the build uses several of the phone's cores, as its free memory allows, and a build that was stopped, or that Android ended, goes on where it was instead of starting over. A Stop button ends a copy or a build.
+- Android: a copy or a build goes on while you are in another app, with its progress and its end in a notification.
+- Android: space that Android can free by itself counts as free, a folder kept online is waited for until it is listed whole, and a copy that was cut off no longer keeps its gigabytes.
+- Android: when the game stopped because of an error or too little memory, the start screen says so. It also names the phone's Vulkan version when it is too old, and its buttons no longer lie under the system's bars.
+- The launcher is new (40): the big files can go to another folder or drive, split disc images are joined, the window speaks German, French, Spanish and Italian, and a stopped download goes on where it was. The first start after this update compiles the game once in full.
+- The Linux download is built without debug information, and its README has a part on the Steam Deck.
+- Building from source: a download that fails is tried again three times, with a pause, before the build stops.
 
 ## [0.22.8] - 2026-12-21
 

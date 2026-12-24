@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <new>
 #include <string>
+#include <system_error>
 
 #include "guest.hpp"
 #include "machine.hpp"
@@ -34,8 +36,10 @@
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <dlfcn.h>
 #include <sys/ucontext.h>  // (ucontext.h itself wants _XOPEN_SOURCE there, for routines not used here)
 #else
+#include <link.h>
 #include <ucontext.h>
 #endif
 #endif
@@ -77,6 +81,58 @@ void pause_a_moment() {
 #endif
 }
 
+// Where in which file an instruction's address is: the program or a library, and how far in. The
+// address alone is another one at every start (the system loads programs somewhere else each time),
+// so two players' reports of one crash had nothing in common, and it could be looked up in no build.
+[[maybe_unused]] const char* file_name(const char* path) {
+    const char* name = path;
+    for (const char* p = path; *p; ++p)
+        if (*p == '/' || *p == '\\') name = p + 1;
+    return name;
+}
+void host_place(char* out, size_t n, const void* address) {
+    const auto at = reinterpret_cast<uintptr_t>(address);
+#if defined(_WIN32)
+    HMODULE module = nullptr;
+    char path[MAX_PATH];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(address),
+                           &module) &&
+        module && GetModuleFileNameA(module, path, sizeof path) > 0) {
+        std::snprintf(out, n, "%s+0x%llX (%p)", file_name(path), static_cast<unsigned long long>(at - reinterpret_cast<uintptr_t>(module)), address);
+        return;
+    }
+#elif defined(__APPLE__)
+    Dl_info info;
+    if (dladdr(address, &info) && info.dli_fname && info.dli_fbase) {
+        std::snprintf(out, n, "%s+0x%llX (%p)", file_name(info.dli_fname),
+                      static_cast<unsigned long long>(at - reinterpret_cast<uintptr_t>(info.dli_fbase)), address);
+        return;
+    }
+#else
+    struct Search {
+        uintptr_t at;
+        char* out;
+        size_t n;
+    } search{at, out, n};
+    const auto look = [](dl_phdr_info* info, size_t, void* p) {
+        const Search& s = *static_cast<const Search*>(p);
+        for (int i = 0; i < int(info->dlpi_phnum); ++i) {
+            const auto& part = info->dlpi_phdr[i];
+            if (part.p_type != PT_LOAD || s.at < info->dlpi_addr + part.p_vaddr || s.at - info->dlpi_addr - part.p_vaddr >= part.p_memsz) continue;
+            std::snprintf(s.out, s.n, "%s+0x%llX (%p)", info->dlpi_name && *info->dlpi_name ? file_name(info->dlpi_name) : "the program",
+                          static_cast<unsigned long long>(s.at - info->dlpi_addr), reinterpret_cast<const void*>(s.at));
+            return 1;
+        }
+        return 0;
+    };
+    if (dl_iterate_phdr(look, &search)) return;
+#endif
+    std::snprintf(out, n, "%p", address);
+}
+
+// What a player can do about it, after a refusal of the system's.
+constexpr const char* kNoMemoryLeft = "the computer has no memory left for the game. Close other programs, then start it again";
+
 [[noreturn]] void on_terminate() {
     const char* what = "an error nothing caught (std::terminate)";
     // The message is made in a buffer of its own, not on the heap: a terminate often comes from an
@@ -86,6 +142,13 @@ void pause_a_moment() {
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
+        } catch (const std::bad_alloc&) {
+            what = kNoMemoryLeft;
+        } catch (const std::system_error& x) {
+            const bool thread = x.code() == std::errc::resource_unavailable_try_again || x.code() == std::errc::not_enough_memory;
+            std::snprintf(text, sizeof text, "%s%s", thread ? "the system gave the game no more threads or memory. Close other programs, then start it again: "
+                                                            : "an exception nothing caught: ", x.what());
+            what = text;
         } catch (const std::exception& x) {
             std::snprintf(text, sizeof text, "an exception nothing caught: %s", x.what());
             what = text;
@@ -168,21 +231,22 @@ LONG WINAPI on_exception(EXCEPTION_POINTERS* e) {
                        : r.ExceptionCode == EXCEPTION_FLT_DENORMAL_OPERAND  ? "a denormal floating-point operand"
                        : r.ExceptionCode == EXCEPTION_FLT_STACK_CHECK       ? "a floating-point stack fault"
                                                                             : "an exception";
-    char what[300];
+    char what[600], where[MAX_PATH + 48];
+    host_place(where, sizeof where, r.ExceptionAddress);
     // The access's kind: 0 a read, 1 a write, 8 running code there (a call through a pointer gone
     // wrong: data execution prevention), which was said as a read. A page that couldn't be read
     // in (a disc file or the program on a drive that went away) has the address too.
     if ((r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR) && r.NumberParameters >= 2) {
         char guest[128];
         guest_address(guest, sizeof guest, reinterpret_cast<void*>(r.ExceptionInformation[1]));
-        std::snprintf(what, sizeof what, "%s (%s address %p%s) at %p", kind,
+        std::snprintf(what, sizeof what, "%s (%s address %p%s) at %s", kind,
                       r.ExceptionInformation[0] == 1   ? "writing"
                       : r.ExceptionInformation[0] == 8 ? "running code at"
                                                        : "reading",
-                      reinterpret_cast<void*>(r.ExceptionInformation[1]), guest, r.ExceptionAddress);
+                      reinterpret_cast<void*>(r.ExceptionInformation[1]), guest, where);
     }
     else
-        std::snprintf(what, sizeof what, "%s (code %08lX) at %p", kind, static_cast<unsigned long>(r.ExceptionCode), r.ExceptionAddress);
+        std::snprintf(what, sizeof what, "%s (code %08lX) at %s", kind, static_cast<unsigned long>(r.ExceptionCode), where);
     report_crash(what);
     std::_Exit(70);
 }
@@ -237,10 +301,12 @@ void on_signal(int sig, siginfo_t* info, void* context) {
                                                                  : "";
     char guest[128] = "";
     if (sig == SIGSEGV || sig == SIGBUS) guest_address(guest, sizeof guest, info ? info->si_addr : nullptr);
-    char what[300];
-    if (const void* pc = sig == SIGABRT ? nullptr : fault_pc(context))
-        std::snprintf(what, sizeof what, "%s (address %p%s%s) at %p", kind, info ? info->si_addr : nullptr, detail, guest, pc);
-    else
+    char what[700];
+    if (const void* pc = sig == SIGABRT ? nullptr : fault_pc(context)) {
+        char where[320];
+        host_place(where, sizeof where, pc);
+        std::snprintf(what, sizeof what, "%s (address %p%s%s) at %s", kind, info ? info->si_addr : nullptr, detail, guest, where);
+    } else
         std::snprintf(what, sizeof what, "%s (address %p%s%s)", kind, info ? info->si_addr : nullptr, detail, guest);
     report_crash(what);
     std::_Exit(70);
@@ -349,6 +415,7 @@ void report_crash(const char* what) {
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
     disarm_watchdog();
+    if (g_show_crash) g_show_crash();
     // The lock stays held: every caller ends the program next. Released here, a second thread
     // that faulted with this one (waiting above) took it in the moment before the process ended
     // and wrote a second report after the first (CI saw it on macOS arm64);

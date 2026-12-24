@@ -47,6 +47,12 @@ The repository started with an earlier approach, in two parts. Both are retired;
 
 **Takeaways:** ground truth for behaviour; we don't copy its code. Where we need a hardware fact that only Dolphin's source records (the `fres`/`frsqrte` tables, for instance), we derive it from hardware documentation or measurement and check it against Dolphin's results, and note the source here.
 
+**Written anew on 24 December 2026**, in place of versions that may have been adapted from Dolphin's, from a specification in words, by a writer who had not seen the old versions or Dolphin's source:
+
+- **In `shaders/gx_tev.glsl`, the TEV's sum (`tev_lerp`) and indirect texturing**, and the SPIR-V. They are the author's own arithmetic from AV-Flipper QilinRecomp's shader, fitted to this one's constants. The sources are libogc's `gx.h` (zlib licence; facts only), YAGCD, and Nintendo's US patents 7,034,828 (the texture environment) and 7,002,591 (indirect textures). Where none of them settles a point, the specification gave the result the old version had, and the comments say "observed". One result changed: the 5-, 4- and 3-bit indirect formats take the offset from a byte's high bits, as libogc has it, not from its low bits.
+- **In `audio.cpp`, the reading of a voice's samples (`Source`).** The sources are the published DSP-ADPCM format, libogc's libaesnd and Nintendo's US patent 6,643,744 (the accelerator that reads samples). What happens when a sound's end address falls on a frame's header has no such source and stays as it was. Two details of what AX reads back changed: a sound that has ended leaves its loop address as the current one, and a frame's header is read right after the sample before it.
+- **Releases made before this change contain the old code**, and stay under the terms they were distributed with.
+
 ## 8. GNU binutils' `broadway` disassembler
 - `objdump -M broadway,raw` decodes the 750CL's instructions with the paired singles, without simplified mnemonics. It is our decoder's cross-check (`tools/check/verify_decoder.py`). It differs from Broadway in reviewed ways: it leaves out `mftb`, accepts `fsqrt`, `fsqrts`, `tlbia`, `tlbld` and `tlbli` (not on the 750CL), accepts later ISAs' hint fields that are reserved on Broadway, and doesn't check several invalid forms. The full list is in the script.
 

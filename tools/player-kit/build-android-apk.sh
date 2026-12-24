@@ -39,7 +39,7 @@ apk_name() { echo "$PACKAGE-$version-android.apk"; }
 # Gradle's licence, as the PC kit's (player-kit-android.yml)
 gradle_licence() {
     mkdir -p "$1/Gradle"
-    curl -sSfL --retry 3 https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle/LICENSE.txt"
+    curl -sSfL --retry 3 --retry-all-errors https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o "$1/Gradle/LICENSE.txt"
 }
 # x.y.z only, each part in base 10: "0.8.09" was read as octal (an error under set -e) and
 # "1.2.3.4" made patch "3.4" (a syntax error); anything else is a development build.
@@ -67,6 +67,8 @@ kit() {
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
     # shellcheck disable=SC2086
     cmake --build "$build" --target $kit_targets --parallel "$(nproc)"
+    # The library as the app would load it, looked at before anything is packed.
+    python3 "$here/check-android-libs.py" --ndk "$ANDROID_NDK" --abi "$abi" "$build/libbeatthebeat_android_link_check.so"
     licences=$stage/licences-$abi
     rm -rf "$licences"
     (. "$here/licenses.sh"; project_licenses "$licences")
@@ -91,9 +93,14 @@ kit() {
 apk() {
     abi=$1; g=$2; shift 2
     game_properties "$g"
-    (cd "$stage/project-$abi" && ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
-        ${properties[@]+"${properties[@]}"} -PqilinVersion="$version" -PqilinVersionCode="$code" \
-        -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@")
+    # Maven Central answers 429 when GitHub's shared addresses are busy: three tries, a minute apart.
+    for attempt in 1 2 3; do
+        (cd "$stage/project-$abi" && ./gradlew --no-daemon --max-workers 2 -PqilinDeviceBuilder=device-builder \
+            ${properties[@]+"${properties[@]}"} -PqilinVersion="$version" -PqilinVersionCode="$code" \
+            -PqilinNdk="$ANDROID_NDK" -PqilinAbi="$abi" "$@") && return 0
+        [ "$attempt" = 3 ] || { echo "gradle failed: again in a minute" >&2; sleep 60; }
+    done
+    return 1
 }
 
 kit arm64-v8a "$DEVICE_ZIG"

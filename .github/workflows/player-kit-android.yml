@@ -70,7 +70,7 @@ jobs:
           . tools/player-kit/licenses.sh
           project_licenses "$PWD/android-licenses"
           mkdir -p android-licenses/Gradle
-          curl -sSfL https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle/LICENSE.txt
+          curl -sSfL --retry 3 --retry-all-errors https://raw.githubusercontent.com/gradle/gradle/v8.12.0/LICENSE -o android-licenses/Gradle/LICENSE.txt
           python3 tools/player-kit/package-android.py build-android --sdl build-android/_deps/sdl3-src \
             --licenses android-licenses --version "$VERSION" --output "$ASSET"
           python3 tools/tests/android_kit_test.py "$ASSET" \
@@ -85,7 +85,13 @@ jobs:
           mkdir "$kit/generated"
           cp tools/player-kit/link_check.cpp "$kit/generated/"
           chmod +x "$kit/gradlew"
-          (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease)
+          # Maven Central answers 429 when GitHub's shared addresses are busy: until
+          # the Gradle cache is filled, retry the build twice, a minute apart.
+          for attempt in 1 2 3; do
+            (cd "$kit" && ./gradlew --no-daemon --max-workers 2 -PqilinJobs=2 assembleRelease) && break
+            [ "$attempt" = 3 ] && exit 1
+            sleep 60
+          done
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify "$kit/app/build/outputs/apk/release/app-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$kit/app/build/outputs/apk/release/app-release.apk"
       - uses: actions/upload-artifact@v4
@@ -99,7 +105,7 @@ jobs:
   windows-builder:
     needs: android
     timeout-minutes: 30
-    runs-on: windows-2022
+    runs-on: avrea-windows-2025-8-vcpu
     steps:
       - uses: actions/checkout@v5
         with:

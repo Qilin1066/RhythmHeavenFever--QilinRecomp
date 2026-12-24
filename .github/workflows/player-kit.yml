@@ -9,7 +9,8 @@ name: Windows download
 on:
   push:
     branches: ['**']
-    tags: ['v*']
+    tags: ['v*']   # (whatever changed: GitHub applies paths-ignore to branches only)
+    paths-ignore: ['README.md', 'CHANGELOG.md', 'docs/**', 'tools/player-kit/android/**', 'tools/player-kit/*android*']   # in no download
   workflow_dispatch:
 
 permissions:
@@ -43,8 +44,8 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
           base=https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW
-          curl -sSfL -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
-          curl -sSfL -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
+          curl -sSfL --retry 3 --retry-all-errors -o cross.tar.xz "$base/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          curl -sSfL --retry 3 --retry-all-errors -o windows.zip "$base/llvm-mingw-$LLVM_MINGW-ucrt-x86_64.zip"
           echo "$LLVM_MINGW_CROSS_SHA256  cross.tar.xz" | sha256sum -c
           echo "$LLVM_MINGW_WINDOWS_SHA256  windows.zip" | sha256sum -c
           mkdir cross windows
@@ -54,7 +55,7 @@ jobs:
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"; sh tools/player-kit/check-tag.sh "$version"
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
@@ -83,23 +84,57 @@ jobs:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
           path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
+
+  # The zip on Windows itself, unpacked as a player does: the recompiler, the bundled compiler and a
+  # program it builds with the kit all start (the zip above is made on Linux, where none of them ran).
+  check:
+    needs: package
+    runs-on: avrea-windows-2025-8-vcpu
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
+      - name: Smoke test (the unpacked download)
+        shell: bash
+        run: |
+          set -- "$PACKAGE"-*-windows-x64.zip
+          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one $PACKAGE zip, found: $*" >&2; exit 1; }
+          bash tools/player-kit/smoke-windows.sh "$1"
+
+  # On a version tag: attached to its release, after the check.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package, check]
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
       # The release may already be there (the Linux or macOS download's
       # workflow made it), or be made by one of them at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          command -v gh > /dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gh; }
+          VERSION="${GITHUB_REF_NAME#v}"
           zip="$PACKAGE-$VERSION-windows-x64.zip"
+          test -f "$zip" || { echo "no $zip" >&2; exit 1; }
           # The release's text, the same whichever workflow makes the release.
           notes=$(cat <<EOF
           You need your own copy of the game, revision 0 of either release: Rhythm Heaven Fever, the North American release (disc SOME01), or Beat the Beat: Rhythm Paradise, the Europe/Australia release (disc SOMP01). Both are played and checked here; another region (Japan's SOMJ01) or revision is refused, with what it is. The disc can be an image (.rvz, .wia, .wbfs, .iso, .gcz or .ciso) or the folder you extracted it into with Dolphin (the one holding sys and files). The download reads .rvz and .wia itself; for the encrypted .wbfs, .iso, .gcz and .ciso, the launcher downloads Dolphin's disc tool once and runs it in the background: nothing to install, and nothing is uploaded. On Linux, those four need an installed Dolphin (Flatpak or your distribution's package), or convert the image to .rvz once (Dolphin: right-click the game, Convert File). Choose it in the launcher (or drag it onto the window); the first start builds the game from it in a few minutes (much longer on a Raspberry Pi). No game data is in the downloads.
 
           - Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe.
           - Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play $TITLE.
-          - Android (experimental: Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver; not yet tested on a real device by the maintainer): $PACKAGE-$VERSION-android.apk. Install it on the phone (Android asks you to allow installs from your browser or file manager), choose your extracted disc's folder (the one holding sys and files; the app takes an extracted folder only) and tap Build game: the phone builds the game from your disc with the compiler the app carries, which takes a while and needs several GB of free space. Then tap Play.
+          - Android (experimental: Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver; not yet tested on a real device by the maintainer): $PACKAGE-$VERSION-android.apk. Install it on the phone (Android asks you to allow installs from your browser or file manager), choose your disc's .rvz or .wia image or your extracted disc's folder (the one holding sys and files) and tap Build game: the phone builds the game from your disc with the compiler the app carries, which takes a while and needs several GB of free space. Then tap Play.
 
           Changes: CHANGELOG.md.
           EOF

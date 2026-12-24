@@ -3,7 +3,7 @@
 # MoltenVK's), as Punch-Out's: project_licenses <LICENSES folder>, with
 # $root (the source), $build (the build folder) and $PACKAGE set; crlf=1
 # gives the project's own texts Windows line ends.
-#   <PACKAGE>/LICENSE.txt      this project (GPL-3.0)
+#   <PACKAGE>/LICENSE.txt      this project (all rights reserved)
 #   rhf-decomp/                third_party/rhf (CC0 1.0): kit/rhf is its
 #                              symbols.txt and splits.txt, unchanged
 #   romfont/                   Droid Sans replacement ROM font (Apache-2.0)
@@ -19,7 +19,7 @@ project_licenses() {
     lic=$1
     to_text() { if [ "${crlf:-0}" = 1 ]; then sed 's/$/\r/' "$1"; else cat "$1"; fi; }
     mkdir -p "$lic/$PACKAGE" "$lic/rhf-decomp" "$lic/romfont" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/SMAA" "$lic/FidelityFX-FSR" "$lic/libchdr"
-    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"  # GPL-3.0
+    to_text "$root/LICENSE" > "$lic/$PACKAGE/LICENSE.txt"
     to_text "$root/third_party/rhf/LICENSE" > "$lic/rhf-decomp/LICENSE.txt"  # CC0 1.0
     to_text "$root/third_party/romfont/LICENSE.txt" > "$lic/romfont/LICENSE.txt"  # Apache-2.0
     {

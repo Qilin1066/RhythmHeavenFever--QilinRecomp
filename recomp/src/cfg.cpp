@@ -298,103 +298,108 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
     const auto lw = def_of(insn(*mt).rd(), *mt);
     if (!lw || insn(*lw).op != Op::lwzx) return false;
     const Insn load = insn(*lw);
-    // The table address: lis rX, hi; addi rA, rX, lo (or ori).
-    const auto base_def = def_of(load.ra(), *lw);
-    if (!base_def) return false;
-    const Insn base = insn(*base_def);
-    if (!((base.op == Op::addi && base.ra() != 0) || base.op == Op::ori)) return false;
-    const unsigned high_reg = base.op == Op::addi ? base.ra() : base.rd();  // ori rA, rS, uimm: rS is in the rD field
-    const uint32_t low = base.op == Op::addi ? static_cast<uint32_t>(base.simm()) : base.uimm();
-    std::optional<uint32_t> high_value;
-    if (const auto hi_def = def_of(high_reg, *base_def)) {
-        const Insn high = insn(*hi_def);
-        if (high.op != Op::addis || high.ra() != 0) return false;
-        high_value = high.uimm() << 16;
-    } else {
-        high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
-    }
-    if (!high_value) return false;
-    const uint32_t table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
-    const DolSection* data = dol_.section_at(table);
-    if (!data || data->text || table % 4) return false;
-    // The index: slwi rB, rI, 2, or clrlslwi rB, rI, n, 2 (rlwinm rB, rI, 2, n - 2, 29),
-    // which keeps the index below 2^(32 - n) by itself (a switch on a byte).
-    const auto shift_def = def_of(load.rb(), *lw);
-    if (!shift_def) return false;
-    const Insn shift = insn(*shift_def);
-    if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() > 29 || shift.me() != 29) return false;
-    const unsigned index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
-    std::optional<uint32_t> mask_count;
-    if (shift.mb() > 0 && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
+    // lwzx adds its two registers: the table's address may be either of them.
+    const auto attempt = [&](unsigned base_r, unsigned index_r) -> bool {
+        // The table address: lis rX, hi; addi rA, rX, lo (or ori).
+        const auto base_def = def_of(base_r, *lw);
+        if (!base_def) return false;
+        const Insn base = insn(*base_def);
+        if (!((base.op == Op::addi && base.ra() != 0) || base.op == Op::ori)) return false;
+        const unsigned high_reg = base.op == Op::addi ? base.ra() : base.rd();  // ori rA, rS, uimm: rS is in the rD field
+        const uint32_t low = base.op == Op::addi ? static_cast<uint32_t>(base.simm()) : base.uimm();
+        std::optional<uint32_t> high_value;
+        if (const auto hi_def = def_of(high_reg, *base_def)) {
+            const Insn high = insn(*hi_def);
+            if (high.op != Op::addis || high.ra() != 0) return false;
+            high_value = high.uimm() << 16;
+        } else {
+            high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
+        }
+        if (!high_value) return false;
+        const uint32_t table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
+        const DolSection* data = dol_.section_at(table);
+        if (!data || data->text || table % 4) return false;
+        // The index: slwi rB, rI, 2, or clrlslwi rB, rI, n, 2 (rlwinm rB, rI, 2, n - 2, 29),
+        // which keeps the index below 2^(32 - n) by itself (a switch on a byte).
+        const auto shift_def = def_of(index_r, *lw);
+        if (!shift_def) return false;
+        const Insn shift = insn(*shift_def);
+        if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() > 29 || shift.me() != 29) return false;
+        const unsigned index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
+        std::optional<uint32_t> mask_count;
+        if (shift.mb() > 0 && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
 
-    // The bound: cmplwi crN, rI, N, then a conditional branch out of the
-    // straight line, bgt crN (index > N) or bge crN (index >= N), with
-    // nothing writing crN between them. The scheduler may put the compare,
-    // the branch and the shift in any order on the line into the bctr; rI
-    // must hold the same value at the compare as at the shift.
-    std::vector<uint32_t> line;  // the straight line into the bctr, latest first
-    for (uint32_t p = at; p > lo;) {
-        p -= 4;
-        const Insn in = insn(p);
-        if (!in.valid() || ends_straight_line(in) || (p + 4 != at && branches_to.contains(p + 4))) break;
-        line.push_back(p);
-    }
-    const auto on_line = [&](uint32_t a) { return std::ranges::find(line, a) != line.end(); };
-    const auto index_kept = [&](uint32_t c) {  // rI unchanged between the compare at c and the shift
-        if (!on_line(*shift_def)) return false;
-        const uint32_t from = std::min(c, *shift_def) + 4, to = std::max(c, *shift_def);
-        for (uint32_t q = from; q < to; q += 4)
-            if (writes_gpr(insn(q), index, not_calls_.contains(q))) return false;
-        return !(c > *shift_def && shift.ra() == index);  // an in-place shift changed rI before the compare
-    };
-    std::optional<uint32_t> count;
-    for (size_t k = 0; k < line.size() && !count; ++k) {
-        const Insn cmp = insn(line[k]);
-        if (cmp.op != Op::cmpli || cmp.ra() != index || !index_kept(line[k])) continue;
-        const unsigned crf = cmp.crfd();
-        // A branch after the compare that tests crN before anything rewrites it.
-        for (size_t j = k; j-- > 0;) {
-            const Insn in = insn(line[j]);
-            if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && in.ra() / 4 == crf) {  // bgt default, or bgtlr
-                const unsigned bit = in.ra() % 4, bo = in.rd() & 0x1E;
-                if (bit == 1 && bo == 12) count = cmp.uimm() + 1;  // bgt: branch if index > N
-                else if (bit == 0 && bo == 4) count = cmp.uimm();  // bge: branch unless index < N
-                if (count) break;
+        // The bound: cmplwi crN, rI, N, then a conditional branch out of the
+        // straight line, bgt crN (index > N) or bge crN (index >= N), with
+        // nothing writing crN between them. The scheduler may put the compare,
+        // the branch and the shift in any order on the line into the bctr; rI
+        // must hold the same value at the compare as at the shift.
+        std::vector<uint32_t> line;  // the straight line into the bctr, latest first
+        for (uint32_t p = at; p > lo;) {
+            p -= 4;
+            const Insn in = insn(p);
+            if (!in.valid() || ends_straight_line(in) || (p + 4 != at && branches_to.contains(p + 4))) break;
+            line.push_back(p);
+        }
+        const auto on_line = [&](uint32_t a) { return std::ranges::find(line, a) != line.end(); };
+        const auto index_kept = [&](uint32_t c) {  // rI unchanged between the compare at c and the shift
+            if (!on_line(*shift_def)) return false;
+            const uint32_t from = std::min(c, *shift_def) + 4, to = std::max(c, *shift_def);
+            for (uint32_t q = from; q < to; q += 4)
+                if (writes_gpr(insn(q), index, not_calls_.contains(q))) return false;
+            return !(c > *shift_def && shift.ra() == index);  // an in-place shift changed rI before the compare
+        };
+        std::optional<uint32_t> count;
+        for (size_t k = 0; k < line.size() && !count; ++k) {
+            const Insn cmp = insn(line[k]);
+            if (cmp.op != Op::cmpli || cmp.ra() != index || !index_kept(line[k])) continue;
+            const unsigned crf = cmp.crfd();
+            // A branch after the compare that tests crN before anything rewrites it.
+            for (size_t j = k; j-- > 0;) {
+                const Insn in = insn(line[j]);
+                if ((in.op == Op::bc || in.op == Op::bclr) && !in.lk() && in.ra() / 4 == crf) {  // bgt default, or bgtlr
+                    const unsigned bit = in.ra() % 4, bo = in.rd() & 0x1E;
+                    if (bit == 1 && bo == 12) count = cmp.uimm() + 1;  // bgt: branch if index > N
+                    else if (bit == 0 && bo == 4) count = cmp.uimm();  // bge: branch unless index < N
+                    if (count) break;
+                }
+                if (writes_cr_field(in, crf)) break;
             }
-            if (writes_cr_field(in, crf)) break;
         }
-    }
-    if (count && mask_count) count = std::min(*count, *mask_count);
-    JumpTable t;
-    t.at = at;
-    t.table = table;
-    auto plausible = [&](uint32_t target) { return target >= start && target < bound && in_text(target) && insn(target).valid(); };
-    // The mask's bound alone proves the table only if every entry it allows
-    // is code here (else a compare the search missed bounds it more tightly).
-    if (!count && mask_count && dol_.mapped(table, 4 * *mask_count) &&
-        std::ranges::all_of(std::views::iota(0u, *mask_count), [&](uint32_t k) { return plausible(dol_.u32(table + 4 * k)); }))
-        count = mask_count;
-    if (count) {
-        if (*count == 0 || !dol_.mapped(table, 4 * *count)) return false;
-        for (uint32_t k = 0; k < *count; ++k) {
-            const uint32_t target = dol_.u32(table + 4 * k);
-            if (!plausible(target)) return false;
-            t.entries.push_back(target);
+        if (count && mask_count) count = std::min(*count, *mask_count);
+        JumpTable t;
+        t.at = at;
+        t.table = table;
+        auto plausible = [&](uint32_t target) { return target >= start && target < bound && in_text(target) && insn(target).valid(); };
+        // The mask's bound alone proves the table only if every entry it allows
+        // is code here (else a compare the search missed bounds it more tightly).
+        if (!count && mask_count && dol_.mapped(table, 4 * *mask_count) &&
+            std::ranges::all_of(std::views::iota(0u, *mask_count), [&](uint32_t k) { return plausible(dol_.u32(table + 4 * k)); }))
+            count = mask_count;
+        if (count) {
+            if (*count == 0 || !dol_.mapped(table, 4 * *count)) return false;
+            for (uint32_t k = 0; k < *count; ++k) {
+                const uint32_t target = dol_.u32(table + 4 * k);
+                if (!plausible(target)) return false;
+                t.entries.push_back(target);
+            }
+            t.proven = true;
+        } else {
+            for (uint32_t k = 0; k < kMaxHeuristicTable && dol_.mapped(table + 4 * k, 4); ++k) {
+                const uint32_t target = dol_.u32(table + 4 * k);
+                if (!plausible(target)) break;
+                t.entries.push_back(target);
+            }
+            if (t.entries.empty()) return false;
         }
-        t.proven = true;
-    } else {
-        for (uint32_t k = 0; k < kMaxHeuristicTable && dol_.mapped(table + 4 * k, 4); ++k) {
-            const uint32_t target = dol_.u32(table + 4 * k);
-            if (!plausible(target)) break;
-            t.entries.push_back(target);
-        }
-        if (t.entries.empty()) return false;
-    }
-    t.targets = t.entries;
-    std::ranges::sort(t.targets);
-    t.targets.erase(std::ranges::unique(t.targets).begin(), t.targets.end());
-    out = std::move(t);
-    return true;
+        t.targets = t.entries;
+        std::ranges::sort(t.targets);
+        t.targets.erase(std::ranges::unique(t.targets).begin(), t.targets.end());
+        out = std::move(t);
+        return true;
+    };
+    if (load.ra() == 0) return false;  // rA = 0 reads the literal zero, not a register
+    return attempt(load.ra(), load.rb()) || (load.rb() != 0 && attempt(load.rb(), load.ra()));
 }
 
 Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {

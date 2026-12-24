@@ -103,7 +103,9 @@ int main() {
         bool ok = true;
         for (int16_t w : want1) ok = ok && s.next() == w;
         check(ok, "ADPCM: a frame's 14 nibbles decode, scaled, with the DSP's rounding");
-        check(s.next() == 4 + 8 && s.ps == 0x13 && s.next() == 12 + 0,
+        const int16_t first = s.next(), second = s.next();
+        s.write_back();
+        check(first == 4 + 8 && second == 12 + 0 && peek16(kPb + pb::kPredScale) == 0x13,
               "ADPCM: the next frame's header is read at its boundary, its predictor taking yn1");
     }
     {
@@ -130,7 +132,8 @@ int main() {
         poke16(kPb + pb::kLoopPredScale, 0x12), poke16(kPb + pb::kLoopYn1, 100), poke16(kPb + pb::kLoopYn2, 50);
         Source s(kPb);
         const int16_t a = s.next(), b = s.next(), c = s.next();
-        const bool wrapped = s.cur == nibbles + 2;
+        s.write_back();
+        const bool wrapped = half_pair(kPb + pb::kCurAddr) == nibbles + 2;
         const int16_t d = s.next();
         check(a == 4 && b == 8 && c == 12 && wrapped && d == (stream ? 16 : 104),
               stream ? "loop: a stream's wrap keeps the history it decoded (no click at each turn)"
@@ -178,7 +181,8 @@ int main() {
         Source l(kPb);
         for (unsigned i = 0; i < 14; ++i) l.next();
         const int16_t again = l.next();
-        check(!l.ended && again == 1 && l.cur == nibbles + 3, "ADPCM: a loop with its end on a header goes back to the start");
+        l.write_back();
+        check(!l.ended && again == 1 && half_pair(kPb + pb::kCurAddr) == nibbles + 3, "ADPCM: a loop with its end on a header goes back to the start");
     }
     {
         // A ratio near 2^32: the 16.16 position goes forward (the sum wrapped in 32 bits).

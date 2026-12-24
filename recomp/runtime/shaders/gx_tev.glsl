@@ -9,17 +9,14 @@
 // Integer arithmetic on GX's own ranges: 8-bit inputs, 11-bit signed
 // registers, rounded as the TEV rounds.
 //
-// Indirect texturing (a stage's coordinate offset by an indirect texture's
-// texel through a matrix, wrapped, or added to the stage before's): in the
-// setup unit's fixed point, texels times 128, as GX computes it. A
+// Indirect texturing: a stage's coordinate is moved by an offset made from
+// another texture's texel (three of its bytes, through a matrix or times the
+// coordinate itself), in whole 1/128 texels, and may add to the coordinate
+// the stage before it used. The texel can also give the bump alpha, which
+// stages take as their raster alpha. A
 // coordinate's scale into texels and each map's size are in the uniform
 // block (gx_vulkan.cpp's indirect_draw); the indirect stages' orders and
 // scales and each TEV stage's indirect settings are constants (S0I...).
-// APPROX: not compared with a console; the texel's alpha, blue and green
-// give the S, T and U offsets. The formats take the low 8, 5, 4 or 3 bits
-// of each (biased by -128 at 8 bits, +1 at the others, where asked), and the
-// bits above them are the bump alpha a stage may read as its raster alpha
-// (GX_ALPHA_BUMP; GX_ALPHA_BUMPN with its top bits repeated below).
 
 layout(location = 0) in vec4 v_col0;
 layout(location = 1) in vec4 v_col1;
@@ -136,25 +133,68 @@ vec2 coord_uv(uint coord) {
     vec3 tc = v_tex[coord];
     return tc.z != 0.0 ? tc.xy / tc.z : tc.xy;
 }
-// ---- indirect texturing, in texels times 128 ----
 vec2 halves(uint v) { return vec2(float(v & 0xFFFFu), float(v >> 16)); }
-vec2 fixed_coord(uint coord) { return coord_uv(coord) * halves(tcscale[coord].x) * 128.0; }
-vec2 map_texels(uint map) { return halves(tcscale[map].w) * 128.0; }
-// Indirect stage n's texel: the S, T and U offsets from its alpha, blue and green.
-ivec3 ind_texel(uint n) {
+// ---- indirect texturing ----
+// Coordinates are whole numbers of 1/128 texel. What isn't marked observed is as libogc's gx.h and US
+// patent 7,002,591 describe it.
+ivec2 moved = ivec2(0);  // the coordinate the stage before used
+int bump = 0;            // the last bump alpha a stage selected
+
+const float FURTHEST = 1073741824.0;  // (what an int surely holds)
+ivec2 own_coordinate(uint coord) {
+    return ivec2(clamp(coord_uv(coord) * halves(tcscale[coord].x) * 128.0, vec2(-FURTHEST), vec2(FURTHEST)));
+}
+// Where a coordinate lies in a map, 0 to 1, by the game's size of it.
+vec2 place_in(uint map, ivec2 at) { return vec2(at) / (128.0 * halves(tcscale[map].w)); }
+
+// The texel indirect stage n looks up: its alpha, blue and green are the offsets S, T and U (observed).
+ivec3 offset_bytes(uint n) {
     uint order = IND_ORDER >> (n * 8u), scale = IND_SCALE >> (n * 8u);
-    uint map = order & 7u, coord = (order >> 3) & 7u;
-    ivec2 at = ivec2(fixed_coord(coord)) >> ivec2(int(scale & 15u), int((scale >> 4) & 15u));
-    return ivec4(round(sample_map(map, vec2(at) / map_texels(map)) * 255.0)).abg;
+    ivec2 at = own_coordinate((order >> 3u) & 7u) >> ivec2(scale & 15u, (scale >> 4u) & 15u);
+    return ivec4(round(sample_map(order & 7u, place_in(order & 7u, at)) * 255.0)).abg;
 }
-// GXIndTexWrap: off, 256, 128, 64, 32 or 16 texels, or 0.
-int ind_wrap(int c, uint mode) {
-    if (mode == 0u) return c;
-    if (mode == 6u) return 0;
-    return c & ((32768 >> (mode - 1u)) - 1);
+
+// The bump alpha of a byte: its five highest bits, or in the formats with 5, 4 and 3 bits of offset
+// the 3, 4 and 5 lowest, which the offset leaves, at the top of a byte.
+int bump_alpha(int byte, uint format) { return format == 0u ? byte & 0xF8 : (byte << (6 - int(format))) & 0xFF; }
+
+// How far the offsets move a stage's coordinate, by the matrix the stage names: a constant one, or the
+// coordinate times S or T (GX_ITM_S0, GX_ITM_T0 and after), and that matrix's scale.
+ivec2 indirect_offset(uint word, ivec3 stu, ivec2 own) {
+    uint format = (word >> 2u) & 3u, matrix = (word >> 9u) & 3u, kind = (word >> 11u) & 3u;
+    if (matrix == 0u || kind == 3u) return ivec2(0);
+    if (format != 0u) stu >>= int(format) + 2;  // the byte's 5, 4 or 3 highest bits
+    stu += ivec3((uvec3(word) >> uvec3(4u, 5u, 6u)) & 1u) * (format == 0u ? -128 : 1);
+    ivec4 m = indmtx[matrix - 1u];
+    ivec2 offset;
+    if (kind == 0u) {
+        ivec3 low = bitfieldExtract(m.xyz, 0, 16), high = bitfieldExtract(m.xyz, 16, 16);
+        // The elements are 1024ths of a texel, and 128 make a texel here: an eighth.
+        offset = ivec2(low.x * stu.x + high.x * stu.y + low.y * stu.z,
+                       high.y * stu.x + low.z * stu.y + high.z * stu.z) >> 3;
+    } else {
+        offset = (own * (kind == 1u ? stu.x : stu.y)) >> 8;  // (the 8: observed)
+    }
+    // Times 2^-17 to 2^46. From 2^24 on nothing is left in the sum's 24 bits.
+    return m.w >= 24 ? ivec2(0) : m.w >= 0 ? offset << m.w : offset >> min(-m.w, 31);
 }
-ivec2 tevcoord = ivec2(0);  // the last stage's coordinate (an indirect stage may add to it)
-int bump_alpha = 0;         // the last indirect lookup's bump alpha
+
+// GXIndTexWrap: off, every 256, 128, 64, 32 or 16 texels, or 0.
+int wrapped(int x, uint wrap) { return wrap == 0u ? x : wrap < 6u ? x & ((0x10000 >> wrap) - 1) : 0; }
+
+// A stage's coordinate after its indirect settings, which may also set the bump alpha.
+ivec2 moved_coordinate(uint word, ivec2 own) {
+    ivec2 offset = ivec2(0);
+    if (((word >> 21u) & 1u) != 0u) {
+        ivec3 stu = offset_bytes(word & 3u);
+        offset = indirect_offset(word, stu, own);
+        uint which = (word >> 26u) & 3u;
+        if (which != 0u) bump = bump_alpha(stu[which - 1u], (word >> 2u) & 3u);
+    }
+    ivec2 sum = ivec2(wrapped(own.x, (word >> 13u) & 7u), wrapped(own.y, (word >> 16u) & 7u)) + offset;
+    if (((word >> 19u) & 1u) != 0u) sum += moved;
+    return (sum << 8) >> 8;  // 24 bits, with a sign (observed)
+}
 
 ivec4 swizzle(ivec4 c, uint table) {
     uint t = SWAPS >> (table * 8u);
@@ -215,23 +255,19 @@ int aarg(uint a) {
     }
 }
 
-int bias_of(uint b) { return b == 1u ? 128 : b == 2u ? -128 : 0; }
-
-// The TEV's add and subtract, in its integer steps: the interpolation of A and B by C (C's 255
-// taken as 256) kept with its 8 fraction bits, scaled up by 2 or 4 before it is rounded (so the
-// fraction isn't lost to the scale), rounded by adding 128 (127 when subtracting, the result then
-// negated; nothing for the halving scale, which drops the bit), then D and the bias scaled the
-// same way are added, and the halving scale shifts the sum. The interpolation was rounded first
-// and the sum scaled after: a x2 or x4 stage came out up to 3 steps off, a subtracting stage one
-// step off where the fraction is a half, a halving stage one step high.
-int lshift_of(uint s) { return s == 1u ? 1 : s == 2u ? 2 : 0; }
+// (D + bias + or - the mix of A and B by C) times the scale, in whole numbers, not yet clamped (US patent
+// 7,034,828; YAGCD 5.11.1). op: 0 add, 1 subtract. bias: 0 none, 1 +128, 2 -128. s: 0 times 1, 1 times 2,
+// 2 times 4, 3 halved. The mix is in 256ths, so C counts one more from 128 up, for 255 to be a whole; it
+// is scaled before its fraction is rounded away, with 128 added, or 127 to subtract, or nothing when the
+// sum is halved after (these three: observed).
 ivec3 tev_lerp(ivec3 A, ivec3 B, ivec3 C, ivec3 D, uint op, uint bias, uint s) {
-    ivec3 c1 = C + (C >> 7);
-    ivec3 l = (A * (256 - c1) + B * c1) << lshift_of(s);
-    l = (l + (s == 3u ? 0 : op == 1u ? 127 : 128)) >> 8;
-    if (op == 1u) l = -l;
-    ivec3 sum = ((D + bias_of(bias)) << lshift_of(s)) + l;
-    return s == 3u ? sum >> 1 : sum;
+    bool minus = op == 1u, halved = s == 3u;
+    int up = halved ? 0 : int(s);
+    ivec3 part = (A << 8) + (B - A) * (C + (C >> 7));
+    part = ((part << up) + (halved ? 0 : minus ? 127 : 128)) >> 8;
+    ivec3 base = (D + (bias == 1u ? 128 : bias == 2u ? -128 : 0)) << up;
+    ivec3 sum = minus ? base - part : base + part;
+    return halved ? sum >> 1 : sum;
 }
 int tev_lerp1(int A, int B, int C, int D, uint op, uint bias, uint s) {
     return tev_lerp(ivec3(A), ivec3(B), ivec3(C), ivec3(D), op, bias, s).x;
@@ -256,43 +292,26 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
     uint map = OW & 255u, coord = (OW >> 8) & 255u, chan = (OW >> 16) & 255u;
     tex = ivec4(0);
     if ((IW >> 31) != 0u) {
-        // An indirect stage: its coordinate, offset, wrapped, perhaps added to the stage before's.
-        vec2 unmodified = fixed_coord((IW >> 22) & 7u);
-        ivec2 uv = ivec2(unmodified), offset = ivec2(0);
-        if (((IW >> 21) & 1u) != 0u) {
-            ivec3 raw = ind_texel(IW & 3u);
-            uint fmt = (IW >> 2) & 3u, asel = (IW >> 26) & 3u;
-            if (asel != 0u) {
-                int comp = asel == 1u ? raw.x : asel == 2u ? raw.y : raw.z;
-                bump_alpha = comp & (fmt == 1u ? 0xE0 : fmt == 2u ? 0xF0 : 0xF8);
-            }
-            // The format's low bits are the offsets, each biased if asked: -128 at 8 bits, +1 below.
-            ivec3 st = raw & ivec3(fmt == 0u ? 255 : fmt == 1u ? 31 : fmt == 2u ? 15 : 7);
-            st += ivec3(uvec3((IW >> 4) & 7u) >> uvec3(0u, 1u, 2u) & 1u) * (fmt == 0u ? -128 : 1);
-            uint mtx = (IW >> 9) & 15u;
-            if ((mtx & 3u) != 0u) {
-                ivec4 m = indmtx[(mtx & 3u) - 1u];
-                if ((mtx >> 2) == 0u) {  // a matrix's 10 fraction bits, 3 of them dropped here
-                    ivec3 r0 = ivec3(bitfieldExtract(m.x, 0, 16), bitfieldExtract(m.x, 16, 16), bitfieldExtract(m.y, 0, 16));
-                    ivec3 r1 = ivec3(bitfieldExtract(m.y, 16, 16), bitfieldExtract(m.z, 0, 16), bitfieldExtract(m.z, 16, 16));
-                    offset = ivec2(r0.x * st.x + r0.y * st.y + r0.z * st.z, r1.x * st.x + r1.y * st.y + r1.z * st.z) >> 3;
-                } else {  // GX_ITM_S0-2, GX_ITM_T0-2: the coordinate itself times the S or T offset
-                    offset = (uv * ((mtx >> 2) == 1u ? st.xx : st.yy)) >> 8;
-                }
-                offset = m.w >= 0 ? offset << min(m.w, 31) : offset >> min(-m.w, 31);
-            }
-        }
-        ivec2 wrapped = ivec2(ind_wrap(uv.x, (IW >> 13) & 7u), ind_wrap(uv.y, (IW >> 16) & 7u));
-        tevcoord = (((IW >> 19) & 1u) != 0u ? tevcoord : ivec2(0)) + wrapped + offset;
-        tevcoord = (tevcoord << 8) >> 8;  // 24 bits
+        // Moved by its indirect texture. The level of detail is the moved coordinate's or, where the stage
+        // asks (GXSetTevIndirect's utcLod), the unmoved one's: an offset's jumps then don't blur it.
+        bool has_coord = ((IW >> 25) & 1u) != 0u;
+        uint own = (IW >> 22) & 7u;
+        moved = moved_coordinate(IW, has_coord ? own_coordinate(own) : ivec2(0));
         if (map != 255u) {
-            vec2 texels = map_texels(map), at = vec2(tevcoord) / texels;
-            vec4 t = ((IW >> 20) & 1u) != 0u ? sample_map_grad(map, at, dFdx(unmodified) / texels, dFdy(unmodified) / texels)
-                                             : sample_map(map, at);
-            tex = swizzle(ivec4(round(t * 255.0)), (KW >> 18) & 3u);
+            vec2 uv = place_in(map, moved);
+            vec4 texel;
+            if (has_coord && ((IW >> 20) & 1u) != 0u) {
+                vec2 plain = coord_uv(own) * halves(tcscale[own].x) / halves(tcscale[map].w);
+                texel = sample_map_grad(map, uv, dFdx(plain), dFdy(plain));
+            } else {
+                texel = sample_map(map, uv);
+            }
+            tex = swizzle(ivec4(round(texel * 255.0)), (KW >> 18) & 3u);
         }
     } else if (map != 255u) {
-        if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
+        if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) {
+            moved = own_coordinate((IW >> 22) & 7u);  // what the next stage may add to (observed)
+        }
         vec2 uv = coord_uv(coord);
         // GX scales a coordinate by one map's size (the setup unit's: the last stage's map on it) or
         // by the game's own scale (GXSetTexCoordScaleManually); a stage whose map is another size
@@ -300,14 +319,15 @@ void stage(uint CW, uint AW, uint OW, uint KW, uint IW) {
         if (((FLAGS >> (8u + coord)) & 1u) != 0u) uv = uv * vec2(tcscale[coord].yz) / halves(tcscale[map].w);
         tex = swizzle(ivec4(round(sample_map(map, uv) * 255.0)), (KW >> 18) & 3u);
     } else if ((FLAGS & 2u) != 0u && ((IW >> 25) & 1u) != 0u) {
-        tevcoord = ivec2(fixed_coord((IW >> 22) & 7u));
+        moved = own_coordinate((IW >> 22) & 7u);  // (the same, for a stage that samples nothing)
     }
     // The bump alphas go through the stage's raster swap table as the colour channels do (they
     // were put in after it: a table moving alpha to another channel was ignored for them).
     vec4 rc = chan == 4u ? v_col0 : chan == 5u ? v_col1 : vec4(0.0);
     ivec4 rin = ivec4(round(clamp(rc, 0.0, 255.0)));
-    if (chan == 7u) rin = ivec4(0, 0, 0, bump_alpha);                          // GX_ALPHA_BUMP
-    else if (chan == 8u) rin = ivec4(0, 0, 0, bump_alpha | (bump_alpha >> 5));  // GX_ALPHA_BUMPN
+    // GX_ALPHA_BUMP, and GX_ALPHA_BUMPN with its top bits repeated below, so that the most is 255.
+    if (chan == 7u) rin = ivec4(0, 0, 0, bump);
+    else if (chan == 8u) rin = ivec4(0, 0, 0, bump | (bump >> 5));
     ras = swizzle(rin, (KW >> 16) & 3u);
     k3 = kcolor(KW & 255u);
     ka = kalpha((KW >> 8) & 255u);

@@ -21,6 +21,7 @@
 #include "capture.hpp"
 #include "console.hpp"
 #include "file_worker.hpp"
+#include "folder_url.hpp"
 #include "gx_vulkan.hpp"
 #include "host.hpp"
 #include "machine.hpp"
@@ -94,6 +95,13 @@ std::vector<std::pair<SDL_DisplayID, std::string>> named_displays() {
         SDL_free(ids);
     }
     return out;
+}
+
+// Whether a control of the player's is on this key.
+bool key_bound(const char* name) {
+    const Binding key{Binding::kKey, 0, name};
+    const Controls& all = settings().controls;
+    return std::any_of(all.begin(), all.end(), [&](const auto& list) { return std::find(list.begin(), list.end(), key) != list.end(); });
 }
 
 uint32_t lowest_bit(uint32_t v) { return v & (~v + 1); }
@@ -205,16 +213,10 @@ bool system_key(SDL_Scancode code) {
 }
 
 #if !defined(QILIN_IOS)  // (iPadOS: the system's own output, chosen in Control Centre)
-// Whether SDL lists a playback device of this name now.
+// Whether a playback device of this name is connected now.
 bool sound_device_connected(const std::string& want) {
-    bool found = false;
-    int n = 0;
-    if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-        for (int i = 0; i < n && !found; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && want == name) found = true;
-        SDL_free(ids);
-    }
-    return found;
+    const auto devices = host::sound_devices();
+    return std::any_of(devices.begin(), devices.end(), [&](const auto& d) { return d.second == want; });
 }
 #endif
 
@@ -299,7 +301,9 @@ Menu::Menu(SDL_Window* window) : window_(window) {
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), static_cast<VkCommandBuffer>(cb));
     });
     ok_ = true;
-    hint_ = true;
+    // At the first start (this one wrote the settings file), and where that file had problems: at
+    // every start it lay over the picture's corner for a player who has long known it.
+    hint_ = first_start() || !settings_problems().empty();
     // What reading the settings file had to say stays up longer (20 s, as
     // Mario Kart's note): it is the only place a player sees it.
     hint_until_ = SDL_GetTicks() + (settings_problems().empty() ? kHintMs : kProblemsMs);
@@ -410,6 +414,11 @@ bool Menu::handle(const SDL_Event& e) {
             // Written on a thread of its own: the file's flush held up the main thread's input in
             // the middle of a song (a failure is said at the next tick, settings_save_failed).
             if (!open_) save_settings_later();
+            return true;
+        }
+        // A screenshot, unless the player has F12 as a control.
+        if (!e.key.repeat && e.key.key == SDLK_F12 && !key_bound("F12")) {
+            request_screenshot();
             return true;
         }
         if (!e.key.repeat && e.key.key == SDLK_F9) {  // a capture of the next frames, for a report
@@ -560,6 +569,7 @@ void Menu::tick() {
         }
     }
     if (frames_wanted_) capture_tick();
+    if (shot_since_) screenshot_tick();
     if (open_) {
         {
             std::lock_guard l(g_draw_lock);
@@ -605,7 +615,7 @@ void Menu::tick() {
 }
 
 bool Menu::busy() const {
-    return open_ || opening_ || hint_ || settings().performance_overlay || frames_wanted_ || SDL_GetTicks() < banner_until_;
+    return open_ || opening_ || hint_ || settings().performance_overlay || frames_wanted_ || shot_since_ || SDL_GetTicks() < banner_until_;
 }
 
 // F9's pictures kept as read back: the PNG is made on the file thread with the archive (capture.hpp's
@@ -619,11 +629,71 @@ static void keep_capture_picture(qilin::host::CaptureFrames& frames, gx::Picture
 // F9: the next frames the game shows (read back with them by the renderer);
 // with the menu open, the paused picture.
 void Menu::request_capture() {
-    if (frames_wanted_) return;
+    if (frames_wanted_ || shot_since_) return;  // (an F12 on its way uses the same readback)
     frames_wanted_ = kCaptureFrames, frames_.clear();
     capture_seen_frames_ = gx::frames_shown();
     capture_seen_ms_ = capture_started_ms_ = SDL_GetTicks();
     if (!open_) gx::capture_frames(kCaptureFrames);
+}
+
+void Menu::show_banner(std::string text) {
+    std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
+    banner_ = std::move(text);
+    banner_until_ = SDL_GetTicks() + kBannerMs;
+}
+
+// F12: the next picture the game shows (with the menu open, the one it is paused on), at the size it
+// is drawn, as a PNG in screenshots/ in the data folder.
+void Menu::request_screenshot() {
+    if (frames_wanted_ || shot_since_) return;
+    if (game_data_dir().empty()) return show_banner("The screenshot can't be saved: this game has no data folder (BEATTHEBEAT_SAVE_DIR names one).");
+    if (gx::Picture p; open_) {
+        if (gx::read_shown_picture(p)) save_screenshot(std::move(p.rgba), p.width, p.height);
+        else show_banner("No picture to take a screenshot of yet.");
+        return;
+    }
+    shot_since_ = std::max<uint64_t>(SDL_GetTicks(), 1);
+    gx::capture_frames(1);
+}
+
+void Menu::screenshot_tick() {
+    const bool late = SDL_GetTicks() - shot_since_ >= kCaptureIdleMs;  // (the game shows nothing new: the picture as it is)
+    std::vector<gx::Picture> ready = gx::take_captured(late);
+    if (gx::Picture p; ready.empty() && late && gx::read_shown_picture(p)) ready.push_back(std::move(p));
+    if (ready.empty() && !late) return;
+    shot_since_ = 0;
+    if (ready.empty()) show_banner("No picture to take a screenshot of yet.");
+    else save_screenshot(std::move(ready.front().rgba), ready.front().width, ready.front().height);
+}
+
+// Named for the moment ("Beat the Beat 2026-12-24 18-04-05.png", with " (2)" and on for more in one
+// second), made and written on the file thread, which says where it is (tick takes its notes).
+void Menu::save_screenshot(std::vector<uint8_t> rgba, uint32_t width, uint32_t height) {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool known = localtime_s(&local, &now) == 0;
+#else
+    const bool known = localtime_r(&now, &local) != nullptr;
+#endif
+    char stamp[32] = "unknown time";
+    if (known) std::strftime(stamp, sizeof stamp, "%Y-%m-%d %H-%M-%S", &local);
+    qilin::host::file_writes().post([dir = game_data_dir() / "screenshots", name = std::string("Beat the Beat ") + stamp, rgba = std::move(rgba), width,
+                                     height]() -> std::string {
+        const std::vector<uint8_t> png = qilin::host::png_rgb(rgba, width, height);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::string said = "The screenshot couldn't be written to " + qilin::utf8_path(dir) + (ec ? ": " + ec.message() : std::string(" (is the drive full?)"));
+        for (unsigned n = 1; n <= 99 && !png.empty(); ++n) {
+            const std::filesystem::path file = dir / (name + (n > 1 ? " (" + std::to_string(n) + ")" : std::string()) + ".png");
+            if (std::filesystem::exists(file, ec)) continue;
+            if (qilin::host::write_new_capture(file, [&](std::FILE* out) { return std::fwrite(png.data(), 1, png.size(), out) == png.size(); }))
+                said = "Screenshot: " + qilin::utf8_path(file);
+            break;
+        }
+        std::fprintf(stderr, "qilin_run: %s\n", said.c_str());
+        return said;
+    });
 }
 
 void Menu::capture_tick() {
@@ -878,6 +948,14 @@ void Menu::controls_page() {
             ImGui::BulletText("%s: no Wii Remote yet (its first button press takes a free one)", name ? name : "A controller");
     }
     SDL_free(ids);
+    if (n == 0) {
+        static std::vector<std::string> refused;  // (looked for every 3 s, not at each frame)
+        static uint64_t next_look = 0;
+        if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 3000, refused = host::refused_pads();
+        for (const std::string& name : refused)
+            ImGui::TextWrapped("%s: connected, but this account may not read it. Install the steam-devices package (or its udev rules), then "
+                               "connect the controller again.", name.c_str());
+    }
     // Dual Play with the keyboard and one controller: the keyboard on Wii Remote 2 (settings.hpp's
     // keyboard_remote; controllers pressed afterwards take Wii Remote 1, 3 and 4).
     int keyboard = int(s.keyboard_remote);
@@ -892,6 +970,8 @@ void Menu::controls_page() {
         int strength = int(s.rumble_strength);
         if (ImGui::SliderInt("Rumble strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.rumble_strength = uint32_t(strength);
     }
+
+    ImGui::Checkbox("Open this menu when a playing controller is disconnected", &s.pause_on_disconnect);
 
     ImGui::SeparatorText("The Wii Remote's buttons (held upright)");
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -965,7 +1045,7 @@ void Menu::controls_page() {
     ImGui::TextDisabled("Settings at the top right, or a controller's Back + Start (a keyboard: F1 or Esc): this menu, LB and RB its pages.");
 #else
     ImGui::TextDisabled("An input added to one button moves there from another. Escape, F1, F3, F9 and F11 are kept for the program.");
-    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen.");
+    ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen. F12: a screenshot (unless a button above has it).");
     ImGui::TextDisabled("The pages: a controller's LB and RB, or Ctrl+Page Up and Page Down.");
 #endif
 }
@@ -1016,6 +1096,8 @@ void Menu::display_page() {
             std::none_of(displays.begin(), displays.end(), [&](const auto& d) { return d.second == s.monitor; }))
             ImGui::TextDisabled("Not connected: the game opens on the main display until it is.");
     }
+    ImGui::Checkbox("Pause when another window has the focus", &s.pause_unfocused);
+    ImGui::Checkbox("Pause when the computer sleeps", &s.pause_asleep);
 #endif
 
     ImGui::SeparatorText("Picture");
@@ -1111,16 +1193,10 @@ void Menu::display_page() {
         const std::string chosen = s.sound_device.empty() ? "The system's default" : s.sound_device;
         if (ImGui::BeginCombo("Sound device", chosen.c_str())) {
             if (ImGui::Selectable("The system's default", s.sound_device.empty())) s.sound_device.clear();
-            int n = 0;
-            if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
-                for (int i = 0; i < n; ++i) {
-                    const char* name = SDL_GetAudioDeviceName(ids[i]);
-                    if (!name) continue;
-                    ImGui::PushID(i);
-                    if (ImGui::Selectable(name, s.sound_device == name)) s.sound_device = name;
-                    ImGui::PopID();
-                }
-                SDL_free(ids);
+            for (const auto& [id, name] : host::sound_devices()) {
+                ImGui::PushID(int(id));
+                if (ImGui::Selectable(name.c_str(), s.sound_device == name)) s.sound_device = name;
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -1151,6 +1227,7 @@ void Menu::display_page() {
     else std::snprintf(label, sizeof label, "%dx (%dx%d)", scale, 640 * scale, 528 * scale);
     if (ImGui::SliderInt("Internal resolution", &scale, 0, 8, label, ImGuiSliderFlags_AlwaysClamp)) s.internal_scale = uint32_t(scale);
     ImGui::TextDisabled("The GPU's work grows with the square: 8x is 64 times the pixels of 1x, 4x 16 times.");
+    if (const std::string note = gx::graphics_memory_note(); !note.empty()) ImGui::TextWrapped("%s", note.c_str());
     const float limit = gx::anisotropy_limit();
     ImGui::BeginDisabled(limit <= 1.0f);
     static constexpr uint32_t kAniso[] = {1, 2, 4, 8, 16};
@@ -1310,6 +1387,28 @@ void Menu::game_page() {
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_path()).c_str());
     ImGui::TextWrapped("Saves and the pipeline cache: %s", qilin::utf8_path(game_data_dir()).c_str());
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    ImGui::BeginDisabled(game_data_dir().empty());
+    if (ImGui::Button("Open the data folder")) {
+        const bool opened = SDL_OpenURL(folder_url(qilin::utf8_path(game_data_dir())).c_str());
+        details_note_ = opened ? std::string() : std::string("The folder couldn't be opened: ") + SDL_GetError();
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+#endif
+    if (ImGui::Button("Copy details for a report")) {
+        // The program, the computer and the settings that aren't the defaults: no names of folders or
+        // of the player's own devices (changed_settings).
+        int w = 0, h = 0;
+        SDL_GetWindowSizeInPixels(window_, &w, &h);
+        const std::string text = std::string(g_build ? g_build : "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION) + "\nSystem: " +
+                                 SDL_GetPlatform() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " processor threads, " +
+                                 std::to_string(SDL_GetSystemRAM()) + " MB of memory\nGraphics: " + gx::gpu_in_use() + "\nWindow: " + std::to_string(w) +
+                                 "x" + std::to_string(h) + ((SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) ? ", full screen, " : ", ") +
+                                 std::to_string(int(host::display_hz() + 0.5)) + " Hz\nSettings not at their defaults: " + changed_settings(s) + "\n";
+        details_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
+    }
+    if (!details_note_.empty()) ImGui::TextWrapped("%s", details_note_.c_str());
 }
 
 }  // namespace qilin::rt

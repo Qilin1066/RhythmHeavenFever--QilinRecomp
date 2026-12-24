@@ -54,8 +54,11 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <system_error>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -63,7 +66,10 @@
 #include "coherence.hpp"
 #include "texture_packs.hpp"
 #include "file_worker.hpp"
+#include "gpu_rules.hpp"
 #include "pipeline_saves.hpp"
+#include "sealed_file.hpp"
+#include "short_memory.hpp"
 #include "console.hpp"
 #include "gx.hpp"
 #include "machine.hpp"
@@ -89,6 +95,7 @@
 #include "smaa2_vert.h"
 #include "smaa3_frag.h"
 #include "smaa3_vert.h"
+#include "plain_frag.h"
 #include "gx_frag.h"
 #include "gx_vert.h"
 // gx.frag writing the pixel's depth from a Z texture (shaders/gx_ztex.frag): without it (shaders
@@ -109,7 +116,7 @@ namespace {
 // ---- Vulkan's functions, loaded through SDL (no Vulkan SDK needed) ----
 #define QILIN_VK_GLOBAL(X) X(vkCreateInstance) X(vkEnumerateInstanceVersion)
 #define QILIN_VK_INSTANCE(X)                                                                                         \
-    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceQueueFamilyProperties)       \
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties)       \
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkDestroySurfaceKHR)      \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)                             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceFeatures2)     \
@@ -131,7 +138,7 @@ namespace {
     X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdPushConstants)    \
     X(vkCmdClearDepthStencilImage) X(vkDestroyBuffer) X(vkCmdCopyImage) X(vkDestroySampler) X(vkCreateQueryPool) X(vkCmdResetQueryPool)                    \
     X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)              \
-    X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCmdDispatch)
+    X(vkDestroyDevice) X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCmdDispatch)
 
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #define QILIN_VK_DECLARE(f) PFN_##f f = nullptr;
@@ -192,6 +199,30 @@ void vk_check(VkResult r, const char* what) {
                            : "";
     std::fprintf(stderr, "qilin_run: Vulkan: %s failed with %s (%d)%s\n", what, result_name(r), static_cast<int>(r), hint);
     throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(r)};
+}
+// A frame's fence, waited for in one-second steps, counted (not the clock: a computer asleep part
+// way through isn't the GPU's time). It was waited for without end: a driver that hangs without
+// saying so left a still picture and no word of why.
+void wait_fence(VkDevice device, VkFence fence) {
+    constexpr unsigned kSaid = 5, kGiveUp = 30;
+    for (unsigned waited = 0;; ++waited) {
+        const VkResult r = vkWaitForFences(device, 1, &fence, VK_TRUE, 1'000'000'000);
+        if (r == VK_SUCCESS) {
+            if (waited >= kSaid) std::fprintf(stderr, "qilin_run: Vulkan: the GPU finished the frame after %u s\n", waited);
+            return;
+        }
+        if (r != VK_TIMEOUT) vk_check(r, "vkWaitForFences");
+        if (waited + 1 == kSaid) std::fprintf(stderr, "qilin_run: Vulkan: the GPU hasn't finished a frame in %u s (still waiting)\n", kSaid);
+        if (waited + 1 == kGiveUp) {
+            std::fprintf(stderr,
+                         "qilin_run: Vulkan: the GPU hasn't finished a frame in %u s: the graphics driver has hung, or another program's "
+                         "Vulkan layer (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. Start "
+                         "the game again; if it happens again, close those programs or start the game with QILIN_VULKAN_LAYERS=off, and "
+                         "update the graphics driver\n",
+                         kGiveUp);
+            throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(VK_TIMEOUT)};
+        }
+    }
 }
 [[noreturn]] void unsupported(const char* what, uint32_t value) {
     std::fprintf(stderr, "qilin_run: GX: %s (%u): not drawn by the renderer yet\n", what, value);
@@ -301,6 +332,8 @@ struct Image {
     VkImage img = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
+    void* block = nullptr;  // the shared block it is in (ImageBlock): `mem` is then null
+    VkDeviceSize at = 0, bytes = 0;  // its place there
     uint32_t w = 0, h = 0, levels = 1;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
@@ -404,7 +437,7 @@ struct Vk {
     // The window's surface is gone (VK_ERROR_SURFACE_LOST_KHR): a new one is
     // made before the next frame's picture (recreate_surface).
     std::atomic<bool> surface_lost{false};
-    unsigned surfaces_lost = 0;  // in a row, without a present between
+    SurfaceWait surface_wait;    // how long it has been gone (the render thread's)
     bool acquire_stuck = false;  // the last acquire got no image in time (finish_frame)
     // rendering
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
@@ -478,30 +511,126 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback = 
     b.map = static_cast<uint8_t*>(p);
     return b;
 }
-Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect,
-                 uint32_t levels = 1) {
+// ---- the images' memory ----
+// Textures and the copies made of the EFB share blocks of 32 MB: each had an allocation of its own,
+// 0.5-1 ms apiece where a scene loads a hundred of them, and some drivers allow 4096 in all, which
+// a large texture pack reaches. What is drawn into every frame (the EFB, the XFBs, the passes'
+// images) keeps memory of its own, as drivers like it. Any thread: one lock.
+struct ImageBlock {
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    uint32_t type = 0;
+    BlockSpace space;
+    ImageBlock(VkDeviceMemory m, uint32_t t, uint64_t size) : mem(m), type(t), space(size) {}
+};
+constexpr VkDeviceSize kImageBlockBytes = VkDeviceSize{32} << 20;
+std::mutex g_image_lock;
+std::vector<std::unique_ptr<ImageBlock>> g_image_blocks;
+
+bool out_of_memory(VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_TOO_MANY_OBJECTS; }
+
+// Memory for an image, `bytes` of it. QILIN_VULKAN_REFUSE=n (tests): the nth is refused.
+VkResult image_memory(VkDeviceSize bytes, uint32_t type, VkDeviceMemory& out) {
+    static const unsigned refuse = [] {
+        const char* v = std::getenv("QILIN_VULKAN_REFUSE");
+        return v ? unsigned(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    static std::atomic<unsigned> asked{0};
+    if (refuse && asked.fetch_add(1) + 1 == refuse) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VkMemoryAllocateInfo ai = vk_struct<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+    ai.allocationSize = bytes, ai.memoryTypeIndex = type;
+    return vkAllocateMemory(g.device, &ai, nullptr, &out);
+}
+
+// Room for `im` in memory type `type`, in a shared block if it may be.
+VkResult place_image(Image& im, const VkMemoryRequirements& req, uint32_t type, bool shared) {
+    if (!shared || req.size > kImageBlockBytes / 4) return image_memory(req.size, type, im.mem);
+    const std::lock_guard hold(g_image_lock);
+    const auto put = [&](ImageBlock& b) {
+        const std::optional<uint64_t> at = b.space.take(req.size, req.alignment);
+        if (at) im.block = &b, im.at = *at, im.bytes = req.size;
+        return at.has_value();
+    };
+    for (const auto& b : g_image_blocks)
+        if (b->type == type && put(*b)) return VK_SUCCESS;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (image_memory(kImageBlockBytes, type, mem) != VK_SUCCESS) return image_memory(req.size, type, im.mem);  // (no room for a block: only its own)
+    g_image_blocks.push_back(std::make_unique<ImageBlock>(mem, type, kImageBlockBytes));
+    put(*g_image_blocks.back());
+    return VK_SUCCESS;
+}
+
+void free_image(Image& im) {
+    if (im.view) vkDestroyImageView(g.device, im.view, nullptr);
+    if (im.img) vkDestroyImage(g.device, im.img, nullptr);
+    if (im.mem) vkFreeMemory(g.device, im.mem, nullptr);
+    if (im.block) {
+        const std::lock_guard hold(g_image_lock);
+        auto* block = static_cast<ImageBlock*>(im.block);
+        block->space.give(im.at, im.bytes);
+        // An empty block goes, unless it is the last one (the next scene's textures come at once).
+        if (block->space.empty() && g_image_blocks.size() > 1) {
+            vkFreeMemory(g.device, block->mem, nullptr);
+            std::erase_if(g_image_blocks, [block](const auto& b) { return b.get() == block; });
+        }
+    }
+    im = Image{};
+}
+
+// What an image is for: its memory's place, and what happens when there is none.
+enum class ImageUse {
+    Own,      // memory of its own: the EFB and what is drawn into
+    Texture,  // a texture or an EFB copy: in a shared block; the computer's own memory if the card's is full
+};
+
+// An image, or an empty one (img null) when there is no memory for it: for what the game goes on
+// without (a higher internal resolution, SMAA and FSR, a texture pack's picture). Anything else
+// failing stops, as vk_check does.
+Image try_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels = 1,
+                ImageUse use = ImageUse::Own) {
     Image im;
     im.w = w, im.h = h, im.levels = levels;
     VkImageCreateInfo ii = vk_struct<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ii.imageType = VK_IMAGE_TYPE_2D, ii.format = format, ii.extent = {w, h, 1};
     ii.mipLevels = levels, ii.arrayLayers = 1, ii.samples = VK_SAMPLE_COUNT_1_BIT, ii.tiling = VK_IMAGE_TILING_OPTIMAL;
     ii.usage = usage, ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE, ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    vk_check(vkCreateImage(g.device, &ii, nullptr, &im.img), "vkCreateImage");
+    VkResult r = vkCreateImage(g.device, &ii, nullptr, &im.img);
+    if (out_of_memory(r)) return Image{};
+    vk_check(r, "vkCreateImage");
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(g.device, im.img, &req);
-    im.mem = allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    vk_check(vkBindImageMemory(g.device, im.img, im.mem, 0), "vkBindImageMemory");
+    r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    // The card's own memory; a texture then goes to the computer's, where the card reads it slowly,
+    // instead of ending the game.
+    for (const bool local : {true, false}) {
+        if (r == VK_SUCCESS || (!local && use != ImageUse::Texture)) break;
+        for (uint32_t i = 0; i < g.memory.memoryTypeCount && r != VK_SUCCESS; ++i) {
+            const bool is_local = (g.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            if (!(req.memoryTypeBits & (1u << i)) || is_local != local) continue;
+            r = place_image(im, req, i, use == ImageUse::Texture);
+            if (!out_of_memory(r)) vk_check(r, "vkAllocateMemory");
+            if (r == VK_SUCCESS && !local) {
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "qilin_run: Vulkan: the graphics card's memory is full: textures go to the computer's (slower; said once)\n");
+            }
+        }
+    }
+    if (r != VK_SUCCESS) {
+        free_image(im);
+        return Image{};
+    }
+    vk_check(vkBindImageMemory(g.device, im.img, im.block ? static_cast<ImageBlock*>(im.block)->mem : im.mem, im.at), "vkBindImageMemory");
     VkImageViewCreateInfo vi = vk_struct<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vi.image = im.img, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = format;
     vi.subresourceRange = {aspect, 0, levels, 0, 1};
     vk_check(vkCreateImageView(g.device, &vi, nullptr, &im.view), "vkCreateImageView");
     return im;
 }
-void free_image(Image& im) {
-    if (im.view) vkDestroyImageView(g.device, im.view, nullptr);
-    if (im.img) vkDestroyImage(g.device, im.img, nullptr);
-    if (im.mem) vkFreeMemory(g.device, im.mem, nullptr);
-    im = Image{};
+Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t levels = 1,
+                 ImageUse use = ImageUse::Own) {
+    const Image im = try_image(w, h, format, usage, aspect, levels, use);
+    if (!im.img) vk_check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "making an image");
+    return im;
 }
 
 // A layout change, ordered after everything earlier on the queue (simple and
@@ -724,10 +853,11 @@ bool make_swapchain() {
     return true;
 }
 
-// The window's surface is gone (the display driver restarted, the window
-// moved to a display another adapter drives): a new one, and a swapchain on
-// it at this frame. It ended the game before. Mario Kart's recreate_surface.
-void recreate_surface() {
+// The window's surface is gone (the display switched off, a remote session, the display driver
+// restarted, the window moved to a display another adapter drives): a new one, and a swapchain on
+// it at this frame. Asked for again for half a minute (SurfaceWait); meanwhile the frames are drawn
+// with nothing to show them, and the game goes on. False: not yet.
+bool recreate_surface() {
     auto stop = [](const char* why) {
         std::fprintf(stderr, "qilin_run: Vulkan: %s\n", why);
         throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(VK_ERROR_SURFACE_LOST_KHR)};
@@ -736,8 +866,14 @@ void recreate_surface() {
     // The surface is a view's layer there, made on the main thread only;
     // frames are recorded on the render thread.
     stop("the window's surface was lost");
+    return false;
 #else
-    if (++g.surfaces_lost > 5) stop("the window's surface is lost again and again: the display driver may have stopped");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    switch (g.surface_wait.lost(uint64_t(now))) {
+    case SurfaceWait::Next::GiveUp: stop("the window's surface was lost, and half a minute of tries got no other: the display driver may have stopped"); break;
+    case SurfaceWait::Next::Wait: return false;
+    case SurfaceWait::Next::Try: break;
+    }
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
     wait_all_presented();
     for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
@@ -745,16 +881,24 @@ void recreate_surface() {
     if (g.swapchain) vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
     g.swap_views.clear(), g.rendered.clear(), g.swap_images.clear();
     g.swapchain = VK_NULL_HANDLE;
-    vkDestroySurfaceKHR(g.instance, g.surface, nullptr);
+    if (g.surface) vkDestroySurfaceKHR(g.instance, g.surface, nullptr);
     g.surface = VK_NULL_HANDLE;
+    static std::string s_said;  // (each reason once, not four times a second)
+    const auto not_yet = [](const std::string& why) {
+        if (s_said != why) std::fprintf(stderr, "qilin_run: Vulkan: the window's surface was lost: %s (tried again for up to 30 s)\n", why.c_str());
+        s_said = why;
+        return false;
+    };
     if (!SDL_Vulkan_CreateSurface(g.window, g.instance, nullptr, &g.surface)) {
-        std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
-        stop("the window's surface was lost and can't be made again");
+        g.surface = VK_NULL_HANDLE;
+        return not_yet(std::string("no new one: ") + SDL_GetError());
     }
     VkBool32 can = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(g.gpu, g.family, g.surface, &can);
-    if (!can) stop("the graphics device can't show the window any more (it is on a display another graphics adapter drives?)");
+    if (vkGetPhysicalDeviceSurfaceSupportKHR(g.gpu, g.family, g.surface, &can) != VK_SUCCESS || !can)
+        return not_yet("the graphics device can't show the window (it is on a display another graphics adapter drives?)");
+    s_said.clear();
     std::fprintf(stderr, "qilin_run: Vulkan: the window's surface was lost: made again\n");
+    return true;
 #endif
 }
 
@@ -846,6 +990,13 @@ void create_pipeline_cache() {
         std::ifstream f(path, std::ios::binary);
         data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
+    // Whole, as it was written (sealed_file.hpp); one from before the seal is taken as it is, once.
+    if (const auto whole = unsealed({reinterpret_cast<const char*>(data.data()), data.size()}); !whole) {
+        std::fprintf(stderr, "qilin_run: Vulkan: the saved pipelines are damaged (pipelines.bin): made again\n");
+        data.clear();
+    } else if (whole->size() != data.size()) {
+        data.erase(data.begin(), data.begin() + std::ptrdiff_t(kSealBytes));
+    }
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     auto u32 = [&](size_t o) {
@@ -876,7 +1027,7 @@ bool save_pipeline_cache() {
     std::vector<uint8_t> data(size);
     const VkResult result = vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data());
     if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
-    return write_data_file_atomically(path, {reinterpret_cast<const char*>(data.data()), size});
+    return write_data_file_atomically(path, sealed({reinterpret_cast<const char*>(data.data()), size}));
 }
 
 // Makes a pipeline. Thread-safe: it reads only what start-up made (the
@@ -1099,10 +1250,10 @@ void start_precompiling() {
 #else
         std::thread(std::move(precompile)).detach();
 #endif
-    } catch (...) {
+    } catch (const std::system_error&) {
         const std::lock_guard l(precompiling().lock);
         precompiling().running = false;  // (never started)
-        throw;
+        std::fprintf(stderr, "qilin_run: the system gives no thread to make pipelines ahead: each is made when it is first drawn with\n");
     }
 }
 
@@ -1557,7 +1708,7 @@ void begin_frame() {
     const unsigned slot = g.frame;
     // This slot's last frame (kFrames ago) has been submitted, then done.
     if (g.frame_number >= kFrames) wait_submitted(g.frame_number - kFrames + 1);
-    vk_check(vkWaitForFences(g.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+    wait_fence(g.device, f.fence);
     vk_check(vkResetFences(g.device, 1, &f.fence), "vkResetFences");
     if (f.sampled) sample_frame(f);
     if (f.captured) deliver_capture(f);
@@ -2024,15 +2175,33 @@ const Image& texture(const State& s, const TexMap& t) {
             p.dump(name, t.width, t.height, std::move(first));
         }
     }
+    // The replacement's image, or, with no graphics memory for it, the game's own texture.
+    Image replaced;
+    if (replacement && !(tex.image.img && tex.image.w == replacement->width && tex.image.h == replacement->height &&
+                         tex.image.levels == replacement->levels)) {
+        replaced = try_image(replacement->width, replacement->height, VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, replacement->levels,
+                             ImageUse::Texture);
+        if (!replaced.img) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                std::fprintf(stderr, "qilin_run: texture pack: no graphics memory for a %ux%u picture: the game's own texture is used (this is said "
+                                     "once)\n",
+                             replacement->width, replacement->height);
+            replacement = nullptr, tex.pack_replaced = false;
+        }
+    }
     const uint32_t image_w = replacement ? replacement->width : uint32_t(t.width), image_h = replacement ? replacement->height : uint32_t(t.height);
     const uint32_t image_levels = replacement ? replacement->levels : levels;
     if (tex.image.img && (tex.image.w != image_w || tex.image.h != image_h || tex.image.levels != image_levels)) {
         g.garbage.emplace_back(g.frame_number, tex.image);  // (a replacement of another size, or back from one)
         tex.image = Image{};
     }
+    if (replaced.img) tex.image = replaced;  // (the one before is of another size, so it has gone above)
     if (!tex.image.img)
         tex.image = make_image(image_w, image_h, VK_FORMAT_R8G8B8A8_UNORM,
-                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, image_levels);
+                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, image_levels,
+                               ImageUse::Texture);
     // Decoded here, from guest memory as it is now, into the upload ring;
     // the render thread records the copies. Every level is written, so the
     // image's old contents (UNDEFINED) don't matter, and the barrier still
@@ -2813,7 +2982,7 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     const bool fresh = !c.image.img;  // a new image: nothing in it yet; else it was left ready to sample
     if (fresh)
         c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT);
+                             VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
     c.width = w, c.height = h, c.format = s.tex_dst_format;
     // The guest bytes' hash (texture() compares it after a write there): hashed again only if they
     // may have changed since the copy before to the same place (a copy every frame costs none).
@@ -3138,8 +3307,9 @@ struct CrtPass {
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline plain = VK_NULL_HANDLE;  // shaders/plain.frag: the picture shown smaller than drawn, averaged
     VkSampler sampler = VK_NULL_HANDLE;
-    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE;
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, plain_frag = VK_NULL_HANDLE;
 } g_crt;
 struct CrtPush {
     float uv_scale[2];
@@ -3165,7 +3335,9 @@ void make_crt_pass() {
         vk_check(vkCreateSampler(g.device, &si, nullptr, &g_crt.sampler), "vkCreateSampler");
         g_crt.vert = shader(k_present_vert, sizeof k_present_vert);
         g_crt.frag = shader(k_crt_frag, sizeof k_crt_frag);
+        g_crt.plain_frag = shader(k_plain_frag, sizeof k_plain_frag);
     }
+    if (g_crt.plain) vkDestroyPipeline(g.device, g_crt.plain, nullptr);
     if (g_crt.pipeline) vkDestroyPipeline(g.device, g_crt.pipeline, nullptr);  // the window's format changed (the GPU is idle then)
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -3194,6 +3366,8 @@ void make_crt_pass() {
     pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy, pi.layout = g_crt.layout;
     vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_crt.pipeline), "vkCreateGraphicsPipelines");
+    stages[1].module = g_crt.plain_frag;
+    vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_crt.plain), "vkCreateGraphicsPipelines");
     g_crt.format = g.swap_format;
 }
 
@@ -3204,9 +3378,9 @@ struct Shown {
     uint32_t w, h;
 };
 
-// The picture through the CRT shader into the window's image `image` (its
-// layout TRANSFER_DST before and after), within `r`.
-void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, const Shown& shown) {
+// The picture through the CRT shader (or, `crt` false, the averaging one) into
+// the window's image `image` (its layout TRANSFER_DST before and after), within `r`.
+void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, const Shown& shown, bool crt = true) {
     make_crt_pass();
     const VkImage dst = g.swap_images[image];
     transition(cb, *shown.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -3222,7 +3396,7 @@ void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, c
     VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
     ri.renderArea = {{0, 0}, g.extent}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
     vkCmdBeginRendering(cb, &ri);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_crt.pipeline);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, crt ? g_crt.pipeline : g_crt.plain);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_crt.layout, 0, 1, &set, 0, nullptr);
     const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
@@ -3379,13 +3553,24 @@ void make_fsr() {
 }
 
 // An image of the passes', `w` x `h`: made again (the GPU idle first) when its size changes.
-void post_image(Image& im, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
-    if (im.img && im.w == w && im.h == h) return;
+// False: no graphics memory for it.
+bool post_image(Image& im, uint32_t w, uint32_t h, VkImageUsageFlags usage) {
+    if (im.img && im.w == w && im.h == h) return true;
     if (im.img) {
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
         free_image(im);
     }
-    im = make_image(w, h, kEfbColor, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+    im = try_image(w, h, kEfbColor, usage, VK_IMAGE_ASPECT_COLOR_BIT);
+    return im.img != VK_NULL_HANDLE;
+}
+// Out of graphics memory: the picture is shown without this pass until the settings are applied
+// again (apply_display_settings), instead of the game ending.
+bool g_no_smaa = false, g_no_fsr = false;
+void leave_out(bool& pass, const char* name, Image* images, size_t count) {
+    pass = true;
+    vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+    for (size_t i = 0; i < count; ++i) free_image(images[i]);
+    std::fprintf(stderr, "qilin_run: Vulkan: no graphics memory for %s: the picture is shown without it\n", name);
 }
 
 void write_set(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkSampler sampler, VkImageView view, VkImageLayout layout) {
@@ -3407,14 +3592,34 @@ bool fsr_runs(const Settings& s, uint32_t w, uint32_t h, const VkRect2D& r) {
 Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
     const Settings& s = settings();
     const uint32_t w = g.last_w, h = g.last_h;
-    const bool smaa = s.smaa, fsr = fsr_runs(s, w, h, r);
+    bool smaa = s.smaa && !g_no_smaa, fsr = fsr_runs(s, w, h, r) && !g_no_fsr;
+    // Their images first, before anything is recorded into them: a pass without room is left out.
+    if ((smaa || fsr) && !post_image(g_post.input, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
+        if (smaa) leave_out(g_no_smaa, "SMAA", g_post.smaa_images, 3);
+        if (fsr) leave_out(g_no_fsr, "FSR", g_post.fsr_images, 2);
+        smaa = fsr = false;
+    }
+    if (smaa)
+        for (Image& im : g_post.smaa_images)
+            if (!post_image(im, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+                leave_out(g_no_smaa, "SMAA", g_post.smaa_images, 3);
+                smaa = false;
+                break;
+            }
+    if (fsr)
+        for (Image& im : g_post.fsr_images)
+            if (!post_image(im, r.extent.width, r.extent.height,
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+                leave_out(g_no_fsr, "FSR", g_post.fsr_images, 2);
+                fsr = false;
+                break;
+            }
     if (!smaa && !fsr) return {&g.last_frame, w, h};
     constexpr VkImageLayout read = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr VkImageAspectFlags colour = VK_IMAGE_ASPECT_COLOR_BIT;
     constexpr VkDescriptorType sampled = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     make_post_samplers();
     // The picture, copied out of its corner of the last frame.
-    post_image(g_post.input, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     transition(cb, g.last_frame, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colour);
     transition(cb, g_post.input, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colour);
     VkImageCopy region{};
@@ -3442,8 +3647,6 @@ Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
             }
             g_post.tables_uploaded = true;
         }
-        for (Image& im : g_post.smaa_images)
-            post_image(im, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         // What each pass reads: the colour; the edges, the area and search tables; the colour and the weights.
         const VkImageView inputs[3][3] = {{g_post.input.view, g_post.area.view, g_post.search.view},
                                           {g_post.smaa_images[0].view, g_post.area.view, g_post.search.view},
@@ -3477,8 +3680,6 @@ Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
     if (fsr) {
         make_fsr();
         const uint32_t ow = r.extent.width, oh = r.extent.height;
-        for (Image& im : g_post.fsr_images)
-            post_image(im, ow, oh, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         const float sharpness = float(std::min<uint32_t>(s.sharpness, 100)) / 100.0f;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             Image& target = g_post.fsr_images[pass];
@@ -3524,8 +3725,8 @@ void note_frame_time() {
 // over it, if one is open), then the frame is submitted and presented.
 void finish_frame(Frame& f) {
     VkCommandBuffer cb = f.cb;
-    if (g.surface_lost.exchange(false)) recreate_surface();
-    if (g.resized.exchange(false) || !g.swapchain) {
+    if (g.surface_lost.load()) g.surface_lost = !recreate_surface();
+    if (!g.surface_lost.load() && (g.resized.exchange(false) || !g.swapchain)) {
         // Minimised (no size: make_swapchain fails), tried again every quarter second, not
         // every frame: each try waited for the GPU to go idle, a stall in every frame for as
         // long as the window stayed minimised.
@@ -3575,6 +3776,9 @@ void finish_frame(Frame& f) {
             const Shown shown = post_pass(f, cb, r);  // SMAA and FSR, if asked
             if (settings().look == Look::crt && g.swap_drawable) {
                 crt_pass(f, cb, image, r, shown);
+            } else if (settings().smooth && g.swap_drawable && r.extent.width && r.extent.height &&
+                       (shown.w > r.extent.width || shown.h > r.extent.height)) {
+                crt_pass(f, cb, image, r, shown, false);  // drawn larger than it is shown: averaged down
             } else {
                 transition(cb, *shown.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
                 VkImageBlit blit{};
@@ -3649,7 +3853,7 @@ void finish_frame(Frame& f) {
         } else {
             vk_check(r, "vkQueuePresentKHR");
         }
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g.surfaces_lost = 0;
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g.surface_wait.shown();
         g_presented.fetch_add(1, std::memory_order_relaxed);
         note_frame_time();
     }
@@ -3861,7 +4065,7 @@ void Renderer::show_display(uint32_t xfb, bool black) {
                 ~Thaw() { thaw_time_base(); }
             } thaw;
             wait_submitted(g.frame_number + 1);
-            vk_check(vkWaitForFences(g.device, 1, &f.fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+            wait_fence(g.device, f.fence);
             bot::frame(g.frame_number, f.readback.map, rw, rh);
         }
         g.frame = (g.frame + 1) % kFrames;
@@ -3883,9 +4087,46 @@ void Renderer::show_display(uint32_t xfb, bool black) {
 // ---- start-up ----
 bool g_surface_maintenance = false;  // the instance has what present fences need (init_vulkan)
 
+std::string g_init_problem;  // why the renderer couldn't start (init_problem)
 bool fail(const char* what) {
     std::fprintf(stderr, "qilin_run: Vulkan: %s\n", what);
+    g_init_problem = what;
     return false;
+}
+// The driver as its maker names it: the version in Vulkan's own number is packed differently by each.
+std::string driver_of(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceDriverProperties driver = vk_struct<VkPhysicalDeviceDriverProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES);
+    VkPhysicalDeviceProperties2 p = vk_struct<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+    p.pNext = &driver;
+    vkGetPhysicalDeviceProperties2(gpu, &p);
+    return std::string(driver.driverName) + " " + driver.driverInfo;
+}
+
+// A graphics card the window can be drawn with, and the queue family to do it on.
+struct Candidate {
+    VkPhysicalDevice gpu;
+    uint32_t family;
+    int rank;
+    std::string name;
+};
+bool use_device(const Candidate& c);
+
+// Why a card below Vulkan 1.3 can't be used: its version, and which of what the renderer takes
+// from 1.3 the driver doesn't offer as an extension either.
+std::string older_than_1_3(VkPhysicalDevice gpu, uint32_t version) {
+    std::string why = "its driver has Vulkan " + std::to_string(VK_API_VERSION_MAJOR(version)) + "." + std::to_string(VK_API_VERSION_MINOR(version)) +
+                      "." + std::to_string(VK_API_VERSION_PATCH(version)) + ", older than 1.3";
+    uint32_t n = 0;
+    if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, nullptr) != VK_SUCCESS) return why;
+    std::vector<VkExtensionProperties> offered(n);
+    if (vkEnumerateDeviceExtensionProperties(gpu, nullptr, &n, offered.data()) != VK_SUCCESS) return why;
+    offered.resize(n);
+    std::string missing;
+    for (const char* name : {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME})
+        if (std::none_of(offered.begin(), offered.end(), [&](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, name) == 0; }))
+            missing += (missing.empty() ? "" : ", ") + std::string(name);
+    if (!missing.empty()) why += " and without " + missing;
+    return why;
 }
 
 bool create_device() {
@@ -3893,29 +4134,58 @@ bool create_device() {
     vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
     std::vector<VkPhysicalDevice> gpus(n);
     vkEnumeratePhysicalDevices(g.instance, &n, gpus.data());
-    int best = -1;
+    gpus.resize(n);
+    std::vector<Candidate> found;
     for (VkPhysicalDevice gpu : gpus) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(gpu, &p);
-        if (p.apiVersion < VK_API_VERSION_1_3) continue;
+        // (Each card passed over is named with why: "no GPU can draw to this window" told a player
+        // with an old driver nothing.)
+        if (p.apiVersion < VK_API_VERSION_1_3) {
+            std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: %s\n", p.deviceName, older_than_1_3(gpu, p.apiVersion).c_str());
+            continue;
+        }
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qn, qs.data());
-        for (uint32_t q = 0; q < qn; ++q) {
+        bool can = false;
+        for (uint32_t q = 0; q < qn && !can; ++q) {
             VkBool32 present = VK_FALSE;
-            vkGetPhysicalDeviceSurfaceSupportKHR(gpu, q, g.surface, &present);
+            if (vkGetPhysicalDeviceSurfaceSupportKHR(gpu, q, g.surface, &present) != VK_SUCCESS) present = VK_FALSE;
             if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
-            // The settings' GPU by name, else a discrete one, else any.
+            can = true;
+            std::fprintf(stderr, "qilin_run: Vulkan: %s (Vulkan %u.%u.%u, driver %s)\n", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
+                         VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), driver_of(gpu).c_str());
             g.gpu_names.emplace_back(p.deviceName);
-            const int score = settings().gpu == p.deviceName ? 3 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 2 : 1;
-            if (score > best) best = score, g.gpu = gpu, g.family = q;
-            break;
+            found.push_back({gpu, q, gpu_rank(settings().gpu == p.deviceName, int(p.deviceType)), p.deviceName});
         }
+        if (!can) std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: no queue of it draws and shows this window\n", p.deviceName);
     }
-    if (!g.gpu) return fail("no GPU with Vulkan 1.3 can draw to this window");
-    if (!settings().gpu.empty() && best < 3)
+    if (found.empty()) return fail("no GPU with Vulkan 1.3 can draw to this window: update the graphics driver");
+    std::stable_sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) { return a.rank > b.rank; });
+    if (!settings().gpu.empty() && found.front().rank < gpu_rank(true, 0))
         std::fprintf(stderr, "qilin_run: the settings' GPU \"%s\" isn't here; using the best one\n", settings().gpu.c_str());
+    // The best one; if its driver won't start (a laptop with one broken driver), the next.
+    for (size_t i = 0; i < found.size(); ++i) {
+        if (use_device(found[i])) {
+            if (found[i].rank == 0)
+                std::fprintf(stderr, "qilin_run: %s draws on the processor, not a graphics card: far too slow to play. Install the graphics card's driver\n",
+                             found[i].name.c_str());
+            return true;
+        }
+        if (g.device) vkDestroyDevice(g.device, nullptr);
+        g.device = VK_NULL_HANDLE;
+        if (i + 1 < found.size())
+            std::fprintf(stderr, "qilin_run: Vulkan: %s doesn't start; trying %s\n", found[i].name.c_str(), found[i + 1].name.c_str());
+    }
+    return false;
+}
+
+bool use_device(const Candidate& c) {
+    uint32_t n = 0;
+    g.gpu = c.gpu, g.family = c.family;
+    g.anisotropy_limit = 1, g.logic_ops = false, g.present_fences = false;  // (another card's, tried before)
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
@@ -3978,7 +4248,11 @@ bool create_device() {
     VkDeviceCreateInfo di = vk_struct<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
     di.pNext = &want, di.queueCreateInfoCount = 1, di.pQueueCreateInfos = &qi;
     di.enabledExtensionCount = static_cast<uint32_t>(exts.size()), di.ppEnabledExtensionNames = exts.data();
-    if (vkCreateDevice(g.gpu, &di, nullptr, &g.device) != VK_SUCCESS) return fail("vkCreateDevice failed");
+    if (const VkResult r = vkCreateDevice(g.gpu, &di, nullptr, &g.device); r != VK_SUCCESS) {
+        g.device = VK_NULL_HANDLE;
+        std::fprintf(stderr, "qilin_run: Vulkan: vkCreateDevice failed with %s (%d)\n", result_name(r), static_cast<int>(r));
+        return false;
+    }
 #define QILIN_VK_LOAD_DEVICE(f)                                                                     \
     f = reinterpret_cast<PFN_##f>(vkGetDeviceProcAddr(g.device, #f));                              \
     if (!f) return fail("device function " #f " is missing");
@@ -4004,30 +4278,53 @@ bool create_device() {
 // picture last shown, and each frame's statistics readback. Made at start
 // and again when the menu changes the resolution (the game parked, the GPU
 // idle); begin_frame clears them before they're first used.
-void create_efb_images() {
+// The new ones are all made before the old go: with no graphics memory for them, false, and
+// everything is left as it was.
+bool create_efb_images(uint32_t scale) {
+    constexpr VkImageUsageFlags kXfbUse = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    Image color = try_image(kEfbWidth * scale, kEfbHeight * scale, kEfbColor,
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                VK_IMAGE_USAGE_SAMPLED_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT);
+    Image depth = try_image(kEfbWidth * scale, kEfbHeight * scale, kEfbDepth,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                (g.depth_sampled ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : VkImageUsageFlags(0)),
+                            VK_IMAGE_ASPECT_DEPTH_BIT);  // (sampled by depth copies)
+    Image last = try_image(kEfbWidth * scale, kXfbHeight * scale, kEfbColor,
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                           VK_IMAGE_ASPECT_COLOR_BIT);  // sampled by the CRT look
+    // The XFBs the game has copied to (two at start: it draws to one while the other is shown), so
+    // the next copies find them rather than run out.
+    Image xfb[XfbSlots::kSlots];
+    bool made = color.img && depth.img && last.img;
+    for (unsigned i = 0; made && i < XfbSlots::kSlots; ++i)
+        if (g.xfb[i].img || i < 2) {
+            xfb[i] = try_image(kEfbWidth * scale, kXfbHeight * scale, kEfbColor, kXfbUse, VK_IMAGE_ASPECT_COLOR_BIT);
+            made = xfb[i].img != VK_NULL_HANDLE;
+        }
+    if (!made) {
+        free_image(color), free_image(depth), free_image(last);
+        for (Image& im : xfb) free_image(im);
+        return false;
+    }
     for (Frame& f : g.frames) {
         f.sampled = f.captured = false;  // its readback goes
         free_buffer(f.readback);
-        f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kXfbHeight * 4 * g.scale * g.scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+        f.readback = make_buffer(VkDeviceSize(kEfbWidth) * kXfbHeight * 4 * scale * scale, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     }
     free_image(g.efb_color), free_image(g.efb_depth), free_image(g.last_frame);
-    for (Image& im : g.xfb) free_image(im);  // (made again, at the new resolution, by the next copies)
+    g.efb_color = color, g.efb_depth = depth, g.last_frame = last;
+    for (unsigned i = 0; i < XfbSlots::kSlots; ++i) free_image(g.xfb[i]), g.xfb[i] = xfb[i];
     g.xfb_book.clear();
-    g.efb_color = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbColor,
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT);
-    g.efb_depth = make_image(kEfbWidth * g.scale, kEfbHeight * g.scale, kEfbDepth,
-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                 (g.depth_sampled ? VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT) : VkImageUsageFlags(0)),
-                             VK_IMAGE_ASPECT_DEPTH_BIT);  // (sampled by depth copies)
-    g.last_frame = make_image(kEfbWidth * g.scale, kXfbHeight * g.scale, kEfbColor,
-                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                              VK_IMAGE_ASPECT_COLOR_BIT);  // sampled by the CRT look
     g.last_w = g.last_h = 0;
     g_shown_w = g_shown_h = 0;  // the picture shown was the old resolution's: its size would overrun the new images
     g.efb_fresh = true;
+    g.scale = scale;
+    return true;
 }
+// Resolutions refused for want of graphics memory: at this setting, the one used instead (the menu
+// says so; the setting itself stays as the player has it).
+uint32_t g_refused_scale = 0;
 
 bool create_resources() {
     g.scale = resolve_scale(settings().internal_scale);  // (again, within the GPU's limits now they're known)
@@ -4048,7 +4345,17 @@ bool create_resources() {
         f.ubo = make_ring(kUniformBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
         f.upload = make_ring(kUploadBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
     }
-    create_efb_images();
+    // At start with a setting the card has no memory for: the next one down it has, where the game
+    // ended here at every start until the setting was changed by hand.
+    const uint32_t wanted = g.scale;
+    while (!create_efb_images(g.scale)) {
+        if (g.scale == 1) vk_check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "making the frame buffers");
+        --g.scale;
+    }
+    if (g.scale != wanted) {
+        g_refused_scale = wanted;
+        std::fprintf(stderr, "qilin_run: no graphics memory for an internal resolution of %ux: %ux is used\n", wanted, g.scale);
+    }
     g.blank = make_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT);
 
@@ -4203,7 +4510,7 @@ bool overlay_target(OverlayTarget& t) {
     // (Minimised from the start there are no images yet: the surface says whether they'll take drawing.)
     VkSurfaceCapabilitiesKHR caps{};
     const bool drawable = !g.swap_images.empty() ? g.swap_drawable
-                                                 : vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps) == VK_SUCCESS &&
+                                                 : g.surface && vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps) == VK_SUCCESS &&
                                                        (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!drawable) return false;
     t.instance = g.instance, t.physical_device = g.gpu, t.device = g.device, t.queue = g.queue;
@@ -4256,6 +4563,7 @@ std::vector<Picture> take_captured(bool stop) {
     return std::exchange(g_capture.taken, {});
 }
 
+std::string init_problem() { return g_init_problem.empty() ? std::string("the log says why") : g_init_problem; }
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
 
 // A copy of last_frame into a buffer, on a command buffer of its own,
@@ -4318,10 +4626,14 @@ void apply_display_settings() {
     const Settings& s = settings();
     drain();  // nothing in hand on the render thread while images and samplers are remade
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
-    if (resolve_scale(s.internal_scale) != g.scale) {  // new EFB images (copies already made stay: they're textures at any size)
-        g.scale = resolve_scale(s.internal_scale);
-        create_efb_images();
+    if (const uint32_t scale = resolve_scale(s.internal_scale); scale == g.scale) {
+        g_refused_scale = 0;
+    } else if (scale != g_refused_scale) {  // new EFB images (copies already made stay: they're textures at any size)
+        const bool made = create_efb_images(scale);
+        g_refused_scale = made ? 0 : scale;
+        if (!made) std::fprintf(stderr, "qilin_run: no graphics memory for an internal resolution of %ux: it stays at %ux\n", scale, g.scale);
     }
+    g_no_smaa = g_no_fsr = false;  // (left out for want of graphics memory: tried again)
     const float aniso = std::min(float(s.anisotropy), g.anisotropy_limit);
     if (aniso != g.max_anisotropy) {  // samplers are made again as draws ask for them
         g.max_anisotropy = aniso;
@@ -4330,6 +4642,16 @@ void apply_display_settings() {
     }
     g.resized = true;  // vsync (the present mode) is the swapchain's: made again at the next frame
     configure_texture_packs();  // (taken up by the game's thread at its next frame)
+}
+
+std::string graphics_memory_note() {
+    std::string note;
+    if (g_refused_scale)
+        note = "No graphics memory for " + std::to_string(g_refused_scale) + "x: the internal resolution in use is " + std::to_string(g.scale) + "x.";
+    const auto left_out = [&](const char* name) { note += (note.empty() ? "No graphics memory for " : " Nor for ") + std::string(name) + ": it is left out."; };
+    if (g_no_smaa) left_out("SMAA");
+    if (g_no_fsr) left_out("FSR");
+    return note;
 }
 
 void reload_texture_packs() { packs().reload(); }
@@ -4343,7 +4665,30 @@ std::string gpu_in_use() {
 float anisotropy_limit() { return g.anisotropy_limit; }
 bool fsr_available() { return g.compute; }
 
+// Other programs' overlays and recorders kept out of the game (QILIN_VULKAN_LAYERS=off): the
+// loader's own filter (1.3.234 and later), added to what is set already, and the switches their
+// makers give, for older loaders. Before the loader makes the instance.
+void leave_out_overlays() {
+    const auto set = [](const char* name, const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name, value);  // (the C library's copy and the process's, which the loader reads)
+#else
+        setenv(name, value, 1);
+#endif
+    };
+    std::string filter;
+    if (const char* before = std::getenv("VK_LOADER_LAYERS_DISABLE"); before && *before) filter = before;
+    for (const char* start : kOverlayLayers) filter += (filter.empty() ? "" : ",") + std::string(start) + "*";
+    set("VK_LOADER_LAYERS_DISABLE", filter.c_str());
+    for (const char* name : {"DISABLE_VK_LAYER_VALVE_steam_overlay_1", "DISABLE_VK_LAYER_VALVE_steam_fossilize_1", "DISABLE_VULKAN_OBS_CAPTURE",
+                             "DISABLE_RTSS_LAYER", "DISABLE_MANGOHUD"})
+        set(name, "1");
+    std::fprintf(stderr, "qilin_run: Vulkan: other programs' overlays and recorders are left out of the game\n");
+}
+
 bool init_vulkan(SDL_Window* window) {
+    // (Any value of the variable that means off: it is a switch that is on by itself.)
+    if (const char* layers = std::getenv("QILIN_VULKAN_LAYERS"); layers && *layers && flag_value(layers) == false) leave_out_overlays();
     g.window = window;
     g.scale = resolve_scale(settings().internal_scale);
 #if defined(QILIN_IOS)
@@ -4351,13 +4696,25 @@ bool init_vulkan(SDL_Window* window) {
 #else
     vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 #endif
-    if (!vkGetInstanceProcAddr) return fail("no Vulkan loader");
+    if (!vkGetInstanceProcAddr) return fail("the system has no Vulkan (no graphics driver with it is installed)");
 #define QILIN_VK_LOAD_GLOBAL(f) f = reinterpret_cast<PFN_##f>(vkGetInstanceProcAddr(nullptr, #f));
     QILIN_VK_GLOBAL(QILIN_VK_LOAD_GLOBAL)
 #undef QILIN_VK_LOAD_GLOBAL
     uint32_t version = VK_API_VERSION_1_0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&version);
-    if (version < VK_API_VERSION_1_3) return fail("the Vulkan loader is older than 1.3");
+    if (version < VK_API_VERSION_1_3) return fail("the system's Vulkan is older than 1.3");
+    // The layers the loader offers, for the log: another program's comes into the game unasked, and
+    // one that misbehaves can stop it with nothing said.
+    if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
+            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceLayerProperties"))) {
+        uint32_t count = 0;
+        enumerate(&count, nullptr);
+        std::vector<VkLayerProperties> offered(count);
+        if (count == 0 || enumerate(&count, offered.data()) < VK_SUCCESS) count = 0;
+        offered.resize(std::min<size_t>(count, offered.size()));
+        for (const VkLayerProperties& l : offered)
+            std::fprintf(stderr, "qilin_run: Vulkan layer: %s%s\n", l.layerName, overlay_layer(l.layerName) ? " (another program's overlay or recorder)" : "");
+    }
 
 #if defined(QILIN_IOS)
     // The window is a Metal one: its surface is made from its layer below,
@@ -4452,7 +4809,7 @@ bool init_vulkan(SDL_Window* window) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     start_guest_thread(render_loop);  // not the system's 512 KB (Android's 1 MB): the CRT pass's shaders are compiled here
 #else
-    std::thread(render_loop).detach();  // runs what create_resources queued, then the game's frames
+    needed_thread(render_loop).detach();  // runs what create_resources queued, then the game's frames
 #endif
     set_sink(&g_renderer);
     configure_texture_packs();
