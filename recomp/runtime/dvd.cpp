@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -36,6 +37,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "coherence.hpp"
@@ -293,16 +296,26 @@ FILE* open_disc_file(const std::filesystem::path& path) {
     return std::fopen(path.c_str(), "rb");
 #endif
 }
-// `count` bytes at `from` in an open file, into `out`.
+// `count` bytes at `from` in an open file, into `out`. On Linux and macOS straight from the file
+// (pread), not through the stream's buffer: a file kept open (OpenFiles) keeps the bytes its last
+// read buffered, and their C libraries' fseeko moves within that buffer without reading the file
+// again, so a file cut short or replaced since was still read as it had been. (The Windows C
+// runtime's seek drops the buffer.)
 bool read_at(FILE* f, uint64_t from, uint8_t* out, uint32_t count) {
 #if defined(_WIN32)
-    const bool sought = _fseeki64(f, static_cast<int64_t>(from), SEEK_SET) == 0;
-#else
-    const bool sought = fseeko(f, static_cast<off_t>(from), SEEK_SET) == 0;
-#endif
-    const bool ok = sought && std::fread(out, 1, count, f) == count;
+    const bool ok = _fseeki64(f, static_cast<int64_t>(from), SEEK_SET) == 0 && std::fread(out, 1, count, f) == count;
     if (!ok) std::clearerr(f);
     return ok;
+#else
+    const int fd = fileno(f);
+    for (uint32_t done = 0; done < count;) {
+        const ssize_t got = pread(fd, out + done, count - done, static_cast<off_t>(from + done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;  // (0: the file ends first)
+        done += static_cast<uint32_t>(got);
+    }
+    return true;
+#endif
 }
 
 // The disc's files kept open between reads. Each read opened its file and closed it again (and a
