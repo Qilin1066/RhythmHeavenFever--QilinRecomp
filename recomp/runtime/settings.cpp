@@ -1164,12 +1164,12 @@ bool save_settings() {
     return save_settings_file(path, s);
 }
 
-void save_settings_later() {
+bool save_settings_later() {
     std::filesystem::path path = settings_path();
-    if (path.empty() || g_unreadable) return;
+    if (path.empty() || g_unreadable) return false;
     if (!settings().save_allowed) {
         g_later_failed.store(true);
-        return;
+        return true;
     }
     // Created after its shared state, and joined before that state is destroyed. A thread the
     // system won't start (std::system_error) ended the program from the main loop: the settings
@@ -1178,12 +1178,13 @@ void save_settings_later() {
         static SettingsWriter writer;
     } catch (const std::system_error&) {
         if (!save_settings()) g_later_failed.store(true);
-        return;
+        return true;
     }
     std::lock_guard lock(g_later_lock);
     g_later = PendingSave{std::move(path), settings()};
     ++g_save_number;
     g_later_changed.notify_all();
+    return true;
 }
 
 bool finish_settings_saves(unsigned timeout_ms) {

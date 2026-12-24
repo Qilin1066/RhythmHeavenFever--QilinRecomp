@@ -26,6 +26,7 @@
 
 #include "bot.hpp"
 #include "env_flag.hpp"
+#include "file_worker.hpp"
 #include "builds.hpp"
 #include "command_line.hpp"
 #include "console.hpp"
@@ -115,6 +116,7 @@ std::string folder_advice(const std::filesystem::path& folder) {
     rt::host::stop_rumble();
     rt::host::save_pipelines();  // (the pipelines made since the renderer's last save)
     rt::finish_settings_saves(2000);  // (an F3 or F11 just before is kept)
+    (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (and an F9 capture)
     std::fflush(stdout);
     std::fflush(stderr);
     rt::flush_log();

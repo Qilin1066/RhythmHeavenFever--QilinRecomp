@@ -23,6 +23,7 @@
 #include <thread>
 #include <vector>
 
+#include "file_worker.hpp"
 #include "host.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
@@ -92,6 +93,7 @@ void wait_turn() {
     host::stop_rumble();
     host::save_pipelines();  // (the pipelines made since the renderer's last save)
     finish_settings_saves(2000);
+    (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // (an F9 capture being written)
     std::fflush(stdout);
     std::fflush(stderr);
     flush_log();

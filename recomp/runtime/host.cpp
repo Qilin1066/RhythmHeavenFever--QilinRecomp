@@ -8,6 +8,7 @@
 #include "host.hpp"
 #include "audio_queue_recovery.hpp"
 #include "env_flag.hpp"
+#include "file_worker.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -1496,6 +1497,7 @@ bool run(const std::function<void()>& game) {
         for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         save_pipelines();  // those made in the last seconds, not compiled again at the next start
         finish_settings_saves(2000);  // an F3 or F11 just before is still kept
+        (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // and an F9 capture
         std::fflush(stderr);
         flush_log();
         std::_Exit(0);
@@ -1540,6 +1542,7 @@ bool run(const std::function<void()>& game) {
             } catch (const Stop& s) {
                 report_stop(s);
                 stop_rumble_now();
+                (void)qilin::host::file_writes().wait(std::chrono::seconds(5));  // (an F9 capture being written)
                 std::fflush(stderr);
                 flush_log();
                 std::_Exit(1);
@@ -1698,6 +1701,7 @@ bool run(const std::function<void()>& game) {
         } catch (const Stop& s) {
             report_stop(s);
             stop_rumble_now();
+            (void)qilin::host::file_writes().wait(std::chrono::seconds(5));  // (an F9 capture being written)
             std::fflush(stderr);
             flush_log();
             std::_Exit(1);

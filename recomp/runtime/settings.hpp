@@ -176,8 +176,9 @@ bool save_settings();
 // main thread's input): a copy of the settings now is written on a thread of its own, the latest
 // of several in a row only. save_settings, later, takes precedence over a copy still waiting.
 // finish_settings_saves waits (at most timeout_ms) for those to be written, before the program
-// ends; settings_save_failed says once that one couldn't be.
-void save_settings_later();
+// ends; settings_save_failed says once that one couldn't be. False when nothing can be saved at all
+// (no data folder, or a file there that couldn't be read and is kept).
+bool save_settings_later();
 bool finish_settings_saves(unsigned timeout_ms);
 bool settings_save_failed();
 // The two above on a named file (settings() and save_settings() use

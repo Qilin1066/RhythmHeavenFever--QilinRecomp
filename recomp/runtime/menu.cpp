@@ -20,6 +20,7 @@
 
 #include "capture.hpp"
 #include "console.hpp"
+#include "file_worker.hpp"
 #include "gx_vulkan.hpp"
 #include "host.hpp"
 #include "machine.hpp"
@@ -318,7 +319,9 @@ void Menu::save() {
     // setting as off.
     if (const SDL_WindowFlags flags = SDL_GetWindowFlags(window_); !(flags & SDL_WINDOW_HIDDEN))
         settings().fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
-    if (!save_settings()) {
+    // On the settings' writer thread, as F3 and F11 are (a failure there is said by tick()): closing
+    // the menu waited here for the write's flush before the game went on.
+    if (!save_settings_later()) {
         // Said in the window too: a player in a read-only or full folder otherwise changes the
         // settings every time and never learns they weren't kept. (No data folder at all: the
         // banner named an empty file.)
@@ -509,6 +512,10 @@ void Menu::tick() {
         banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
         banner_until_ = SDL_GetTicks() + kBannerMs;
     }
+    for (std::string& note : qilin::host::file_writes().take_notes()) {  // an F9 capture written (or not) on the file thread
+        banner_ = std::move(note);
+        banner_until_ = SDL_GetTicks() + kBannerMs;
+    }
     // The game parks at the end of a frame: in a long load that can take a while, and nothing
     // showed that F1 or Esc was taken (a second press, to try again, cancelled it). Said after a
     // moment, on the picture the game still shows.
@@ -657,8 +664,6 @@ void Menu::finish_pending_capture() {
 void Menu::finish_capture(bool exiting) {
     frames_wanted_ = 0;
     std::fflush(nullptr);  // the log, as far as it has got
-    const std::filesystem::path dir = game_data_dir() / "captures";
-    std::error_code ec;
     if (game_data_dir().empty()) {
         // No data folder (no LOCALAPPDATA or HOME): not "captures" in whatever folder the game
         // was started from, which may not be writable or the player's.
@@ -668,18 +673,9 @@ void Menu::finish_capture(bool exiting) {
         std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
         return;
     }
-    std::filesystem::create_directories(dir, ec);
-    const std::string folder_problem = ec ? ec.message() : std::string();
-    const std::string name = qilin::host::capture_archive_name();
-    const std::filesystem::path file = dir / (name + ".tar");
-    qilin::host::TarWriter tar(file);
-    for (size_t i = 0; i < frames_.size(); ++i)
-        tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames_[i].data(), frames_[i].size());
-    const std::string text = settings_text(settings());
-    tar.add_text(name + "/beatthebeat.ini", text);
-    // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
-    if (const std::string log_path = log_to_file(); !log_path.empty())
-        tar.add_text_file(name + "/qilin_run.log", qilin::native_path(log_path));
+    // What only this thread knows is gathered here; the archive (megabytes, flushed to the disc) is
+    // written on the file thread (file_worker.hpp) as the game goes on: this thread's input and menu
+    // waited for it. Its banner comes back through the worker's notes (tick).
     std::string info = std::string(g_build ? g_build : "Beat the Beat: Rhythm Paradise QilinRecomp " QILIN_VERSION) + "\n";  // (run.cpp's)
     info += "graphics device: " + gx::gpu_in_use() + "\n";
     info += "internal resolution: " + std::to_string(gx::internal_scale()) + "x\n";
@@ -694,15 +690,29 @@ void Menu::finish_capture(bool exiting) {
              : capture_stuck_ ? " (the game stopped drawing before capture completed)\n"
                               : "\n");
     info += "frames shown so far: " + std::to_string(gx::frames_shown()) + "\n";
-    tar.add_text(name + "/info.txt", info);
-    const bool ok = tar.close();
+    qilin::host::file_writes().post([dir = game_data_dir() / "captures", frames = std::move(frames_), ini = settings_text(settings()),
+                                     log_path = log_to_file(), text = std::move(info)]() -> std::string {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string folder_problem = ec ? ec.message() : std::string();
+        const std::string name = qilin::host::capture_archive_name();
+        const std::filesystem::path file = dir / (name + ".tar");
+        qilin::host::TarWriter tar(file);
+        for (size_t i = 0; i < frames.size(); ++i)
+            tar.add(name + "/frame_" + std::to_string(i + 1) + ".png", frames[i].data(), frames[i].size());
+        tar.add_text(name + "/beatthebeat.ini", ini);
+        // This run's log (machine.cpp), if it has one (not with QILIN_LOG=console).
+        if (!log_path.empty()) tar.add_text_file(name + "/qilin_run.log", qilin::native_path(log_path));
+        tar.add_text(name + "/info.txt", text);
+        const bool ok = tar.close();
+        // (Why, where it is known: the folder that couldn't be made says its reason.)
+        std::string banner = ok ? "Captured for a report: " + qilin::utf8_path(file)
+                                : "The capture couldn't be written to " + qilin::utf8_path(file) +
+                                      (folder_problem.empty() ? std::string(" (is the drive full?)") : ": " + folder_problem);
+        std::fprintf(stderr, "qilin_run: %s\n", banner.c_str());
+        return banner;
+    });
     frames_.clear();
-    // (Why, where it is known: the folder that couldn't be made says its reason.)
-    banner_ = ok ? "Captured for a report: " + qilin::utf8_path(file)
-                 : "The capture couldn't be written to " + qilin::utf8_path(file) +
-                       (folder_problem.empty() ? std::string(" (is the drive full?)") : ": " + folder_problem);
-    banner_until_ = SDL_GetTicks() + kBannerMs;
-    std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
 }
 
 void Menu::build_hint() {

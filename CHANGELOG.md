@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Captures and settings: an F9 capture's archive (megabytes, flushed to the disc) is written on a thread of its own instead of the main thread, whose input and menu waited for it. Closing the settings menu writes the settings on the settings' writer thread, as F3 and F11 already did. A failure is still said on screen, and the writes are waited for when the program ends or stops.
 - Graphics: the pipelines made since the last save (every 5 s) are written as the program ends (the window closed, the menu's quit, the game's own end or reset) and, on Android and iPadOS, as the app goes to the background; they were lost, and compiled again with a stutter at the next start. The two saves take turns.
 - Loading: the disc's files stay open while reads follow one another (the eight used last, all closed once the disc has been idle for 2 s), instead of each read opening its file again, and the files after it for a read past its end. The reader thread reads the asynchronous requests in the drive's order (by priority, the request under way first), so a request that goes ahead on the drive also has its bytes read first. `QILIN_DVD_TRACE=1` adds each read's wait and read time and the files opened.
 - Graphics: an indirect texture matrix's scale (GXSetIndTexMtx) is read in all six of its bits. The top bit was dropped, so a scale of 2^15 or more drew as about 2^-17 (no offset) and the largest scales wrapped. `qilin_gx_fifo_test` checks the decode.
