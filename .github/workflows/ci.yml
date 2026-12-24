@@ -144,9 +144,9 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DQILIN_SANITIZE=address,undefined
       - name: Build
-        run: cmake --build build --parallel "$(nproc)" --target qilin qilin_tests qilin_nand_io_test
+        run: cmake --build build --parallel "$(nproc)" --target qilin qilin_tests qilin_nand_io_test qilin_frontend_test qilin_host_rules_test qilin_settings_test
       - name: Test
         env:
           ASAN_OPTIONS: detect_leaks=0   # (the tests end without freeing what the process's end frees)
           UBSAN_OPTIONS: print_stacktrace=1
-        run: ctest --test-dir build --output-on-failure --timeout 900 -R "^(qilin_tests|qilin_nand_io_test|qilin_identify_unicode)$"
+        run: ctest --test-dir build --output-on-failure --timeout 900 -R "^(qilin_tests|qilin_nand_io_test|qilin_frontend_test|qilin_host_rules_test|qilin_settings_test|qilin_identify_unicode)$"

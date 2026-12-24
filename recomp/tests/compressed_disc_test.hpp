@@ -90,10 +90,11 @@ inline void rehash(Bytes& file) {
         return v;
     };
     const uint64_t parts = be(d + 0x90, 4) * be(d + 0x94, 4), parts_at = be(d + 0x98, 8);
-    if (parts && parts_at + parts <= file.size()) {
+    if (parts && parts <= file.size() && parts_at <= file.size() - parts) {
         const auto h = sha1(file.data() + parts_at, static_cast<size_t>(parts));
         std::memcpy(file.data() + d + 0xA0, h.data(), 20);
     }
+    if (disc_struct > file.size() - d) return;  // (a damaged size, in the tests of those: left to the reader)
     const auto h2 = sha1(file.data() + d, disc_struct);
     std::memcpy(file.data() + 0x10, h2.data(), 20);
     const auto h1 = sha1(file.data(), 0x34);
