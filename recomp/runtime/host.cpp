@@ -46,6 +46,7 @@
 #include "path.hpp"
 #include "restart.hpp"
 #include "pause.hpp"
+#include "nand.hpp"
 #include "settings.hpp"
 
 namespace qilin::rt::host {
@@ -1497,6 +1498,7 @@ bool run(const std::function<void()>& game) {
         for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         save_pipelines();  // those made in the last seconds, not compiled again at the next start
         finish_settings_saves(2000);  // an F3 or F11 just before is still kept
+        (void)finish_nand_commits(5000);  // and a save the game just closed, still going to the disk
         (void)qilin::host::file_writes().wait(std::chrono::seconds(10));  // and an F9 capture
         std::fflush(stderr);
         flush_log();
@@ -1543,6 +1545,7 @@ bool run(const std::function<void()>& game) {
                 report_stop(s);
                 stop_rumble_now();
                 (void)qilin::host::file_writes().wait(std::chrono::seconds(5));  // (an F9 capture being written)
+            (void)finish_nand_commits(5000);  // (and a save the game just closed)
                 std::fflush(stderr);
                 flush_log();
                 std::_Exit(1);
@@ -1702,6 +1705,7 @@ bool run(const std::function<void()>& game) {
             report_stop(s);
             stop_rumble_now();
             (void)qilin::host::file_writes().wait(std::chrono::seconds(5));  // (an F9 capture being written)
+            (void)finish_nand_commits(5000);  // (and a save the game just closed)
             std::fflush(stderr);
             flush_log();
             std::_Exit(1);

@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <future>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -210,8 +212,39 @@ int main() {
               "a safe open for writing is accepted, its writes in a copy");
         c.r[3] = info, c.r[4] = 0, c.r[5] = 0;
         qilin_native_NANDSafeCloseAsync(c);
-        check(c.r[3] == 0 && !g_open.contains(info) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 0,
+        const bool accepted = c.r[3] == 0 && !g_open.contains(info);
+        check(accepted && finish_nand_commits(5000) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 0,
               "and the safe close puts the copy in the file's place");
+        // The commit (sync and rename) runs off the game's thread: the call returns while the disk is
+        // still busy with it (here a commit held up on purpose), and the next call naming a path, or a
+        // synchronous close, waits for it, so the game never sees the file half saved.
+        {
+            poke8(buffer, 'A');
+            c.r[3] = name, c.r[4] = info, c.r[5] = 3, c.r[6] = buffer, c.r[7] = 0x20, c.r[8] = 0, c.r[9] = 0;
+            qilin_native_NANDPrivateSafeOpenAsync(c);
+            check(c.r[3] == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == 1, "a second save is written");
+            std::promise<void> go;
+            std::shared_future<void> released = go.get_future().share();
+            commits().post([released] {
+                released.wait();  // a disk slow to answer
+                return std::string();
+            });
+            c.r[3] = info, c.r[4] = 0, c.r[5] = 0;
+            const auto before = std::chrono::steady_clock::now();
+            qilin_native_NANDSafeCloseAsync(c);
+            const bool returned = std::chrono::steady_clock::now() - before < std::chrono::seconds(2);
+            check(c.r[3] == 0 && returned && !g_open.contains(info) && contents(home / "staged.dat") == "Sefore" && stages_in(home) == 1,
+                  "an asynchronous safe close returns at once, its commit still waiting for the disk");
+            std::thread disk([&go] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                go.set_value();
+            });
+            const int32_t opened = call(qilin_native_NANDOpen, name, info, 1);  // waits for the commit
+            const bool read_new = opened == 0 && call(qilin_native_NANDRead, info, buffer, 6) == 6 && std::string(reinterpret_cast<const char*>(memory.data() + (buffer - 0x80000000u)), 6) == "Aefore";
+            check(read_new && call(qilin_native_NANDClose, info) == 0 && stages_in(home) == 0,
+                  "the next open waits for the commit and reads the save as written");
+            disk.join();
+        }
         fs::remove(home / "staged.dat");
     }
     // Directories (NANDPrivateCreateDirAsync's work): one level at a time, EXISTS if there.

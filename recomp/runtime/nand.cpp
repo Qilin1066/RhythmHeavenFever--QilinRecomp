@@ -34,6 +34,7 @@
 #endif
 
 #include "coherence.hpp"
+#include "file_worker.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
@@ -179,8 +180,11 @@ std::string guest_string(const Context& c, uint32_t addr) { return guest_cstring
 // home directory (a game's current directory). Empty (the callers' INVALID)
 // if it could leave the flash's folder: a ".." component, or one a host
 // would read as a separator or a drive ('\\', ':').
+void wait_for_commits();
+
 std::filesystem::path host_path(const Context& c, const std::string& path) {
     if (nand.root.empty()) no_root(c);
+    wait_for_commits();  // (a save an asynchronous close is still committing is the file's first)
     std::string full = path.starts_with("/") ? path : nand.home + "/" + path;
     // The game's own title folder is the shared save's (init_nand).
     if (nand.title != nand.save_title && full.starts_with(nand.title) &&
@@ -471,33 +475,57 @@ QILIN_NATIVE(NANDGetLength) {
     poke32(c.r[4], static_cast<uint32_t>(bounds->length));
     c.r[3] = static_cast<uint32_t>(kOk);
 }
-QILIN_NATIVE(NANDClose) {
+// What a close leaves to do on the host: the copy written becomes the file, or is dropped.
+struct Commit {
+    std::filesystem::path path, stage;
+    bool ok = false, written = false;
+};
+
+// Closes the game's file (its stream and its file info): what is left to do.
+Commit close_stream(Context& c) {
     OpenFile* const f = &open_file(c);
     f->stream.flush();
     bool ok = static_cast<bool>(f->stream) && !f->failed;
     f->stream.close();
     ok = !f->stream.fail() && ok;
-    int32_t result = ok ? kOk : kUnknown;
-    if (!f->stage.empty()) {
-        // The copy written becomes the file: on the disk first, then renamed over it (the rename
-        // on the disk too, move_data_file), so a power cut or a crash of the PC just after
-        // "saved" doesn't take it (Punch-Out's), and one before it leaves the save as it was.
-        // One whose writing failed (a full disk) is dropped and the file is kept as it was, as
-        // the console's is when a write fails; the game hears the failure.
-        std::error_code ec;
-        if (ok && f->written) {
-            if (!sync_path(f->stage)) result = kUnknown;
-            else if (!move_data_file(f->stage, f->path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
-            if (result != kOk)
-                std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(f->path).c_str(),
-                             ec ? ec.message().c_str() : "its bytes didn't reach the disk");
-        } else if (f->written) {
-            std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(f->path).c_str());
-        }
-        if (result != kOk || !f->written) std::filesystem::remove(f->stage, ec);
-    }
+    Commit k{f->path, f->stage, ok, f->written};
     g_open.erase(c.r[3]);
-    c.r[3] = static_cast<uint32_t>(result);
+    return k;
+}
+
+// The close's work on the disk, on any thread (no guest state): the NAND result.
+int32_t commit(const Commit& k) {
+    int32_t result = k.ok ? kOk : kUnknown;
+    if (k.stage.empty()) return result;
+    // The copy written becomes the file: on the disk first, then renamed over it (the rename
+    // on the disk too, move_data_file), so a power cut or a crash of the PC just after
+    // "saved" doesn't take it (Punch-Out's), and one before it leaves the save as it was.
+    // One whose writing failed (a full disk) is dropped and the file is kept as it was, as
+    // the console's is when a write fails; the game hears the failure.
+    std::error_code ec;
+    if (k.ok && k.written) {
+        if (!sync_path(k.stage)) result = kUnknown;
+        else if (!move_data_file(k.stage, k.path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
+        if (result != kOk)
+            std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(k.path).c_str(),
+                         ec ? ec.message().c_str() : "its bytes didn't reach the disk");
+    } else if (k.written) {
+        std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(k.path).c_str());
+    }
+    if (result != kOk || !k.written) std::filesystem::remove(k.stage, ec);
+    return result;
+}
+
+// The asynchronous closes' commits, in the order asked. Never destroyed: the program ends by _Exit.
+qilin::host::FileWorker& commits() {
+    static qilin::host::FileWorker* const worker = new qilin::host::FileWorker;
+    return *worker;
+}
+void wait_for_commits() { (void)commits().wait(); }
+
+QILIN_NATIVE(NANDClose) {
+    wait_for_commits();  // (after an asynchronous close asked before it)
+    c.r[3] = static_cast<uint32_t>(commit(close_stream(c)));
 }
 
 // NANDMove(path, directory): the file goes into the directory, keeping its
@@ -621,9 +649,34 @@ void async_of(Context& c, unsigned callback_reg) {
 QILIN_NATIVE(NANDReadAsync) { async_of<qilin_native_NANDRead>(c, 6); }            // (info, buffer, length, cb, block)
 QILIN_NATIVE(NANDSeekAsync) { async_of<qilin_native_NANDSeek>(c, 6); }            // (info, offset, whence, cb, block)
 QILIN_NATIVE(NANDGetLengthAsync) { async_of<qilin_native_NANDGetLength>(c, 5); }  // (info, u32* length, cb, block)
-// A safe close commits the copy that was written, as every close of a file
-// opened for writing does here (NANDClose).
-QILIN_NATIVE(NANDSafeCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }  // (info, cb, block)
+// A safe close commits the copy that was written, as every close of a file opened for writing does
+// here (NANDClose). Asked asynchronously (the game's own saves), the commit (the copy synced to the
+// disk and renamed over the file, tens of milliseconds and more on a hard disk or a busy one) runs
+// on a thread of its own and the callback comes when it is done, as the console's file system works
+// while the game goes on: it held up the game's thread, its music and its frames with it, after
+// each save. A later NAND call that names a path, or a synchronous close, waits for it first.
+void close_async(Context& c) {  // (info, cb, block)
+    const uint32_t callback = c.r[4], block = c.r[5];
+    Commit k = close_stream(c);
+    if (!k.ok || !k.written) {  // nothing to sync: done here
+        complete(callback, commit(k), block);
+        c.r[3] = static_cast<uint32_t>(kOk);
+        return;
+    }
+    const uint64_t due = time_base() + kIoLatency;
+    commits().post([job = std::move(k), callback, block, due] {
+        const int32_t result = commit(job);
+        const uint64_t now = time_base();
+        post_interrupt([callback, result, block](Context& ctx) {
+            ctx.r[3] = static_cast<uint32_t>(result);
+            ctx.r[4] = block;
+            call_guest(ctx, callback);
+        }, due > now ? due - now : 1);  // (not 0: that is an "at once" answer, interrupts.hpp)
+        return std::string();
+    });
+    c.r[3] = static_cast<uint32_t>(kOk);
+}
+QILIN_NATIVE(NANDSafeCloseAsync) { close_async(c); }
 // "Private" versions take any path in the flash, not only the title's.
 QILIN_NATIVE(NANDPrivateOpen) { qilin_native_NANDOpen(c); }
 QILIN_NATIVE(NANDPrivateCreateAsync) { async_of<qilin_native_NANDCreate>(c, 6); }  // (path, perm, attr, cb, block)
@@ -632,7 +685,7 @@ QILIN_NATIVE(NANDPrivateCreateAsync) { async_of<qilin_native_NANDCreate>(c, 6); 
 QILIN_NATIVE_OPTIONAL(NANDOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }         // (path, info, mode, cb, block)
 QILIN_NATIVE_OPTIONAL(NANDPrivateOpenAsync) { async_of<qilin_native_NANDOpen>(c, 6); }  // (path, info, mode, cb, block)
 QILIN_NATIVE_OPTIONAL(NANDWriteAsync) { async_of<qilin_native_NANDWrite>(c, 6); }       // (info, buffer, length, cb, block)
-QILIN_NATIVE_OPTIONAL(NANDCloseAsync) { async_of<qilin_native_NANDClose>(c, 4); }       // (info, cb, block)
+QILIN_NATIVE_OPTIONAL(NANDCloseAsync) { close_async(c); }                                // (info, cb, block)
 QILIN_NATIVE_OPTIONAL(NANDPrivateCreate) { qilin_native_NANDCreate(c); }
 QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatus) { qilin_native_NANDGetStatus(c); }
 QILIN_NATIVE_OPTIONAL(NANDPrivateGetStatusAsync) { async_of<qilin_native_NANDGetStatus>(c, 5); }  // (path, status, cb, block)
@@ -711,6 +764,8 @@ QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_of<qilin_native_NANDGetTy
 }  // namespace
 
 const std::filesystem::path& nand_root() { return nand.root; }
+
+bool finish_nand_commits(unsigned timeout_ms) { return commits().wait(std::chrono::milliseconds(timeout_ms)); }
 
 void init_nand(std::string_view disc_id, std::string_view save_game_code) {
     // The title ID's low half is the game code's four characters, in hex.
