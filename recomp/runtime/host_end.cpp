@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 
 #include "path.hpp"
 #include "report.hpp"
@@ -37,6 +38,41 @@ BOOL WINAPI on_console_event(DWORD event) {
     return TRUE;
 }
 
+LRESULT CALLBACK session_message(HWND window, UINT message, WPARAM w, LPARAM l) {
+    switch (message) {
+    case WM_QUERYENDSESSION: return TRUE;  // (another program may still refuse: nothing is done yet)
+    case WM_ENDSESSION:
+        if (w) {
+            g_soon.store(true);
+            g_quits.fetch_add(1);
+            // The system may end the process as soon as every window has answered: the main loop, which
+            // does the quitting, ends it first. This thread holds nothing it could want. About 5 s is
+            // what the system gives before it takes the program for a hung one.
+            Sleep(4800);
+        }
+        return 0;
+    case WM_CLOSE: return 0;  // (the game's own window gets one too, and answers it)
+    default: return DefWindowProcW(window, message, w, l);
+    }
+}
+DWORD WINAPI session_thread(void*) {
+    const HINSTANCE program = GetModuleHandleW(nullptr);
+    WNDCLASSW kind{};
+    kind.lpfnWndProc = session_message;
+    kind.hInstance = program;
+    kind.lpszClassName = L"QilinSessionEnd";
+    // A top-level window (a message-only one doesn't get these messages), never shown: no place in the
+    // taskbar, no focus.
+    const HWND window = RegisterClassW(&kind) ? CreateWindowExW(0, kind.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, program, nullptr)
+                                              : nullptr;
+    if (!window) {
+        std::fprintf(stderr, "qilin_run: signing out of Windows won't be noticed: no window for it (error %lu)\n", static_cast<unsigned long>(GetLastError()));
+        return 0;
+    }
+    for (MSG message; GetMessageW(&message, nullptr, 0, 0) > 0;) DispatchMessageW(&message);
+    return 0;
+}
+
 wchar_t g_crash_text[1024];
 HANDLE g_box_up = nullptr;
 DWORD WINAPI crash_box(void*) {
@@ -62,10 +98,19 @@ void catch_host_quits() {
 #if defined(_WIN32)
     SetConsoleCtrlHandler(on_console_event, TRUE);
 #elif !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    // (nohup's, or a shell's for a program in the background: left ignored, or closing the terminal
+    // ended a game started so that it wouldn't.)
+    struct sigaction before {};
+    if (sigaction(SIGHUP, nullptr, &before) == 0 && before.sa_handler == SIG_IGN) return;
     struct sigaction action {};
     action.sa_handler = on_hang_up;
     sigemptyset(&action.sa_mask);
     sigaction(SIGHUP, &action, nullptr);
+#endif
+}
+void watch_session_end() {
+#if defined(_WIN32)
+    if (const HANDLE thread = CreateThread(nullptr, 256u << 10, session_thread, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)) CloseHandle(thread);
 #endif
 }
 int host_quits() { return g_quits.load(); }

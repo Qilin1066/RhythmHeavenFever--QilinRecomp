@@ -162,12 +162,14 @@ float menu_scale(SDL_Window* window) {
     // ImGui's framebuffer scale already accounts for physical pixels per window coordinate.
     const float density = SDL_GetWindowPixelDensity(window);
     if (std::isfinite(density) && density > 0.0f) dpi /= density;
-    if (!std::isfinite(dpi) || dpi <= 0.0f) return 1.0f;
+    if (!std::isfinite(dpi) || dpi <= 0.0f) dpi = 1.0f;
 #if defined(QILIN_IOS)
     dpi = std::max(1.0f, dpi);
 #endif
-    return dpi;
-}// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
+    // The player's own size on top (a TV across the room, a small high-density screen).
+    return dpi * float(std::clamp(settings().menu_scale, Settings::kMenuScaleLeast, Settings::kMenuScaleMost)) / 100.0f;
+}
+// The style at that scale, made again from the start (ScaleAllSizes multiplies what is there).
 void scale_style(float dpi) {
     ImGuiStyle style;
     ImGui::StyleColorsDark(&style);
@@ -585,6 +587,7 @@ void Menu::tick() {
             ImGui::Render();
             g_has_draw = true;
         }
+        if (std::exchange(shot_asked_, false)) request_screenshot();
         if (close_asked_ || quit_) {
             close_asked_ = false;
             if (quit_) save();
@@ -969,6 +972,9 @@ void Menu::controls_page() {
     if (s.rumble) {
         int strength = int(s.rumble_strength);
         if (ImGui::SliderInt("Rumble strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.rumble_strength = uint32_t(strength);
+        ImGui::BeginDisabled(n == 0);
+        if (ImGui::Button("Try the rumble")) host::try_rumble();
+        ImGui::EndDisabled();
     }
 
     ImGui::Checkbox("Open this menu when a playing controller is disconnected", &s.pause_on_disconnect);
@@ -1142,9 +1148,42 @@ void Menu::display_page() {
     // its value after this had changed it, and so never saw a change).
     if (ImGui::Checkbox("Vsync", &s.vsync)) host::display_settings_changed();
     ImGui::Checkbox("Frame times (F3)", &s.performance_overlay);
+    // (Steps, not a slider: it would grow and slip away under the pointer that drags it.)
+    static constexpr uint32_t kSizes[] = {75, 100, 125, 150, 175, 200};
+    static_assert(kSizes[0] == Settings::kMenuScaleLeast && kSizes[std::size(kSizes) - 1] == Settings::kMenuScaleMost);
+    char size[16];
+    std::snprintf(size, sizeof size, "%u%%", s.menu_scale);
+    if (ImGui::BeginCombo("Menu size", size)) {
+        for (const uint32_t percent : kSizes) {
+            std::snprintf(size, sizeof size, "%u%%", percent);
+            if (ImGui::Selectable(size, s.menu_scale == percent)) s.menu_scale = percent;
+        }
+        ImGui::EndCombo();
+    }
     if (ImGui::Button("Look at the picture")) peek_ = true;
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
+    // How the picture is drawn, as a new settings file has it: the window, the refresh rate, the
+    // sound and the graphics device are this computer's, and stay. Asked first, as for the controls.
+    ImGui::BeginDisabled(original);
+    if (ImGui::Button("Picture back to the defaults")) ImGui::OpenPopup("Back to the default picture?");
+    ImGui::EndDisabled();
+    if (ImGui::BeginPopupModal("Back to the default picture?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextUnformatted("The picture and enhancement settings go back to their defaults. The window, the refresh rate,\n"
+                               "the sound and the graphics device stay as they are.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep mine is the one chosen
+        if (ImGui::Button("Keep mine") || cancel_pressed()) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Use the defaults")) {
+            const Settings d;
+            s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
+            s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
+            s.internal_scale = d.internal_scale, s.anisotropy = d.anisotropy;
+            s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.copy_filter = d.copy_filter;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
@@ -1267,6 +1306,7 @@ void Menu::display_page() {
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", in_use.c_str());
+    if (const std::string note = gx::gpu_note(); !note.empty()) ImGui::TextWrapped("%s", note.c_str());
     ImGui::TextDisabled("The internal resolution and filtering take effect when this menu closes.");
 }
 
@@ -1310,8 +1350,8 @@ void Menu::game_page() {
     ImGui::TextDisabled("The remote's speaker plays through the game's sound output (QILIN_REMOTE_SPEAKER=0 turns it off).");
 
     ImGui::SeparatorText("Save recovery");
-    // The save as it was before each of the last five changes (save_history.hpp).
-    ImGui::TextWrapped("The five latest previous copies of each save are kept. A restore takes effect when the game starts "
+    // The save as it was before each of the last changes (save_history.hpp).
+    ImGui::TextWrapped("The five latest previous copies of each save are kept, and one a day for the week before them. A restore takes effect when the game starts "
                        "again: Restore and quit closes the game, and the save it has now is kept first.");
     if (!last_restore_failure().empty()) ImGui::TextWrapped("The last restore didn't take place: %s", last_restore_failure().c_str());
     if (nand_root().empty()) {
@@ -1393,6 +1433,9 @@ void Menu::game_page() {
         const bool opened = SDL_OpenURL(folder_url(qilin::utf8_path(game_data_dir())).c_str());
         details_note_ = opened ? std::string() : std::string("The folder couldn't be opened: ") + SDL_GetError();
     }
+    ImGui::SameLine();
+    // (F12's, for a keyboard without it or a controller; taken by tick(), outside the draw lock.)
+    if (ImGui::Button("Take a screenshot")) shot_asked_ = true;
     ImGui::EndDisabled();
     ImGui::SameLine();
 #endif

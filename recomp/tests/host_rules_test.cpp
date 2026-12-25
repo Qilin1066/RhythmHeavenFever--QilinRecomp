@@ -39,6 +39,10 @@ void clock_gaps() {
     check(woke == 50 * kSecond + 1901 * kMs && gap == 3600 * kSecond - kMs, "an hour asleep is a millisecond");
     host += 5 * kMs;
     check(read() == woke + 5 * kMs && gap == 0, "and the clock goes on from there");
+    qilin::rt::BootAhead boot;
+    check(boot.grown(700 * kSecond) == 0, "slept before the game started: nothing");
+    check(boot.grown(700 * kSecond + kMs) == 0, "the two clocks read a moment apart");
+    check(boot.grown(760 * kSecond) == 60 * kSecond - kMs && boot.grown(760 * kSecond) == 0, "a minute asleep, told once");
     host -= 2 * kMs;
     check(read() >= woke, "a host clock a little behind never takes it back past a published reading");
 }
@@ -88,6 +92,34 @@ void renderer_rules() {
     check(next == Next::GiveUp && now > 9'027'000 && now < 9'031'000 && tries > 50, "given up after half a minute of tries");
     wait.shown();
     check(wait.lost(9'200'000) == Next::Try, "a picture shown: the next loss starts afresh");
+
+    gx::FailingFor refused;
+    check(refused.failed(1000) == 0 && refused.failed(1250) == 250 && refused.failed(3000) == 2000, "refusals in a row add up");
+    check(refused.failed(60'000) == 0, "a break starts them anew");
+    refused.worked();
+    check(refused.failed(60'100) == 0, "and so does a success");
+
+    gx::ShowWatch watch;
+    check(watch.missed(1000, "why").empty() && watch.remake(1000) == 0 && watch.remake(2999) == 0, "one missed picture is nothing");
+    check(watch.remake(3000) == 1 && watch.remake(3001) == 0, "after 2 s the swapchain is made again, once");
+    check(watch.missed(4000, "why") == "no picture has reached the window for 3 s: why" && watch.missed(5000, "why").empty(), "said once, after 3 s");
+    check(watch.remake(6999) == 0 && watch.remake(7000) == 2 && watch.remake(14'999) == 0 && watch.remake(15'000) == 3, "then after twice as long");
+    check(watch.shown(16'000) == "pictures reach the window again, after 15.0 s" && watch.shown(16'016).empty(), "and that they do again");
+    check(watch.remake(100'000) == 0, "nothing missing: nothing made again");
+    (void)watch.missed(100'000, "why");
+    watch.idle();
+    check(watch.remake(200'000) == 0 && watch.shown(200'000).empty(), "a minimised window misses nothing");
+    unsigned said = 0;
+    for (uint64_t at = 300'000; at < 400'000; at += 10'000) {
+        (void)watch.missed(at, "why");
+        said += !watch.missed(at + 3000, "why").empty();
+        (void)watch.shown(at + 4000);
+    }
+    check(said == 4, "five times a run at most");
+
+    using Labels = std::vector<std::string>;
+    check(gx::card_labels({{"X", {1}}, {"Y", {2}}, {"X", {3}}, {"X", {1}}, {"X", {4}}, {"X", {3}}}) == Labels{"X", "Y", "X (2)", "X", "X (3)", "X (2)"},
+          "two cards alike are told apart, one listed twice is one");
 
     gx::BlockSpace block(1024);
     const auto a = block.take(100, 1), b = block.take(200, 256), c = block.take(300, 64);

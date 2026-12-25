@@ -20,7 +20,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
-#include <avrt.h>
+#include "multimedia_class.hpp"
 #include <fcntl.h>
 #include <io.h>
 #include <process.h>
@@ -359,8 +359,7 @@ void game_thread_started() {
     // The multimedia scheduler's "Games" class: the game's threads aren't
     // held back behind background work, so the retrace and the audio DMA
     // run when due. Each guest thread has its own host thread, so each asks.
-    DWORD task = 0;
-    AvSetMmThreadCharacteristicsW(L"Games", &task);  // without the service: no change
+    (void)join_multimedia_class(L"Games");  // (without the service: no change)
 #endif
 }
 

@@ -202,7 +202,10 @@ void vk_check(VkResult r, const char* what) {
 }
 // A frame's fence, waited for in one-second steps, counted (not the clock: a computer asleep part
 // way through isn't the GPU's time). It was waited for without end: a driver that hangs without
-// saying so left a still picture and no word of why.
+// saying so left a still picture and no word of why. (Not for a renderer on the processor, llvmpipe
+// or WARP: it is only slow, a busy frame at a high resolution can take it that long, and the game
+// ended there. It is waited for, and said every half minute.)
+bool g_software_gpu = false;  // use_device's: VK_PHYSICAL_DEVICE_TYPE_CPU
 void wait_fence(VkDevice device, VkFence fence) {
     constexpr unsigned kSaid = 5, kGiveUp = 30;
     for (unsigned waited = 0;; ++waited) {
@@ -213,7 +216,11 @@ void wait_fence(VkDevice device, VkFence fence) {
         }
         if (r != VK_TIMEOUT) vk_check(r, "vkWaitForFences");
         if (waited + 1 == kSaid) std::fprintf(stderr, "qilin_run: Vulkan: the GPU hasn't finished a frame in %u s (still waiting)\n", kSaid);
-        if (waited + 1 == kGiveUp) {
+        if (g_software_gpu) {
+            if ((waited + 1) % kGiveUp == 0)
+                std::fprintf(stderr, "qilin_run: Vulkan: the processor, which draws in place of a graphics card, hasn't finished a frame in %u s (still waiting)\n",
+                             waited + 1);
+        } else if (waited + 1 == kGiveUp) {
             std::fprintf(stderr,
                          "qilin_run: Vulkan: the GPU hasn't finished a frame in %u s: the graphics driver has hung, or another program's "
                          "Vulkan layer (an overlay or recorder: Steam's, OBS's, RivaTuner's...; the log lists them) holds the GPU. Start "
@@ -223,6 +230,31 @@ void wait_fence(VkDevice device, VkFence fence) {
             throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(VK_TIMEOUT)};
         }
     }
+}
+// The frame's work given to the GPU. On Windows a submission is where a card another program has
+// filled says so: what it draws with doesn't fit all at once. Nothing of it has run then, and it may
+// go through once the frames before are done, or in a moment: tried again for three seconds, where
+// the first refusal ended the game (Grabbed by the Ghoulies').
+void queue_submit(VkDevice device, VkQueue queue, const VkSubmitInfo2& si, VkFence fence) {
+    constexpr int kTries = 60, kPauseMs = 50;
+    const auto ran_out = [](VkResult r) { return r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY; };
+    VkResult r = vkQueueSubmit2(queue, 1, &si, fence);
+    for (int k = 0; ran_out(r) && k < kTries; ++k) {
+        if (k == 0) {
+            // (It can be so at every frame for as long as the other program holds the card's memory.)
+            static std::optional<std::chrono::steady_clock::time_point> s_said;
+            if (const auto now = std::chrono::steady_clock::now(); !s_said || now - *s_said >= std::chrono::minutes(1)) {
+                s_said = now;
+                std::fprintf(stderr, "qilin_run: Vulkan: no memory for a frame's work just now (another program holds the graphics card's?): tried again for %d s (said once a minute)\n",
+                             kTries * kPauseMs / 1000);
+            }
+            if (const VkResult idle = vkDeviceWaitIdle(device); !ran_out(idle)) vk_check(idle, "vkDeviceWaitIdle");
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kPauseMs));
+        }
+        r = vkQueueSubmit2(queue, 1, &si, fence);
+    }
+    vk_check(r, "vkQueueSubmit2");
 }
 [[noreturn]] void unsupported(const char* what, uint32_t value) {
     std::fprintf(stderr, "qilin_run: GX: %s (%u): not drawn by the renderer yet\n", what, value);
@@ -417,7 +449,9 @@ struct Vk {
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
     bool logic_ops = false;        // the GPU has Vulkan's logic ops (GX_BM_LOGIC; MoltenVK and many phones don't)
     bool depth_sampled = false;    // the EFB's depth can be read by a shader (depth copies to textures)
-    std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu
+    std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu (card_labels)
+    std::string gpu_label;               // the one in use, as the menu lists it
+    std::string gpu_note;                // the settings' GPU isn't used, and why ("": it is, or none is named)
     std::vector<VkSemaphore> rendered;  // one per swapchain image
     // VK_EXT_swapchain_maintenance1, where the GPU has it: each image's last
     // present's fence, so that its `rendered` semaphore is signalled again,
@@ -438,7 +472,9 @@ struct Vk {
     // made before the next frame's picture (recreate_surface).
     std::atomic<bool> surface_lost{false};
     SurfaceWait surface_wait;    // how long it has been gone (the render thread's)
+    FailingFor refused;          // how long no new swapchain has been had (make_swapchain)
     bool acquire_stuck = false;  // the last acquire got no image in time (finish_frame)
+    ShowWatch watch;             // pictures that don't reach the window (finish_frame)
     // rendering
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
     Frame frames[kFrames];
@@ -691,6 +727,19 @@ void writes_done(VkCommandBuffer cb) {
 }
 
 // ---- the swapchain ----
+uint64_t steady_ms() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+// The swapchain and what was made with it, the device idle.
+void drop_swapchain() {
+    if (!g.swapchain) return;
+    wait_all_presented();  // (its presents, and the semaphores they wait on)
+    for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
+    vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
+    for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
+    g.swap_views.clear(), g.rendered.clear(), g.swap_images.clear();
+    g.swapchain = VK_NULL_HANDLE;
+}
 bool make_swapchain() {
     VkSurfaceCapabilitiesKHR caps;
     const VkResult got = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps);
@@ -815,7 +864,23 @@ bool make_swapchain() {
         g.surface_lost = true;
         return false;
     }
+    // Refused for the moment: the window still held by another swapchain (an overlay's, or the driver
+    // not done with the one before), a display just switched over or its driver starting again
+    // (INITIALIZATION_FAILED is what several give then), no memory just now. The frame goes without a
+    // picture and it is asked for again at the next (finish_frame, every quarter second); the first
+    // refusal ended the game. Given up after ten seconds of nothing else. (The old swapchain is retired
+    // by the call even where it fails: it can't show anything more, and may be what holds the window.)
+    if (made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || made == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+        made == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        drop_swapchain();
+        const uint64_t ms = g.refused.failed(steady_ms());
+        if (ms == 0)
+            std::fprintf(stderr, "qilin_run: Vulkan: the window has no swapchain just now (%s): asked for again for up to 10 s\n", result_name(made));
+        if (ms < 10'000) return false;
+    }
     vk_check(made, "vkCreateSwapchainKHR");
+    g.refused.worked();
     static VkPresentModeKHR said = VK_PRESENT_MODE_MAX_ENUM_KHR;
     if (mode != said) {  // once per change: which mode, since it decides the lag
         said = mode;
@@ -827,10 +892,7 @@ bool make_swapchain() {
     }
     if (g.swapchain) {
         vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
-        wait_all_presented();  // (the old swapchain's presents, and the semaphores they wait on)
-        for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
-        vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
-        for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
+        drop_swapchain();
     }
     g.swapchain = sc, g.swap_format = format.format, g.extent = extent;
     vkGetSwapchainImagesKHR(g.device, sc, &n, nullptr);
@@ -868,19 +930,13 @@ bool recreate_surface() {
     stop("the window's surface was lost");
     return false;
 #else
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    switch (g.surface_wait.lost(uint64_t(now))) {
+    switch (g.surface_wait.lost(steady_ms())) {
     case SurfaceWait::Next::GiveUp: stop("the window's surface was lost, and half a minute of tries got no other: the display driver may have stopped"); break;
     case SurfaceWait::Next::Wait: return false;
     case SurfaceWait::Next::Try: break;
     }
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
-    wait_all_presented();
-    for (VkImageView v : g.swap_views) vkDestroyImageView(g.device, v, nullptr);
-    for (VkSemaphore s : g.rendered) vkDestroySemaphore(g.device, s, nullptr);
-    if (g.swapchain) vkDestroySwapchainKHR(g.device, g.swapchain, nullptr);
-    g.swap_views.clear(), g.rendered.clear(), g.swap_images.clear();
-    g.swapchain = VK_NULL_HANDLE;
+    drop_swapchain();
     if (g.surface) vkDestroySurfaceKHR(g.instance, g.surface, nullptr);
     g.surface = VK_NULL_HANDLE;
     static std::string s_said;  // (each reason once, not four times a second)
@@ -979,12 +1035,17 @@ uint32_t pipeline_key(const State& s) {
 // compile them again on first use. Used only if its header names this
 // GPU and driver (Vulkan's cache header: size, version 1, vendor, device,
 // the driver's cache UUID).
+// Where another card's is in pipelines.bin, it stays for that one, and this one has a file of its own
+// (pipelines-<vendor>-<device>.bin): with two in one computer, a laptop's or one chosen in the menu,
+// each change of card threw the other's away, and the stutter of the first start came back. Another
+// driver's of the same card is written over.
+std::string g_pipeline_cache_name = "pipelines.bin";  // create_pipeline_cache's, before anything is saved
 std::filesystem::path pipeline_cache_path() {
     const std::filesystem::path dir = game_data_dir();
-    return dir.empty() ? dir : dir / "pipelines.bin";
+    return dir.empty() ? dir : dir / g_pipeline_cache_name;
 }
 
-void create_pipeline_cache() {
+std::vector<uint8_t> read_pipeline_cache() {
     std::vector<uint8_t> data;
     if (const std::filesystem::path path = pipeline_cache_path(); !path.empty()) {
         std::ifstream f(path, std::ios::binary);
@@ -992,11 +1053,16 @@ void create_pipeline_cache() {
     }
     // Whole, as it was written (sealed_file.hpp); one from before the seal is taken as it is, once.
     if (const auto whole = unsealed({reinterpret_cast<const char*>(data.data()), data.size()}); !whole) {
-        std::fprintf(stderr, "qilin_run: Vulkan: the saved pipelines are damaged (pipelines.bin): made again\n");
+        std::fprintf(stderr, "qilin_run: Vulkan: the saved pipelines are damaged (%s): made again\n", g_pipeline_cache_name.c_str());
         data.clear();
     } else if (whole->size() != data.size()) {
         data.erase(data.begin(), data.begin() + std::ptrdiff_t(kSealBytes));
     }
+    return data;
+}
+
+void create_pipeline_cache() {
+    std::vector<uint8_t> data = read_pipeline_cache();
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     auto u32 = [&](size_t o) {
@@ -1004,6 +1070,12 @@ void create_pipeline_cache() {
         std::memcpy(&v, data.data() + o, 4);
         return v;
     };
+    if (data.size() >= 32 && u32(4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && (u32(8) != props.vendorID || u32(12) != props.deviceID)) {
+        char own[48];
+        std::snprintf(own, sizeof own, "pipelines-%04x-%04x.bin", props.vendorID, props.deviceID);
+        g_pipeline_cache_name = own;
+        data = read_pipeline_cache();
+    }
     const bool ours = data.size() >= 32 && u32(0) >= 32 && u32(0) <= data.size() &&
                       u32(4) == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
                       u32(8) == props.vendorID && u32(12) == props.deviceID &&
@@ -3725,6 +3797,7 @@ void note_frame_time() {
 // over it, if one is open), then the frame is submitted and presented.
 void finish_frame(Frame& f) {
     VkCommandBuffer cb = f.cb;
+    const char* missed = "it has no swapchain";  // why this picture doesn't reach the window, if it doesn't
     if (g.surface_lost.load()) g.surface_lost = !recreate_surface();
     if (!g.surface_lost.load() && (g.resized.exchange(false) || !g.swapchain)) {
         // Minimised (no size: make_swapchain fails), tried again every quarter second, not
@@ -3755,9 +3828,9 @@ void finish_frame(Frame& f) {
         const VkResult r =
             vkAcquireNextImageKHR(g.device, g.swapchain, g.acquire_stuck ? 0 : kAcquireNs, f.acquired, VK_NULL_HANDLE, &image);
         g.acquire_stuck = r == VK_TIMEOUT || r == VK_NOT_READY;
-        if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true, image = UINT32_MAX;
-        else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX;
-        else if (g.acquire_stuck) image = UINT32_MAX;
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true, image = UINT32_MAX, missed = "its swapchain is out of date each time";
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX, missed = "its surface was lost";
+        else if (g.acquire_stuck) image = UINT32_MAX, missed = "the display gives no image back";
         else if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore before it is
         // signalled again (this frame's submit), and its fence ready for this one.
@@ -3833,8 +3906,9 @@ void finish_frame(Frame& f) {
         si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &wait;
         si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
     }
-    vk_check(vkQueueSubmit2(g.queue, 1, &si, f.fence), "vkQueueSubmit2");
+    queue_submit(g.device, g.queue, si, f.fence);
     g_last_frame_unsubmitted = false;
+    bool reached = false;
     if (image != UINT32_MAX) {
         VkPresentInfoKHR pi = vk_struct<VkPresentInfoKHR>(VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
         pi.waitSemaphoreCount = 1, pi.pWaitSemaphores = &g.rendered[image];
@@ -3853,10 +3927,31 @@ void finish_frame(Frame& f) {
         } else {
             vk_check(r, "vkQueuePresentKHR");
         }
-        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) g.surface_wait.shown();
+        reached = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+        if (reached) g.surface_wait.shown();
+        else missed = r == VK_ERROR_SURFACE_LOST_KHR ? "its surface was lost" : "its swapchain is out of date each time";
         g_presented.fetch_add(1, std::memory_order_relaxed);
         note_frame_time();
     }
+    // A window that is there to be seen and gets no picture (ShowWatch): said, and the swapchain made
+    // again, then, where the player is at the window, its surface as well. Before, a display that
+    // never gave an image back left the last picture standing until the game was started again.
+    std::string said;
+    if (reached) {
+        said = g.watch.shown(steady_ms());
+    } else if (const SDL_WindowFlags flags = SDL_GetWindowFlags(g.window); flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN | SDL_WINDOW_OCCLUDED)) {
+        g.watch.idle();
+    } else {
+        const uint64_t now = steady_ms();
+        said = g.watch.missed(now, missed);
+        if (const unsigned times = g.watch.remake(now)) {
+            g.resized = true;
+#if !defined(__APPLE__)  // (a view's layer there: recreate_surface can't make it)
+            if (times >= 2 && (flags & SDL_WINDOW_INPUT_FOCUS)) g.surface_lost = true;
+#endif
+        }
+    }
+    if (!said.empty()) std::fprintf(stderr, "qilin_run: Vulkan: %s\n", said.c_str());
 }
 
 // ---- the vblank lock ----
@@ -4107,7 +4202,7 @@ struct Candidate {
     VkPhysicalDevice gpu;
     uint32_t family;
     int rank;
-    std::string name;
+    std::string name;  // as the menu lists it (card_labels)
 };
 bool use_device(const Candidate& c);
 
@@ -4135,14 +4230,32 @@ bool create_device() {
     std::vector<VkPhysicalDevice> gpus(n);
     vkEnumeratePhysicalDevices(g.instance, &n, gpus.data());
     gpus.resize(n);
-    std::vector<Candidate> found;
+    // Two alike are told apart (card_labels): by the name alone the second of them couldn't be chosen.
+    std::vector<CardId> ids;
     for (VkPhysicalDevice gpu : gpus) {
+        VkPhysicalDeviceIDProperties id = vk_struct<VkPhysicalDeviceIDProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+        VkPhysicalDeviceProperties2 p = vk_struct<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        p.pNext = &id;
+        vkGetPhysicalDeviceProperties2(gpu, &p);
+        CardId& card = ids.emplace_back();
+        card.name = p.properties.deviceName;
+        std::copy_n(id.deviceUUID, card.id.size(), card.id.begin());
+    }
+    const std::vector<std::string> labels = card_labels(ids);
+    // Why each that is here can't be used: said for the settings' own, which the menu and the log
+    // otherwise called missing, and where none can.
+    std::vector<std::pair<std::string, std::string>> refused;
+    std::vector<Candidate> found;
+    for (size_t at = 0; at < gpus.size(); ++at) {
+        const VkPhysicalDevice gpu = gpus[at];
+        const std::string& label = labels[at];
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(gpu, &p);
         // (Each card passed over is named with why: "no GPU can draw to this window" told a player
         // with an old driver nothing.)
         if (p.apiVersion < VK_API_VERSION_1_3) {
-            std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: %s\n", p.deviceName, older_than_1_3(gpu, p.apiVersion).c_str());
+            refused.emplace_back(label, older_than_1_3(gpu, p.apiVersion));
+            std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: %s\n", label.c_str(), refused.back().second.c_str());
             continue;
         }
         uint32_t qn = 0;
@@ -4155,20 +4268,32 @@ bool create_device() {
             if (vkGetPhysicalDeviceSurfaceSupportKHR(gpu, q, g.surface, &present) != VK_SUCCESS) present = VK_FALSE;
             if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
             can = true;
-            std::fprintf(stderr, "qilin_run: Vulkan: %s (Vulkan %u.%u.%u, driver %s)\n", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
+            std::fprintf(stderr, "qilin_run: Vulkan: %s (Vulkan %u.%u.%u, driver %s)\n", label.c_str(), VK_API_VERSION_MAJOR(p.apiVersion),
                          VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), driver_of(gpu).c_str());
-            g.gpu_names.emplace_back(p.deviceName);
-            found.push_back({gpu, q, gpu_rank(settings().gpu == p.deviceName, int(p.deviceType)), p.deviceName});
+            if (std::find(g.gpu_names.begin(), g.gpu_names.end(), label) == g.gpu_names.end()) g.gpu_names.push_back(label);
+            found.push_back({gpu, q, gpu_rank(settings().gpu == label, int(p.deviceType)), label});
         }
-        if (!can) std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: no queue of it draws and shows this window\n", p.deviceName);
+        if (!can) {
+            refused.emplace_back(label, "no queue of it draws and shows this window");
+            std::fprintf(stderr, "qilin_run: Vulkan: %s can't be used: %s\n", label.c_str(), refused.back().second.c_str());
+        }
     }
-    if (found.empty()) return fail("no GPU with Vulkan 1.3 can draw to this window: update the graphics driver");
+    if (found.empty()) {
+        std::string why = "no GPU with Vulkan 1.3 can draw to this window: update the graphics driver";
+        for (const auto& [name, reason] : refused) why += "\n" + name + ": " + reason;
+        return fail(why.c_str());
+    }
     std::stable_sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) { return a.rank > b.rank; });
-    if (!settings().gpu.empty() && found.front().rank < gpu_rank(true, 0))
-        std::fprintf(stderr, "qilin_run: the settings' GPU \"%s\" isn't here; using the best one\n", settings().gpu.c_str());
     // The best one; if its driver won't start (a laptop with one broken driver), the next.
     for (size_t i = 0; i < found.size(); ++i) {
         if (use_device(found[i])) {
+            g.gpu_label = found[i].name;
+            if (const std::string& wanted = settings().gpu; !wanted.empty() && wanted != g.gpu_label) {
+                const auto why = std::find_if(refused.begin(), refused.end(), [&](const auto& r) { return r.first == wanted; });
+                g.gpu_note = why == refused.end() ? "The chosen device, " + wanted + ", isn't in this computer."
+                                                  : "The chosen device, " + wanted + ", is here but can't be used: " + why->second + ".";
+                std::fprintf(stderr, "qilin_run: %s The best other one draws: %s\n", g.gpu_note.c_str(), g.gpu_label.c_str());
+            }
             if (found[i].rank == 0)
                 std::fprintf(stderr, "qilin_run: %s draws on the processor, not a graphics card: far too slow to play. Install the graphics card's driver\n",
                              found[i].name.c_str());
@@ -4176,6 +4301,7 @@ bool create_device() {
         }
         if (g.device) vkDestroyDevice(g.device, nullptr);
         g.device = VK_NULL_HANDLE;
+        refused.emplace_back(found[i].name, g_init_problem);
         if (i + 1 < found.size())
             std::fprintf(stderr, "qilin_run: Vulkan: %s doesn't start; trying %s\n", found[i].name.c_str(), found[i + 1].name.c_str());
     }
@@ -4189,7 +4315,8 @@ bool use_device(const Candidate& c) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.gpu, &props);
     g.ubo_align = std::max<VkDeviceSize>(props.limits.minUniformBufferOffsetAlignment, 16);
-    std::fprintf(stderr, "qilin_run: Vulkan on %s\n", props.deviceName);
+    std::fprintf(stderr, "qilin_run: Vulkan on %s\n", c.name.c_str());
+    g_software_gpu = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
     g.max_lod_bias = props.limits.maxSamplerLodBias;
     g.max_image_2d = std::max<uint32_t>(props.limits.maxImageDimension2D, 4096);
     std::copy_n(props.limits.maxViewportDimensions, 2, g.max_viewport);
@@ -4250,8 +4377,7 @@ bool use_device(const Candidate& c) {
     di.enabledExtensionCount = static_cast<uint32_t>(exts.size()), di.ppEnabledExtensionNames = exts.data();
     if (const VkResult r = vkCreateDevice(g.gpu, &di, nullptr, &g.device); r != VK_SUCCESS) {
         g.device = VK_NULL_HANDLE;
-        std::fprintf(stderr, "qilin_run: Vulkan: vkCreateDevice failed with %s (%d)\n", result_name(r), static_cast<int>(r));
-        return false;
+        return fail((std::string("vkCreateDevice failed with ") + result_name(r) + " (" + std::to_string(static_cast<int>(r)) + ")").c_str());
     }
 #define QILIN_VK_LOAD_DEVICE(f)                                                                     \
     f = reinterpret_cast<PFN_##f>(vkGetDeviceProcAddr(g.device, #f));                              \
@@ -4609,7 +4735,7 @@ bool read_shown_picture(Picture& out) {
     VkSubmitInfo2 si = vk_struct<VkSubmitInfo2>(VK_STRUCTURE_TYPE_SUBMIT_INFO_2);
     si.commandBufferInfoCount = 1, si.pCommandBufferInfos = &cbi;
     vk_check(vkResetFences(g.device, 1, &g_capture.fence), "vkResetFences");
-    vk_check(vkQueueSubmit2(g.queue, 1, &si, g_capture.fence), "vkQueueSubmit2");
+    queue_submit(g.device, g.queue, si, g_capture.fence);
     // Two seconds at most: a GPU that hung is what a stuck game may be. The
     // buffer is then left as it is (the GPU may still write it).
     if (vkWaitForFences(g.device, 1, &g_capture.fence, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
@@ -4657,11 +4783,8 @@ std::string graphics_memory_note() {
 void reload_texture_packs() { packs().reload(); }
 
 const std::vector<std::string>& gpu_names() { return g.gpu_names; }
-std::string gpu_in_use() {
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties(g.gpu, &p);
-    return p.deviceName;
-}
+std::string gpu_in_use() { return g.gpu_label; }
+std::string gpu_note() { return g.gpu_note; }
 float anisotropy_limit() { return g.anisotropy_limit; }
 bool fsr_available() { return g.compute; }
 

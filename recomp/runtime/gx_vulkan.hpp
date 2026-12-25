@@ -105,9 +105,11 @@ uint64_t frames_shown();
 // the picture's image not changed by work not yet submitted: false
 // otherwise, or with no picture yet.
 bool read_shown_picture(Picture& out);
-// The GPUs that can draw to the window, and the one in use.
+// The GPUs that can draw to the window, and the one in use (two alike: "X" and "X (2)").
 const std::vector<std::string>& gpu_names();
 std::string gpu_in_use();
+// Why the settings' GPU isn't the one in use, for the menu ("": it is, or none is named).
+std::string gpu_note();
 // The GPU's anisotropic filtering limit (1: it has none).
 float anisotropy_limit();
 // FSR 1's passes can run (they're compute shaders: not on a queue without them).

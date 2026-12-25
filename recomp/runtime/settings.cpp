@@ -332,6 +332,8 @@ std::string settings_text(const Settings& s) {
     line("mask = " + std::to_string(s.mask));
     line("# The frame rate, its 1% and 0.1% lows and the frame times in a corner (F3 switches it).");
     line(std::string("performance_overlay = ") + b(s.performance_overlay));
+    line("# The size of the settings menu and the frame times, percent of the usual (75-200).");
+    line("menu_scale = " + std::to_string(s.menu_scale));
     line("# The frame buffer at 1-8x the console's 640x528 (more is sharper, and more work for the GPU);");
     line("# 0: from the screen's height (3x on a 1440-line screen).");
     line("internal_scale = " + std::to_string(s.internal_scale));
@@ -600,6 +602,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             number(s.mask, 0, 100);
         } else if (section == "display" && key == "performance_overlay") {
             boolean(s.performance_overlay);
+        } else if (section == "display" && key == "menu_scale") {
+            number(s.menu_scale, Settings::kMenuScaleLeast, Settings::kMenuScaleMost);
         } else if (section == "display" && key == "texture_packs") {
             boolean(s.texture_packs);
         } else if (section == "display" && key == "dump_textures") {
@@ -807,16 +811,28 @@ bool move_data_file(const std::filesystem::path& from, const std::filesystem::pa
     // A move fails for a moment with ACCESS_DENIED or SHARING_VIOLATION while the file moved, or the
     // file it replaces, is held: by a virus scanner or the search indexer reading the save just
     // written, a sync client, or another program's rename to the same name. Tried again for up to a
-    // second, not for a folder or a read-only file in its place, which no wait undoes. (One such
-    // moment failed the save, or the settings; a move that mustn't replace still fails at once on a
-    // file of that name, ALREADY_EXISTS.)
+    // second, not for a folder in its place, which no wait undoes. (One such moment failed the save,
+    // or the settings; a move that mustn't replace still fails at once on a file of that name,
+    // ALREADY_EXISTS.)
+    // A read-only file in the way (a save or settings file copied from a disc, an archive or another
+    // PC keeps the attribute) is replaced as elsewhere, where a rename doesn't ask the file it
+    // replaces: here it was refused for good, and so was every later save. Its attribute is put back
+    // if the replacement still fails.
+    DWORD cleared = 0;
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(from.c_str(), to.c_str(), (replace ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) return true;
         const DWORD failure = GetLastError();
         const DWORD attributes = GetFileAttributesW(to.c_str());
+        if (replace && !cleared && failure == ERROR_ACCESS_DENIED && attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & FILE_ATTRIBUTE_READONLY) && !(attributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            SetFileAttributesW(to.c_str(), attributes & ~DWORD{FILE_ATTRIBUTE_READONLY})) {
+            cleared = attributes;
+            continue;
+        }
         if (tries == 100 ||
             (failure != ERROR_ACCESS_DENIED && failure != ERROR_SHARING_VIOLATION && failure != ERROR_LOCK_VIOLATION) ||
             (attributes != INVALID_FILE_ATTRIBUTES && (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))) {
+            if (cleared) (void)SetFileAttributesW(to.c_str(), cleared);
             if (error) *error = std::error_code(static_cast<int>(failure), std::system_category());
             return false;
         }

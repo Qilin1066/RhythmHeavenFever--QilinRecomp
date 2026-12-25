@@ -121,10 +121,8 @@ target_link_libraries(qilin_dol PRIVATE qilin_warnings)
 # points nowhere) so its test programs stay out of the build; its CHD library
 # is never built (nothing links it). Runtime code: no std::format.
 include(FetchContent)
-FetchContent_Declare(libchdr
-    URL https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
-    URL_HASH SHA256=f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657
-    SOURCE_SUBDIR no-cmake)
+qilin_declare_source(libchdr https://github.com/rtissera/libchdr/archive/93d8c239ff0d4e8d7722985992649fce12d2463b.tar.gz
+    f38fb1b3e907c8927271a57ad6e3c02347eaa2d5803f910880b4b3c3021b3657 SOURCE_SUBDIR no-cmake)
 FetchContent_MakeAvailable(libchdr)
 set(qilin_saved_shared ${BUILD_SHARED_LIBS})
 set(BUILD_SHARED_LIBS OFF)
@@ -134,10 +132,8 @@ set(WITH_LZMA_ASM OFF CACHE BOOL "" FORCE)  # plain C: no assembler needed on an
 add_subdirectory(${libchdr_SOURCE_DIR} ${libchdr_BINARY_DIR} EXCLUDE_FROM_ALL SYSTEM)
 set(BUILD_SHARED_LIBS ${qilin_saved_shared})
 # bzip2 is a separate dependency for WIA and RVZ. Build the library only.
-FetchContent_Declare(bzip2
-    URL https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
-    URL_HASH SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
-    SOURCE_SUBDIR no-cmake)
+qilin_declare_source(bzip2 https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz
+    ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269 SOURCE_SUBDIR no-cmake)
 FetchContent_MakeAvailable(bzip2)
 add_library(qilin_bzip2 STATIC
     ${bzip2_SOURCE_DIR}/blocksort.c ${bzip2_SOURCE_DIR}/huffman.c
@@ -306,11 +302,11 @@ endif()
 # Compiled with the lifted code in a developer's build (qilin_gen_runtime),
 # into the player kit's runtime otherwise.
 set(QILIN_RUN_GEN_SIDE_SOURCES recomp/runtime/dispatch.cpp recomp/runtime/timebase.cpp)
-# winmm: timeBeginPeriod (1 ms timers for the audio clock); avrt: the
-# multimedia scheduler's classes for the game's and audio's threads; dwmapi:
-# the compositor's vblank times (the vblank lock); ole32: COM for WASAPI's
-# exclusive mode; dbghelp: the sampling profiler's names.
-set(QILIN_RUN_WIN32_LIBRARIES winmm avrt dwmapi ole32 dbghelp shell32)  # shell32: CommandLineToArgvW
+# winmm: timeBeginPeriod (1 ms timers for the audio clock); dwmapi: the
+# compositor's vblank times (the vblank lock); ole32: COM for WASAPI's
+# exclusive mode; dbghelp: the sampling profiler's names. (avrt.dll is asked
+# for as the game runs: recomp/runtime/multimedia_class.hpp.)
+set(QILIN_RUN_WIN32_LIBRARIES winmm dwmapi ole32 dbghelp shell32)  # shell32: CommandLineToArgvW
 set_source_files_properties(recomp/runtime/menu.cpp PROPERTIES COMPILE_DEFINITIONS QILIN_VERSION="${PROJECT_VERSION}")  # the menu's About
 set_source_files_properties(recomp/runtime/run.cpp PROPERTIES COMPILE_DEFINITIONS QILIN_VERSION="${PROJECT_VERSION}")  # the log's first line
 
@@ -379,9 +375,8 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
             set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
             set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
         endif()
-        FetchContent_Declare(SDL3
-            URL https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.20.tar.gz
-            URL_HASH SHA256=5cb56d4223a41283f3c2baf6f1263fba171692409ae405a50417a7c8e7e28deb)
+        qilin_declare_source(SDL3 https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.20.tar.gz
+            5cb56d4223a41283f3c2baf6f1263fba171692409ae405a50417a7c8e7e28deb)
         FetchContent_MakeAvailable(SDL3)
         # SDL's Wayland protocol headers, made from its own XML, before the
         # system's (as Toy Commander's): SDL adds them as a system folder, and
@@ -393,9 +388,8 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
             target_compile_options(SDL3-static BEFORE PRIVATE "-iquote${sdl3_BINARY_DIR}/wayland-generated-protocols")
         endif()
     endif()
-    FetchContent_Declare(VulkanHeaders
-        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.3.299.tar.gz
-        URL_HASH SHA256=95bb8fe731469b9e1be532b9d3b4d7d33e28ddbd99a926da7f0eca82a134b92f)
+    qilin_declare_source(VulkanHeaders https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.3.299.tar.gz
+        95bb8fe731469b9e1be532b9d3b4d7d33e28ddbd99a926da7f0eca82a134b92f)
     FetchContent_MakeAvailable(VulkanHeaders)
     # The shaders: GLSL in recomp/runtime/shaders, SPIR-V headers
     # (uint32_t arrays) in its spirv folder, and the GLSL's SHA-256
@@ -435,9 +429,8 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
         set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
         set(ENABLE_GLSLANG_BINARIES ON CACHE BOOL "" FORCE)
         set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
-        FetchContent_Declare(glslang
-            URL https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz
-            URL_HASH SHA256=9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2)
+        qilin_declare_source(glslang https://github.com/KhronosGroup/glslang/archive/refs/tags/16.6.0.tar.gz
+            9c09b901149c729df745057dafa815278aaa101b84d2b6e14f16a42de52f97f2)
         FetchContent_MakeAvailable(glslang)
         set(QILIN_SHADER_HEADERS "")
         foreach(shader ${QILIN_SHADERS})
@@ -478,9 +471,8 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # draw theirs: the same release (v1.93.0), its core and its SDL3 and
     # Vulkan backends, fetched and pinned like SDL3. Its Vulkan backend
     # loads the functions through the renderer's loader (no prototypes).
-    FetchContent_Declare(imgui
-        URL https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
-        URL_HASH SHA256=b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
+    qilin_declare_source(imgui https://github.com/ocornut/imgui/archive/c1aaac65e896a45f81f47a4d68f9959e0f86c859.tar.gz
+        b3d8f99838bb3ff05e14185562345f85e00c032da4d8fc277608d7898d847114)
     FetchContent_MakeAvailable(imgui)
     add_library(qilin_imgui STATIC
         ${imgui_SOURCE_DIR}/imgui.cpp ${imgui_SOURCE_DIR}/imgui_draw.cpp ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -498,10 +490,8 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     # volk (MIT), for the launcher's Vulkan check only (the game loads Vulkan
     # through SDL): one C file, fetched and pinned, without its own CMake
     # project (SOURCE_SUBDIR points nowhere).
-    FetchContent_Declare(volk
-        URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.3.296.0.tar.gz
-        URL_HASH SHA256=8ffd0e81e29688f4abaa39e598937160b098228f37503903b10d481d4862ab85
-        SOURCE_SUBDIR no-cmake)
+    qilin_declare_source(volk https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.3.296.0.tar.gz
+        8ffd0e81e29688f4abaa39e598937160b098228f37503903b10d481d4862ab85 SOURCE_SUBDIR no-cmake)
     FetchContent_MakeAvailable(volk)
     add_library(qilin_volk STATIC ${volk_SOURCE_DIR}/volk.c)
     target_include_directories(qilin_volk PUBLIC ${volk_SOURCE_DIR})
@@ -728,7 +718,7 @@ if(QILIN_PLAYER_KIT)
             # guest code set their own, the same size (kGuestStackBytes,
             # recomp/runtime/machine.hpp): lifted calls nest as deeply as the guest's.
             set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
-                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -lavrt -ldwmapi -ldbghelp)
+                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -ldwmapi -ldbghelp)
             set(kit_ldflags "-static -O2 -Wl,--stack,8388608")
             set(kit_icon " $kit/lib/icon.o")
             set(kit_native "")  # the launcher's default, -march=native
@@ -898,6 +888,10 @@ set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLE
 add_test(NAME qilin_crash_report_test_guest_fault COMMAND qilin_crash_report_test guest-fault)
 set_tests_properties(qilin_crash_report_test_guest_fault PROPERTIES TIMEOUT 30
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*guest address C0001234: MEM1's uncached mirror[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
+# A save under way on another thread as the program crashes: waited for, after the report.
+add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
+set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30
+    PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details.\r?\nqilin_run: .the file is written")
 add_test(NAME qilin_crash_report_test_stuck COMMAND qilin_crash_report_test stuck-report)
 set_tests_properties(qilin_crash_report_test_stuck PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "the crash report didn't finish")
 add_test(NAME qilin_crash_report_test_two_faults COMMAND qilin_crash_report_test two-faults)

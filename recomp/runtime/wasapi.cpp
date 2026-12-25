@@ -24,7 +24,7 @@
 #endif
 #include <windows.h>
 #include <audioclient.h>
-#include <avrt.h>
+#include "multimedia_class.hpp"
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
@@ -221,8 +221,7 @@ void run(std::promise<Result> ready, uint64_t number) {
             const UINT32 block = chosen.wf.Format.nBlockAlign;
             BYTE* data = nullptr;
             if (SUCCEEDED(render->GetBuffer(frames, &data))) render->ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT);
-            DWORD task = 0;
-            const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+            const HANDLE mmcss = join_multimedia_class(L"Pro Audio");
             bool given_up = false;
             {
                 const std::lock_guard l(g_open_lock);
@@ -233,7 +232,7 @@ void run(std::promise<Result> ready, uint64_t number) {
                 // (Opened again after every loss of the device: nothing of a refusal may stay.)
                 g_left_number.store(number, std::memory_order_release);  // (never took the stream)
                 SDL_DestroyAudioStream(stream);
-                if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+                leave_multimedia_class(mmcss);
                 CloseHandle(event);
                 fail("the device won't start");
                 goto done;
@@ -322,7 +321,7 @@ void run(std::promise<Result> ready, uint64_t number) {
             render.reset();
             volume.reset();
             client.reset();
-            if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+            leave_multimedia_class(mmcss);
             CloseHandle(event);
             // (Not again for a hung one: by now the next output may have been opened, and this
             // would say it lost.)

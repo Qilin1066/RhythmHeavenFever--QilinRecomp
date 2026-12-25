@@ -123,6 +123,9 @@ bool g_on_chosen_device = false;
 std::string g_opened_device;
 bool g_opened_short = false, g_opened_exclusive = false;
 bool g_settings_reopen = false;  // the output is being opened again for the settings (its log says so)
+#if !defined(QILIN_IOS)
+bool g_device_came = false;  // a device was plugged in with no output open (follow_chosen_device, open_audio_aside)
+#endif
 #if !defined(QILIN_IOS)  // (iOS follows its audio session's routes instead: g_ios_device_ms)
 double g_device_period_ms = 0;   // the shared output's period, as last read (main thread; follow_audio_period)
 int g_device_hz = 0;             // its rate and name, read with it
@@ -594,6 +597,7 @@ void attach_connected() {
 constexpr uint32_t kRumbleMs = 300;       // each request
 constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
 bool g_rumbling = false, g_menu_open = false;  // the main thread's
+uint64_t g_rumble_tried_until = 0;             // SDL ticks: try_rumble's own request runs until then
 uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
 // The app in the background (Android, iPadOS), the game parked: set below (enter_background).
 std::atomic<bool> g_background{false};
@@ -619,6 +623,7 @@ void apply_rumble() {
 // duration itself, from its own update, which a process that has gone never runs: a controller
 // that was rumbling as the window closed (HIDAPI's: PlayStation, Switch) went on buzzing.
 void stop_rumble_now() {
+    if (SDL_GetTicks() < g_rumble_tried_until) stop_rumble();  // (every pad's, slot or not)
     if (!g_rumbling) return;
     for (SDL_Gamepad* pad : g_pads)
         if (pad) SDL_RumbleGamepad(pad, 0, 0, 0);
@@ -739,38 +744,49 @@ void follow_sound(const char* change) {
     g_seen_after = {};
 }
 
-bool open_audio(bool retry = false) {
+// What an output is opened with, read from the settings on the main thread, and what came of it.
+// Opening touches nothing else of this file's, so that a retry can be made on another thread
+// (open_audio_aside): the main thread takes the output over once it is there (take_audio).
+struct SoundAsk {
+    std::string device;                  // by name; "": the system's default
+    unsigned latency_ms = 0;
+    bool exclusive = false, quiet = false;
+    const char* again = "";              // why it is opened again, for the log
+};
+struct SoundGot {
+    SDL_AudioStream* stream = nullptr;   // null: nothing would open
+    bool exclusive = false, on_chosen = false, known = false;
+    int hz = 0, frames = 0;
+    double period_ms = 0;
+    std::string name;
+};
+
+SoundAsk ask_audio(bool retry) {
     // An output opened again because the menu changed its settings says what it does as the
     // first one did (a device not there, exclusive mode refused): a retry after a loss is quiet.
     const bool reopening = std::exchange(g_settings_reopen, false);
-    const bool quiet = retry && !reopening;
-    const char* const again = reopening ? " (the sound settings changed)" : retry ? " (the device is back)" : "";
-    g_opened_device = settings().sound_device;
-    g_opened_short = settings().audio_latency_ms < 30;
-    g_opened_exclusive = settings().exclusive_audio;
+    const Settings& s = settings();
+    return {s.sound_device, s.audio_latency_ms, s.exclusive_audio, retry && !reopening,
+            reopening ? " (the sound settings changed)" : retry ? " (the device is back)" : ""};
+}
+
+SoundGot open_sound(const SoundAsk& ask) {
+    SoundGot got;
 #if defined(_WIN32)
     // Exclusive mode first (settings: [audio] exclusive): the device's
     // shortest period (3 ms on a USB interface, against 10 shared).
     // It is the default device's: a device chosen by name is shared.
-    if (settings().exclusive_audio && settings().sound_device.empty()) {
+    if (ask.exclusive && ask.device.empty()) {
         wasapi::Opened o;
         const char* why = "";
         if (wasapi::open(o, why)) {
-            g_watch.restart();
-            SDL_SetAudioStreamGetCallback(o.stream, on_device_read, nullptr);
-            g_exclusive.store(true, std::memory_order_relaxed);
             std::fprintf(stderr, "qilin_run: audio%s: exclusive, %d Hz, %d channels, %s, a %.2f ms period\n",
-                         again, o.rate, o.channels, o.sample, o.period_ms);
-            set_audio_floor(o.period_ms);
-            g_device_period_ms = o.period_ms;  // for the F3 readout (the device's buffer after the queue)
-            g_on_chosen_device = false;
-            g_audio_serial.fetch_add(1);
-            g_audio.store(o.stream);
-            return true;
+                         ask.again, o.rate, o.channels, o.sample, o.period_ms);
+            got.stream = o.stream, got.exclusive = true, got.period_ms = o.period_ms;
+            return got;
         }
-        if (!quiet) std::fprintf(stderr, "qilin_run: audio: no exclusive mode (%s); sharing the device\n", why);
+        if (!ask.quiet) std::fprintf(stderr, "qilin_run: audio: no exclusive mode (%s); sharing the device\n", why);
     }
-    g_exclusive.store(false, std::memory_order_relaxed);
 #endif
     // A small device buffer: the latency is the queue (held at the target)
     // plus this. SDL asks WASAPI for its low-latency shared mode with it
@@ -786,18 +802,18 @@ bool open_audio(bool retry = false) {
     // device buffer, about 2.7 ms, saves nothing a player hears and asks the system to wake the
     // device that often, where a late wake-up (a power plan's change, a busy laptop on its
     // charger) is a glitch; the device's own buffer then.
-    if (settings().audio_latency_ms < 30) SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
+    if (ask.latency_ms < 30) SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "128");
     else SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
     const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, kSampleRate};
     // The settings' device by its name (Billy Hatcher's sound_device), else
     // the system's default, which SDL follows when it changes. One that isn't
     // there, or won't open, gives the default.
     SDL_AudioDeviceID device = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
-    if (const std::string& want = settings().sound_device; !want.empty()) {
+    if (!ask.device.empty()) {
         for (const auto& [id, name] : sound_devices())
-            if (name == want) device = id;
-        if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !quiet)
-            std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" isn't connected: the system's default\n", want.c_str());
+            if (name == ask.device) device = id;
+        if (device == SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK && !ask.quiet)
+            std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" isn't connected: the system's default\n", ask.device.c_str());
     }
     SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
     if (!stream) {
@@ -805,48 +821,92 @@ bool open_audio(bool retry = false) {
         SDL_ResetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES);
         stream = SDL_OpenAudioDeviceStream(device, &spec, nullptr, nullptr);
     }
-    bool on_chosen = stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    got.on_chosen = stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
     if (!stream && device != SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK) {
         std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" won't open (%s): the system's default\n",
-                     settings().sound_device.c_str(), SDL_GetError());
+                     ask.device.c_str(), SDL_GetError());
         stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
     }
     if (!stream) {
-        if (!quiet)
+        if (!ask.quiet)
             std::fprintf(stderr, "qilin_run: no audio output (%s): the system or the driver can't open the default device; "
                                  "trying again every 2 s\n", SDL_GetError());
-        return false;
+        return got;
     }
-    g_watch.restart();
-    SDL_SetAudioStreamGetCallback(stream, on_device_read, nullptr);
     // The device starts paused: it plays once the queue has reached the
     // target (play_audio).
+    got.stream = stream;
     SDL_AudioSpec out{};
-    int frames = 0;
-    const bool known = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &out, &frames) && out.freq > 0;
+    got.known = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &out, &got.frames) && out.freq > 0;
+    got.hz = got.known ? out.freq : 0;
+    got.period_ms = got.known && got.frames > 0 ? 1000.0 * got.frames / out.freq : 0;
+    const char* const name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
+    got.name = name ? name : "";
+    return got;
+}
+
+// The main thread: the output is the game's from here. False if there is none.
+bool take_audio(const SoundAsk& ask, const SoundGot& got) {
+    g_opened_device = ask.device;
+    g_opened_short = ask.latency_ms < 30;
+    g_opened_exclusive = ask.exclusive;
+#if defined(_WIN32)
+    g_exclusive.store(got.exclusive, std::memory_order_relaxed);
+#endif
+    if (!got.stream) return false;
+    g_watch.restart();
+    SDL_SetAudioStreamGetCallback(got.stream, on_device_read, nullptr);
 #if defined(QILIN_IOS)
-    g_ios_device_ms = known && frames > 0 ? 1000.0 * frames / out.freq : 0;
+    g_ios_device_ms = got.period_ms;
     g_ios_routes_seen = qilin_ios_audio_route_changes();
     ios_audio_output("");
 #else
-    g_device_period_ms = known && frames > 0 ? 1000.0 * frames / out.freq : 0;
-    g_device_hz = known ? out.freq : 0;
-    const char* const device_name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(stream));
-    g_device_name = device_name ? device_name : "";
-    if (g_device_period_ms > 0) set_audio_floor(g_device_period_ms);
+    g_device_period_ms = got.period_ms;  // (the F3 readout's too: the device's buffer after the queue)
+    if (!got.exclusive) g_device_hz = got.hz, g_device_name = got.name;
+    if (got.period_ms > 0) set_audio_floor(got.period_ms);
 #endif
     // What is queued ahead as play_audio holds it: the setting, or the device's floor where that
     // is higher (the log said the setting, a lag the device couldn't be held at).
-    if (known)
-        std::fprintf(stderr, "qilin_run: audio%s: %d Hz, a %d-sample device buffer (%.1f ms), %d ms queued ahead\n", again, out.freq,
-                     frames, 1000.0 * frames / out.freq,
+    if (got.known)
+        std::fprintf(stderr, "qilin_run: audio%s: %d Hz, a %d-sample device buffer (%.1f ms), %d ms queued ahead\n", ask.again, got.hz,
+                     got.frames, 1000.0 * got.frames / got.hz,
                      std::max(int(settings().audio_latency_ms), g_floor_ms.load(std::memory_order_relaxed)));
-    g_on_chosen_device = on_chosen;
+    g_on_chosen_device = got.on_chosen;
     g_audio_serial.fetch_add(1);
-    g_audio.store(stream);
+    g_audio.store(got.stream);
     return true;
 }
 
+bool open_audio(bool retry = false) {
+    const SoundAsk ask = ask_audio(retry);
+    return take_audio(ask, open_sound(ask));
+}
+
+// A playback device plugged in (SDL_EVENT_AUDIO_DEVICE_ADDED): the settings' sound device, which
+// wasn't there when the output opened (a USB headset plugged in after the game started), takes
+// the sound over from the system's default, as it would have at start; before, the default kept
+// it until the next run. The output is let go of (left as it is: the game's thread may be in
+// it) and opened again by the main loop.
+void follow_chosen_device(SDL_AudioDeviceID added) {
+    const std::string& want = settings().sound_device;
+    if (want.empty() || g_on_chosen_device) return;
+#if defined(_WIN32)
+    if (g_exclusive.load(std::memory_order_relaxed)) return;  // (exclusive is the default's only)
+#endif
+    const auto devices = sound_devices();
+    if (std::none_of(devices.begin(), devices.end(), [&](const auto& d) { return d.first == added && d.second == want; })) return;
+    SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed);
+    if (!stream) {  // (none open: the main loop's next try finds it, one under way may not have)
+#if !defined(QILIN_IOS)
+        g_device_came = true;
+#endif
+        return;
+    }
+    std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" is connected: the sound moves to it\n", want.c_str());
+    if (g_audio.compare_exchange_strong(stream, nullptr)) retire_audio(stream);
+}
+
+#if defined(QILIN_IOS)
 // No device could be opened: the next tries are made on a thread of their own, each output opened
 // and closed again, and open_audio follows once one worked. A driver that is stuck takes seconds to
 // refuse, every 2 s, and the main loop (input, the menu, closing the window) stood still for it.
@@ -872,25 +932,49 @@ bool audio_tried() {
     }
     return false;
 }
-
-// A playback device plugged in (SDL_EVENT_AUDIO_DEVICE_ADDED): the settings' sound device, which
-// wasn't there when the output opened (a USB headset plugged in after the game started), takes
-// the sound over from the system's default, as it would have at start; before, the default kept
-// it until the next run. The output is let go of (left as it is: the game's thread may be in
-// it) and opened again by the main loop.
-void follow_chosen_device(SDL_AudioDeviceID added) {
-    const std::string& want = settings().sound_device;
-    if (want.empty() || g_on_chosen_device) return;
-#if defined(_WIN32)
-    if (g_exclusive.load(std::memory_order_relaxed)) return;  // (exclusive is the default's only)
-#endif
-    const auto devices = sound_devices();
-    if (std::none_of(devices.begin(), devices.end(), [&](const auto& d) { return d.first == added && d.second == want; })) return;
-    SDL_AudioStream* stream = g_audio.load(std::memory_order_relaxed);
-    if (!stream) return;  // (none open: the main loop's next try finds it)
-    std::fprintf(stderr, "qilin_run: audio: the settings' device \"%s\" is connected: the sound moves to it\n", want.c_str());
-    if (g_audio.compare_exchange_strong(stream, nullptr)) retire_audio(stream);
+#else
+// The output opened again while the game plays (its device lost, or back, or the settings changed):
+// on a thread of its own, taken over by the main loop once it is there. A Bluetooth headset waking
+// up, or a driver that is stuck, takes seconds to answer, and the main loop (input, the menu,
+// closing the window) stood still for it. One at a time; never waited for.
+struct AudioAside {
+    SoundAsk ask;
+    SoundGot got;
+};
+AudioAside g_aside;                 // the thread's while g_aside_state is 1, else the main thread's
+std::atomic<int> g_aside_state{0};  // 0 none, 1 under way, 2 done
+// Each pass with no output, from `next_try` (SDL ticks) on.
+void open_audio_aside(uint64_t& next_try) {
+    const uint64_t now = SDL_GetTicks();
+    switch (g_aside_state.load()) {
+    case 1: return;
+    case 2:
+        g_aside_state.store(0);
+        if (!take_audio(g_aside.ask, g_aside.got)) next_try = now + 2000;
+        else audio_settings_changed();  // (the menu's, while it opened with the ones before)
+        if (std::exchange(g_device_came, false)) {
+            const auto devices = sound_devices();
+            for (const auto& [id, name] : devices)
+                if (name == settings().sound_device) return follow_chosen_device(id);
+        }
+        return;
+    default: break;
+    }
+    if (now < next_try) return;
+    g_device_came = false;
+    g_aside = {ask_audio(true), {}};
+    g_aside_state.store(1);
+    try {
+        std::thread([] {
+            g_aside.got = open_sound(g_aside.ask);
+            g_aside_state.store(2);
+        }).detach();
+    } catch (const std::system_error&) {  // (no thread to be had: opened here, as before)
+        g_aside_state.store(0);
+        if (!take_audio(g_aside.ask, open_sound(g_aside.ask))) next_try = now + 2000;
+    }
 }
+#endif
 
 #if !defined(QILIN_IOS)
 // On a playback format change, or twice a second from the main loop: SDL moves
@@ -1520,6 +1604,19 @@ void report_sound_whole() {
 }  // namespace
 
 uint32_t pad_bits_held() { return g_pad_bits.load(std::memory_order_relaxed); }
+// Every controller connected, one that plays no Wii Remote yet too: the menu is open, so the game's own
+// rumble is off, and SDL ends this request by itself.
+void try_rumble() {
+    constexpr uint32_t kTryMs = 400;
+    const auto strength = uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100);
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    for (int i = 0; ids && i < n; ++i)
+        if (SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i])) SDL_RumbleGamepad(pad, strength, strength, kTryMs);
+    SDL_free(ids);
+    g_rumble_tried_until = SDL_GetTicks() + kTryMs;
+}
+
 void controls_changed() {
     rebuild_controls();
     update_keys();
@@ -1767,6 +1864,7 @@ bool run(const std::function<void()>& game) {
     g_show_stop = show_fatal;  // a stop is said in a box from here (show_fatal says when not)
     if (!bot::active() && !hidden()) {
         catch_host_quits();
+        watch_session_end();
         if (!started_by_launcher()) show_crashes(log_to_file());
     }
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
@@ -2032,11 +2130,15 @@ bool run(const std::function<void()>& game) {
             if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 1000, follow_window();
         }
 #endif
-        // (Ten seconds and more: a shorter stretch without the clock read is a stall, not the lid shut.)
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // (Ten seconds and more: a shorter stretch without the clock read is a stall, not the lid shut.
+        // Not on a phone or a tablet: the system pauses and resumes the app there, and a minute in
+        // another one opened the menu on the way back.)
         if (take_sleep() >= 10'000'000'000 && settings().pause_asleep && !menu.is_active() && !hidden() && !bot::active()) {
             std::fprintf(stderr, "qilin_run: the computer slept: the settings menu opens (pause_asleep)\n");
             menu.toggle();
         }
+#endif
         try {  // the renderer can stop on this thread too while the menu has it
             if (!toggles.empty() && SDL_GetTicks() >= toggles.front()) {
                 toggles.erase(toggles.begin());
@@ -2091,12 +2193,17 @@ bool run(const std::function<void()>& game) {
         // before the default device took over.)
         if (!hidden()) {
             static uint64_t next_try = 0;
+#if defined(QILIN_IOS)
             if (g_audio.load(std::memory_order_relaxed)) {
                 next_try = 0;
             } else if (const uint64_t now = SDL_GetTicks(); now >= next_try) {
                 // (The first try is made here at once; after one in vain, a thread's.)
                 if (next_try == 0 ? !open_audio(true) : audio_tried() ? !open_audio(true) : g_audio_try.load() != 1) next_try = now + 2000;
             }
+#else
+            if (g_audio.load(std::memory_order_relaxed)) next_try = 0;
+            else open_audio_aside(next_try);
+#endif
         }
         if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
             g_key_taps.store(0, std::memory_order_relaxed);  // (a press for the menu isn't the game's)

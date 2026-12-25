@@ -11,6 +11,12 @@ namespace qilin::rt::host {
 // counted for the main loop, which ends the game as its window's close does. They ended the process
 // on the spot, in the middle of a save perhaps, a controller left buzzing.
 void catch_host_quits();
+// Windows' sign-out, shutdown and restart reach a program with a window by its windows' messages only,
+// not as the console's events (Microsoft: SetConsoleCtrlHandler, remarks), and SDL looks at neither
+// message: the game was ended where it stood. From here on they are counted as well, and the system is
+// held for the main loop to end the game. After the window is made: SDL sets the process's DPI
+// awareness as its video starts, and that must come before any window. Elsewhere nothing.
+void watch_session_end();
 int host_quits();       // how many so far
 bool host_quit_soon();  // the system ends the process itself within 5 s of the last one
 

@@ -1,16 +1,22 @@
 // The renderer's choices that need no graphics card to test (gx_vulkan.cpp): which card is best,
-// how long a lost window surface is waited for, and where an image goes in a shared block of
+// how two alike are told apart, how long a lost window surface or a refused swapchain is waited for,
+// what is done when no picture reaches the window, and where an image goes in a shared block of
 // graphics memory. Header only, without Vulkan's headers.
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <iterator>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace qilin::rt::gx {
 
@@ -26,6 +32,29 @@ inline int gpu_rank(bool named, int type) {
     case 4: return 0;
     default: return 1;
     }
+}
+
+// What the player chooses a card by: its name, and "X (2)" for the second of two alike, which the
+// name alone couldn't choose. One listed twice (its driver installed twice) is one card, told by the
+// ID its driver gives it (deviceUUID), and has one label.
+struct CardId {
+    std::string name;
+    std::array<uint8_t, 16> id{};
+};
+inline std::vector<std::string> card_labels(const std::vector<CardId>& cards) {
+    std::vector<std::string> labels;
+    for (size_t i = 0; i < cards.size(); ++i) {
+        std::string label;
+        int alike = 1;
+        for (size_t k = 0; k < i && label.empty(); ++k) {
+            if (cards[k].name != cards[i].name) continue;
+            if (cards[k].id == cards[i].id) label = labels[k];
+            else if (labels[k] == (alike == 1 ? cards[i].name : cards[i].name + " (" + std::to_string(alike) + ")")) ++alike;
+        }
+        if (label.empty()) label = alike == 1 ? cards[i].name : cards[i].name + " (" + std::to_string(alike) + ")";
+        labels.push_back(std::move(label));
+    }
+    return labels;
 }
 
 // Other programs' layers that load themselves into every Vulkan program: overlays, recorders and
@@ -68,6 +97,62 @@ public:
 private:
     bool waiting_ = false;
     uint64_t last_ = 0, tried_ = 0, waited_ = 0;
+};
+
+// How long something has gone on failing, in ms, counting only while it is tried: a break of more
+// than two seconds (the window minimised, the computer asleep) starts the time anew. One refused
+// try, a minute away from the game and one more would otherwise read as a minute of refusals.
+class FailingFor {
+public:
+    uint64_t failed(uint64_t now_ms) {
+        if (!failing_ || now_ms - last_ > 2000) failing_ = true, since_ = now_ms;
+        last_ = now_ms;
+        return now_ms - since_;
+    }
+    void worked() { failing_ = false; }
+
+private:
+    bool failing_ = false;
+    uint64_t since_ = 0, last_ = 0;
+};
+
+// Pictures that don't get as far as a window that is there to show them. Each miss costs one
+// picture and is nothing by itself; a window that stayed empty because every one missed left no
+// word of why, and nothing was done about it. After two seconds the swapchain is worth making
+// again, then after twice as long each time, a minute at most.
+class ShowWatch {
+public:
+    static constexpr uint64_t kFirstWaitMs = 2000, kLongestWaitMs = 60'000, kSaidAfterMs = 3000;
+    // A picture was handed to the display. Returns a line for the log, or "".
+    std::string shown(uint64_t now_ms) {
+        const bool told = std::exchange(told_, false);
+        missing_ = false, wait_ = kFirstWaitMs, remade_ = 0;
+        if (!told) return {};
+        char line[96];
+        std::snprintf(line, sizeof line, "pictures reach the window again, after %.1f s", double(now_ms - since_) / 1000.0);
+        return line;
+    }
+    // One wasn't, and why. Said once it has lasted three seconds, five times a run.
+    std::string missed(uint64_t now_ms, const char* why) {
+        if (!std::exchange(missing_, true)) since_ = now_ms, remake_at_ = now_ms + wait_;
+        if (told_ || said_ >= 5 || now_ms - since_ < kSaidAfterMs) return {};
+        told_ = true, ++said_;
+        return std::string("no picture has reached the window for 3 s: ") + why;
+    }
+    // Nothing is to be shown (minimised, covered, in the background): no miss.
+    void idle() { missing_ = told_ = false, wait_ = kFirstWaitMs, remade_ = 0; }
+    // Whether the swapchain is to be made again now: how many times that makes (1: the first), or 0.
+    unsigned remake(uint64_t now_ms) {
+        if (!missing_ || now_ms < remake_at_) return 0;
+        wait_ = std::min(2 * wait_, kLongestWaitMs);
+        remake_at_ = now_ms + wait_;
+        return ++remade_;
+    }
+
+private:
+    bool missing_ = false, told_ = false;
+    uint64_t since_ = 0, remake_at_ = 0, wait_ = kFirstWaitMs;
+    unsigned said_ = 0, remade_ = 0;
 };
 
 // The free ranges of one block of graphics memory: first fit, neighbours joined when given back.

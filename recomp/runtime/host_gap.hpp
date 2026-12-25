@@ -48,4 +48,21 @@ private:
     std::mutex lock_;
 };
 
+// Linux: its steady clock stands still while the computer sleeps, so there is no gap to find; the
+// clock since boot counts on. How far the one is ahead of the other grows by the time slept, and by
+// nothing else (a second: far more than lies between reading the two).
+class BootAhead {
+public:
+    // How much has been slept since the last look, ns (0: nothing, or the first look).
+    uint64_t grown(uint64_t ahead) {
+        const uint64_t by = seen_ && ahead > before_ ? ahead - before_ : 0;
+        before_ = ahead, seen_ = true;
+        return by > 1'000'000'000 ? by : 0;
+    }
+
+private:
+    uint64_t before_ = 0;
+    bool seen_ = false;
+};
+
 }  // namespace qilin::rt

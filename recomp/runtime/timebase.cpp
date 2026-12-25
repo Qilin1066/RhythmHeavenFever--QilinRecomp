@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <mutex>
 #include <thread>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <time.h>
+#endif
 
 #include "guest.hpp"
 #include "host_gap.hpp"
@@ -121,7 +124,30 @@ void skip_time_base(uint64_t ticks) {
     change_pause([ticks] { g_skipped.store(g_skipped.load(std::memory_order_relaxed) + ticks, std::memory_order_relaxed); });
 }
 
-uint64_t take_sleep() { return g_slept.exchange(0, std::memory_order_relaxed); }
+uint64_t take_sleep() {
+#if defined(__linux__) && !defined(__ANDROID__)
+    // (The game's clock needs nothing here: it stood still with the steady one. Android's app is paused
+    // and resumed by the system: host.cpp's enter_background.)
+    static std::mutex lock;
+    static BootAhead boot;
+    const auto read = [](clockid_t id) {
+        timespec t{};
+        clock_gettime(id, &t);
+        return static_cast<uint64_t>(t.tv_sec) * kNsPerSecond + static_cast<uint64_t>(t.tv_nsec);
+    };
+    const uint64_t steady = read(CLOCK_MONOTONIC), since_boot = read(CLOCK_BOOTTIME);
+    uint64_t slept = 0;
+    {
+        const std::lock_guard hold(lock);
+        slept = boot.grown(since_boot > steady ? since_boot - steady : 0);
+    }
+    if (slept) {
+        std::fprintf(stderr, "qilin_run: the computer slept for %.0f s\n", double(slept) / 1e9);
+        g_slept.store(slept, std::memory_order_relaxed);
+    }
+#endif
+    return g_slept.exchange(0, std::memory_order_relaxed);
+}
 
 void freeze_time_base() {
     std::lock_guard l(g_pause_lock);

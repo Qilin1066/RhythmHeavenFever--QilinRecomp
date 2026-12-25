@@ -117,6 +117,8 @@ struct Settings {
     uint32_t scanlines = 60;          // CRT: how dark the gaps between raster lines are, 0-100
     uint32_t mask = 30;               // CRT: the phosphor stripes' strength, 0-100
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
+    uint32_t menu_scale = 100;        // this menu's and the frame times' size, percent of the usual (kMenuScaleLeast-kMenuScaleMost)
+    static constexpr uint32_t kMenuScaleLeast = 75, kMenuScaleMost = 200;
     uint32_t internal_scale = 1;      // the frame buffer at 1-8x the console's 640x528; 0: from the screen's height
     uint32_t anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool texture_packs = true;        // PNG files in textures/load in the data folder drawn in their textures' place (texture_packs.hpp)

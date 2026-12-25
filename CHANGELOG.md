@@ -11,6 +11,20 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Graphics: a window surface or swapchain the driver refuses for a moment is asked for again for up to ten seconds, and a full graphics memory at the moment a frame is handed over for up to three; the game ended. When no picture has reached the window for two seconds, the swapchain is made again, and the log says so.
+- Graphics: with two graphics cards in one computer, the second has a file of its own for the pipelines its driver compiled; each change of card threw the other's away, and the stutter of the first start came back.
+- Graphics: a graphics card chosen in the settings that can't be used says why in the menu, and two cards of the same name can be told apart. A software renderer that is only slow is no longer given up on.
+- Saves: a crash waits up to two seconds for a save or a settings file being written. A save or settings file marked read-only (by a backup program, say) is written, and keeps the mark if it can't be.
+- Saves: besides the five latest previous copies of each save, the last one of each of the seven days before them is kept.
+- On Windows, signing out or shutting down ends the game properly too when it runs without a console window, its saves finished first. A program told to ignore a closed terminal (`nohup`) goes on running on Linux and macOS.
+- After the computer has slept, the game goes on where it was on Linux too, whose clock stands still during sleep.
+- Sound: a device that comes back or takes its time (a Bluetooth headset waking up) is opened on a thread of its own; the picture stood still meanwhile.
+- Menu: **Menu size** (75 to 200 percent, the frame times too), **Picture back to the defaults**, **Try the rumble** and **Take a screenshot**.
+- Android: Back opens and closes the settings menu, the buttons on the screen step aside while a controller is used, and the start screen sets their size and how solid they are drawn.
+- System: nine more of the console's library functions (the balance board's and the Motion Plus's calibration, and the remote's battery light) answer as with nothing connected; each stopped the game.
+- Recompiler: single-precision multiplies and multiply-adds round their second factor to 25 bits as the console does; one whose factor wasn't a single stopped the game.
+- Downloads: the Mac app says itself that it needs macOS 14.5, as the README does. The READMEs say what to do about Windows 11's Smart App Control and a USB stick formatted as FAT.
+- Building: a source archive whose download fails is asked for again after a pause, and the packaging checks that the kit holds every header the game's code includes.
 - Graphics: AMD FSR 1's sharpening no longer reads past the picture's edge, which drew a dark or coloured line along it on some graphics drivers.
 - Graphics: with no graphics card named in the settings, a real card is always chosen before a software renderer; the log lists every card with its driver's version. If the best card's driver doesn't start, the next card is tried. The message for a missing or old Vulkan 1.3 driver says what to update.
 - Graphics: a graphics driver that stops answering is said in the log after 5 s, and after 30 s the game ends with what to try, instead of a still picture for good.
