@@ -63,6 +63,25 @@ public final class TouchLayoutTest {
                 check(x.x+x.radius < sx0 || x.y-x.radius > sy1, "nothing lies under the Settings button");
             }
         }
+        // Windows in dp: a phone halved side by side and upright, a small phone, half a tablet, a phone, a tablet. Every
+        // button takes a thumb (48 dp), or what the player's own smaller size leaves of that.
+        for (int[] window : new int[][] {{400,360},{360,800},{640,360},{600,900},{800,360},{1280,800}}) for (int percent : new int[] {70,100,120}) {
+            float d=2.5f, w=window[0]*d, h=window[1]*d;
+            l=new TouchLayout(w,h,d,0,0,0,0,percent);
+            String where=" ("+window[0]+" x "+window[1]+" dp, "+percent+"%)";
+            for (TouchLayout.Button x : l.buttons) {
+                check(2*x.radius/d >= 48*Math.min(100,percent)/100f-0.01f, x.label+" is large enough for a thumb"+where);
+                check(x.x-x.radius >= 0 && x.x+x.radius <= w && x.y-x.radius >= 0 && x.y+x.radius <= h, x.label+" stays in the window"+where);
+                for (TouchLayout.Button y : l.buttons) if (x != y)
+                    check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius, x.label+" and "+y.label+" are apart"+where);
+                check(x.x+x.radius < w-108*d || x.y-x.radius > 56*d, x.label+" is clear of Settings"+where);
+            }
+            check(l.a.radius > button(l,TouchLayout.UP).radius && l.b.radius > button(l,TouchLayout.UP).radius, "A and B stay the largest"+where);
+        }
+        // A window too small for that still has them all inside and apart.
+        l=new TouchLayout(600,300,2,0,0,0,0,100);
+        for (TouchLayout.Button x : l.buttons) for (TouchLayout.Button y : l.buttons) if (x != y)
+            check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius, "a tiny window's buttons are apart");
         System.out.println("Touch layout: " + checks + " checks passed");
     }
 }

@@ -17,8 +17,8 @@ final class DeviceRecipe {
     static List<String> compilerFlags() { return List.of("-DQILIN_APPROX_ESTIMATES", "-fno-fast-math"); }
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
-        DeviceBuild.run(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-            "identify", disc.getPath(), "--json", "--build", "Rhythm Heaven Fever"));
+        DeviceBuild.runAgain(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+            "identify", disc.getPath(), "--json", "--build", "Rhythm Heaven Fever"), () -> {});
     }
 
     static void generate(Context context, File disc, Path kit, Path stage, Path output)
@@ -26,10 +26,10 @@ final class DeviceRecipe {
         String qilin = DeviceBuild.tool(context, "qilin_lift").getPath();
         String dol = new File(disc, "sys/main.dol").getPath();
         String symbols = stage.resolve("pal_symbols.txt").toString();
-        DeviceBuild.run(context, stage, "Game symbols", List.of(qilin, "symbols", dol, "--decomp",
-            kit.resolve("rhf").toString(), "-o", symbols));
-        DeviceBuild.run(context, stage, "Game recompiler", List.of(qilin, "lift", dol,
-            "--out", output.toString(), "--runtime", "--symbols", symbols));
+        DeviceBuild.runAgain(context, stage, "Game symbols", List.of(qilin, "symbols", dol, "--decomp",
+            kit.resolve("rhf").toString(), "-o", symbols), () -> Files.deleteIfExists(stage.resolve("pal_symbols.txt")));
+        DeviceBuild.runAgain(context, stage, "Game recompiler", List.of(qilin, "lift", dol,
+            "--out", output.toString(), "--runtime", "--symbols", symbols), () -> DeviceBuild.emptyFolder(output));
     }
 
     // DeviceBuild.selfTest's game: a main.dol of one function (li r3,0; blr), recompiled as a

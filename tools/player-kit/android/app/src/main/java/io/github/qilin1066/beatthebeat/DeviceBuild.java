@@ -114,12 +114,59 @@ final class DeviceBuild {
         }
     }
 
+    // On the storage itself, not only in memory: a phone whose battery ends then still has it.
+    private static void toStorage(Path file) throws IOException {
+        try (FileChannel written = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            written.force(true);
+        }
+    }
+
+    // Everything in a copy of the disc.
+    private static void allToStorage(Path root) throws IOException {
+        List<Path> files;
+        try (Stream<Path> all = Files.walk(root)) {
+            files = all.filter(Files::isRegularFile).collect(Collectors.toList());
+        }
+        for (Path file : files) toStorage(file);
+    }
+
+    // What `complete` says: what the library was made from, and its size. One cut short (the battery ended just after
+    // the build) counted as built: the game ended as it started, and nothing in the app built it again.
+    private static String receipt(String input, File library) { return input + ":" + library.length(); }
+
+    static final String COPY = "copy", BUILD = "build";
+
+    // What is under way (COPY, BUILD), null once it is over. Found again at the app's next start, the app was ended in it.
+    static void underWay(Context context, String what) {
+        Path marker = work(context).resolve("under-way");
+        try {
+            if (what == null) Files.deleteIfExists(marker);
+            else writeTextDurably(marker, what);
+        } catch (IOException e) {
+            Log.w("QilinBuild", "Cannot note what is under way", e);  // (the work itself goes on)
+        }
+    }
+
+    // What the app was ended in the middle of, said once: null for nothing.
+    static String cutOff(Context context) {
+        Path marker = work(context).resolve("under-way");
+        try {
+            if (Files.notExists(marker)) return null;
+            String what = readText(marker);
+            Files.delete(marker);
+            return what.equals(COPY) || what.equals(BUILD) && !ready(context) ? what : null;
+        } catch (IOException e) {
+            Log.w("QilinBuild", "Cannot read what was under way", e);
+            return null;
+        }
+    }
+
     static boolean ready(Context context) {
         if (!installed(context)) return true;
         try {
             File built = library(context);
             return DeviceRecipe.identityFile(context).exists() && built.isFile() && built.length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
+                   readText(work(context).resolve("complete")).equals(receipt(inputId(context), built));
         } catch (IOException e) {
             return false;
         }
@@ -163,7 +210,44 @@ final class DeviceBuild {
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
         int code = start(context, directory, stage, args, log(context));
+        if (code == ENDED) throw new KilledException(stage);
         if (code != 0) throw new IOException(stage + " failed (" + code + "). See the build log.");
+    }
+
+    private static final int ENDED = 128 + 9;  // SIGKILL: Android ends programs so when memory runs out
+
+    static final class KilledException extends IOException {
+        private static final long serialVersionUID = 1L;
+        KilledException(String stage) {
+            super(stage + " was stopped by Android: memory ran out. Close your other apps, then try again. A build goes on where it was.");
+        }
+    }
+
+    interface Before { void run() throws IOException; }
+
+    private static final int PAUSE = Integer.getInteger("qilin.pause", 5000);  // (shorter in tools/tests/android_build_test.py)
+
+    // The same for a step a build can't do without: one Android ended is started again a little later, twice at most.
+    // `before` clears what the one before had begun to write.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Before before)
+            throws IOException, InterruptedException {
+        for (int left = 2;; --left) {
+            before.run();
+            try {
+                run(context, directory, stage, args);
+                return;
+            } catch (KilledException e) {
+                if (left == 0) throw e;
+                appendLog(context, stage + ": ended by Android; again\n");
+                Thread.sleep(PAUSE);
+            }
+        }
+    }
+
+    // An empty folder for a program to write to.
+    static void emptyFolder(Path folder) throws IOException {
+        clearTree(folder);
+        Files.createDirectories(folder);
     }
 
     private static synchronized void appendLog(Context context, String text) throws IOException {
@@ -226,18 +310,21 @@ final class DeviceBuild {
     static void extractDisc(Context context, File image, File folder) throws IOException, InterruptedException {
         Path said = work(context).resolve("extract.log");
         Files.deleteIfExists(said);
+        Path partial = folder.toPath().resolveSibling("." + folder.getName() + ".partial");
         int code;
         try {
             code = start(context, work(context), "Disc image", List.of(tool(context, "qilin_lift").getPath(),
                 "extract", image.getPath(), "--out", folder.getPath()), said.toFile());
         } catch (InterruptedException stopped) {
             // Ended partway (Stop): the hidden folder it was writing to is gigabytes.
-            clearTree(folder.toPath().resolveSibling("." + folder.getName() + ".partial"));
+            clearTree(partial);
             throw stopped;
         }
         String message = Files.exists(said) ? readText(said).trim() : "";
         appendLog(context, "\nDisc image\n" + message + "\n");
         Files.deleteIfExists(said);
+        if (code != 0) clearTree(partial);
+        if (code == ENDED) throw new KilledException("Unpacking the disc image");
         if (code != 0) throw new IOException(message.isEmpty() ? "The disc image can't be read (" + code + ")." : message);
     }
 
@@ -311,6 +398,7 @@ final class DeviceBuild {
                 copy.copy(staged.toFile());
                 if (!Files.isDirectory(staged) && !presentFile(staged))
                     throw new IOException("The game copy is empty or missing.");
+                allToStorage(staged);  // before the copy in use now is removed
                 Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
                 copied = true;
                 writeTextDurably(receipt, nextSelection);
@@ -353,6 +441,22 @@ final class DeviceBuild {
         } catch (IOException | InterruptedException | RuntimeException e) {
             Log.w("QilinImport", "An interrupted import's copy wasn't cleared now", e);
         }
+    }
+
+    // The disc's copy and what was built from it; the saves are elsewhere and stay. The disc goes under the name of a
+    // copy that was cut off first: ended here, the rest is cleared at the next start.
+    static void removeGame(Context context, File original, String stagingName) throws IOException, InterruptedException {
+        Path root = work(context);
+        withBuildLock(root, () -> {
+            for (String file : new String[] { "complete", "libmain.so", "objects", "job" }) clearTree(root.resolve(file));
+            for (String place : new String[] { "0:", "1:" }) {
+                Path disc = imagePath(original, place), going = disc.resolveSibling(stagingName);
+                clearTree(going);
+                if (Files.exists(disc)) Files.move(disc, going, StandardCopyOption.ATOMIC_MOVE);
+                clearTree(going);
+            }
+            clearTree(root.resolve("image-selection"));
+        });
     }
 
     static void build(Context context, Consumer<String> progress) throws IOException, InterruptedException {
@@ -567,7 +671,15 @@ final class DeviceBuild {
             "-landroid", "-llog", "-lOpenSLES", "--start-group", "-l:libc++_static.a",
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
-        run(context, stage, "Native linker", link);
+        try {
+            runAgain(context, stage, "Native linker", link, () -> Files.deleteIfExists(output));
+        } catch (KilledException e) {
+            throw e;
+        } catch (IOException e) {
+            // One of the kept files may be damaged: the next build makes them all again. (Not for want of room.)
+            if (stage.toFile().getUsableSpace() > 32L << 20) clearTree(objects);
+            throw e;
+        }
         return output;
     }
 
@@ -658,10 +770,11 @@ final class DeviceBuild {
             Path objects = root.resolve("objects");
             Path output = compileAndLink(context, kit, stage, generated, objects, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
+            toStorage(output);  // (before it is read-only)
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
-            writeText(receipt, input);
+            writeTextDurably(receipt, receipt(input, output.toFile()));
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);

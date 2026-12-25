@@ -42,27 +42,64 @@ final class TouchLayout {
     // in pixels; density: pixels per dp. Designed on an 800 x 420 area and
     // scaled to the safe area, each part kept to its corner. size: the player's
     // own scale of the buttons, in percent (100: as designed).
+    //
+    // In half a phone's screen, or an upright one, that scale alone left
+    // buttons of 20 dp, too small to hit: none is under 48 dp where they have
+    // the room, and in a narrow window -, HOME and + go to the left, above the
+    // arrows. Only where even that is too much are they smaller.
     static final int SMALLEST = 70, LARGEST = 120;
+    private static final float THUMB = 24;  // dp: the least radius
+    private final float density, left, top, right, bottom, width, height;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, int size) {
-        float w = width-left-right, h = height-top-bottom, edge = height-bottom, roof = top;
-        scale = Math.min(density*1.1f, Math.min(w/800, h/420))*Math.max(SMALLEST,Math.min(LARGEST,size))/100f;
-        float margin = 20*scale;
-        float ar = 78*scale, br = 70*scale, bothr = 36*scale, padr = 26*scale, small = 22*scale;
-        a = new Button("A", A, width-right-margin-ar, edge-margin-ar, ar);
-        b = new Button("B", B, left+margin+br, edge-margin-br, br);
-        both = new Button("A+B", A|B, a.x, a.y-ar-14*scale-bothr, bothr);
-        float pad = 2.2f*padr, cx = left+margin+pad+padr, cy = roof+margin+pad+padr;
-        float mid = left+w/2, row = roof+margin+small;
-        buttons = new Button[] {
-            a, b, both,
+        this.width = width; this.height = height; this.density = density;
+        this.left = left; this.top = top; this.right = right; this.bottom = bottom;
+        float chosen = Math.max(SMALLEST,Math.min(LARGEST,size))/100f;
+        scale = Math.min(density*1.1f, Math.min((width-left-right)/800, (height-top-bottom)/420))*chosen;
+        Button[] placed = null;
+        for (int tenth = 10; tenth > 0 && placed == null; --tenth) {
+            float least = THUMB*density*Math.min(1,chosen)*tenth/10;
+            for (boolean narrow : new boolean[] {false,true}) {
+                Button[] tried = place(least,narrow);
+                if (placed == null && fits(tried)) placed = tried;
+            }
+        }
+        buttons = placed != null ? placed : place(0,false);
+        a = buttons[0]; b = buttons[1]; both = buttons[2];
+    }
+    // The buttons with none under `least` in radius; narrow: -, HOME and + above the arrows, not in the middle.
+    private Button[] place(float least, boolean narrow) {
+        float edge = height-bottom, margin = 20*scale;
+        float ar = Math.max(78*scale,1.6f*least), br = Math.max(70*scale,1.6f*least), bothr = Math.max(36*scale,least),
+              padr = Math.max(26*scale,least), small = Math.max(22*scale,least);
+        float ax = width-right-margin-ar, ay = edge-margin-ar;
+        float apart = Math.max(64*scale,2*small+8*scale), row = top+margin+small;
+        float mid = narrow ? left+margin+small+apart : left+(width-left-right)/2;
+        float pad = 2.2f*padr, cx = left+margin+pad+padr, cy = (narrow ? row+small : top)+margin+pad+padr;
+        return new Button[] {
+            new Button("A", A, ax, ay, ar),
+            new Button("B", B, left+margin+br, edge-margin-br, br),
+            new Button("A+B", A|B, ax, ay-ar-14*scale-bothr, bothr),
             new Button("▲", UP, cx, cy-pad, padr),
             new Button("▼", DOWN, cx, cy+pad, padr),
             new Button("◀", LEFT, cx-pad, cy, padr),
             new Button("▶", RIGHT, cx+pad, cy, padr),
-            new Button("-", MINUS, mid-64*scale, row, small),
+            new Button("-", MINUS, mid-apart, row, small),
             new Button("HOME", HOME, mid, row, small),
-            new Button("+", PLUS, mid+64*scale, row, small)
+            new Button("+", PLUS, mid+apart, row, small)
         };
+    }
+    // Whether all are in the safe area, apart from each other and clear of GameActivity's Settings button
+    // (96 x 48 dp, 8 dp down and 12 dp in from the top right).
+    private boolean fits(Button[] placed) {
+        float settings = width-right-108*density, under = top+56*density;
+        for (int i = 0; i < placed.length; ++i) {
+            Button x = placed[i];
+            if (x.x-x.radius < left || x.x+x.radius > width-right || x.y-x.radius < top || x.y+x.radius > height-bottom) return false;
+            if (x.x+x.radius >= settings && x.y-x.radius <= under) return false;
+            for (int j = 0; j < i; ++j)
+                if (Math.hypot(x.x-placed[j].x,x.y-placed[j].y) <= x.radius+placed[j].radius+2*density) return false;
+        }
+        return true;
     }
     // Touch controls on (the launcher's choice) and the settings menu shut:
     // the buttons take fingers. Any change lets go of everything held.

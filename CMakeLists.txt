@@ -995,6 +995,11 @@ find_package(Java QUIET COMPONENTS Runtime Development)
 if(Python3_FOUND AND Java_FOUND)
     add_test(NAME qilin_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
              --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+    # The app's own build of the game (DeviceBuild.java) with stand-ins for Android and the compilers: cut short, ended
+    # for memory, removed. Skipped where no C compiler is on the PATH.
+    add_test(NAME qilin_android_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_build_test.py
+             --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+    set_tests_properties(qilin_android_build_test PROPERTIES SKIP_RETURN_CODE 77)
     # The Android app's Java compiled against the SDK (ANDROID_HOME, or -DQILIN_ANDROID_SDK) with
     # SDL's Java, where SDL's sources were fetched: otherwise only CI's APK job compiles it.
     set(QILIN_ANDROID_SDK "$ENV{ANDROID_HOME}" CACHE PATH "Android SDK, for the app's Java compile test")

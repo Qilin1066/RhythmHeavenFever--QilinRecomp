@@ -50,7 +50,7 @@ public final class LauncherActivity extends Activity {
     private static String progress = "", outcome;
     private static String[] unseen;  // a message (title, text) no activity was there to show
 
-    private Button play, stop, choose, chooseImage, log, saves, restore;
+    private Button play, stop, choose, chooseImage, log, saves, restore, remove;
     private android.widget.ScrollView scroll;
     private TextView status;
     // A picker or the game has been asked for and hasn't covered this screen yet: a second tap opened another.
@@ -165,7 +165,8 @@ public final class LauncherActivity extends Activity {
             + "Tap Settings (or go Back) in the game for the settings menu, which takes taps too. Switch off touch controls to play with a "
             + "controller; Settings stays either way. A controller in use hides the buttons too, until the next touch.\n\n"
             + "You can go to another app while the game is copied or built, but it is quickest with this one open. A build that was "
-            + "stopped goes on where it was.\n\n"
+            + "stopped goes on where it was. If a game that was built doesn't start any more, Remove the game and choose it again: your "
+            + "saves stay.\n\n"
             + "Sound on a phone comes later than on a PC; wired headphones or the speaker keep it lowest. Device testing is still needed."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
@@ -189,6 +190,16 @@ public final class LauncherActivity extends Activity {
             .setPositiveButton("Choose file", (dialog, which) -> pick(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
             .show());
+        remove = new Button(this); remove.setText("Remove the game"); remove.setAllCaps(false); view.addView(remove);
+        remove.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Remove the game?")
+            .setMessage("This removes the app's copy of your disc" + (DeviceBuild.installed(this) ? " and the game built from it" : "")
+                + ", and frees their space. Your saves stay. To play again, choose your game again"
+                + (DeviceBuild.installed(this) ? " and build it" : "") + ". Close the game first if it is still open.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove", (dialog, which) -> start("Removing the game…", false, "Could not remove the game", null, app -> {
+                DeviceBuild.removeGame(app, importDestination(app), STAGING);
+                return new String[] { "Game removed", "Your saves are still here." };
+            })).show());
         scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // From Android 15 the screen reaches under the system's bars: the title was under the clock, and the last button
@@ -212,13 +223,19 @@ public final class LauncherActivity extends Activity {
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
         // Once per launch: not again when the activity is recreated (a rotation, say).
         if (BuildConfig.DEBUG && state == null && getIntent().getBooleanExtra("qilin.selftest", false)) selfTest();
-        else if (work == null && state == null) {
-            // What a copy Android ended with the app left behind.
-            letGo(this);
-            start("Getting ready…", false, "Could not remove an unfinished copy", null, app -> {
-                DeviceBuild.clearInterruptedImport(app, importDestination(app), STAGING);
-                return null;
-            });
+        else if (work == null) {
+            String cut = DeviceBuild.cutOff(this);
+            if (cut != null) message(cut.equals(DeviceBuild.BUILD) ? "The build was cut off" : "The copy was cut off",
+                "Android ended the app before it was done: the app was closed, the phone restarted or memory ran short. "
+                + (cut.equals(DeviceBuild.BUILD) ? "Tap Build game: it goes on where it was." : "Choose your game again to copy it."));
+            // What a copy Android ended with the app left behind. (Not as this screen is made again with a chosen file on its way.)
+            if (state == null || cut != null) {
+                letGo(this);
+                start("Getting ready…", false, "Could not remove an unfinished copy", null, app -> {
+                    DeviceBuild.clearInterruptedImport(app, importDestination(app), STAGING);
+                    return null;
+                });
+            }
         }
     }
     @Override protected void onStart() {
@@ -265,6 +282,10 @@ public final class LauncherActivity extends Activity {
     // One piece of work at a time, on its own thread; `failure` titles the message if it fails, `done` is what the
     // notification says of a copy or a build that ends while the player is in another app.
     private void start(String first, boolean canStop, String failure, String done, Work task) {
+        start(first, canStop, null, failure, done, task);
+    }
+    // `kind`: DeviceBuild.COPY or BUILD, told at the next start should Android end the app in the middle of it.
+    private void start(String first, boolean canStop, String kind, String failure, String done, Work task) {
         if (work != null) return;
         Context app = getApplicationContext();
         progress = first;
@@ -275,7 +296,12 @@ public final class LauncherActivity extends Activity {
             Exception error = null;
             String[] said = null;
             try {
-                said = task.run(app);
+                if (kind != null) DeviceBuild.underWay(app, kind);
+                try {
+                    said = task.run(app);
+                } finally {
+                    if (kind != null) DeviceBuild.underWay(app, null);
+                }
             } catch (Exception e) {
                 error = e;
             } catch (OutOfMemoryError e) {
@@ -353,7 +379,7 @@ public final class LauncherActivity extends Activity {
     }
     private void update() {
         boolean busy = work != null;
-        for (Button button : new Button[] { choose, chooseImage, log, saves, restore }) button.setEnabled(!busy);
+        for (Button button : new Button[] { choose, chooseImage, log, saves, restore, remove }) button.setEnabled(!busy);
         stop.setVisibility(busy && stoppable ? View.VISIBLE : View.GONE);
         stop.setEnabled(!stopping);
         // The screen stays on while the disc is copied or the game built (many minutes): a phone
@@ -370,9 +396,10 @@ public final class LauncherActivity extends Activity {
         choose.setText(imported ? "Change game folder" : "Choose game folder");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
+        remove.setVisibility(imported ? View.VISIBLE : View.GONE);
     }
     private void buildGame() {
-        start("Preparing the game…", true, "Could not build the game", "The game is built and ready to play.", app -> {
+        start("Preparing the game…", true, DeviceBuild.BUILD, "Could not build the game", "The game is built and ready to play.", app -> {
             DeviceBuild.build(app, LauncherActivity::say);
             return null;
         });
@@ -491,7 +518,7 @@ public final class LauncherActivity extends Activity {
         switch (request) {
         case IMPORT:
             keep(this, uri);
-            start("Copying your game…", true, "Could not complete the copy", DeviceBuild.installed(this)
+            start("Copying your game…", true, DeviceBuild.COPY, "Could not complete the copy", DeviceBuild.installed(this)
                 ? "Your game is copied. It can be built now." : "Your game is copied and ready to play.", app -> {
                 try {
                     DeviceBuild.importImage(app, importDestination(app), STAGING, temporary -> importDisc(app, uri, temporary));
@@ -503,7 +530,7 @@ public final class LauncherActivity extends Activity {
             break;
         case IMPORT_IMAGE:
             keep(this, uri);
-            start("Copying your disc image…", true, "Could not add the disc image", "Your game is copied. It can be built now.", app -> {
+            start("Copying your disc image…", true, DeviceBuild.COPY, "Could not add the disc image", "Your game is copied. It can be built now.", app -> {
                 try {
                     DeviceBuild.importImage(app, importDestination(app), STAGING, temporary -> importImage(app, uri, temporary));
                 } finally {
