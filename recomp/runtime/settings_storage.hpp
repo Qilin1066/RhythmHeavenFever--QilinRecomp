@@ -18,6 +18,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <stdlib.h>  // (_doserrno)
 #include <io.h>
 #else
 #include <fcntl.h>
@@ -95,6 +96,14 @@ inline bool read_text(const std::filesystem::path& file, std::string& bytes, boo
     if (!fs::is_regular_file(file, ec) || ec) return said("it isn't a plain file");
     if (fs::file_size(file, ec) > max_settings_bytes || ec) return said("it is too large to be a settings file (over 1 MiB)");
     std::ifstream input(file, std::ios::binary);
+#if defined(_WIN32)
+    // Held by another program just now (a sync client, a backup, a virus scanner): waited for up to half a second. Read
+    // once at the start, a failure left out the player's settings, and the saving of any change, for the whole run.
+    for (int tries = 0; !input && tries < 50 && (_doserrno == ERROR_SHARING_VIOLATION || _doserrno == ERROR_LOCK_VIOLATION); ++tries) {
+        Sleep(10);
+        input.open(file, std::ios::binary);
+    }
+#endif
     if (!input) return said("it can't be opened (another program has it, or no permission)");
     std::string candidate;
     char chunk[4096];
