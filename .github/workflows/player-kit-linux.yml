@@ -114,7 +114,7 @@ jobs:
 
           - Windows: $PACKAGE-$VERSION-windows-x64.zip. Unzip it, open the folder and double-click Play $TITLE.exe.
           - Linux: $PACKAGE-$VERSION-linux-x86_64.tar.gz, or -linux-arm64.tar.gz for ARM computers such as a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS only). Unpack it and double-click Play $TITLE.
-          - Android (experimental: Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver; not yet tested on a real device by the maintainer): $PACKAGE-$VERSION-android.apk. Install it on the phone (Android asks you to allow installs from your browser or file manager), choose your disc's .rvz or .wia image or your extracted disc's folder (the one holding sys and files) and tap Build game: the phone builds the game from your disc with the compiler the app carries, which takes a while and needs several GB of free space. Then tap Play.
+          - Android (experimental: Android 13 or newer, an ARM64 phone or tablet with a Vulkan 1.3 driver): $PACKAGE-$VERSION-android.apk. Install it on the phone (Android asks you to allow installs from your browser or file manager), choose your disc's .rvz or .wia image or your extracted disc's folder (the one holding sys and files) and tap Build game: the phone builds the game from your disc with the compiler the app carries, which takes a while and needs several GB of free space. Then tap Play.
 
           Changes: CHANGELOG.md.
           EOF
