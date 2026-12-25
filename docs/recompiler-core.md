@@ -95,7 +95,7 @@ Exactness:
 - **`fctiwz`** truncates and saturates (positive overflow gives `0x7FFFFFFF`, NaN and negative overflow `0x80000000`). The high word, which the architecture leaves undefined, is `0xFFF80000`, as the 750 family returns. Whether Broadway sets something else there for a negative input that truncates to zero (as some emulators record) is open; no program reads it.
 
 **Where no source pins Broadway's result down, lifted code stops** (`rt::fp_unknown`, a `Stop` of kind Unsupported) instead of guessing:
-- a single-precision multiply (`fmuls`, `fmadds` and the like) whose frC isn't exactly a single. Broadway rounds frC to fewer bits first, by a rule with no source here; when frC is a single, as compiled code always leaves it, that rounding is a no-op;
+- a single-precision multiply (`fmuls`, `fmadds` and the like) whose frC isn't exactly a single, in the differential test. Broadway rounds frC to 25 significant bits first (Andrew Church's `ppc750cl.s`), which Unicorn doesn't; the game's build does (`round25`), where it stopped before. When frC is a single, as compiled code always leaves it, that rounding is a no-op;
 - an FP compare of a denormal operand: the manual's rule for non-IEEE mode covers arithmetic, not compares.
 
 Not lifted, with the reason in `lift_report.txt`: FPSCR access, record forms (CR1 from FPSCR), and `fres`/`frsqrte`, whose results are Broadway's estimate table, for which there is no clean source. Paired singles' second halves (ps1), which `lfs` and single-precision arithmetic also write in paired-single mode, come with slice 4.
@@ -190,4 +190,4 @@ The many trials that end in a memory fault come from random pointers; better-sha
 
 ## Next
 1. The runtime (`runtime.md`): the game runs to its title (v0.15.0); next GX on Vulkan, the mixer, input.
-2. Broadway's open FP questions, from hardware or a clean source: frC rounding in single-precision and paired-single multiplies, the `fres`/`frsqrte`/`ps_res`/`ps_rsqrte` tables, `fctiwz`'s high word for negative inputs, non-IEEE compares and `fsel`.
+2. Broadway's open FP questions, from hardware or a clean source: whether a single-precision `fmadds` that lands half way between two singles is rounded once (Punch-Out!!'s runtime, `madd_single`) or twice (here and in Unicorn; one case in some hundred million), the `fres`/`frsqrte`/`ps_res`/`ps_rsqrte` tables, `fctiwz`'s high word for negative inputs, non-IEEE compares and `fsel`.

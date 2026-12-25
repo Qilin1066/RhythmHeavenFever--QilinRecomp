@@ -225,9 +225,10 @@ inline void stswx(Context& c, unsigned rs, uint32_t ea) {
 // judge "denormal" by the single format, double-precision ones by the double.
 //
 // Where Broadway's exact result isn't pinned down by a source, lifted code
-// stops (fp_unknown) instead of guessing: a single-precision multiply whose
-// frC isn't a single (Broadway rounds frC to fewer bits first), and a compare
-// of a denormal under NI.
+// stops (fp_unknown) instead of guessing: a compare of a denormal under NI.
+// A single-precision multiply whose frC isn't a single stops in the
+// differential test only (Unicorn doesn't round frC); the game's build rounds
+// it as the console does (round25).
 QILIN_HOT_INLINE uint64_t bits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_HOT_INLINE double dbl(uint64_t b) { return std::bit_cast<double>(b); }
 
@@ -281,8 +282,30 @@ QILIN_HOT_INLINE double ni_s(double x) {
     return x;
 }
 inline bool denormal_d(double x) { return std::fabs(x) < kMinNormalD && x != 0.0; }
-// frC of a single-precision multiply: exactly a single's 24-bit significand.
-QILIN_HOT_INLINE bool single_significand(double x) { return (bits(x) & 0x1FFFFFFFu) == 0; }
+// frC of a single-precision multiply: exactly a single's 24-bit significand, which round25 leaves
+// as it is. Asked by the lifted code before each: where it isn't, the differential test stops, and
+// the game's build (QILIN_APPROX_ESTIMATES) goes on: it ended there before.
+QILIN_HOT_INLINE bool single_significand([[maybe_unused]] double x) {
+#ifdef QILIN_APPROX_ESTIMATES
+    return true;
+#else
+    return (bits(x) & 0x1FFFFFFFu) == 0;
+#endif
+}
+// A single-precision multiply takes its frC operand at 25 significant bits: the bit after them says
+// whether the magnitude goes up, whatever the rounding direction (Andrew Church's ppc750cl.s, fmuls
+// and fmadds; Punch-Out!!'s round25). A single is left alone, and so are infinities and NaNs. (A
+// denormal one was made zero before: ni_s.)
+QILIN_RARE_PATH double round25_wide(double x) {
+    const uint64_t i = bits(x);
+    if ((i & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return x;
+    constexpr uint64_t kHalf = uint64_t(1) << 27;  // half of the last bit kept
+    return dbl((i + kHalf) & ~(2 * kHalf - 1));    // (a carry may run into the exponent, as it should)
+}
+QILIN_HOT_INLINE double round25(double x) {
+    if ((bits(x) & 0x1FFFFFFFu) == 0) [[likely]] return x;
+    return round25_wide(x);
+}
 
 // NaN results, as PowerPC chooses them (host CPUs choose differently): the
 // first NaN operand in the order frA, frB, frC, made quiet; else (an invalid
@@ -339,7 +362,7 @@ QILIN_HOT_INLINE double fsubs(double a, double b) {
     return is_nan(r) ? single_nan_result(a, b, 0.0) : to_single(r);
 }
 QILIN_HOT_INLINE double fmuls(double a, double c) {
-    const double r = ni_s(a) * ni_s(c);
+    const double r = ni_s(a) * round25(ni_s(c));
     return is_nan(r) ? single_nan_result(a, c, 0.0) : to_single(r);
 }
 QILIN_HOT_INLINE double fdivs(double a, double b) {
@@ -347,7 +370,7 @@ QILIN_HOT_INLINE double fdivs(double a, double b) {
     return is_nan(r) ? single_nan_result(a, b, 0.0) : to_single(r);
 }
 QILIN_HOT_INLINE double fmas(double a, double c, double b, bool sub, bool neg) {
-    const double r = std::fma(ni_s(a), ni_s(c), sub ? -ni_s(b) : ni_s(b));
+    const double r = std::fma(ni_s(a), round25(ni_s(c)), sub ? -ni_s(b) : ni_s(b));
     if (is_nan(r)) [[unlikely]] return single_nan_result(a, b, c);
     return to_single(neg ? -r : r);
 }
