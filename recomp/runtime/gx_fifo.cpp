@@ -166,7 +166,11 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
     if (g_stream.filled == g_stream.expected) {
         g_stream.open = false;
         if (g_rec.on) d.vertices.clear();
-        else finish(d);
+        else {
+            // (Inside a lifted store: its registers aren't stored, so no interrupt is taken in the draw.)
+            const UnsyncedRegisters unsynced;
+            finish(d);
+        }
     }
 }
 

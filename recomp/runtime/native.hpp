@@ -94,6 +94,16 @@ void set_thread_context(Context* c);
 // console's CPU takes its interrupts while its GX code waits for the GPU; held for the wait, the
 // audio DMA's frames came all at once after it.
 void take_due_interrupts();
+// Held where lifted code reaches the renderer without a call (a draw completed by its last vertex's
+// store to the write-gather pipe, gx_fifo.cpp): its registers, r1 among them, are still in its host
+// locals, not in the context, so take_due_interrupts takes nothing (a handler run on the context's
+// r1 would build its frame over a frame the lifted code still uses).
+struct UnsyncedRegisters {
+    UnsyncedRegisters();
+    ~UnsyncedRegisters();
+    UnsyncedRegisters(const UnsyncedRegisters&) = delete;
+    UnsyncedRegisters& operator=(const UnsyncedRegisters&) = delete;
+};
 // For a crash report (report.hpp's g_crash_details): this host thread's
 // guest registers and call stack as last synced, or that it runs no guest
 // code. Takes no lock and reads only guest memory that is always mapped.

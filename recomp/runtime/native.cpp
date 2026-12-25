@@ -206,9 +206,12 @@ void report_stack(const Context& c) {
     }
 }
 
+static thread_local unsigned t_unsynced = 0;  // UnsyncedRegisters held
+UnsyncedRegisters::UnsyncedRegisters() { ++t_unsynced; }
+UnsyncedRegisters::~UnsyncedRegisters() { --t_unsynced; }
 void set_thread_context(Context* c) { t_context = c; }
 void take_due_interrupts() {
-    if (t_context) deliver_due(*t_context);
+    if (t_context && t_unsynced == 0) deliver_due(*t_context);
 }
 
 void report_crash_context() {
