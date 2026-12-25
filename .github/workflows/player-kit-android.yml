@@ -18,7 +18,7 @@ concurrency:
 env:
   PACKAGE: RhythmHeavenFever--QilinRecomp
   NDK_VERSION: 29.0.14206865
-  NOTES: "Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls (A, B, A+B, the d-pad, -, HOME and +) can be switched off on the start screen; Settings opens the settings menu, which takes taps. The maintainer has not tested a physical Android device. Build a personal APK from your own extracted disc with the Windows setup or the included README; no game code or playable APK is distributed."
+  NOTES: "Experimental Android kit: Android 13+, ARM64 and a Vulkan 1.3 GPU driver are required. Touch controls (A, B, A+B, the d-pad, -, HOME and +) can be switched off on the start screen; Settings opens the settings menu, which takes taps. Build a personal APK from your own extracted disc with the Windows setup or the included README; no game code or playable APK is distributed."
 
 jobs:
   android:
