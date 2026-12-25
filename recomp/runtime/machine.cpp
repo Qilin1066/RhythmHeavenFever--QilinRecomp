@@ -213,7 +213,7 @@ void watch_log_size(int console) {
         g_log_full.store(true, std::memory_order_release);
         os_dup2(g_log_elsewhere, stderr_fd());
     }).detach();
-    } catch (const std::system_error&) {
+    } catch (const std::exception&) {
     }
 }
 
@@ -341,7 +341,7 @@ std::string log_to_file() {
                         pause_ms(10);
                     }
                 }).detach();
-            } catch (const std::system_error&) {  // (the console gets it all as the game ends: flush_log)
+            } catch (const std::exception&) {  // (the console gets it all as the game ends: flush_log)
             }
         }
         return qilin::utf8_path(path);
