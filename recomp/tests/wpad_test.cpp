@@ -619,7 +619,7 @@ int main() {
             check(c.r[3] == absent && events == std::vector<Event>{{done_cb, 2, absent}}, "no remote: no controller");
         }
         constexpr uint32_t gyro = 0x80000400u, accelerometer = 0x80000420u;
-        for (uint32_t at = 0; at < 0x40; ++at) poke8(gyro + at, 0xFF);
+        for (uint32_t i = 0; i < 0x40; ++i) poke8(gyro + i, 0xFF);
         c.r[3] = 0, c.r[4] = gyro, c.r[5] = 0;
         qilin_native_WPADiGetMplsCalibration(c);
         check(peek32(gyro) == 0xFFFFFFFFu, "MotionPlus' calibration: nothing written without both records");
