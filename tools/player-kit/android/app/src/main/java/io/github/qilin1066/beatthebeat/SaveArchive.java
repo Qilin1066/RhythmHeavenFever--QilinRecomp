@@ -96,6 +96,8 @@ final class SaveArchive {
                 }
             }
             if (files.isEmpty()) throw new IOException("This saves file holds no saves.");
+            for (Path relative : files)
+                if (Files.isDirectory(root.resolve(relative))) throw new IOException("A folder stands where the file " + relative + " goes.");
             Path before = root.resolve(REPLACED);
             clear(before);
             for (Path relative : files) {
@@ -109,14 +111,18 @@ final class SaveArchive {
                 for (Path relative : files) {
                     Path destination = root.resolve(relative);
                     Files.createDirectories(destination.getParent());
-                    Files.move(staging.resolve(relative), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                     moved.add(relative);
+                    Files.move(staging.resolve(relative), destination, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
                 }
             } catch (IOException e) {
                 for (Path relative : moved) {
                     Path old = before.resolve(relative);
-                    if (Files.exists(old)) Files.copy(old, root.resolve(relative), StandardCopyOption.REPLACE_EXISTING);
-                    else Files.deleteIfExists(root.resolve(relative));
+                    try {  // (one that can't be put back doesn't keep the others from it; its copy stays)
+                        if (Files.exists(old)) Files.copy(old, root.resolve(relative), StandardCopyOption.REPLACE_EXISTING);
+                        else Files.deleteIfExists(root.resolve(relative));
+                    } catch (IOException again) {
+                        e.addSuppressed(again);
+                    }
                 }
                 throw e;
             }
