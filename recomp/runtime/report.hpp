@@ -67,6 +67,9 @@ inline void (*g_flush_log)() = nullptr;
 // Called last, once a crash's report is written: Windows' box for a player who started the game
 // without the launcher (host_end.cpp). Null where nobody is to be shown one.
 inline void (*g_show_crash)() = nullptr;
+// Called once a crash's report is written, before the box and the end: waits, two seconds at most,
+// for the saves and files other threads are writing (run.cpp). It takes no lock.
+inline void (*g_finish_files)() = nullptr;
 // The game, its version and the platform (run.cpp: "Beat the Beat: Rhythm Paradise QilinRecomp
 // 0.21.5 (Windows x86-64)"), the log's first line and named in a crash's and a stop's report: one
 // sent on its own says which build it came from.

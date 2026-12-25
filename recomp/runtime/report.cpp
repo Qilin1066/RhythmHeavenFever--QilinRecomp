@@ -414,6 +414,10 @@ void report_crash(const char* what) {
     if (g_build) std::fprintf(stderr, "qilin_run: build: %s\n", g_build);
     if (g_crash_details) g_crash_details();
     std::fflush(stderr);
+    // A save the game had just closed, or a picture, still on its way to the disk on a thread that
+    // did nothing wrong: the program's end lost it. (The watchdog covers this too: the report itself
+    // takes a moment, this two seconds at most of its ten.)
+    if (g_finish_files) g_finish_files();
     disarm_watchdog();
     if (g_show_crash) g_show_crash();
     // The lock stays held: every caller ends the program next. Released here, a second thread

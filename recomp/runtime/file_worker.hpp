@@ -15,6 +15,7 @@
 // Header only: the settings code and its tests use it without another library.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -69,6 +70,7 @@ public:
             }
             if (thread_.joinable()) {
                 jobs_.push_back(Entry{std::move(job), slot});
+                under_way_.fetch_add(1);
                 job = nullptr;
             }
         }
@@ -85,6 +87,18 @@ public:
         std::unique_lock hold(mutex_);
         if (thread_.joinable() && std::this_thread::get_id() == thread_id_) return false;
         return idle_.wait_for(hold, limit, [this] { return jobs_.empty() && !busy_; });
+    }
+
+    // wait() for a crash's handler: whatever the crash left locked, it takes no lock and ends at
+    // `limit`. True if nothing is left to run. (On this worker's own thread, which crashed in a
+    // job, at once: the jobs behind it can't run any more.)
+    bool settle(std::chrono::milliseconds limit) const {
+        const auto from = std::chrono::steady_clock::now();
+        while (under_way_.load() != 0) {
+            if (runner_.load() == std::this_thread::get_id() || std::chrono::steady_clock::now() - from >= limit) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
     }
 
     // What the jobs that ran since the last call had to say, oldest first.
@@ -122,6 +136,7 @@ private:
     }
 
     void run() {
+        runner_ = std::this_thread::get_id();
         std::unique_lock hold(mutex_);
         for (;;) {
             wake_.wait(hold, [this] { return !jobs_.empty() || stop_; });
@@ -132,6 +147,7 @@ private:
             hold.unlock();
             std::string said = run_job(job);
             job = nullptr;  // (what it holds let go of off the lock too)
+            under_way_.fetch_sub(1);
             hold.lock();
             if (!said.empty()) {
                 if (notes_.size() >= kNotesKept) notes_.erase(notes_.begin());
@@ -149,6 +165,8 @@ private:
     bool busy_ = false, stop_ = false;
     std::thread thread_;
     std::thread::id thread_id_;
+    std::atomic<unsigned> under_way_{0};  // jobs posted and not yet run (settle)
+    std::atomic<std::thread::id> runner_{};
 };
 
 // The program's one. Made at its first use and never destroyed: the program ends by std::_Exit, and a

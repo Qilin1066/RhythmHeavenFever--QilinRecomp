@@ -955,6 +955,7 @@ QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_form<plan_get_type>(c, 5)
 const std::filesystem::path& nand_root() { return nand.root; }
 
 bool finish_nand_commits(unsigned timeout_ms) { return commits().wait(std::chrono::milliseconds(timeout_ms)); }
+bool settle_nand_commits(unsigned timeout_ms) { return commits().settle(std::chrono::milliseconds(timeout_ms)); }
 
 void init_nand(std::string_view disc_id, std::string_view save_game_code) {
     // The title ID's low half is the game code's four characters, in hex.

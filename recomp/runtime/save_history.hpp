@@ -1,4 +1,5 @@
 // The save history: the five latest copies of each save on the console's
+// (and the last of each of the seven days before them)
 // flash (nand.cpp) from before it was changed or deleted, kept beside the
 // flash's folder in <its parent>/save-backups/<path>.history/<time>.bak, and
 // a chosen one put back at the next start (the settings menu's Save
@@ -16,7 +17,7 @@ struct SaveBackup {
     std::filesystem::path file;
     std::string label;  // "Game save: <file> / <date> <time>"
 };
-// A copy of `file` (under `nand`) into its history, the oldest beyond five removed.
+// A copy of `file` (under `nand`) into its history, those no longer kept removed.
 bool backup_save(const std::filesystem::path& nand, const std::filesystem::path& file, std::string& error);
 // Before a file is written or a file or folder deleted: each file in it kept
 // (not /tmp's, the game's staging, nor an empty one). False, with the reason, if one can't be:

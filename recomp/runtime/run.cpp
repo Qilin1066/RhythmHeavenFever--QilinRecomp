@@ -12,6 +12,7 @@
 // (OSRestart: restart.hpp), 70 it crashed
 // (report.hpp: the report is in the log). Runtime code:
 // no std::format.
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
@@ -246,6 +247,18 @@ int main(int argc, char** argv) {
     rt::g_crash_details = [] {
         rt::report_crash_context();
         rt::flush_log();
+    };
+    // (Asked once here: both are made at their first use, which no crash's handler should be.)
+    (void)rt::settle_nand_commits(0), (void)qilin::host::file_writes().idle();
+    rt::g_finish_files = [] {
+        const auto from = std::chrono::steady_clock::now();
+        const bool saved = rt::settle_nand_commits(2000);
+        const auto left = std::chrono::milliseconds(2000) - std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from);
+        const bool written = qilin::host::file_writes().settle(std::max(left, std::chrono::milliseconds(0)));
+        if (!saved || !written) {
+            std::fprintf(stderr, "qilin_run: %s was still being written as the program ends\n", saved ? "a file" : "a save");
+            rt::flush_log();
+        }
     };
     rt::set_thread_role("the main thread");
     rt::install_crash_handler();

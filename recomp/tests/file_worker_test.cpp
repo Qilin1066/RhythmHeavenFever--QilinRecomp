@@ -95,6 +95,22 @@ int main() {
         check(worker.wait(5s), "the outer wait");
         check(from_job == 0, "wait from a job doesn't wait for itself");
     }
+    {  // settle(), a crash handler's wait: to its limit, until the jobs have run, and not on the worker's own thread
+        FileWorker worker;
+        check(worker.settle(0ms), "nothing posted: nothing to wait for");
+        std::atomic<bool> release{false};
+        std::atomic<int> from_job{-1};
+        worker.post([&]() -> std::string {
+            from_job = worker.settle(5s) ? 1 : 0;
+            while (!release) std::this_thread::sleep_for(1ms);
+            return {};
+        });
+        worker.post([]() -> std::string { return {}; }, 1);
+        worker.post([]() -> std::string { return {}; }, 1);  // (replaces the one before: counted once)
+        check(!worker.settle(20ms), "settle gives up at its limit while a job runs");
+        release = true;
+        check(worker.settle(5s) && from_job == 0, "settle once they have run; from a job, at once");
+    }
     {  // the destructor runs what is left
         std::atomic<int> count{0};
         {

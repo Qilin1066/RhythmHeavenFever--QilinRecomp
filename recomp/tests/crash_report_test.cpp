@@ -10,6 +10,7 @@
 // "guest-fault": an access to guest memory the runtime doesn't map (MEM1's uncached mirror), named
 // in the report by its guest address. "two-faults": two threads faulting at once give one whole
 // report, not two mixed (or the second ending the program in the middle of the first's).
+// "saving": a file another thread is writing as this one crashes is waited for.
 // "log-cleanup", after them (CTest's fixture, run however they ended): their
 // folders and the 80 MiB file removed, which they can't do themselves (the
 // log stays open until the process ends).
@@ -25,6 +26,7 @@
 #include <string>
 #include <thread>
 
+#include "file_worker.hpp"
 #include "guest.hpp"
 #include "machine.hpp"
 #include "report.hpp"
@@ -179,7 +181,7 @@ int main(int argc, char** argv) {
     namespace rt = qilin::rt;
     if (argc != 2) {
         std::fprintf(stderr,
-                     "usage: qilin_crash_report_test overflow|fault|guest-fault|two-faults|stuck-report|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
+                     "usage: qilin_crash_report_test overflow|fault|saving|guest-fault|two-faults|stuck-report|exception|abort|log|old-log|old-log-stuck|log-cleanup\n");
         return 2;
     }
     if (std::strcmp(argv[1], "log") == 0) return log_cap();
@@ -199,6 +201,22 @@ int main(int argc, char** argv) {
     rt::install_crash_handler();
     rt::g_build = "the test's build 1.2.3";  // (named in the report)
     rt::g_crash_details = [] { std::fprintf(stderr, "qilin_run: (the details)\n"); };
+    // A file another thread is writing as this one crashes: it is waited for.
+    if (std::strcmp(argv[1], "saving") == 0) {
+        static qilin::host::FileWorker* const files = new qilin::host::FileWorker;
+        rt::g_finish_files = [] { (void)files->settle(std::chrono::seconds(5)); };
+        static std::atomic<bool> writing{false};
+        files->post([] {
+            writing = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            std::fprintf(stderr, "qilin_run: (the file is written)\n");
+            return std::string();
+        });
+        while (!writing) std::this_thread::yield();
+        *g_nowhere = 1;
+        std::printf("FAIL the fault was not taken\n");
+        return 1;
+    }
     // A report that can't finish (here its details wait for ever, as on a lock the crash left
     // held): the program ends all the same, with a line saying so, rather than hanging.
     if (std::strcmp(argv[1], "stuck-report") == 0) {

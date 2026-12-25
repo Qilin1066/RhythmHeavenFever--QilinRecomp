@@ -316,6 +316,29 @@ int main() {
         check(fs::exists(folder / "save-backups" / "title/game/save.dat.history" / "00007258118400000002-000000.bak.tmp"), "a new snapshot leaves a recent legacy temporary alone");
     }
     {
+        // Besides the newest five, the newest copy of each of the seven days before is kept: five alone
+        // held only the last session.
+        const fs::path daily = nand / "title/daily/save.dat", history = folder / "save-backups/title/daily/save.dat.history";
+        fs::create_directories(daily.parent_path());
+        fs::create_directories(history);
+        const long long now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto name = [&](int days_ago) {
+            char text[32];
+            std::snprintf(text, sizeof text, "%020lld-000000.bak", now - days_ago * 86400LL * 1000000LL);
+            return history / text;
+        };
+        for (int d = 1; d <= 10; ++d) std::ofstream(name(d), std::ios::binary) << "day " << d;
+        for (int i = 0; i < 6; ++i) {
+            std::ofstream(daily, std::ios::binary) << "today " << i;
+            check(qilin::rt::backup_save(nand, daily, error), "a backup of today's save");
+        }
+        check(std::distance(fs::directory_iterator(history), fs::directory_iterator()) == 12 && fs::exists(name(1)) && fs::exists(name(7)) &&
+                  !fs::exists(name(8)) && !fs::exists(name(10)),
+              "the newest five and one a day for the week before are kept");
+        fs::remove_all(history.parent_path());
+        fs::remove_all(daily.parent_path());
+    }
+    {
         // Before a write or a delete (nand.cpp): each file kept, a folder's too, but not the game's
         // staging in /tmp; a file that can't be kept is said, so the change isn't made.
         const fs::path title = nand / "title/00010000/534f4d50/data", staged = nand / "tmp/staged.bin";

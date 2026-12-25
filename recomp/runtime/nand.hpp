@@ -19,5 +19,7 @@ const std::filesystem::path& nand_root();
 // Waits (up to `timeout_ms`) for the saves asynchronous closes are still committing to the disk;
 // false if one is still going. The program's ends call it before they exit.
 bool finish_nand_commits(unsigned timeout_ms);
+// The same for a crash's handler: no lock taken, and never longer than `timeout_ms` (FileWorker::settle).
+bool settle_nand_commits(unsigned timeout_ms);
 
 }  // namespace qilin::rt
