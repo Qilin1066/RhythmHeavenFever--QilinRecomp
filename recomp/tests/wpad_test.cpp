@@ -607,6 +607,8 @@ int main() {
                   answer(qilin_native_WBCGetBatteryLevel) == 0 && answer(qilin_native_WBCRead) == -1 && answer(qilin_native_WBCSetZEROPoint) == -1 &&
                   answer(qilin_native_WBCGetTGCWeight) == -1,
               "no Balance Board: its calls answer as the library for none does");
+        bot::bot_joined[2] = false;  // (Wii Remote 3, the bot's above, is gone again)
+        periodic(c);
         for (const Fn fn : {Fn(qilin_native_WPADControlBLC), Fn(qilin_native_WPADiControlMpls)}) {
             constexpr uint32_t done_cb = 9, not_ready = static_cast<uint32_t>(kErrNotReady);
             events.clear();

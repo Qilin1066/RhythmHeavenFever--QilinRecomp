@@ -95,7 +95,7 @@ Cube make_cube() {
         put32(fst, i * 12, (dir ? 0x01000000u : 0) | static_cast<uint32_t>(names.size()));
         put32(fst, i * 12 + 4, a);
         put32(fst, i * 12 + 8, b);
-        for (const char* c = name; *c; ++c) names.push_back(static_cast<uint8_t>(*c));  // (an insert of it all: GCC 14 warns of an overflow that isn't)
+        for (const char* s = name; *s; ++s) names.push_back(static_cast<uint8_t>(*s));  // (an insert of it all: GCC 14 warns of an overflow that isn't)
         names.push_back(0);
     };
     entry(0, true, "", 0, 6);

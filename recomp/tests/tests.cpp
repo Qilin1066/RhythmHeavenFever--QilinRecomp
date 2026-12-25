@@ -3227,7 +3227,7 @@ void test_settings() {
             const rt::Settings mac = rt::load_settings_file(file, &problems, &unreadable);
             CHECK(problems.empty() && mac.internal_scale == 7 && mac.scanlines == 9);
 #if defined(_WIN32)
-            // a mistake in a read-only file: it can't be repaired, and no .bad copy piles up per start
+            // a mistake in a read-only file: repaired all the same (move_data_file), its one .bad copy beside it, none more per start
             {
                 const fs::path ro = dir / "sub" / "readonly.ini";
                 std::ofstream(ro, std::ios::binary | std::ios::trunc) << "[display]\nvsync = maybe\n";
@@ -3236,7 +3236,7 @@ void test_settings() {
                 problems.clear();
                 rt::load_settings_file(ro, &problems, &unreadable);
                 rt::load_settings_file(ro, &problems, &unreadable);
-                CHECK(!fs::exists(dir / "sub" / "readonly.ini.bad") && !fs::exists(dir / "sub" / "readonly.ini.bad.1"));
+                CHECK(fs::exists(dir / "sub" / "readonly.ini.bad") && !fs::exists(dir / "sub" / "readonly.ini.bad.1"));
                 fs::permissions(ro, fs::perms::all, fs::perm_options::replace, ec);
                 problems.clear();
             }
