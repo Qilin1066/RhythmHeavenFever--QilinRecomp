@@ -11,7 +11,10 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,6 +68,19 @@ private:
     mutable std::mutex lock_;
     std::vector<Key> known_;
     bool keys_dirty_ = false, cache_dirty_ = false;
+};
+
+// What a file holds, known by its hash. Every start makes its pipelines anew, which counts as
+// something to save, though the driver had them all from the file: the same megabytes were written
+// and synced again at each.
+class FileHolds {
+public:
+    void set(std::string_view bytes) { hash_ = std::hash<std::string_view>{}(bytes); }
+    void forget() { hash_.reset(); }
+    bool same(std::string_view bytes) const { return hash_ == std::hash<std::string_view>{}(bytes); }
+
+private:
+    std::optional<size_t> hash_;
 };
 
 }  // namespace qilin::rt::gx

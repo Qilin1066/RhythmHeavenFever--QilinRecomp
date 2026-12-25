@@ -65,5 +65,13 @@ int main() {
         Saves::Taken t;
         check(s.take(t) && t.keys && t.list == std::vector<int>{10, 11}, "and the next save writes it");
     }
+    {
+        qilin::rt::gx::FileHolds file;
+        check(!file.same("") && !file.same("driver's bytes"), "a file not read yet: anything is written");
+        file.set("driver's bytes");
+        check(file.same("driver's bytes") && !file.same("driver's bytes and more"), "the same bytes aren't written again, others are");
+        file.forget();
+        check(!file.same("driver's bytes"), "a damaged file is written over");
+    }
     return failures ? 1 : 0;
 }

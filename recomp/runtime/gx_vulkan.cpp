@@ -66,6 +66,7 @@
 #include "coherence.hpp"
 #include "texture_packs.hpp"
 #include "file_worker.hpp"
+#include "fine_condition.hpp"
 #include "gpu_rules.hpp"
 #include "host_wait.hpp"
 #include "pipeline_saves.hpp"
@@ -1041,6 +1042,7 @@ uint32_t pipeline_key(const State& s) {
 // each change of card threw the other's away, and the stutter of the first start came back. Another
 // driver's of the same card is written over.
 std::string g_pipeline_cache_name = "pipelines.bin";  // create_pipeline_cache's, before anything is saved
+FileHolds g_pipeline_cache_file;  // read at the start, then only with g_pipeline_save_lock held
 std::filesystem::path pipeline_cache_path() {
     const std::filesystem::path dir = game_data_dir();
     return dir.empty() ? dir : dir / g_pipeline_cache_name;
@@ -1057,6 +1059,7 @@ std::vector<uint8_t> read_pipeline_cache() {
         std::fprintf(stderr, "qilin_run: Vulkan: the saved pipelines are damaged (%s): made again\n", g_pipeline_cache_name.c_str());
         data.clear();
     } else if (whole->size() != data.size()) {
+        g_pipeline_cache_file.set(*whole);
         data.erase(data.begin(), data.begin() + std::ptrdiff_t(kSealBytes));
     }
     return data;
@@ -1100,7 +1103,12 @@ bool save_pipeline_cache() {
     std::vector<uint8_t> data(size);
     const VkResult result = vkGetPipelineCacheData(g.device, g.pipeline_cache, &size, data.data());
     if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
-    return write_data_file_atomically(path, sealed({reinterpret_cast<const char*>(data.data()), size}));
+    const std::string_view bytes(reinterpret_cast<const char*>(data.data()), size);
+    std::error_code ec;
+    if (g_pipeline_cache_file.same(bytes) && std::filesystem::exists(path, ec)) return true;
+    if (!write_data_file_atomically(path, sealed(bytes))) return false;
+    g_pipeline_cache_file.set(bytes);
+    return true;
 }
 
 // Makes a pipeline. Thread-safe: it reads only what start-up made (the
@@ -1593,7 +1601,8 @@ void deliver_capture(Frame& f) {  // its fence has signalled
 using Command = std::function<void()>;
 struct RenderQueue {
     std::mutex m;
-    std::condition_variable work, done;
+    std::condition_variable work;
+    FineCondition done;              // (begin_frame waits for it a millisecond at a time)
     std::vector<Command> queued;     // published, not yet run
     bool busy = false;               // the render thread is running commands
     uint64_t frames_submitted = 0;   // frames whose end it has run

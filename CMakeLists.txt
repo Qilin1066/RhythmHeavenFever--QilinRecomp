@@ -282,7 +282,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/restart.cpp
     recomp/runtime/short_memory.cpp
 )
-set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/gx_texture.cpp
+set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
                            recomp/runtime/capture.cpp recomp/runtime/fsr_constants.cpp)
 # AMD's FSR 1 header, built for the CPU as its sample does: its warnings aren't ours.
@@ -928,6 +928,12 @@ target_include_directories(qilin_pipeline_saves_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_pipeline_saves_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_pipeline_saves_test COMMAND qilin_pipeline_saves_test)
 set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 30)
+# Timed waits that sleep (fine_condition.hpp).
+add_executable(qilin_fine_condition_test recomp/tests/fine_condition_test.cpp recomp/runtime/fine_condition.cpp)
+target_include_directories(qilin_fine_condition_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_fine_condition_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
+set_tests_properties(qilin_fine_condition_test PROPERTIES TIMEOUT 20)
 # Blocking natives (blocking.hpp): the run token given up while the host works, the caller woken by
 # an interrupt on another guest thread; two guest threads on host threads stand in for the SDK's.
 add_executable(qilin_blocking_test recomp/tests/blocking_test.cpp)
