@@ -61,7 +61,7 @@ trap 'rm -rf "$stage"' EXIT
 kit() {
     abi=$1; zig=$2
     build=$builds/$abi
-    cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
         -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
         -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON

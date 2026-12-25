@@ -55,12 +55,13 @@ wrap zig-ar ar
 wrap zig-ranlib ranlib
 
 # shellcheck disable=SC2086
-cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+bash "$here/try-again.sh" cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_C_COMPILER="$tools/zig-cc" -DCMAKE_CXX_COMPILER="$tools/zig-c++" \
       -DCMAKE_AR="$tools/zig-ar" -DCMAKE_RANLIB="$tools/zig-ranlib" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
 cmake --build "$build" --target qilin qilin_launcher beatthebeat_kit beatthebeat_kit_link_check --parallel
 cmake --install "$build" --component "$game" --prefix "$pkg"
+python3 "$here/check-kit-includes.py" "$pkg/kit/include"
 
 cp "$build/qilin_launcher" "$pkg/Play $TITLE"
 cp "$root/recomplauncher.json" "$pkg/"

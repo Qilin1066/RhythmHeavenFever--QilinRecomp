@@ -14,6 +14,9 @@ TITLE="Beat the Beat"; PACKAGE="RhythmHeavenFever--QilinRecomp"; EXE="BeatTheBea
 BUILD_TITLE="Rhythm Heaven Fever"; PRODUCT="SOME01 or SOMP01"; DISC_VERSION="0"
 RELEASE="the North American release (Rhythm Heaven Fever, disc SOME01) or the Europe/Australia one (Beat the Beat: Rhythm Paradise, disc SOMP01), revision 0"
 STUDIO="Nintendo, Wii, 2012"
+# The oldest macOS the Mac download is for (README-macos.txt.in names it too): its Info.plist
+# says it to Finder, and check-macos.sh holds every part to it.
+MACOS_MINIMUM=14.5
 # The game's full name, for the READMEs' prose; TITLE ("Play Beat the Beat",
 # the app, the menu entry) is short and holds nothing a file name can't.
 FULL_TITLE="Rhythm Heaven Fever"

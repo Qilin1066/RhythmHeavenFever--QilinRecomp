@@ -85,7 +85,7 @@ jobs:
           if [ "${{ runner.os }}" = Windows ]; then
             args+=(-DQILIN_REQUIRE_LAUNCHER_TESTS=ON)   # the downloads' launcher's build test, natively
           fi
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
+          bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel "${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}"
@@ -142,7 +142,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 clang-19
       - name: Configure
-        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DQILIN_SANITIZE=address,undefined
+        run: bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 -DQILIN_SANITIZE=address,undefined
       - name: Build
         run: cmake --build build --parallel "$(nproc)" --target qilin qilin_tests qilin_nand_io_test qilin_frontend_test qilin_host_rules_test qilin_settings_test
       - name: Test
