@@ -32,7 +32,7 @@ env:
 jobs:
   package:
     timeout-minutes: 45   # (a hung download or build doesn't hold a runner for six hours)
-    runs-on: avrea-ubuntu-24.04-2-vcpu
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
         with:
