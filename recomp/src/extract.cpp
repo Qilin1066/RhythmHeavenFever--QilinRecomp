@@ -1,5 +1,6 @@
 // `qilin extract` (extract.hpp). Developer tool code: std::format is fine here.
 #include "extract.hpp"
+#include "path.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -305,7 +306,7 @@ fs::path extended_path(const fs::path& path) {
     std::error_code ec;
     const fs::path whole = fs::absolute(path, ec);
     if (ec) return path;
-    const std::wstring text = whole.lexically_normal().make_preferred().native();
+    const std::wstring text = normal_path(whole).make_preferred().native();
     if (text.starts_with(L"\\\\?\\")) return text;
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));
     return fs::path(L"\\\\?\\" + text);

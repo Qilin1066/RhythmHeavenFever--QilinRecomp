@@ -20,6 +20,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Android: the buttons on the screen are large enough to hit in half a phone's screen, on a phone held upright and on small phones. In a narrow window -, HOME and + are at the top left, above the arrows.
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
 - Android: "Remove the game" asks you to leave the game first while it is still running.
+- Windows: a disc folder very deep inside others (paths of more than 260 characters) can be built and played. The build ended with "not a regular DOL file".
+- When the disc's main.dol can't be read, the launcher says why: another program may have it open, or it isn't yours to read.
 
 ## [0.23.1] - 2026-12-25
 

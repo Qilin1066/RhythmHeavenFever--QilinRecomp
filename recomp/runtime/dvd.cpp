@@ -207,14 +207,15 @@ struct Plan {
 
 // The host file of a disc path: as extracted (fst_host_path: a Shift-JIS name's bytes as %XX);
 // for a name with such bytes that isn't there, as the path's bytes (a folder another tool
-// extracted, in the system's code page), as before.
+// extracted, in the system's code page), as before. With the system's separators: a disc folder
+// given as \\?\C:\... (the launcher does so for one very deep in others) takes no '/'.
 std::filesystem::path host_file(const std::filesystem::path& assets, const std::string& path) {
     const std::string escaped = qilin::fst_host_path(path);
-    if (escaped == path) return assets / std::filesystem::path(path);
+    if (escaped == path) return assets / std::filesystem::path(path).make_preferred();
     std::error_code ec;
-    std::filesystem::path p = assets / std::filesystem::path(escaped);
+    std::filesystem::path p = assets / std::filesystem::path(escaped).make_preferred();
     if (std::filesystem::exists(p, ec)) return p;
-    return assets / std::filesystem::path(path);
+    return assets / std::filesystem::path(path).make_preferred();
 }
 
 void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {

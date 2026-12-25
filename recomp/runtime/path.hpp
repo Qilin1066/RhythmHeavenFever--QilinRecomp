@@ -115,9 +115,11 @@ inline std::string valid_utf8(std::string_view text) {
     return out;
 }
 
+// On Windows with '\' between the folders: in a \\?\C:\... path, as the launcher names a folder very deep in others,
+// '/' separates nothing and the file isn't found. (Text joined to a path with a '/' in it goes through here too.)
 inline std::filesystem::path native_path(std::string_view text) {
 #if defined(_WIN32)
-    return std::filesystem::path(utf8_to_utf16<wchar_t>(text));
+    return std::filesystem::path(utf8_to_utf16<wchar_t>(text)).make_preferred();
 #else
     return std::filesystem::path(std::string(text));  // (the bytes as they are: any name the system holds)
 #endif
@@ -130,4 +132,13 @@ inline std::string utf8_path(const std::filesystem::path& path) {
 #endif
 }
 
+// The path without "." and "..", except one in Windows' form without the length limit (\\?\C:\...), as the launcher
+// names a folder very deep in others: that stays as it is. libc++, which the downloads are built with, takes its
+// beginning for another drive's name and drops it, and "C:folder" is not the same place.
+inline std::filesystem::path normal_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    if (path.native().starts_with(L"\\\\?\\")) return path;
+#endif
+    return path.lexically_normal();
+}
 } // namespace qilin

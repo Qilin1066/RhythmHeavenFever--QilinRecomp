@@ -1,5 +1,6 @@
 // The disc's reads (dvd.cpp) on a synthetic extracted disc: no game files.
 #include "../runtime/dvd.cpp"
+#include "deep_folder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <random>
 #include <string>
 #include <system_error>
@@ -121,6 +123,34 @@ int main() {
     check(!rename_error && !qilin::rt::open_disc(root) && qilin::rt::disc_fst_size() == fst.size(), "a disc without its files folder is rejected");
     fs::rename(root / "files-gone", root / "files", rename_error);
     check(!rename_error && qilin::rt::open_disc(root), "the disc opens again with its files folder back");
+
+    // A disc very deep in folders, as the launcher names one on Windows (\\?\C:\...): a file in a
+    // folder of the disc is found, one whose name isn't ASCII too.
+    {
+        const auto saved = qilin::rt::disc;
+        const deep::Folder far_down("qilin-dvd-test");
+        const fs::path deep_disc = far_down.path / "disc";
+        fs::create_directories(deep_disc / "sys");
+        fs::create_directories(deep_disc / "files" / "d");
+        std::vector<uint8_t> table(4 * 12 + 16, 0);
+        table[0] = 1;
+        put32(table, 8, 4);
+        put32(table, 12, 0x01000000), put32(table, 20, 4);  // d/
+        put32(table, 24, 2), put32(table, 28, 0x40 >> 2), put32(table, 32, 5);
+        put32(table, 36, 8), put32(table, 40, 0x48 >> 2), put32(table, 44, 5);
+        std::memcpy(table.data() + 48, "d\0a.dat\0\x83" "b.dat\0", 15);
+        std::ofstream(deep_disc / "sys" / "fst.bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(table.data()), std::streamsize(table.size()));
+        std::ofstream(deep_disc / "files" / "d" / "a.dat", std::ios::binary) << "AAAAA";
+        std::ofstream(deep_disc / "files" / "d" / "%83b.dat", std::ios::binary) << "BBBBB";
+        check(qilin::rt::open_disc(deep_disc), "a disc very deep in folders opens");
+        const auto text = [](size_t entry) {
+            std::ifstream f(qilin::rt::host_file(qilin::rt::disc.assets, qilin::rt::disc.entries[entry].path), std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(f), {});
+        };
+        check(qilin::rt::disc.entries.size() == 4 && text(2) == "AAAAA" && text(3) == "BBBBB", "and so do the files in its folders");
+        qilin::rt::disc = saved;
+    }
 
     // The SDK's path lookup: a '/' after a '/' goes back to the root; a component before a '/'
     // names a directory (a file of that name is passed over).
