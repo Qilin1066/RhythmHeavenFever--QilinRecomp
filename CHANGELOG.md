@@ -15,12 +15,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
 - The downloads carry the full texts of the Vulkan headers' licences.
 - Android: a phone whose battery ends, or that restarts, just after the game was built or copied no longer leaves half a game that counts as ready and ends as it starts. Choosing the same disc again didn't help, and clearing the app lost the saves. The app now sees that the game isn't whole and offers to build it.
-- Android: "Remove the game" on the start screen takes the disc's copy and the built game off the phone and leaves your saves. Choose your disc again to have it built from the start.
+- Android: "Remove the game" on the start screen takes the disc's copy and the built game off the phone and leaves your saves. Leave the game first if it is running. Choose your disc again to have it built from the start.
 - Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
 - Android: when the app was closed or the phone restarted in the middle of a copy or a build, the app says so the next time you open it, and what to do.
 - Android: the buttons on the screen are large enough to hit in half a phone's screen, on a phone held upright and on small phones. In a narrow window -, HOME and + are at the top left, above the arrows.
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
-- Android: "Remove the game" asks you to leave the game first while it is still running.
 - Windows: a disc folder very deep inside others (paths of more than 260 characters) can be built and played. The build ended with "not a regular DOL file".
 - When the disc's main.dol can't be read, the launcher says why: another program may have it open, or it isn't yours to read.
 
