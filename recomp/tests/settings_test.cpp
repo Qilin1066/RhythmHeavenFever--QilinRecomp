@@ -140,14 +140,14 @@ void new_settings() {
     };
     std::vector<std::string> problems;
     const Settings usual;
-    check(!usual.pause_unfocused && !usual.pause_asleep && !usual.pause_on_disconnect && usual.window_width == 0 && usual.window_x == Settings::kCentred,
+    check(!usual.pause_unfocused && usual.pause_asleep && !usual.pause_on_disconnect && usual.window_width == 0 && usual.window_x == Settings::kCentred,
           "an existing player's file without the new settings plays as before");
     Settings s;
     s.window_width = 1281, s.window_height = 721, s.window_x = -1500, s.window_y = 40;
-    s.window_maximized = s.pause_unfocused = s.pause_asleep = s.pause_on_disconnect = true;
+    s.window_maximized = s.pause_unfocused = s.pause_on_disconnect = true, s.pause_asleep = false;
     const Settings back = read(qilin::rt::settings_text(s), problems);
     check(problems.empty() && back.window_width == 1281 && back.window_height == 721 && back.window_x == -1500 && back.window_y == 40 &&
-              back.window_maximized && back.pause_unfocused && back.pause_asleep && back.pause_on_disconnect,
+              back.window_maximized && back.pause_unfocused && !back.pause_asleep && back.pause_on_disconnect,
           "the window's place and the pauses come back from the file");
     const Settings centred = read(qilin::rt::settings_text(usual), problems);
     check(problems.empty() && centred.window_x == Settings::kCentred && centred.window_y == Settings::kCentred, "center comes back as center");

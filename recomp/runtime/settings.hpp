@@ -134,7 +134,7 @@ struct Settings {
     int window_x = kCentred, window_y = kCentred;
     bool window_maximized = false;
     bool pause_unfocused = false;     // the game stands still while another window has the focus
-    bool pause_asleep = false;        // the settings menu opens when the computer has slept
+    bool pause_asleep = true;         // the settings menu opens when the computer has slept
     // [audio]
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
     // Windows defaults to shared output with extra queue headroom for scheduling stalls.

@@ -184,7 +184,7 @@ The five latest previous copies of each save are kept in `save-backups/` in the 
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 | `window_width`, `window_height`, `window_x`, `window_y`, `window_maximized` | the window as you last left it (`0` and `center`: the largest whole multiple that fits, in the middle) |
 | `pause_unfocused` | `true`: the game stands still while another window has the focus |
-| `pause_asleep` | `true`: the settings menu opens when the computer has slept |
+| `pause_asleep` | `true` (as it comes): the settings menu opens when the computer has slept |
 
 `[audio]` holds `volume` (0 to 100), `latency_ms` (55 ms on Windows by default, 10 ms elsewhere), `exclusive` (off by default, only available for the Windows default device), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play), `pause_on_disconnect` (`true`: the settings menu opens when a controller that plays is disconnected) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
