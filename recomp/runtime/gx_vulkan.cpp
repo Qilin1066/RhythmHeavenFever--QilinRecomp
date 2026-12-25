@@ -3944,7 +3944,7 @@ void finish_frame(Frame& f) {
     } else {
         const uint64_t now = steady_ms();
         said = g.watch.missed(now, missed);
-        if (const unsigned times = g.watch.remake(now)) {
+        if ([[maybe_unused]] const unsigned times = g.watch.remake(now)) {
             g.resized = true;
 #if !defined(__APPLE__)  // (a view's layer there: recreate_surface can't make it)
             if (times >= 2 && (flags & SDL_WINDOW_INPUT_FOCUS)) g.surface_lost = true;
