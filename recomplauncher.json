@@ -31,6 +31,18 @@
           "type": "file",
           "extensions": ["dol"]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Rhythm Heaven Fever (USA)",
+          "size": 4699979776,
+          "crc32": "027faf58"
+        },
+        {
+          "name": "Beat the Beat - Rhythm Paradise (Europe, Australia) (En,Fr,De,Es,It)",
+          "size": 4699979776,
+          "crc32": "4f13a2d5"
+        }
       ]
     },
     {
