@@ -23,6 +23,7 @@
 #include "file_worker.hpp"
 #include "folder_url.hpp"
 #include "gx_vulkan.hpp"
+#include "held_save.hpp"
 #include "host.hpp"
 #include "machine.hpp"
 #include "nand.hpp"
@@ -528,6 +529,7 @@ void Menu::tick() {
         banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
         banner_until_ = SDL_GetTicks() + kBannerMs;
     }
+    if (std::string note = qilin::saves::unread_saves().take_note(); !note.empty()) show_banner(std::move(note));  // a save another program holds
     for (std::string& note : qilin::host::file_writes().take_notes()) {  // an F9 capture written (or not) on the file thread
         banner_ = std::move(note);
         banner_until_ = SDL_GetTicks() + kBannerMs;
@@ -641,8 +643,8 @@ void Menu::request_capture() {
 
 void Menu::show_banner(std::string text) {
     std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
+    banner_until_ = SDL_GetTicks() + std::max<uint64_t>(kBannerMs, text.size() * 60);  // (a long one: the time to read it)
     banner_ = std::move(text);
-    banner_until_ = SDL_GetTicks() + kBannerMs;
 }
 
 // F12: the next picture the game shows (with the menu open, the one it is paused on), at the size it
@@ -805,7 +807,9 @@ void Menu::build_hint() {
     ImGui::Begin("##hint", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));  // (a long banner, in a small window)
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
+    ImGui::PopTextWrapPos();
     // The settings file's problems for the hint's time only: under every later banner (an F9
     // capture's name, a failed save) they came back, the whole list again each time.
     if (hint_)

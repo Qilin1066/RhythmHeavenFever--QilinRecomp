@@ -130,6 +130,36 @@ int main() {
     poke_string(name, "save.dat");
     check(call(qilin_native_NANDCreate, name) == -6 && fs::file_size(home / "save.dat") == 5,
           "a duplicate create preserves the existing save's bytes");
+#if defined(_WIN32)
+    {   // A save another program holds without sharing it (a virus scanner, a cloud folder) is waited for;
+        // held for longer it is refused, and neither written nor deleted before the game has read it.
+        const fs::path save = home / "save.dat";
+        const auto hold = [&] { return CreateFileW(save.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr); };
+        HANDLE held = hold();
+        check(held != INVALID_HANDLE_VALUE, "the save held as a scanner would");
+        std::thread release([held] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CloseHandle(held);
+        });
+        check(call(qilin_native_NANDOpen, name, info, 1) == 0, "an open waits for a save held a moment");
+        release.join();
+        check(call(qilin_native_NANDClose, info) == 0 && qilin::saves::unread_saves().take_note().empty(), "nothing is said of a moment's hold");
+        qilin::saves::held_wait_ms = 50;
+        held = hold();
+        check(call(qilin_native_NANDOpen, name, info, 1) == -1, "a save held for longer is ACCESS, not missing");
+        check(qilin::saves::unread_saves().take_note().find("save.dat") != std::string::npos, "the player is told which save is held");
+        CloseHandle(held);
+        check(call(qilin_native_NANDDelete, name) == -1 && call(qilin_native_NANDOpen, name, info, 2) == -1 && fs::file_size(save) == 5,
+              "a save the game couldn't read isn't deleted or written");
+        check(!qilin::saves::unread_saves().take_note().empty(), "the player is told that it wasn't saved");
+        check(call(qilin_native_NANDOpen, name, info, 3) == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == -1 &&
+                  call(qilin_native_NANDRead, info, buffer, 5) == 5 && call(qilin_native_NANDSeek, info, 0, 0) == 0 &&
+                  call(qilin_native_NANDWrite, info, buffer, 5) == 5 && call(qilin_native_NANDClose, info) == 0,
+              "once read it is the game's to write again");
+        (void)qilin::saves::unread_saves().take_note();
+        qilin::saves::held_wait_ms = 2000;
+    }
+#endif
     poke_string(name, "created.dat");
     check(call(qilin_native_NANDCreate, name) == 0 && fs::is_regular_file(home / "created.dat") &&
               fs::file_size(home / "created.dat") == 0,

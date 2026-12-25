@@ -40,6 +40,7 @@
 #include "blocking.hpp"
 #include "coherence.hpp"
 #include "file_worker.hpp"
+#include "held_save.hpp"
 #include "interrupts.hpp"
 #include "machine.hpp"
 #include "native.hpp"
@@ -413,6 +414,7 @@ Plan plan_read(Context& c) {
     plan.work = [f, got, result = plan.result] {
         if ((f->mode & kModeWrite) && !position_for_read(f->stream)) return;
         *result = nand_read(f->stream, got->data(), static_cast<uint32_t>(got->size()));
+        if (*result >= 0) saves::unread_saves().read(f->path);
         // A failed read is said by its result alone: the stream is cleared, so it doesn't later count
         // as a failed write and drop, at the close, what the game wrote (only NANDWrite's failures do).
         if (*result < 0) f->stream.clear();
@@ -440,6 +442,10 @@ Plan plan_write(Context& c) {
         // The file as it was goes to the save history first (save_history.hpp), once for each opening;
         // a file that can't be kept isn't written.
         if (!f->written) {
+            if (saves::unread_saves().refuses(f->path)) {  // (not before the game has read it: held_save.hpp)
+                *result = kAccess;
+                return;
+            }
             std::string error;
             if (!keep_before_change(nand.root, f->path, error)) {
                 // A full disk is the console's MAXBLOCKS (the game says the flash is full); it was ACCESS.
@@ -763,6 +769,7 @@ int32_t move_into(const std::filesystem::path& from, const std::filesystem::path
     if (from_kind == Kind::error || dir_kind == Kind::error) return kUnknown;
     if (from_kind == Kind::missing || dir_kind != Kind::dir) return kNoExists;
     if (holds_open_file(from)) return kOpenFd;
+    if (saves::unread_saves().refuses(from)) return kAccess;
     const std::filesystem::path to = dir / from.filename();
     if (const Kind to_kind = kind_of(to); to_kind != Kind::missing) return to_kind == Kind::error ? kUnknown : kExists;
     // On the disk before the game hears it: the move is the save's last step
@@ -801,19 +808,38 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
     if (mode & kModeRead) m |= std::ios::in;
     if (mode & kModeWrite) m |= std::ios::out | std::ios::in;
     std::filesystem::path stage;
+    // A save another program holds for a moment is waited for (on the commit thread, the game's
+    // thread asleep), and one held for longer isn't written or deleted before the game has read it:
+    // told ACCESS at once, the game may take its save for damaged and make a new one.
+    bool held = false;
+    const auto refused = [&] {
+        if (held && (mode & kModeRead)) saves::unread_saves().add(p);
+        else if (held) saves::unread_saves().not_written(p);
+        return kAccess;
+    };
     if (mode & kModeWrite) {
+        if (!(mode & kModeRead) && saves::unread_saves().refuses(p)) return kAccess;
         // A file the host won't let be written (read-only, another program's) is refused at the
         // open (ACCESS), as before, not at the close; then the copy that is written (kStagePrefix).
-        if (std::fstream probe(p, m); !probe) return kAccess;
+        if (!saves::open_waiting(p, true, &held, [&] { return std::fstream(p, m).is_open(); })) return refused();
         std::error_code ec;
-        stage = stage_copy(p, ec);
+        const bool copied = saves::open_waiting(p, false, &held, [&] {
+            stage = stage_copy(p, ec);
+            return !stage.empty() || host_error(ec) == kMaxBlocks;  // (a full disk: no second try)
+        });
+        if (!copied && held) return refused();
         if (stage.empty()) {
             std::fprintf(stderr, "qilin_run: NAND: %s can't be opened for writing (%s)\n", qilin::utf8_path(p).c_str(), ec.message().c_str());
             return host_error(ec);
         }
     }
     OpenFile& f = g_open[fi];
-    f.stream.open(stage.empty() ? p : stage, m);
+    const std::filesystem::path& opened = stage.empty() ? p : stage;
+    (void)saves::open_waiting(opened, (mode & kModeWrite) != 0, &held, [&] {
+        f.stream.clear();
+        f.stream.open(opened, m);
+        return f.stream.is_open();
+    });
     f.mode = mode;
     f.path = p;
     f.stage = stage;
@@ -821,7 +847,7 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
         g_open.erase(fi);
         std::error_code ec;
         if (!stage.empty()) std::filesystem::remove(stage, ec);
-        return kAccess;
+        return refused();
     }
     return kOk;
 }
@@ -904,6 +930,7 @@ int32_t delete_path(const std::filesystem::path& p) {
     if (kind == Kind::error) return kUnknown;
     if (kind == Kind::missing) return kNoExists;
     if (holds_open_file(p)) return kOpenFd;
+    if (saves::unread_saves().refuses(p)) return kAccess;  // (a save the game was told it can't open: held_save.hpp)
     if (std::string error; !keep_before_change(nand.root, p, error) && host_error(keep_before_change_error()) != kMaxBlocks) {
         // What is deleted goes to the save history first; what can't be kept isn't deleted. On a
         // full disk it is deleted all the same, said (a delete frees room on the console, and the

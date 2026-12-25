@@ -2,6 +2,7 @@
 // (rp/src/save_history.cpp) for this runtime's NAND. Runtime code: no
 // std::format.
 #include "save_history.hpp"
+#include "held_save.hpp"
 #include "path.hpp"
 #include "settings.hpp"
 #include <utility>
@@ -146,7 +147,12 @@ bool plain_path(const fs::path& root, const fs::path& relative, bool links = fal
 }
 bool copy_flushed(const fs::path& from, const fs::path& to, std::string& error) {
     std::error_code ec;
-    fs::copy_file(from, to, fs::copy_options::none, ec);
+    bool held = false;  // (another program's, for a moment: waited for)
+    (void)qilin::saves::open_waiting(from, false, &held, [&] {
+        fs::copy_file(from, to, fs::copy_options::none, ec);
+        return !ec || no_space(ec) || ec == std::errc::file_exists;
+    });
+    if (held) qilin::saves::unread_saves().not_written(from);
     if (ec) return fail(error, "cannot copy save", ec);
     // The copy is this program's to flush, whatever the save's own permissions: a read-only save (or
     // backup) was copied read-only and couldn't be opened to flush, so it could be neither kept (nor
