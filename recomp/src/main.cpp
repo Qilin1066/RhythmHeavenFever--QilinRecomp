@@ -506,9 +506,9 @@ int cmd_lift(const Args& a) {
         std::string problems = verify_build(*build, dol, {address_of("OSInit"), address_of("__init_user"), address_of("main")});
         if (problems.ends_with('\n')) problems.pop_back();
         if (!problems.empty())
-            throw Failure{std::format("{} ({}) is unchecked, and its description doesn't match this main.dol:\n{}", build->title,
+            throw Failure{std::format("{} ({}) isn't officially supported, and its description doesn't match this main.dol:\n{}", build->title,
                                       build->disc_id, problems)};
-        std::println("{} ({}): unchecked ({}); start-up checked against its code", build->title, build->disc_id, build->source);
+        std::println("{} ({}): not officially supported ({}); start-up checked against its code", build->title, build->disc_id, build->source);
     }
     std::string natives = banner + "#include \"functions.hpp\"\n#include \"native.hpp\"\n\nnamespace qilin::gen {\n";
     std::string native_table = "}  // namespace qilin::gen\n\nnamespace qilin::rt {\nextern const NativeEntry g_natives[] = {\n";

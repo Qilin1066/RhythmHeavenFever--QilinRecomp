@@ -304,7 +304,7 @@ int main(int argc, char** argv) {
     }
     if (!build->checked())
         std::fprintf(stderr,
-                     "qilin_run: %.*s (%.*s) is unchecked (%.*s; main.dol SHA-256 %s): anything its description gets wrong "
+                     "qilin_run: %.*s (%.*s) isn't officially supported (%.*s; main.dol SHA-256 %s): anything its description gets wrong "
                      "stops with a message\n",
                      int(build->title.size()), build->title.data(), int(build->disc_id.size()), build->disc_id.data(),
                      int(build->source.size()), build->source.data(), dol->sha256.c_str());

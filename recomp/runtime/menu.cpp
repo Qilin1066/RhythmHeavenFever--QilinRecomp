@@ -1344,7 +1344,7 @@ void Menu::game_page() {
     if (ImGui::SliderInt("Pointer sensitivity", &dpd, 1, 5, "%d", ImGuiSliderFlags_AlwaysClamp)) s.dpd_sensitivity = uint8_t(dpd);
     // Kept for the game's own screens that show them, but nothing plays or points yet: said,
     // rather than a control that looks as if it does something.
-    ImGui::TextDisabled("The pointer isn't played yet: these two only change what the game's settings read.");
+    ImGui::TextDisabled("The pointer isn't supported yet: these two only change what the game's settings read.");
     int speaker = std::clamp(int(s.speaker_volume), 0, 127);
     if (ImGui::SliderInt("Wii Remote speaker volume", &speaker, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speaker_volume = uint8_t(speaker);
     ImGui::TextDisabled("The remote's speaker plays through the game's sound output (QILIN_REMOTE_SPEAKER=0 turns it off).");

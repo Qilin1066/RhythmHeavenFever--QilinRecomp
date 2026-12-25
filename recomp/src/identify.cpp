@@ -523,8 +523,8 @@ Identity identify(const fs::path& input, std::string_view want, std::span<const 
     }
     if (revision && *revision != build->revision) {
         i.version = std::to_string(*revision);
-        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly. The port can build it; "
-                                "the rest of this revision's disc data is untested.", build->title, build->disc_id, *revision, build->revision);
+        i.message = std::format("This is {}, disc {} revision {}. Its main.dol matches revision {} exactly, "
+                                "so the port can build it.", build->title, build->disc_id, *revision, build->revision);
         return i;
     }
     i.message = "This is " + describe(*build) + ": the right disc.";
