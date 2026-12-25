@@ -33,7 +33,7 @@ namespace {
 using namespace qilin::rt;
 
 constexpr unsigned kChannels = host::kRemoteChannels;
-constexpr int32_t kErrNoController = -1;
+constexpr int32_t kErrNoController = -1, kErrNotReady = -2;
 constexpr uint32_t kStateSetup = 3;  // WPADGetStatus: ready (KPADInitEx tests for it)
 // How often a remote reports. TO CONFIRM against the console: the game
 // timestamps samples, so this matters for rhythm timing.
@@ -249,6 +249,37 @@ QILIN_NATIVE(WPADIsUsedCallbackByKPAD) { c.r[3] = wpad.by_kpad ? 1 : 0; }
 QILIN_NATIVE(WPADiGetMplsStatus) {
     channel(c);
     c.r[3] = 0;
+}
+// The Balance Board and MotionPlus, for what the game may ask of them all the same (KPAD's own paths
+// do): neither is there, and the calls say so, where each stopped the game when first reached.
+// WBC: the discs of this game hold the library's version for no board, whose calls do nothing but
+// return these.
+QILIN_NATIVE_OPTIONAL(WBCSetupCalibration) { c.r[3] = 0; }
+QILIN_NATIVE_OPTIONAL(WBCGetCalibrationStatus) { c.r[3] = 0; }
+QILIN_NATIVE_OPTIONAL(WBCGetBatteryLevel) { c.r[3] = 0; }
+QILIN_NATIVE_OPTIONAL(WBCRead) { c.r[3] = static_cast<uint32_t>(-1); }
+QILIN_NATIVE_OPTIONAL(WBCSetZEROPoint) { c.r[3] = static_cast<uint32_t>(-1); }
+QILIN_NATIVE_OPTIONAL(WBCGetTGCWeight) { c.r[3] = static_cast<uint32_t>(-1); }
+// WPADControlBLC and WPADiControlMpls(chan, command, callback): the remote has no such extension
+// (not ready), or there is no remote. The callback is called at once with the error, then it is returned.
+void control_no_extension(Context& c) {
+    const uint32_t ch = channel(c), cb = c.r[5];
+    const uint32_t result = static_cast<uint32_t>(wpad.connected[ch] ? kErrNotReady : kErrNoController);
+    if (cb) call_back(c, cb, ch, result);
+    c.r[3] = result;
+}
+QILIN_NATIVE_OPTIONAL(WPADControlBLC) { control_no_extension(c); }
+QILIN_NATIVE_OPTIONAL(WPADiControlMpls) { control_no_extension(c); }
+// WPADiGetMplsCalibration(chan, gyro, accelerometer): two records of 28 bytes, zero on a channel never
+// calibrated; written only where both are asked for.
+QILIN_NATIVE_OPTIONAL(WPADiGetMplsCalibration) {
+    channel(c);
+    const uint32_t gyro = c.r[4], accelerometer = c.r[5];
+    if (!gyro || !accelerometer) return;
+    constexpr uint32_t kBytes = 28;
+    require_guest_range(gyro, kBytes, c.lr - 4, "WPADiGetMplsCalibration's gyro record");
+    require_guest_range(accelerometer, kBytes, c.lr - 4, "WPADiGetMplsCalibration's accelerometer record");
+    for (uint32_t at = 0; at < kBytes; at += 4) poke32(gyro + at, 0), poke32(accelerometer + at, 0);
 }
 // WPADProbe(chan, u32* type): whether a remote is there and what kind (a
 // core remote, no extension); WPAD_ERR_NO_CONTROLLER if none is. The type is

@@ -35,6 +35,7 @@ void deliver(Context& c) {
 
 namespace qilin::rt {
 NativeRegistration::NativeRegistration(const char*, Fn, std::initializer_list<uint32_t>) {}
+NativeRegistration::NativeRegistration(Optional, const char*, Fn) {}
 const Symbol* symbol_at(uint32_t) { return nullptr; }
 void call_guest(Context& c, uint32_t fn) { events.push_back({fn, c.r[3], c.r[4]}); }
 Stats& stats() {
@@ -594,6 +595,39 @@ int main() {
         }
         check(stopped, "speaker: stream data running out of guest memory stops");
         control(kSpeakerOff);
+    }
+    {
+        // The Balance Board and MotionPlus: neither is there, said the way the SDK says it.
+        const auto answer = [&](Fn fn) {
+            c.r[3] = 0, c.r[4] = 0x80000300u, c.r[5] = 0;
+            fn(c);
+            return static_cast<int32_t>(c.r[3]);
+        };
+        check(answer(qilin_native_WBCSetupCalibration) == 0 && answer(qilin_native_WBCGetCalibrationStatus) == 0 &&
+                  answer(qilin_native_WBCGetBatteryLevel) == 0 && answer(qilin_native_WBCRead) == -1 && answer(qilin_native_WBCSetZEROPoint) == -1 &&
+                  answer(qilin_native_WBCGetTGCWeight) == -1,
+              "no Balance Board: its calls answer as the library for none does");
+        for (const Fn fn : {Fn(qilin_native_WPADControlBLC), Fn(qilin_native_WPADiControlMpls)}) {
+            constexpr uint32_t done_cb = 9, not_ready = static_cast<uint32_t>(kErrNotReady);
+            events.clear();
+            c.r[3] = 0, c.r[4] = 1, c.r[5] = done_cb;
+            fn(c);
+            check(c.r[3] == not_ready && events == std::vector<Event>{{done_cb, 0, not_ready}}, "a remote without the extension: not ready, by its callback too");
+            events.clear();
+            c.r[3] = 2, c.r[5] = done_cb;
+            fn(c);
+            check(c.r[3] == absent && events == std::vector<Event>{{done_cb, 2, absent}}, "no remote: no controller");
+        }
+        constexpr uint32_t gyro = 0x80000400u, accelerometer = 0x80000420u;
+        for (uint32_t at = 0; at < 0x40; ++at) poke8(gyro + at, 0xFF);
+        c.r[3] = 0, c.r[4] = gyro, c.r[5] = 0;
+        qilin_native_WPADiGetMplsCalibration(c);
+        check(peek32(gyro) == 0xFFFFFFFFu, "MotionPlus' calibration: nothing written without both records");
+        c.r[3] = 0, c.r[4] = gyro, c.r[5] = accelerometer;
+        qilin_native_WPADiGetMplsCalibration(c);
+        check(peek32(gyro) == 0 && peek32(gyro + 24) == 0 && peek32(gyro + 28) == 0xFFFFFFFFu && peek32(accelerometer + 24) == 0 &&
+                  peek32(accelerometer + 28) == 0xFFFFFFFFu,
+              "28 bytes of each are zero");
     }
     {
         // The game's buffers are checked before they are written.
