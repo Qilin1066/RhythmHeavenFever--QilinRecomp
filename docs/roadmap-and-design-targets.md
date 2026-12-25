@@ -72,3 +72,21 @@ All enhancements live behind a settings file with presets, e.g.:
 7. **Widescreen 16:9 → 21:9:** Hor+ projection, layout panes re-anchored, pillarboxing where a scene can't widen.
 8. **High refresh rate:** investigate the game's tick model first. A rhythm engine is usually driven by the audio clock or a fixed tick, which decides whether higher refresh rates need interpolation or just pacing.
 9. **Extras:** texture replacement packs (hash on upload), etc.
+
+## Looked at and left for later
+From comparing the eighteen sister ports in December 2026: what they have that this one doesn't yet, and what it takes.
+
+- **Recovery from a lost graphics device:** the game ends with a message. `gx_vulkan.cpp` keeps its state in globals; it has to be gathered so that it can be made a second time.
+- **Waiting for the present** (present ids, `vkWaitForPresentKHR`) for less lag: the render thread's present times steer the game's clock, so it has to be measured with a disc and several displays.
+- **Vsync switched without a new swapchain** (switchable present modes): it saves one hitch when the setting changes.
+- **Touch controls on the iPad:** the Android overlay is Java; the same layout would be drawn by the menu's library. **Arranging the Android buttons by finger**, and **removing the game's files on the phone** while the saves stay.
+- **The menu, and the Android app's screens, in the player's language.**
+- **Brightness, contrast, gamma, saturation and a colour-blindness aid** (a term in the last pass, a shader to compile); **night mode and balance** for the sound (mono is the console's own setting).
+- **A second copy of the settings** at each good start, read when the file is damaged (writes are atomic already), and **a word at the next start** outside Windows that the last one crashed.
+- **The host's call stack** in a crash report, beside the guest's, which is there.
+- **The game's power callback when the window closes:** its saves under way are finished today; whether its own power-off path ends cleanly can only be seen with a disc.
+- **`fmadds` rounded once:** the lifted code rounds to double, then to single, as the Unicorn model it is checked against. The console rounds once; they differ where the double lies exactly between two singles, one case in hundreds of millions. To settle on hardware or in Dolphin.
+- **`frsqrte` and `fres` from the console's tables:** the approximation was chosen on 2026-11-19; the difftests need a disc.
+- **Lighter headers for the lifted code, and compares that prove XER's SO is clear:** both change every lifted file; to measure with a disc.
+- **Discs inside .zip and .7z files,** in the recompiler and the launcher's file filter together.
+- **A ThreadSanitizer job in CI** for the clock, scheduler and worker tests.
