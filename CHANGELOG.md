@@ -19,6 +19,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Android: when the app was closed or the phone restarted in the middle of a copy or a build, the app says so the next time you open it, and what to do.
 - Android: the buttons on the screen are large enough to hit in half a phone's screen, on a phone held upright and on small phones. In a narrow window -, HOME and + are at the top left, above the arrows.
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
+- Android: "Remove the game" asks you to leave the game first while it is still running.
 
 ## [0.23.1] - 2026-12-25
 

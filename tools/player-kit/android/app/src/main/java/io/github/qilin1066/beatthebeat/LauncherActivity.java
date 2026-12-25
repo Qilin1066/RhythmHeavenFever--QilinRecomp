@@ -2,6 +2,7 @@ package io.github.qilin1066.beatthebeat;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.ActivityNotFoundException;
@@ -31,6 +32,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 
 // The start screen: the extracted disc is chosen (the same folder the PC
 // built the app from) and copied into the app's files, where the game reads
@@ -191,15 +193,19 @@ public final class LauncherActivity extends Activity {
                 .setType("application/zip").addCategory(Intent.CATEGORY_OPENABLE), IMPORT_SAVES))
             .show());
         remove = new Button(this); remove.setText("Remove the game"); remove.setAllCaps(false); view.addView(remove);
-        remove.setOnClickListener(v -> new AlertDialog.Builder(this).setTitle("Remove the game?")
-            .setMessage("This removes the app's copy of your disc" + (DeviceBuild.installed(this) ? " and the game built from it" : "")
-                + ", and frees their space. Your saves stay. To play again, choose your game again"
-                + (DeviceBuild.installed(this) ? " and build it" : "") + ". Close the game first if it is still open.")
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Remove", (dialog, which) -> start("Removing the game…", false, "Could not remove the game", null, app -> {
-                DeviceBuild.removeGame(app, importDestination(app), STAGING);
-                return new String[] { "Game removed", "Your saves are still here." };
-            })).show());
+        remove.setOnClickListener(v -> {
+            // (Its disc went from under it.)
+            if (gameRunning()) { message("The game is running", "Leave the game first, then remove it."); return; }
+            new AlertDialog.Builder(this).setTitle("Remove the game?")
+                .setMessage("This removes the app's copy of your disc" + (DeviceBuild.installed(this) ? " and the game built from it" : "")
+                    + ", and frees their space. Your saves stay. To play again, choose your game again"
+                    + (DeviceBuild.installed(this) ? " and build it" : "") + ".")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Remove", (dialog, which) -> start("Removing the game…", false, "Could not remove the game", null, app -> {
+                    DeviceBuild.removeGame(app, importDestination(app), STAGING);
+                    return new String[] { "Game removed", "Your saves are still here." };
+                })).show();
+        });
         scroll = new android.widget.ScrollView(this);
         scroll.addView(view); setContentView(scroll);
         // From Android 15 the screen reaches under the system's bars: the title was under the clock, and the last button
@@ -416,6 +422,14 @@ public final class LauncherActivity extends Activity {
     private static void letGo(Context app) {
         for (UriPermission kept : app.getContentResolver().getPersistedUriPermissions())
             app.getContentResolver().releasePersistableUriPermission(kept.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+    // The game's own process, there until it is left.
+    private boolean gameRunning() {
+        List<ActivityManager.RunningAppProcessInfo> all = getSystemService(ActivityManager.class).getRunningAppProcesses();
+        if (all != null)
+            for (ActivityManager.RunningAppProcessInfo process : all)
+                if (process.processName.endsWith(":game")) return true;
+        return false;
     }
     private void message(String title, String text) {
         // The player may have left the screen while the work ran: a dialog on a finished
