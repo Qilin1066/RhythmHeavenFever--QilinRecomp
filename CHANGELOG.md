@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-25
+
 - Android: importing saves puts back as many of your saves as it can when it fails half-way, and a folder where a save belongs is left alone.
 - Saves: a full disk no longer stops the copies of older saves being kept: the oldest make room.
 - Starting the game again (a reset, a change of settings) also works from a long path on a network folder.
