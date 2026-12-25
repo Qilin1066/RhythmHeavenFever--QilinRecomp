@@ -991,15 +991,24 @@ qilin_tool(qilin_touch_test)
 add_test(NAME qilin_touch_test COMMAND qilin_touch_test)
 # The Android overlay's own pointer model (TouchLayout.java) on a desktop JVM, where there is one.
 find_package(Python3 COMPONENTS Interpreter QUIET)
+# GitHub's runners put an older Java first and name a 17 in JAVA_HOME_17_X64 (or _ARM64): FindJava looks at JAVA_HOME first.
+foreach(home "$ENV{JAVA_HOME_17_X64}" "$ENV{JAVA_HOME_17_ARM64}")
+    if(home AND NOT DEFINED Java_JAVAC_EXECUTABLE)
+        set(ENV{JAVA_HOME} "${home}")
+        break()
+    endif()
+endforeach()
 find_package(Java QUIET COMPONENTS Runtime Development)
 if(Python3_FOUND AND Java_FOUND)
     add_test(NAME qilin_android_touch_layout_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_touch_test.py
              --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
     # The app's own build of the game (DeviceBuild.java) with stand-ins for Android and the compilers: cut short, ended
-    # for memory, removed. Skipped where no C compiler is on the PATH.
-    add_test(NAME qilin_android_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_build_test.py
-             --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
-    set_tests_properties(qilin_android_build_test PROPERTIES SKIP_RETURN_CODE 77)
+    # for memory, removed. Skipped where no C compiler is on the PATH; the app's Java (List.of) needs 11 or later.
+    if(NOT Java_VERSION VERSION_LESS 11)
+        add_test(NAME qilin_android_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_build_test.py
+                 --java ${Java_JAVA_EXECUTABLE} --javac ${Java_JAVAC_EXECUTABLE})
+        set_tests_properties(qilin_android_build_test PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
     # The Android app's Java compiled against the SDK (ANDROID_HOME, or -DQILIN_ANDROID_SDK) with
     # SDL's Java, where SDL's sources were fetched: otherwise only CI's APK job compiles it.
     set(QILIN_ANDROID_SDK "$ENV{ANDROID_HOME}" CACHE PATH "Android SDK, for the app's Java compile test")
