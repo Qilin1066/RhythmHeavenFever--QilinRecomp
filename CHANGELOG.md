@@ -22,6 +22,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: a message about saves another program has in use names every one of them, and a save deep inside folders is waited for too.
 - Windows: a disc folder very deep inside others (paths of more than 260 characters) can be built and played. The build ended with "not a regular DOL file".
 - When the disc's main.dol can't be read, the launcher says why: another program may have it open, or it isn't yours to read.
+- Android: Play pressed right after leaving the game waits until the last game has ended, and then starts. The new game could end together with the old one.
+- Android: when the game is opened from the recent apps after it was removed, or after an update that needs a new build, the app's own screen comes up and says what to do. An error in Android's own words came up instead.
+- Android: when the device doesn't give the app its shared storage, the app says that your game is on it. It asked for the game again, as if you had never added it.
+- Android: when an SD card or a USB drive is taken out during a copy, the app says in plain words what to do.
 
 ## [0.23.1] - 2026-12-25
 

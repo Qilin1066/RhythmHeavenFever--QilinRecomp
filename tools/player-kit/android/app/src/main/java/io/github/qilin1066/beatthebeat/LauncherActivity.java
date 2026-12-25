@@ -137,7 +137,7 @@ public final class LauncherActivity extends Activity {
             if (work != null || leaving) return;
             if (DeviceBuild.ready(this)) {
                 leaving = true;
-                startActivity(new Intent(this, GameActivity.class));
+                startGame(80);
             } else buildGame();
         });
         stop = new Button(this); stop.setText("Stop"); stop.setAllCaps(false); view.addView(stop);
@@ -261,6 +261,7 @@ public final class LauncherActivity extends Activity {
         MAIN.postDelayed(this::tellGameExit, 1000);  // (Android notes a process's end a moment after it)
     }
     @Override protected void onPause() {
+        play.removeCallbacks(waiting);
         resumed = false;
         super.onPause();
     }
@@ -335,7 +336,7 @@ public final class LauncherActivity extends Activity {
         if (failed != null) android.util.Log.w("QilinLauncher", failure, failed);
         String[] text = failed == null ? said : stopped ? null
             // (An exception without a message, a NullPointerException, gave an empty dialog.)
-            : new String[] { failure, failed.getMessage() != null ? failed.getMessage() : failed.toString() };
+            : new String[] { failure, LostSource.is(failed) ? LostSource.TEXT : failed.getMessage() != null ? failed.getMessage() : failed.toString() };
         if (stoppable && !shown && !stopped)
             WorkService.done(app, failed != null ? text[0] : "Beat the Beat", failed != null ? text[1] : done);
         if (current == null || current.isFinishing()) {
@@ -383,6 +384,12 @@ public final class LauncherActivity extends Activity {
         return !DeviceBuild.installed(c) || game.isFile() && DeviceBuild.ready(c)
             ? game : DeviceBuild.log(c);
     }
+    // The game was built here and its disc's copy is on the shared storage, which Android doesn't give now. The app
+    // asked for the disc again, as if it had never been there.
+    private boolean storageAway() {
+        return getExternalFilesDir(null) == null && DeviceBuild.library(this).isFile();
+    }
+    static final String STORAGE_AWAY = "The device's storage isn't available right now, and the game is on it. If this stays so, restart the device.";
     private void update() {
         boolean busy = work != null;
         for (Button button : new Button[] { choose, chooseImage, log, saves, restore, remove }) button.setEnabled(!busy);
@@ -396,9 +403,10 @@ public final class LauncherActivity extends Activity {
         int vulkan = vulkanVersion();
         boolean supported = VulkanSupport.enough(vulkan);
         boolean imported = hasDisc(this);
-        boolean ready = imported && DeviceBuild.ready(this);
+        boolean ready = imported && DeviceBuild.ready(this), away = !imported && storageAway();
+        if (away) { choose.setEnabled(false); chooseImage.setEnabled(false); }
         show(outcome != null ? outcome : !supported ? VulkanSupport.status(vulkan)
-            : ready ? "Ready to play" : imported ? "Ready to build your game" : "Choose your game to get started");
+            : ready ? "Ready to play" : imported ? "Ready to build your game" : away ? STORAGE_AWAY : "Choose your game to get started");
         choose.setText(imported ? "Change game folder" : "Choose game folder");
         play.setText(DeviceBuild.installed(this) && !ready ? "Build game" : "Play");
         play.setEnabled(supported && imported);
@@ -422,6 +430,22 @@ public final class LauncherActivity extends Activity {
     private static void letGo(Context app) {
         for (UriPermission kept : app.getContentResolver().getPersistedUriPermissions())
             app.getContentResolver().releasePersistableUriPermission(kept.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+    }
+    private Runnable waiting;  // for the last game's end
+
+    // The game just left takes some seconds to end (its save is written last), and one started in its process
+    // meanwhile ended with it: that end is waited for, eight seconds at most.
+    private void startGame(int looks) {
+        waiting = null;
+        if (work != null) { leaving = false; return; }
+        play.setEnabled(false);
+        if (looks > 0 && gameRunning()) {
+            show("The last game is still ending…");
+            waiting = () -> startGame(looks - 1);
+            play.postDelayed(waiting, 100);
+            return;
+        }
+        startActivity(new Intent(this, GameActivity.class));
     }
     // The game's own process, there until it is left.
     private boolean gameRunning() {

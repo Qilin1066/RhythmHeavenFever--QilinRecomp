@@ -68,6 +68,11 @@ public final class GameActivity extends SDLActivity {
             android.util.Log.w("BeatTheBeat", "The data folder can't be set: " + e);
         }
         super.onCreate(state);
+        if (stale) {
+            if (isTaskRoot()) startActivity(new android.content.Intent(this, LauncherActivity.class));
+            finish();
+            return;
+        }
         if (mLayout == null) return;
         android.content.SharedPreferences chosen = getSharedPreferences("controls", MODE_PRIVATE);
         boolean enabled = chosen.getBoolean("touch", true);
@@ -167,7 +172,13 @@ public final class GameActivity extends SDLActivity {
         }
     }
     @Override protected String[] getLibraries() { return new String[] { "main" }; }
+    // Opened again from the recent apps after the game was removed, or after an update that needs a new build: there is
+    // nothing to start, and the app's own screen says what to do.
+    private boolean stale;
+
     @Override public void loadLibraries() {
+        stale = !DeviceBuild.ready(this);
+        if (stale) throw new UnsatisfiedLinkError("The game has to be built first.");  // (SDL starts nothing then)
         if (DeviceBuild.installed(this)) System.load(getMainSharedObject());
         else super.loadLibraries();
     }
