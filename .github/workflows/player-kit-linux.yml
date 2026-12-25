@@ -89,8 +89,8 @@ jobs:
       # bundled zig, and qilin's own tests (identify's among them).
       - name: Launcher and recompiler tests (zig)
         run: |
-          cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests --parallel
-          ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests' --output-on-failure
+          cmake --build build-player-kit-linux --target qilin_launcher_cleanup_test qilin_launcher_test qilin_launcher_build_test qilin_launcher_stub qilin_tests qilin_band_limit_test --parallel
+          ctest --test-dir build-player-kit-linux -R 'qilin_launcher|qilin_tests|qilin_band_limit_test' --output-on-failure
       - name: Smoke test (the unpacked download)
         run: tools/player-kit/smoke-linux.sh "$TARBALL" "$GLIBC_FLOOR"
       - uses: actions/upload-artifact@v4

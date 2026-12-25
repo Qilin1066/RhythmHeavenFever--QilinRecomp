@@ -498,6 +498,15 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     target_link_libraries(qilin_volk PUBLIC Vulkan::Headers ${CMAKE_DL_LIBS})
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES)
 
+    # The sound for a playback device of a low rate (audio_band_limit.hpp), through SDL's change of rate.
+    if(NOT QILIN_IOS AND NOT ANDROID)
+        add_executable(qilin_band_limit_test recomp/tests/band_limit_test.cpp)
+        target_include_directories(qilin_band_limit_test PRIVATE recomp/runtime)
+        target_link_libraries(qilin_band_limit_test PRIVATE SDL3::SDL3 qilin_warnings)
+        qilin_tool(qilin_band_limit_test)
+        add_test(NAME qilin_band_limit_test COMMAND qilin_band_limit_test)
+    endif()
+
     # The downloads' launcher, `Play Beat the Beat` (Windows: .exe; macOS:
     # the app's program), which reads kit/game.txt (tools/player-kit/launcher).
     find_package(Threads REQUIRED)

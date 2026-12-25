@@ -36,6 +36,7 @@ project_licenses() {
     [ -n "$imgui" ] || imgui="$build/_deps/imgui-src"
     cp "$imgui/LICENSE.txt" "$lic/Dear ImGui/"
     cp "$build/_deps/vulkanheaders-src/LICENSE.md" "$lic/Vulkan-Headers/" 2>/dev/null || cp "$build/_deps/vulkanheaders-src/LICENSE"* "$lic/Vulkan-Headers/"
+    cp -R "$build/_deps/vulkanheaders-src/LICENSES" "$lic/Vulkan-Headers/"  # (LICENSE.md only names them)
     cp "$build/_deps/volk-src/LICENSE.md" "$lic/volk/"
     cp "$build/_deps/qilin_post/smaa/LICENSE.txt" "$lic/SMAA/"  # (recomp/runtime/shaders/post/third_party.txt)
     cp "$build/_deps/qilin_post/fsr1/license.txt" "$lic/FidelityFX-FSR/"
@@ -50,6 +51,7 @@ project_licenses() {
     mkdir -p "$lic/bzip2"
     cp "$build/_deps/bzip2-LICENSE.txt" "$lic/bzip2/LICENSE.txt"
     for f in "$lic/$PACKAGE/LICENSE.txt" "$lic/rhf-decomp/LICENSE.txt" "$lic/romfont/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
+             "$lic/Vulkan-Headers/LICENSES/Apache-2.0.txt" "$lic/Vulkan-Headers/LICENSES/MIT.txt" \
              "$lic/SMAA/LICENSE.txt" "$lic/FidelityFX-FSR/license.txt" \
              "$lic/libchdr/LICENSE.txt" "$lic/libchdr/LZMA-LICENSE.txt" "$lic/libchdr/miniz-LICENSE.txt" "$lic/libchdr/zstd-LICENSE.txt" "$lic/bzip2/LICENSE.txt"; do
         [ -s "$f" ] || { echo "no licence text: $f" >&2; exit 1; }

@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "audio_band_limit.hpp"
 #include "audio_clock.hpp"
 #include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
@@ -190,6 +191,8 @@ struct AudioClock {
     uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
     float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
 } g_clock;
+AudioBandLimit g_band_limit;  // the game's thread (play_audio): for a device of a low rate
+std::atomic<int> g_exclusive_hz{0};  // the exclusive output's rate, which SDL doesn't know
 AudioCushion g_cushion;  // the game's thread (play_audio), kept from one output to the next
 
 bool hidden();
@@ -772,7 +775,7 @@ SoundGot open_sound(const SoundAsk& ask) {
         if (wasapi::open(o, why)) {
             std::fprintf(stderr, "qilin_run: audio%s: exclusive, %d Hz, %d channels, %s, a %.2f ms period\n",
                          ask.again, o.rate, o.channels, o.sample, o.period_ms);
-            got.stream = o.stream, got.exclusive = true, got.period_ms = o.period_ms;
+            got.stream = o.stream, got.exclusive = true, got.period_ms = o.period_ms, got.hz = o.rate;
             return got;
         }
         if (!ask.quiet) std::fprintf(stderr, "qilin_run: audio: no exclusive mode (%s); sharing the device\n", why);
@@ -842,6 +845,7 @@ bool take_audio(const SoundAsk& ask, const SoundGot& got) {
     g_opened_exclusive = ask.exclusive;
 #if defined(_WIN32)
     g_exclusive.store(got.exclusive, std::memory_order_relaxed);
+    g_exclusive_hz.store(got.exclusive ? got.hz : 0, std::memory_order_relaxed);
 #endif
     if (!got.stream) return false;
     g_watch.restart();
@@ -1420,6 +1424,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         g_clock = {};
         g_clock.stream = audio;
         g_clock.serial = serial;
+        g_band_limit.restart();
     }
     Stats& st = stats();
     const double waited_ms = g_watch.game_block(SDL_GetTicksNS());  // (-1: the first since a pause or the opening)
@@ -1465,7 +1470,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     g_clock.dropped_in_row = 0;
     // After a gap the sound comes back over 10 ms (the volume's ramp, below): begun in the middle
     // of a waveform it clicked, once more after the gap's own.
-    if (ran_dry) g_clock.gain = 0;
+    if (ran_dry) g_clock.gain = 0, g_band_limit.restart();
     if (padding > 0) {
         // Refill immediately after an underrun or a higher target. The usual
         // drift correction is too slow to fill a larger device buffer.
@@ -1486,7 +1491,10 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     const bool muted = settings().mute_unfocused && g_unfocused.load(std::memory_order_relaxed);
     const float gain = muted ? 0.0f : float(std::min<uint32_t>(settings().audio_volume, 100)) / 100.0f;
     if (g_clock.gain < 0) g_clock.gain = gain;
-    if (gain == 1.0f && g_clock.gain == 1.0f) {
+    // A device of a low rate (a headset whose microphone is in use): what it can't play is taken out.
+    if (const int hz = g_exclusive_hz.load(std::memory_order_relaxed)) g_band_limit.set(kSampleRate, unsigned(hz));
+    else g_band_limit.follow(audio, kSampleRate);
+    if (gain == 1.0f && g_clock.gain == 1.0f && g_band_limit.idle()) {
         SDL_PutAudioStreamData(audio, lr, bytes);
     } else {
         constexpr float kStep = 1.0f / float(kSampleRate / 100);
@@ -1497,6 +1505,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
                 if (g_clock.gain != gain) g_clock.gain = g_clock.gain < gain ? std::min(gain, g_clock.gain + kStep) : std::max(gain, g_clock.gain - kStep);
                 for (uint32_t c = 0; c < 2; ++c) part[2 * i + c] = static_cast<int16_t>(float(lr[2 * (done + i) + c]) * g_clock.gain);
             }
+            g_band_limit.process(part, n, 2);
             SDL_PutAudioStreamData(audio, part, int(n * 4));
             done += n;
         }
