@@ -132,12 +132,14 @@ inline std::string utf8_path(const std::filesystem::path& path) {
 #endif
 }
 
-// The path without "." and "..", except one in Windows' form without the length limit (\\?\C:\...), as the launcher
-// names a folder very deep in others: that stays as it is. libc++, which the downloads are built with, takes its
-// beginning for another drive's name and drops it, and "C:folder" is not the same place.
+// The path without "." and "..", also in Windows' form without the length limit (\\?\C:\...), as the launcher names a
+// folder very deep in others. (libc++, which the downloads are built with, takes that beginning off, and "C:folder" is
+// another place.)
 inline std::filesystem::path normal_path(const std::filesystem::path& path) {
 #if defined(_WIN32)
-    if (path.native().starts_with(L"\\\\?\\")) return path;
+    if (path.native().starts_with(L"\\\\?\\"))
+        return std::filesystem::path(L"\\\\?\\" +
+                                     std::filesystem::path(path.native().substr(4)).lexically_normal().make_preferred().native());
 #endif
     return path.lexically_normal();
 }
