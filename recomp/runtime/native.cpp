@@ -155,7 +155,7 @@ void describe(char* out, size_t n, uint32_t addr) {
 }  // namespace
 
 namespace {
-thread_local const Context* t_context = nullptr;
+thread_local Context* t_context = nullptr;
 
 // Stacks live in MEM1 or MEM2 (threads the game creates often use MEM2).
 bool in_mem1(uint32_t a) {
@@ -206,7 +206,10 @@ void report_stack(const Context& c) {
     }
 }
 
-void set_thread_context(const Context* c) { t_context = c; }
+void set_thread_context(Context* c) { t_context = c; }
+void take_due_interrupts() {
+    if (t_context) deliver_due(*t_context);
+}
 
 void report_crash_context() {
     if (!t_context) {

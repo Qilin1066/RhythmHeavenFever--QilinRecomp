@@ -86,8 +86,14 @@ void call_guest(Context& c, uint32_t fn);
 // the argument registers, as the running host thread's context last held
 // them (lifted code syncs them at calls, so they are a call or so old).
 void report_stop(const Stop& s);
-// The context each host thread runs its guest thread in, for report_stop.
-void set_thread_context(const Context* c);
+// The context each host thread runs its guest thread in, for report_stop and take_due_interrupts.
+void set_thread_context(Context* c);
+// A native that waits for the host (the renderer's frame slots, gx_vulkan.cpp): what has come due
+// meanwhile runs now, on this host thread's guest thread, as at a safe point (deliver_due, which
+// does nothing with interrupts off, inside a delivery or on a thread that runs no guest code). The
+// console's CPU takes its interrupts while its GX code waits for the GPU; held for the wait, the
+// audio DMA's frames came all at once after it.
+void take_due_interrupts();
 // For a crash report (report.hpp's g_crash_details): this host thread's
 // guest registers and call stack as last synced, or that it runs no guest
 // code. Takes no lock and reads only guest memory that is always mapped.

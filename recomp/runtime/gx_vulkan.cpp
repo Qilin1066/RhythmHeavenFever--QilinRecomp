@@ -67,6 +67,7 @@
 #include "texture_packs.hpp"
 #include "file_worker.hpp"
 #include "gpu_rules.hpp"
+#include "host_wait.hpp"
 #include "pipeline_saves.hpp"
 #include "sealed_file.hpp"
 #include "short_memory.hpp"
@@ -1776,6 +1777,37 @@ void r_begin_rendering() {
 void retire_idle_copies();
 void begin_frame() {
     if (g.recording) return;
+    // The slot below is waited for with the game's interrupts still taken, a millisecond at a time:
+    // the audio DMA every 3 ms, the retrace, the alarms. Held for the whole wait (the frame before
+    // still behind the display's vblank, a slow GPU), they came after it at once, and the game's
+    // sound with them, in bursts as long as the wait: a refresh, a graphics card or a power source
+    // that lengthened it ran a short sound queue dry (#13). With nothing to wait for nothing is taken
+    // here, and the lockstep bot's frames keep their order. A handler that begins the frame (or ends
+    // it) is followed: the slot is looked at again.
+    if (!bot::active()) {
+        publish();
+        const auto slot_free = [] {
+            if (g.recording || g.frame_number < kFrames) return true;
+            {
+                std::lock_guard l(g_rq.m);
+                if (g_rq.error) return true;  // (said by the wait below)
+                if (g_rq.frames_submitted < g.frame_number - kFrames + 1) return false;
+            }
+            return vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 0) != VK_TIMEOUT;
+        };
+        const auto step = [] {
+            std::unique_lock l(g_rq.m);
+            if (g_rq.frames_submitted < g.frame_number - kFrames + 1) {
+                const uint64_t frames = g.frame_number - kFrames + 1;
+                g_rq.done.wait_for(l, std::chrono::milliseconds(1), [frames] { return g_rq.error || g_rq.frames_submitted >= frames; });
+                return;
+            }
+            l.unlock();
+            (void)vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 1'000'000);
+        };
+        (void)wait_taking_interrupts(slot_free, [] { take_due_interrupts(); }, step, 1000);  // (then the waits below)
+        if (g.recording) return;
+    }
     Frame& f = cur();
     const unsigned slot = g.frame;
     // This slot's last frame (kFrames ago) has been submitted, then done.
@@ -3972,6 +4004,7 @@ void finish_frame(Frame& f) {
 // Switched by the main thread (lock_frames_to_vblank, whenever the display
 // changes); the rest is the render thread's.
 std::atomic<double> g_vbl_base{0.0};  // the display lock's speed; 0: off
+std::mutex g_vbl_switch;              // g_vbl_base's changes, against the steering's last setting
 std::atomic<double> g_vbl_last_slack{0.0};  // ms before the vblank, averaged (the F3 readout)
 struct VblankLock {
     double base = 0;                  // the speed the averages below are for (a new one starts them again)
@@ -4033,9 +4066,14 @@ void steer_to_vblank() {
     const double es = g_vbl.mean / 1e9, dts = dt / 1e9;
     g_vbl.integral = std::clamp(g_vbl.integral + 0.25 * es * dts, -0.001, 0.001);
     g_vbl.delta = std::clamp(-(1.0 * es + g_vbl.integral), -0.002, 0.002);
-    // Only while this lock still holds (the main thread may have changed it).
-    if (g_vbl.frames % 4 == 0 && g_vbl_base.load(std::memory_order_relaxed) == base)
-        set_time_base_speed(base * (1.0 + g_vbl.delta));
+    // Only while this lock still holds (the main thread may have changed it): looked at and set
+    // under the switch's lock, so a change of the display between the two (a laptop's panel going
+    // from 60 to 144 Hz on its charger) can't be overtaken by a speed steered for the display before,
+    // which held the game's clock, and its sound, off the new display's for good.
+    if (g_vbl.frames % 4 == 0) {
+        const std::lock_guard l(g_vbl_switch);
+        if (g_vbl_base.load(std::memory_order_relaxed) == base) set_time_base_speed(base * (1.0 + g_vbl.delta));
+    }
 }
 
 // GXCopyDisp: the EFB's source rectangle goes to the XFB at `xfb` (its slot's picture: gx.hpp's
@@ -4573,8 +4611,11 @@ void lock_frames_to_vblank(double speed) {
         static bool said = false;
         if (!said) std::fprintf(stderr, "qilin_run: no vblank times on this platform: frames follow the display's rate, not its vblanks\n");
         said = true;
-        return;
+        // Off: the lock before (another display, another refresh) went on steering the game's
+        // clock by the display it was for, over the speed just set for this one.
+        speed = 0;
     }
+    const std::lock_guard l(g_vbl_switch);
     g_vbl_base.store(speed, std::memory_order_relaxed);
 }
 

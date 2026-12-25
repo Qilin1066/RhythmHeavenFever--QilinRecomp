@@ -966,6 +966,13 @@ if(WIN32 AND (MSVC OR QILIN_WINDOWS_RESOURCES))  # the manifest at work: paths i
 endif()
 # qilin identify run as the launcher runs it, on a folder with a Japanese and accented name.
 add_test(NAME qilin_identify_unicode COMMAND qilin_tests --identify-unicode $<TARGET_FILE:qilin>)
+# The sound queue's clock (audio_clock.hpp) against a simulated device: a refresh change, the
+# vblank lock's steering, bursts and stalls; and the renderer's wait that keeps the interrupts coming (#13).
+add_executable(qilin_audio_clock_test recomp/tests/audio_clock_test.cpp)
+target_include_directories(qilin_audio_clock_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_audio_clock_test PRIVATE qilin_warnings)
+qilin_tool(qilin_audio_clock_test)
+add_test(NAME qilin_audio_clock_test COMMAND qilin_audio_clock_test)
 # The Android touch controls' bridge (android_touch.cpp, its JNI side left out): the Wii Remote's
 # buttons the overlay holds, and when the game must not see them (the settings menu, the background).
 add_executable(qilin_touch_test recomp/tests/touch_test.cpp recomp/runtime/android_touch.cpp)

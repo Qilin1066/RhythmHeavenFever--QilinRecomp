@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Sound (#13): the game's sound keeps coming while a frame waits for the graphics card or the display, instead of arriving in a burst after the wait, so a slower or busier display (a laptop's panel or graphics card changing on the charger) no longer breaks up the sound; a change of the display's refresh no longer leaves the game's clock steered for the display before.
+
 ## [0.23.0] - 2026-12-25
 
 - Android: importing saves puts back as many of your saves as it can when it fails half-way, and a folder where a save belongs is left alone.

@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "audio_clock.hpp"
 #include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
 #include "env_flag.hpp"
@@ -172,14 +173,7 @@ uint32_t g_wake_event = 0;  // an SDL user event: something for the main thread 
 
 constexpr uint32_t kSampleRate = 32000;
 constexpr int kBytesPerMs = kSampleRate * 4 / 1000;  // 16-bit stereo
-// Audio more than this beyond the target (a burst after a stall: the
-// periodic interrupts catching up, a display mode switch) is dropped,
-// counted, so the lag between the game and its sound snaps back at once: a
-// skip once is better than seconds of extra lag in a rhythm game (the
-// resampling takes about 6 s to drain 30 ms). The target or 10 ms, whichever
-// is more (40 ms before: a burst of 48 ms took the average from 7 to 11).
-int max_extra_bytes(int target) { return std::max(target, 10 * kBytesPerMs); }
-
+static_assert(kBytesPerMs == AudioQueueClock::kQueueBytesPerMs);
 // The audio clock. The game's DMA makes 32 kHz by its own clock (the time
 // base); the sound card plays by its crystal. Left alone, the queue between
 // them wanders (any lag from 0 to the cap, a different one each session) and
@@ -192,13 +186,9 @@ int max_extra_bytes(int target) { return std::max(target, 10 * kBytesPerMs); }
 struct AudioClock {
     SDL_AudioStream* stream = nullptr;  // the output this is for (a new one starts again)
     uint32_t serial = 0;  // and its number (g_audio_serial)
-    bool primed = false;  // the device is playing (the queue reached the target once)
-    bool draining = false;  // went past the cap: frames dropped until the queue is back at the target
-    double depth = 0;     // the queue's depth, smoothed (bytes)
-    unsigned frames = 0;  // since the ratio was last set
+    AudioQueueClock queue;  // its depth, the ratio, the refill and the cap (audio_clock.hpp)
     uint32_t dropped_in_row = 0;  // frames dropped since the queue last took one (a device that stopped: play_audio)
     float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
-    AudioQueueRecovery recovery;
 } g_clock;
 AudioCushion g_cushion;  // the game's thread (play_audio), kept from one output to the next
 
@@ -1112,8 +1102,8 @@ void apply_display_mode() {
     int k = 0;
     const double speed = settings().vsync && settings().lock_to_display && !settings().variable_refresh ? lock_speed(hz, k) : 0;
     if (speed != 0) {
+        gx::lock_frames_to_vblank(speed);  // (first: the steering for the display before stops, then the speed)
         set_time_base_speed(speed);
-        gx::lock_frames_to_vblank(speed);
         std::snprintf(note, sizeof note, "%.3f Hz: the game runs at %.3f Hz (%+.2f%%), each frame shown %d time%s, locked to the vblanks.",
                       hz, hz / k, (speed - 1.0) * 100.0, k, k == 1 ? "" : "s");
     } else {
@@ -1437,7 +1427,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     if (queued < 0) return;  // the device is gone
     // (SDL keeps a few input frames back for its resampler, so a drained queue never reads 0:
     // counted as SDL's dry, as the refill below takes it.)
-    const bool ran_dry = g_clock.primed && AudioQueueRecovery::dry(queued);
+    const bool ran_dry = g_clock.queue.primed() && AudioQueueRecovery::dry(queued);
     const uint64_t now_ms = SDL_GetTicks();
     if (ran_dry && waited_ms >= 0) {
         ++st.audio_underruns;
@@ -1448,13 +1438,9 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     g_held_ms.store(target_ms, std::memory_order_relaxed);
     g_cushion_ms.store(cushion_ms, std::memory_order_relaxed);
     const int target = target_ms * kBytesPerMs, bytes = int(frames * 4);
-    const int padding = g_clock.recovery.silence_needed(target, queued, bytes, g_clock.primed);
-    // Past the cap (a burst after a stall), frames are dropped until the queue is back at the
-    // target, not just under the cap: stopping there kept up to twice the target's lag, which
-    // the resampling took tens of seconds to take back, every beat heard late meanwhile.
-    if (queued > target + max_extra_bytes(target)) g_clock.draining = true;
-    else if (queued <= target) g_clock.draining = false;
-    if (g_clock.draining) {
+    // (Past the cap, a burst after a stall, frames are dropped until the queue is back at the target.)
+    const int padding = g_clock.queue.before_block(target, queued, bytes);
+    if (padding < 0) {
         ++st.audio_frames_dropped;
         // Two seconds of the game's sound dropped in a row: the device has
         // stopped taking it (a driver that hung, an output gone quiet without
@@ -1487,7 +1473,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         const int fill = std::min(padding, int(silence.size())) & ~3;
         if (fill && SDL_PutAudioStreamData(audio, silence.data(), fill)) {
             queued += fill;
-            g_clock.depth = queued + bytes;
+            g_clock.queue.padded(queued, bytes);
         }
     }
     // The game's volume (settings: [audio] volume), on the samples as they
@@ -1516,9 +1502,8 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         }
     }
     queued += bytes;
-    if (!g_clock.primed) {
-        if (queued < target) return;
-        g_clock.primed = true, g_clock.depth = queued, g_clock.frames = 0;
+    const AudioQueueClock::After after = g_clock.queue.after_block(queued, target, time_base_speed());
+    if (after.start) {
 #if defined(_WIN32)
         if (g_exclusive.load(std::memory_order_relaxed)) {
             wasapi::start();
@@ -1528,22 +1513,14 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         SDL_ResumeAudioStreamDevice(audio);
         return;
     }
+    if (!after.playing) return;
     st.audio_queue_sum += uint64_t(queued), ++st.audio_queue_count;
     st.audio_queue_min = std::min<uint64_t>(st.audio_queue_min, uint64_t(queued));
     st.audio_queue_max = std::max<uint64_t>(st.audio_queue_max, uint64_t(queued));
-    // The depth over about 200 ms (64 frames of 3 ms): the device takes the
-    // queue in its own bursts, so one reading says little.
-    g_clock.depth += (queued - g_clock.depth) / 64.0;
-    g_audio_ms.store(g_clock.depth / kBytesPerMs, std::memory_order_relaxed);  // for the F3 readout
-    if (++g_clock.frames < 16) return;  // the ratio every 48 ms
-    g_clock.frames = 0;
-    // Proportional: 10 ms too deep plays 1/3% faster at a 30 ms target, which
-    // takes it back in about 3 s. The clocks' own difference (a few in ten
-    // thousand) leaves a steady error of about a millisecond.
-    const double error = (g_clock.depth - target) / target;
-    const double ratio = time_base_speed() * (1.0 + std::clamp(error * 0.01, -0.005, 0.005));
-    st.audio_ratio = ratio;
-    SDL_SetAudioStreamFrequencyRatio(audio, float(ratio));
+    g_audio_ms.store(g_clock.queue.depth() / kBytesPerMs, std::memory_order_relaxed);  // for the F3 readout
+    if (!after.set_ratio) return;
+    st.audio_ratio = after.ratio;
+    SDL_SetAudioStreamFrequencyRatio(audio, float(after.ratio));
 }
 
 namespace {

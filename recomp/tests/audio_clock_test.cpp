@@ -1,0 +1,181 @@
+// The queue between the game's sound and the output (audio_clock.hpp), against a simulated device
+// with no SDL and no game: the queue held at its target while the game's clock changes speed (the
+// display's refresh changing under it, as a laptop's panel does on its charger, and the vblank
+// lock's steering), with the device's clock off the computer's, and with the game's blocks
+// coming in bursts (the game's thread held up between frames). #13.
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+
+#include "audio_clock.hpp"
+#include "host_wait.hpp"
+
+namespace {
+int g_failures = 0;
+void check(bool ok, const char* what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+    if (!ok) ++g_failures;
+}
+
+using qilin::rt::host::AudioQueueClock;
+using qilin::rt::host::AudioQueueRecovery;
+constexpr int kBytesPerMs = AudioQueueClock::kQueueBytesPerMs;
+constexpr double kBlockMs = 3.0;  // the audio DMA's 96 frames at 32 kHz
+constexpr int kBlockBytes = 96 * 4;
+
+// What one run saw.
+struct Seen {
+    unsigned underruns = 0;  // device periods that found too little
+    unsigned dropped = 0;    // the game's blocks dropped (past the cap)
+    unsigned padded = 0;     // silences queued (after running dry, a higher target)
+    double low_ms = 1e9, high_ms = 0;  // the queue's least and most, once settled (ms)
+    double depth_ms = 0;     // the smoothed depth at the end (ms)
+    double produced = 0, consumed = 0;  // the game's sound made and played, bytes
+};
+
+// One run of `seconds` of the host's clock in 0.1 ms steps. `speed(t)`: the game's clock against
+// the host's at t (s). `held(t)`: whether the game's thread can't take interrupts at t (its blocks
+// then come together when it can). The device reads `period_ms` at a time by its own clock,
+// `ppm` off the host's.
+template <class Speed, class Held>
+Seen run(double seconds, int target_ms, double period_ms, double ppm, Speed speed, Held held, double settle_s = 5.0) {
+    Seen seen;
+    AudioQueueClock clock;
+    const int target = target_ms * kBytesPerMs;
+    double queued = 0, ratio = 1.0, game_ms = 0, next_block_ms = kBlockMs, next_read_ms = 0;
+    bool playing = false;
+    constexpr double dt_ms = 0.1;
+    for (double t_ms = 0; t_ms < seconds * 1000.0; t_ms += dt_ms) {
+        const double t = t_ms / 1000.0;
+        game_ms += dt_ms * speed(t);
+        // The game's blocks that have come due, each as play_audio takes it.
+        if (!held(t))
+            for (; game_ms >= next_block_ms; next_block_ms += kBlockMs) {
+                int q = int(queued);
+                const int padding = clock.before_block(target, q, kBlockBytes);
+                if (padding < 0) {
+                    ++seen.dropped;
+                    continue;
+                }
+                if (padding > 0) {
+                    const int fill = std::min(padding, 200 * kBytesPerMs) & ~3;
+                    queued += fill, q += fill;
+                    clock.padded(q, kBlockBytes);
+                    ++seen.padded;
+                }
+                queued += kBlockBytes, q += kBlockBytes;
+                seen.produced += kBlockBytes;
+                const AudioQueueClock::After a = clock.after_block(q, target, speed(t));
+                if (a.start) playing = true, next_read_ms = t_ms;  // (the device starts reading now)
+                if (a.set_ratio) ratio = a.ratio;
+            }
+        // The device's reads: a period of its rate, which the resampler takes from the queue at the ratio.
+        if (playing && t_ms >= next_read_ms) {
+            next_read_ms += period_ms * (1.0 + ppm * 1e-6);
+            const double want = period_ms * kBytesPerMs * ratio;
+            if (queued + 0.5 < want) {
+                ++seen.underruns;
+                seen.consumed += queued;
+                queued = 0;
+            } else {
+                queued -= want;
+                seen.consumed += want;
+            }
+            if (t >= settle_s) {
+                seen.low_ms = std::min(seen.low_ms, queued / kBytesPerMs);
+                seen.high_ms = std::max(seen.high_ms, (queued + want) / kBytesPerMs);
+            }
+        }
+    }
+    seen.depth_ms = clock.depth() / kBytesPerMs;
+    if (std::getenv("QILIN_TEST_VERBOSE"))
+        std::printf("     (%u gaps, %u dropped, %u silences; %.1f-%.1f ms, %.1f ms at the end)\n", seen.underruns, seen.dropped, seen.padded,
+                    seen.low_ms, seen.high_ms, seen.depth_ms);
+    return seen;
+}
+
+bool never(double) { return false; }
+}  // namespace
+
+int main() {
+    // Nothing wrong: the game's clock at the host's, a device 100 ppm fast.
+    {
+        const Seen s = run(60, 55, 10, 100, [](double) { return 1.0; }, never);
+        check(s.underruns == 0 && s.dropped == 0 && s.padded == 0, "steady: no gap, no block dropped, no silence put in");
+        check(std::abs(s.depth_ms - 55) < 2, "steady: the queue is held at its 55 ms");
+    }
+    // The display's refresh changes under the game twice (the charger plugged in, then out): the game's
+    // clock locked to a 120 Hz panel (59.94 to 60 Hz, +0.1%) and steered to its vblanks by up to 0.2%
+    // every four frames, then let go to its own rate. Its sound comes that much faster or slower,
+    // and the queue follows the game's clock: nothing runs dry, nothing is dropped.
+    {
+        std::mt19937 rng(13);
+        std::uniform_real_distribution<double> nudge(-0.002, 0.002);
+        double steer = 0, steered_at = -1;
+        const auto speed = [&](double t) {
+            if (t < 20 || t >= 80) return 1.0;
+            if (t - steered_at >= 4 / 60.0) steered_at = t, steer = nudge(rng);
+            return 1.001 * (1.0 + steer);
+        };
+        const Seen s = run(100, 55, 10, -150, speed, never);
+        check(s.underruns == 0 && s.dropped == 0 && s.padded == 0, "a refresh change and the vblank lock's steering: no gap, no drop");
+        check(s.low_ms > 40 && s.high_ms < 70, "a refresh change: the queue stays within 15 ms of its target");
+        check(std::abs(s.produced - s.consumed) / kBytesPerMs < 80, "a refresh change: the sound played is the sound the game made, to the queue");
+    }
+    // The same at the shortest queue (10 ms asked; the floor for a 3 ms period is 7 ms).
+    {
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<double> nudge(-0.002, 0.002);
+        double steer = 0, steered_at = -1;
+        const auto speed = [&](double t) {
+            if (t < 10) return 1.0;
+            if (t - steered_at >= 4 / 120.0) steered_at = t, steer = nudge(rng);
+            return 1.001 * (1.0 + steer);
+        };
+        const Seen s = run(40, 10, 3, 200, speed, never);
+        check(s.underruns == 0 && s.dropped == 0, "a refresh change at a 10 ms queue: no gap, no drop");
+    }
+    // The game's thread held up for 12 ms of each 16.7 ms frame (the wait for the display before
+    // the renderer could take the next frame, when nothing took the interrupts meanwhile): its blocks
+    // come four at a time. The default queue covers it; a short one doesn't, which is why the wait
+    // now takes them (gx_vulkan.cpp's frame-slot wait).
+    {
+        const auto frame_held = [](double t) { return std::fmod(t, 1001.0 / 60000.0) < 0.012; };
+        const Seen held55 = run(30, 55, 10, 0, [](double) { return 1.0; }, frame_held);
+        check(held55.underruns == 0 && held55.dropped == 0, "held up between frames: the default 55 ms queue covers it");
+        const Seen held14 = run(30, 14, 10, 0, [](double) { return 1.0; }, frame_held);
+        const Seen free14 = run(30, 14, 10, 0, [](double) { return 1.0; }, never);
+        check(held14.underruns > 0, "held up between frames: a 14 ms queue runs dry (the exposure)");
+        check(free14.underruns == 0 && free14.dropped == 0, "the same queue with the blocks on time: no gap");
+    }
+    // A stall (a load: 300 ms with no interrupt taken): one gap, filled back to the target, then the
+    // burst after it cut back, and the queue held again.
+    {
+        const auto stall = [](double t) { return t >= 10 && t < 10.3; };
+        const Seen s = run(30, 55, 10, 0, [](double) { return 1.0; }, stall, 12.0);
+        check(s.underruns > 0 && s.dropped > 0, "a stall: a gap, then the burst after it cut back");
+        check(s.low_ms > 40 && std::abs(s.depth_ms - 55) < 3, "after a stall: the queue is back at its target");
+    }
+    // The renderer's frame-slot wait (host_wait.hpp): the interrupts are taken a step at a time while
+    // it waits, none when there is nothing to wait for, and it gives up to the plain wait at its end.
+    {
+        using qilin::rt::wait_taking_interrupts;
+        unsigned taken = 0, steps = 0;
+        check(wait_taking_interrupts([] { return true; }, [&] { ++taken; }, [&] { ++steps; }, 1000) && taken == 0 && steps == 0,
+              "a frame slot already free: no interrupt taken, no wait");
+        unsigned ms = 0;
+        check(wait_taking_interrupts([&] { return ms >= 12; }, [&] { ++taken; }, [&] { ++ms; }, 1000) && taken == 12,
+              "a 12 ms wait for the slot: the interrupts taken every millisecond of it");
+        bool begun = false;
+        taken = 0;
+        check(wait_taking_interrupts([&] { return begun; }, [&] { begun = true, ++taken; }, [&] { ++steps; }, 1000) && taken == 1,
+              "an interrupt's handler that begins the frame ends the wait");
+        taken = 0;
+        check(!wait_taking_interrupts([] { return false; }, [&] { ++taken; }, [] {}, 1000) && taken == 1000,
+              "a GPU that never finishes: given up after the last step, to the plain wait's reports");
+    }
+    std::printf("%s\n", g_failures ? "FAILED" : "all passed");
+    return g_failures ? 1 : 0;
+}
