@@ -113,6 +113,12 @@ bool fail(std::string& error, const std::string& text, const std::error_code& ec
     g_cause = ec;
     error = text + (ec ? ": " + ec.message() : ""); return false;
 }
+bool no_space(const std::error_code& ec) {
+#if defined(EDQUOT)
+    if (ec == std::error_code(EDQUOT, std::generic_category())) return true;
+#endif
+    return ec == std::errc::no_space_on_device;
+}
 std::error_code errno_code() { return errno ? std::error_code(errno, std::generic_category()) : std::error_code{}; }
 bool relative_safe(const fs::path& path) {
     if (path.empty() || path.is_absolute() || path.has_root_name()) return false;
@@ -237,7 +243,8 @@ int64_t local_day(int64_t ticks) {
     return converted ? int64_t{local.tm_year} * 400 + local.tm_yday : ticks / (int64_t{86400} * 1000000);
 }
 
-bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
+// `make_room`: the disk is full; the oldest copy goes too, while more than kKeep - 1 are kept.
+bool prune(const fs::path& folder, const fs::path& dir, std::string& error, bool make_room = false) {
     std::error_code ec;
     // The copies past those kept (kKeep, kDays) go, as far as they can: the new copy is kept already,
     // and an old one that can't be removed (held open by another program, say) mustn't refuse the save
@@ -257,7 +264,7 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
         keep[i] = k < kKeep || (new_day && daily < kDays);
         if (k >= kKeep && keep[i]) ++daily;
     }
-    if (std::find(keep.begin(), keep.end(), false) != keep.end()) {
+    if (make_room || std::find(keep.begin(), keep.end(), false) != keep.end()) {
         // A save can rotate history between selection and the next startup.
         // Keep both requests while they wait to be consumed.
         fs::path selected[2];
@@ -269,8 +276,12 @@ bool prune(const fs::path& folder, const fs::path& dir, std::string& error) {
         if (fs::is_regular_file(fs::symlink_status(applying, ec)))
             read_restore_backup(folder, applying, selected[1], ignored);
         for (size_t i = 0; i < backups.size(); ++i) {
-            if (!keep[i] && backups[i] != selected[0] && backups[i] != selected[1])
+            if (backups[i] == selected[0] || backups[i] == selected[1]) continue;
+            if (!keep[i]) {
                 fs::remove(backups[i], ec);
+            } else if (make_room && backups.size() - i >= kKeep) {  // (oldest first: one that would be kept)
+                make_room = !fs::remove(backups[i], ec);
+            }
         }
     }
     error.clear(); return true;
@@ -433,7 +444,17 @@ bool make_snapshot(const fs::path& nand, const fs::path& file, Snapshot& snapsho
     if (stage.empty()) return false;
     const SaveStage staged{std::move(stage)};
     const auto temporary = staged.directory / "save";
-    if (!copy_flushed(file, temporary, error)) return false;
+    if (!copy_flushed(file, temporary, error)) {
+        // A disk too full for one more copy, with the copies kept before taking their room: the copy
+        // failed, and with it the save it was made for (a write isn't made without its copy). The
+        // oldest goes first, and it is tried again.
+        if (!no_space(g_cause)) return false;
+        std::error_code ignored;
+        std::string unsaid;
+        fs::remove(temporary, ignored);  // (one cut short)
+        prune(nand.parent_path(), dir, unsaid, true);
+        if (!copy_flushed(file, temporary, error)) return false;
+    }
     for (unsigned sequence = 0; sequence <= 999999; ++sequence) {
         char name[32];
         std::snprintf(name, sizeof name, "%020lld-%06u.bak", ticks, sequence);

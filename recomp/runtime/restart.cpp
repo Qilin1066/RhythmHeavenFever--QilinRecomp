@@ -151,11 +151,16 @@ void restart_process() {
                      static_cast<unsigned long>(GetLastError()));
         return;
     }
+    // (Longer than MAX_PATH it needs the long form, a network folder's its own: a game in a deep folder
+    // started, the launcher naming it so, and its first reset failed.)
+    std::wstring self(exe, n);
+    if (self.size() >= MAX_PATH && !self.starts_with(L"\\\\?\\"))
+        self = self.starts_with(L"\\\\") ? L"\\\\?\\UNC\\" + self.substr(2) : L"\\\\?\\" + self;
     std::wstring line = GetCommandLineW();
     STARTUPINFOW si{};
     si.cb = sizeof si;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(exe, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(self.c_str(), line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
         std::fprintf(stderr, "qilin_run: can't start the game again (error %lu)\n", static_cast<unsigned long>(GetLastError()));
         return;
     }

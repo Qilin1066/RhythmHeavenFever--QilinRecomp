@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Android: importing saves puts back as many of your saves as it can when it fails half-way, and a folder where a save belongs is left alone.
+- Saves: a full disk no longer stops the copies of older saves being kept: the oldest make room.
+- Starting the game again (a reset, a change of settings) also works from a long path on a network folder.
 - Graphics: a window surface or swapchain the driver refuses for a moment is asked for again for up to ten seconds, and a full graphics memory at the moment a frame is handed over for up to three; the game ended. When no picture has reached the window for two seconds, the swapchain is made again, and the log says so.
 - Graphics: with two graphics cards in one computer, the second has a file of its own for the pipelines its driver compiled; each change of card threw the other's away, and the stutter of the first start came back.
 - Graphics: a graphics card chosen in the settings that can't be used says why in the menu, and two cards of the same name can be told apart. A software renderer that is only slow is no longer given up on.
