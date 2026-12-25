@@ -327,4 +327,4 @@ The game itself is Nintendo's and is not covered by anything here: you need your
 - **The SDK's hardware-facing libraries are replaced natively** (OS, GX, AX, DVD, VI, WPAD, NAND). The C/C++ runtime, the pure-software libraries and NintendoWare (NW4R) are lifted with the game.
 - **Ground truth is Dolphin** running the original game, rhythm timing included. Names come from the CC0 Rhythm Heaven Fever decompilation.
 
-See [`docs/`](docs/) for the roadmap and the analysis notes.
+See [`docs/`](docs/) for the roadmap and the analysis notes. Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.
