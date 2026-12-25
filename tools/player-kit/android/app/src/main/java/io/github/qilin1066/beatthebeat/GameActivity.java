@@ -9,6 +9,9 @@ import android.graphics.Color;
 import android.content.res.ColorStateList;
 import android.system.ErrnoException;
 import android.system.Os;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -66,9 +69,10 @@ public final class GameActivity extends SDLActivity {
         }
         super.onCreate(state);
         if (mLayout == null) return;
-        boolean enabled = getSharedPreferences("controls", MODE_PRIVATE).getBoolean("touch", true);
+        android.content.SharedPreferences chosen = getSharedPreferences("controls", MODE_PRIVATE);
+        boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
-        controls = new TouchControls(this, enabled);
+        controls = new TouchControls(this, enabled, chosen.getInt("size", 100), chosen.getInt("opacity", 100));
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText("Settings"); settings.setAllCaps(false); settings.setTextSize(12);
@@ -85,6 +89,34 @@ public final class GameActivity extends SDLActivity {
             p.topMargin=safe.top+Math.round(8*density); p.rightMargin=safe.right+Math.round(12*density);
             view.setLayoutParams(p); return insets;
         });
+    }
+    // Back (the navigation bar's, the edge swipe, a keyboard's) opens the settings menu, and closes it, as
+    // Settings and the desktop's Esc do; the menu's "Quit the game" asks before ending it. SDL's surface
+    // took it as a key the game doesn't use, so Back did nothing at all. A controller's own Back (its
+    // Select) is still the controller's, and a mouse's back button SDL's.
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
+        if (controls != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
+                && !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
+                && (event.getSource() & InputDevice.SOURCE_MOUSE) != InputDevice.SOURCE_MOUSE) {
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) { controls.release(); nativeSettings(); }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+    // A controller's left stick or cross pad pushed well over (a resting stick's drift, a few hundredths,
+    // isn't play): the touch controls step aside until the next touch (TouchControls.controllerUsed).
+    private static final int[] CONTROLLER_AXES = { MotionEvent.AXIS_X, MotionEvent.AXIS_Y, MotionEvent.AXIS_HAT_X, MotionEvent.AXIS_HAT_Y };
+    @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
+            for (int axis : CONTROLLER_AXES)
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+        return super.dispatchGenericMotionEvent(event);
+    }
+    // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
+    private static boolean fromController(int source) {
+        return (source & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (source & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
     }
     @Override protected void onResume() {
         super.onResume();

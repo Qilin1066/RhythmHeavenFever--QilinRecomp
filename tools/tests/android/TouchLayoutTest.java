@@ -14,7 +14,7 @@ public final class TouchLayoutTest {
         throw new AssertionError("missing button " + code);
     }
     public static void main(String[] args) {
-        TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24);
+        TouchLayout l=new TouchLayout(1920,1080,3,40,0,0,24,100);
         l.mode(true,false);
         TouchLayout.Button a=l.a, b=l.b, both=l.both, up=button(l,TouchLayout.UP), plus=button(l,TouchLayout.PLUS);
         check(a.code == 0x0800 && b.code == 0x0400 && both.code == 0x0C00, "A, B and A+B are the Wii Remote's bits (input.hpp)");
@@ -50,9 +50,9 @@ public final class TouchLayoutTest {
         l.mode(false,false);
         check(!l.down(4,a.x,a.y), "the launcher's switch turns the buttons off");
 
-        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3},{3200,1440,4}}) {
+        for (int[] size : new int[][] {{1280,720,2},{1920,1080,3},{2560,1600,2},{800,480,1},{2400,1080,3},{3200,1440,4}}) for (int percent : new int[] {TouchLayout.SMALLEST,85,100,TouchLayout.LARGEST,500}) {
             float left=32, top=16, right=24, bottom=16;
-            l=new TouchLayout(size[0],size[1],size[2],left,top,right,bottom);
+            l=new TouchLayout(size[0],size[1],size[2],left,top,right,bottom,percent);
             for (TouchLayout.Button x : l.buttons) {
                 check(x.x-x.radius >= left && x.x+x.radius <= size[0]-right && x.y-x.radius >= top && x.y+x.radius <= size[1]-bottom,
                       "buttons stay in the safe area");

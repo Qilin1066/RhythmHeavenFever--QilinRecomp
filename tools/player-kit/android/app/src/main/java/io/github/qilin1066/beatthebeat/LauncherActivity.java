@@ -84,6 +84,24 @@ public final class LauncherActivity extends Activity {
             message("No file picker", "This device has no app to choose files with. Install a file manager that can, then try again.");
         }
     }
+    // A percentage of the touch controls', in steps of 5, kept for the game's next start (GameActivity reads it).
+    private void slider(LinearLayout view, android.content.SharedPreferences preferences, String name, String label, int least, int most) {
+        TextView title = new TextView(this);
+        android.widget.SeekBar bar = new android.widget.SeekBar(this);
+        bar.setMax((most - least) / 5);
+        bar.setProgress((Math.max(least, Math.min(most, preferences.getInt(name, 100))) - least) / 5);
+        bar.setContentDescription(label);
+        title.setText(label + ": " + (least + 5 * bar.getProgress()) + "%");
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar from, int at, boolean player) {
+                title.setText(label + ": " + (least + 5 * at) + "%");
+                preferences.edit().putInt(name, least + 5 * at).apply();
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar from) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar from) {}
+        });
+        view.addView(title); view.addView(bar);
+    }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         LinearLayout view = new LinearLayout(this);
@@ -132,6 +150,8 @@ public final class LauncherActivity extends Activity {
         CheckBox touch = new CheckBox(this); touch.setText("Use touch controls");
         touch.setChecked(preferences.getBoolean("touch", true)); view.addView(touch);
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
+        slider(view, preferences, "size", "Size of the buttons on the screen", TouchLayout.SMALLEST, TouchLayout.LARGEST);
+        slider(view, preferences, "opacity", "How solid they are drawn", 20, 100);
         Button help = new Button(this); help.setText("Controls & setup help"); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Beat the Beat",
             "Game: your own Rhythm Heaven Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise (the "
@@ -142,8 +162,8 @@ public final class LauncherActivity extends Activity {
             + "Touch: tap A (right) and B (left) in time with the music, with a thumb each. Where the game wants both at once, press "
             + "both, or tap A+B above A. The arrows at the top left move through the game's menus; -, HOME and + are the Wii "
             + "Remote's.\n\n"
-            + "Tap Settings in the game for the settings menu, which takes taps too. Switch off touch controls to play with a "
-            + "controller; Settings stays either way.\n\n"
+            + "Tap Settings (or go Back) in the game for the settings menu, which takes taps too. Switch off touch controls to play with a "
+            + "controller; Settings stays either way. A controller in use hides the buttons too, until the next touch.\n\n"
             + "You can go to another app while the game is copied or built, but it is quickest with this one open. A build that was "
             + "stopped goes on where it was.\n\n"
             + "Sound on a phone comes later than on a PC; wired headphones or the speaker keep it lowest. Device testing is still needed."));

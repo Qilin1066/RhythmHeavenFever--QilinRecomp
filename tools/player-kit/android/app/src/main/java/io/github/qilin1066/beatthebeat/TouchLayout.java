@@ -40,10 +40,12 @@ final class TouchLayout {
     int held;
     // The view's size and its safe insets (system bars, a camera's cut-out),
     // in pixels; density: pixels per dp. Designed on an 800 x 420 area and
-    // scaled to the safe area, each part kept to its corner.
-    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom) {
+    // scaled to the safe area, each part kept to its corner. size: the player's
+    // own scale of the buttons, in percent (100: as designed).
+    static final int SMALLEST = 70, LARGEST = 120;
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, int size) {
         float w = width-left-right, h = height-top-bottom, edge = height-bottom, roof = top;
-        scale = Math.min(density*1.1f, Math.min(w/800, h/420));
+        scale = Math.min(density*1.1f, Math.min(w/800, h/420))*Math.max(SMALLEST,Math.min(LARGEST,size))/100f;
         float margin = 20*scale;
         float ar = 78*scale, br = 70*scale, bothr = 36*scale, padr = 26*scale, small = 22*scale;
         a = new Button("A", A, width-right-margin-ar, edge-margin-ar, ar);

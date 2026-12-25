@@ -16,12 +16,15 @@ import android.view.WindowInsets;
 // again never holds the input back.
 final class TouchControls extends View {
     private final boolean enabled;
+    private final int size, opacity;  // percent: the start screen's
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private Insets safe = Insets.NONE;
     private TouchLayout layout;
     private boolean menu;
-    TouchControls(Context context, boolean enabled) {
-        super(context); this.enabled=enabled;
+    // A controller is in use: nothing is drawn over the picture until the next touch.
+    private boolean idle;
+    TouchControls(Context context, boolean enabled, int size, int opacity) {
+        super(context); this.enabled=enabled; this.size=size; this.opacity=opacity;
         setContentDescription("Wii Remote buttons for the game");
         setFocusable(false);
         setVisibility(enabled ? VISIBLE : INVISIBLE);
@@ -29,9 +32,16 @@ final class TouchControls extends View {
     private void rebuild() {
         release();
         if (getWidth() <= 0 || getHeight() <= 0) return;
-        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom);
+        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size);
         layout.mode(enabled,menu);
     }
+    // A controller in use: the overlay steps aside, unless a finger is on it now.
+    void controllerUsed() {
+        if (idle || !enabled || (layout != null && layout.held != 0)) return;
+        idle=true; invalidate();
+    }
+    // A colour as designed, less visible at an opacity under 100 percent.
+    private int shade(int alpha, int red, int green, int blue) { return Color.argb(alpha*opacity/100,red,green,blue); }
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         safe=insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
         rebuild(); return super.onApplyWindowInsets(insets);
@@ -50,6 +60,7 @@ final class TouchControls extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (layout == null) return false;
         int action=event.getActionMasked(), at=event.getActionIndex();
+        if (idle && action == MotionEvent.ACTION_DOWN) { idle=false; invalidate(); }  // (and the touch is taken as ever)
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             if (!layout.down(event.getPointerId(at),event.getX(at),event.getY(at)) && action == MotionEvent.ACTION_DOWN) return false;
         } else if (action == MotionEvent.ACTION_MOVE) {
@@ -64,9 +75,9 @@ final class TouchControls extends View {
     @Override public boolean performClick() { super.performClick(); return true; }
     private void button(Canvas canvas, TouchLayout.Button b, boolean pressed) {
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(pressed ? Color.argb(215,70,145,110) : b.code == TouchLayout.A ? Color.argb(170,35,60,120) : Color.argb(145,24,28,35));
+        paint.setColor(pressed ? shade(215,70,145,110) : b.code == TouchLayout.A ? shade(170,35,60,120) : shade(145,24,28,35));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
-        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(Color.argb(210,240,240,245));
+        paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(shade(210,240,240,245));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.6f);
         float width=paint.measureText(b.label);
@@ -75,7 +86,7 @@ final class TouchControls extends View {
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
-        if (layout == null || !enabled || layout.menu) return;
+        if (layout == null || !enabled || layout.menu || idle) return;
         for (TouchLayout.Button b : layout.buttons) button(canvas,b,(layout.held & b.code) == b.code);
     }
     @Override protected void onDetachedFromWindow() { release(); super.onDetachedFromWindow(); }
