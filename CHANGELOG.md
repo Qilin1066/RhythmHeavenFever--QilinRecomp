@@ -26,7 +26,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - When a start doesn't get as far as the game's first picture, the next one leaves out other programs' Vulkan overlays and recorders (Steam, OBS, RivaTuner, Overwolf, ReShade and others), and the log says so. `QILIN_VULKAN_LAYERS=on` keeps them, `off` always leaves them out.
 - The window opens where you left it, at the size you left it, if a display still shows that place.
 - F12 saves a screenshot to `screenshots` in the data folder (not if you have bound F12 to a button of the game).
-- New settings, all off: pause while another window has the focus, open the menu when a playing controller is disconnected, open the menu when the computer has slept.
+- New settings: open the menu when the computer has slept (on); pause while another window has the focus and open the menu when a playing controller is disconnected (both off).
 - Controllers: the paddles, the Share or Capture button and a PlayStation pad's touchpad can be bound. On Linux, a controller the system lists but doesn't let the game open is named, with what to do.
 - Sound: two devices of the same name are listed apart ("Headset", "Headset (2)") and either can be chosen. A sound system that hangs no longer holds up the start.
 - The menu can open the data folder and copy the details a bug report needs. The hint about F1 is shown at the first start only.
