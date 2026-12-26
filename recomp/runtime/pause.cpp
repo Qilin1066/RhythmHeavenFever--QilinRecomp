@@ -27,6 +27,7 @@ constexpr unsigned kForBackground = 2;
 constexpr unsigned kForInterruption = 4;
 #endif
 constexpr unsigned kForFocus = 8;
+constexpr unsigned kForLostDevice = 16;
 unsigned g_askers = 0;
 
 void ask(unsigned who, bool on) {
@@ -43,6 +44,7 @@ void ask(unsigned who, bool on) {
 
 void request_pause(bool on) { ask(kForMenu, on); }
 void request_focus_pause(bool on) { ask(kForFocus, on); }
+void request_lost_pause(bool on) { ask(kForLostDevice, on); }
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 void request_background_pause(bool on) { ask(kForBackground, on); }
 #endif

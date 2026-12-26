@@ -42,6 +42,10 @@
 union SDL_Event;
 struct SDL_Window;
 
+namespace qilin::rt::gx {
+struct OverlayTarget;
+}
+
 namespace qilin::rt {
 
 // The settings' display (SDL_DisplayID), or the main one if it isn't connected.
@@ -72,6 +76,9 @@ public:
     bool busy() const;
     // Opens it (once the game parks) or closes it, as F1 does.
     void toggle();
+    // The graphics device lost (gx::let_go_device's `first`), and made again.
+    void graphics_gone();
+    void graphics_back();
 
     void finish_pending_capture();
 
@@ -79,6 +86,7 @@ private:
     friend struct MenuLayoutTest;
     qilin::MenuShortcut menu_shortcut_;
     qilin::MenuPreviewInput preview_input_;
+    bool start_drawing(const gx::OverlayTarget& target);
     void close();
     void draw_menu();
     void controls_page();
