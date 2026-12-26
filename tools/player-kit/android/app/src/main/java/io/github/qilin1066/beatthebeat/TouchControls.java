@@ -73,16 +73,20 @@ final class TouchControls extends View {
         GameActivity.nativeTouch(layout.held); invalidate(); return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
+    // The buttons' labels in the player's language, looked up once each.
+    private final java.util.Map<String, String> words = new java.util.HashMap<>();
+    private String word(String label) { return words.computeIfAbsent(label, text -> Say.it(getContext(), text)); }
     private void button(Canvas canvas, TouchLayout.Button b, boolean pressed) {
+        String label = word(b.label);
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(pressed ? shade(215,70,145,110) : b.code == TouchLayout.A ? shade(170,35,60,120) : shade(145,24,28,35));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(1.5f*layout.scale); paint.setColor(shade(210,240,240,245));
         canvas.drawCircle(b.x,b.y,b.radius,paint);
         paint.setStyle(Paint.Style.FILL); paint.setTextAlign(Paint.Align.CENTER); paint.setTextSize(b.radius*.6f);
-        float width=paint.measureText(b.label);
+        float width=paint.measureText(label);
         if (width > b.radius*1.5f) paint.setTextSize(paint.getTextSize()*b.radius*1.5f/width);
-        canvas.drawText(b.label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
+        canvas.drawText(label,b.x,b.y-(paint.ascent()+paint.descent())/2,paint);
     }
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
