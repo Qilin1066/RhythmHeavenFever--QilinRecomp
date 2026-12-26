@@ -618,7 +618,11 @@ void free_image(Image& im) {
 // What an image is for: its memory's place, and what happens when there is none.
 enum class ImageUse {
     Own,      // memory of its own: the EFB and what is drawn into
-    Texture,  // a texture or an EFB copy: in a shared block; the computer's own memory if the card's is full
+    // A texture or an EFB copy: the computer's own memory if the card's is full. A texture is in a shared
+    // block. A copy, drawn into, isn't: with NVIDIA's 581.80 on a GTX 1080 Ti, an image drawn into that was
+    // bound into a block already in use, just after buffers were allocated, lost all that was drawn into it
+    // for as long as it lived.
+    Texture,
 };
 
 // An image, or an empty one (img null) when there is no memory for it: for what the game goes on
@@ -645,7 +649,7 @@ Image try_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage
         for (uint32_t i = 0; i < g.memory.memoryTypeCount && r != VK_SUCCESS; ++i) {
             const bool is_local = (g.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
             if (!(req.memoryTypeBits & (1u << i)) || is_local != local) continue;
-            r = place_image(im, req, i, use == ImageUse::Texture);
+            r = place_image(im, req, i, use == ImageUse::Texture && !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
             if (!out_of_memory(r)) vk_check(r, "vkAllocateMemory");
             if (r == VK_SUCCESS && !local) {
                 static std::atomic<bool> said{false};
