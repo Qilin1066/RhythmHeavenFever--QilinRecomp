@@ -103,6 +103,11 @@ std::vector<Picture> take_captured(bool stop = false);
 // The pictures the game has finished (its display copies), from any thread:
 // a count that stops moving is a game that shows nothing new.
 uint64_t frames_shown();
+// The passes into the EFB so far, and the bytes of it they read and wrote back (for the render test).
+struct EfbTraffic {
+    uint64_t passes = 0, read = 0, written = 0;
+};
+EfbTraffic efb_traffic();
 // The picture last shown, read back now. Main thread, with the render
 // thread between commands (the game parked under the menu, or stuck) and
 // the picture's image not changed by work not yet submitted: false

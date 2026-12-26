@@ -1,0 +1,682 @@
+// The renderer (gx_vulkan.cpp) end to end, without the game: GX state and draws made by hand go through the
+// Sink the game's natives use, on a Vulkan device and a window that is never shown; the picture VIFlush puts on
+// the screen is read back and checked, at internal resolutions of 1x, 2x and 3x. Exit 77 (skipped) without a
+// Vulkan 1.3 device or a display. The data folder is one of the test's own, made and removed here.
+#include <SDL3/SDL.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <initializer_list>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "coherence.hpp"
+#include "gx.hpp"
+#include "gx_vulkan.hpp"
+#include "machine.hpp"
+#include "native.hpp"
+#include "settings.hpp"
+
+// What `qilin lift --runtime` would supply: nothing is called here.
+namespace qilin::rt {
+extern const FnEntry g_functions[] = {{0, nullptr}};
+extern const size_t g_function_count = 0;
+extern const NativeEntry g_natives[] = {{0, nullptr, nullptr}};
+extern const size_t g_native_count = 0;
+extern const Symbol g_symbols[] = {{0, nullptr}};
+extern const size_t g_symbol_count = 0;
+}  // namespace qilin::rt
+
+namespace {
+namespace rt = qilin::rt;
+namespace gx = qilin::rt::gx;
+
+int failures = 0;
+std::string when;  // the internal resolution, for the messages
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s%s\n", ok ? "ok  " : "FAIL", what.c_str(), when.c_str());
+    std::fflush(stdout);
+    if (!ok) ++failures;
+}
+
+constexpr uint32_t kXfb = 0x81000000u, kXfb2 = 0x81100000u, kTexels = 0x80100000u, kCopies = 0x80400000u;
+
+struct V {
+    float x, y, z;  // EFB pixels, and the depth from 0 to 1
+    uint8_t r = 255, g = 255, b = 255, a = 255;
+    float s = 0, t = 0;
+};
+
+// The state GXInit and a plain 2D setup leave: vertex colours through one TEV stage, no depth test.
+gx::State plain() {
+    gx::State s;
+    s.desc[gx::kPos] = gx::kDirect, s.fmt[0][gx::kPos] = {1, gx::kF32, 0};
+    s.desc[gx::kClr0] = gx::kDirect, s.fmt[0][gx::kClr0] = {1, gx::kRgba8, 0};
+    s.mtx[0] = s.mtx[5] = s.mtx[10] = 1.0f;
+    s.nrm_mtx[0] = s.nrm_mtx[4] = s.nrm_mtx[8] = 1.0f;
+    s.projection_type = 1;
+    s.projection = {2.0f / 640.0f, -1.0f, -2.0f / 528.0f, 1.0f, 1.0f, -1.0f};  // (the depth is the vertex's z)
+    s.viewport[2] = 640, s.viewport[3] = 528, s.viewport[5] = 1;
+    s.scissor[2] = 640, s.scissor[3] = 528;
+    s.num_chans = 1, s.chan[0].mat_src = s.chan[2].mat_src = 1;
+    s.num_tev_stages = 1, s.tev[0].channel = 4;
+    s.tev[0].color_in[3] = 10, s.tev[0].alpha_in[3] = 5;  // the raster colour
+    for (auto& t : s.swap_table) t = {0, 1, 2, 3};
+    s.z_enable = false;
+    s.disp_src[2] = 640, s.disp_src[3] = 528, s.disp_dst_width = 640, s.disp_dst_height = 528;
+    s.clear_color = {0, 0, 0, 255};
+    return s;
+}
+void with_depth(gx::State& s, bool update = true) { s.z_enable = true, s.z_update = update, s.z_func = 3; }
+// Stage 0 from map 0 through coordinate 0: the texture's colour alone, or times the vertices'.
+void with_texture(gx::State& s, uint32_t image, uint16_t w, uint16_t h, uint32_t format, uint32_t mode0 = 0, bool times = false) {
+    s.desc[gx::kTex0] = gx::kDirect, s.fmt[0][gx::kTex0] = {1, gx::kF32, 0};
+    s.num_texgens = 1;
+    s.tex[0] = {};
+    s.tex[0].loaded = true, s.tex[0].image = image, s.tex[0].width = w, s.tex[0].height = h, s.tex[0].format = gx::texture_unit_format(format), s.tex[0].mode0 = mode0;
+    s.tev[0].coord = 0, s.tev[0].map = 0;
+    const uint8_t c[4] = {15, 8, 10, 15}, a[4] = {7, 4, 5, 7}, ca[4] = {15, 15, 15, 8}, aa[4] = {7, 7, 7, 4};
+    std::copy_n(times ? c : ca, 4, s.tev[0].color_in), std::copy_n(times ? a : aa, 4, s.tev[0].alpha_in);
+}
+void blend(gx::State& s, uint8_t type, uint8_t src = 1, uint8_t dst = 0) { s.blend_type = type, s.blend_src = src, s.blend_dst = dst; }
+void scissor(gx::State& s, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) { s.scissor[0] = x0, s.scissor[1] = y0, s.scissor[2] = x1 - x0, s.scissor[3] = y1 - y0; }
+
+void put(std::vector<uint8_t>& out, float f) {
+    const uint32_t v = std::bit_cast<uint32_t>(f);
+    out.insert(out.end(), {uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)});
+}
+void draw(const gx::State& s, uint8_t primitive, const std::vector<V>& vs) {
+    gx::Draw d;
+    d.primitive = primitive, d.count = uint16_t(vs.size());
+    for (const V& v : vs) {
+        put(d.vertices, v.x), put(d.vertices, v.y), put(d.vertices, v.z);
+        if (s.desc[gx::kNrm] != gx::kNone) put(d.vertices, 0), put(d.vertices, 0), put(d.vertices, 1);
+        d.vertices.insert(d.vertices.end(), {v.r, v.g, v.b, v.a});
+        if (s.desc[gx::kTex0] != gx::kNone) put(d.vertices, v.s), put(d.vertices, v.t);
+    }
+    d.vertex_size = vs.empty() ? 0 : uint32_t(d.vertices.size() / vs.size());
+    gx::sink().draw(s, d);
+}
+struct C {
+    uint8_t r, g, b, a = 255;
+};
+void quad(const gx::State& s, float x0, float y0, float x1, float y1, float z, C c, float s1 = 1, float t1 = 1) {
+    draw(s, gx::kQuads, {{x0, y0, z, c.r, c.g, c.b, c.a, 0, 0}, {x1, y0, z, c.r, c.g, c.b, c.a, s1, 0}, {x1, y1, z, c.r, c.g, c.b, c.a, s1, t1}, {x0, y1, z, c.r, c.g, c.b, c.a, 0, t1}});
+}
+
+// The picture on the screen.
+struct Shown {
+    gx::Picture p;
+    unsigned scale = 1;
+    const uint8_t* raw(int x, int y) const {
+        static const uint8_t none[4] = {1, 2, 3, 4};
+        if (x < 0 || y < 0 || uint32_t(x) >= p.width || uint32_t(y) >= p.height) return none;
+        return p.rgba.data() + 4 * (size_t(y) * p.width + size_t(x));
+    }
+    const uint8_t* at(int x, int y) const { return raw(x * int(scale) + int(scale) / 2, y * int(scale) + int(scale) / 2); }
+};
+std::string rgb(const uint8_t* p) { return std::to_string(p[0]) + "," + std::to_string(p[1]) + "," + std::to_string(p[2]); }
+bool is(const uint8_t* p, int r, int g, int b, int within = 1) { return std::abs(p[0] - r) <= within && std::abs(p[1] - g) <= within && std::abs(p[2] - b) <= within; }
+
+Shown shown(uint32_t xfb = kXfb, bool black = false) {
+    gx::sink().show_display(xfb, black);
+    Shown out;
+    out.scale = gx::internal_scale();
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!gx::read_shown_picture(out.p)) {
+        if (std::chrono::steady_clock::now() > until) {
+            check(false, "the picture can't be read back");
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return out;
+}
+// The frame's end as a game makes it: the EFB copied to the frame buffer and cleared (black, the far plane), and shown.
+Shown finish(bool clear = true) {
+    gx::sink().copy_display(plain(), kXfb, clear);
+    return shown();
+}
+// GXCopyTex of a rectangle; `s` for what the clear and the pixel format need.
+void copy_texture(gx::State s, uint32_t dest, uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t format, bool clear = false, bool half = false) {
+    s.tex_src[0] = x, s.tex_src[1] = y, s.tex_src[2] = w, s.tex_src[3] = h;
+    s.tex_dst_width = half ? w / 2 : w, s.tex_dst_height = half ? h / 2 : h, s.tex_dst_format = format, s.tex_dst_mipmap = half;
+    gx::sink().copy_texture(s, dest, clear);
+}
+// A copy drawn over the picture at (x, y), as large as it is.
+void paste(uint32_t image, uint16_t w, uint16_t h, uint32_t format, float x, float y) {
+    gx::State s = plain();
+    with_texture(s, image, w, h, format);
+    quad(s, x, y, x + w, y + h, 0, {255, 255, 255});
+}
+void clear_of(uint16_t x, uint16_t y, uint16_t w, uint16_t h, C c, uint32_t z = 0xFFFFFF, uint32_t to = kXfb2) {
+    gx::State s = plain();
+    s.disp_src[0] = x, s.disp_src[1] = y, s.disp_src[2] = w, s.disp_src[3] = h;
+    s.clear_color = {c.r, c.g, c.b, c.a}, s.clear_z = z;
+    gx::sink().copy_display(s, to, true);
+}
+
+// ---- the cases ----
+void primitives() {
+    const gx::State s = plain();
+    quad(s, 100, 100, 200, 150, 0, {255, 0, 0});
+    draw(s, gx::kTriangles, {{300, 100, 0, 0, 255, 0}, {400, 100, 0, 0, 255, 0}, {300, 200, 0, 0, 255, 0}});
+    draw(s, gx::kTriangleStrip, {{100, 300, 0, 0, 0, 255}, {100, 400, 0, 0, 0, 255}, {200, 300, 0, 0, 0, 255}, {200, 400, 0, 0, 0, 255}});
+    draw(s, gx::kTriangleFan, {{300, 300, 0, 255, 255, 0}, {400, 300, 0, 255, 255, 0}, {400, 400, 0, 255, 255, 0}, {300, 400, 0, 255, 255, 0}});
+    gx::State l = s;
+    l.line_width = 6, l.point_size = 10;
+    draw(l, gx::kLines, {{450, 100, 0}, {550, 100, 0}});
+    draw(l, gx::kLineStrip, {{500, 200, 0}, {500, 300, 0}, {500, 400, 0}});
+    draw(l, gx::kPoints, {{600, 300, 0}});
+    const Shown p = finish();
+    check(is(p.at(100, 100), 255, 0, 0) && is(p.at(199, 149), 255, 0, 0) && is(p.at(99, 100), 0, 0, 0) && is(p.at(200, 120), 0, 0, 0) && is(p.at(150, 150), 0, 0, 0) &&
+              is(p.at(150, 99), 0, 0, 0),
+          "a quad covers its pixels and no other");
+    check(is(p.at(310, 110), 0, 255, 0) && is(p.at(390, 190), 0, 0, 0), "a triangle");
+    check(is(p.at(105, 395), 0, 0, 255) && is(p.at(195, 305), 0, 0, 255) && is(p.at(195, 395), 0, 0, 255) && is(p.at(105, 305), 0, 0, 255), "a strip");
+    check(is(p.at(305, 395), 255, 255, 0) && is(p.at(395, 305), 255, 255, 0) && is(p.at(350, 350), 255, 255, 0), "a fan");
+    check(is(p.at(500, 97), 255, 255, 255) && is(p.at(500, 102), 255, 255, 255) && is(p.at(480, 96), 0, 0, 0) && is(p.at(480, 103), 0, 0, 0) && is(p.at(497, 250), 255, 255, 255) &&
+              is(p.at(502, 350), 255, 255, 255) && is(p.at(503, 250), 0, 0, 0),
+          "lines six pixels wide");
+    check(is(p.at(595, 295), 255, 255, 255) && is(p.at(604, 304), 255, 255, 255) && is(p.at(594, 300), 0, 0, 0) && is(p.at(605, 300), 0, 0, 0), "a point of ten pixels");
+}
+
+void placing() {
+    gx::State s = plain();
+    scissor(s, 100, 100, 150, 140);
+    quad(s, 50, 50, 300, 300, 0, {255, 0, 0});
+    s = plain();
+    s.scissor_offset[0] = 100, s.scissor_offset[1] = 50, scissor(s, 300, 150, 400, 250);
+    quad(s, 0, 0, 640, 528, 0, {0, 255, 0});
+    s = plain();
+    s.viewport[0] = 400, s.viewport[1] = 300, s.viewport[2] = 160, s.viewport[3] = 132;  // the whole space in a quarter
+    quad(s, 0, 0, 640, 264, 0, {0, 0, 255});
+    s.viewport[1] = 500, s.viewport[3] = -132;  // upside down: from 500 up to 368
+    s.viewport[0] = 100;
+    quad(s, 0, 0, 640, 264, 0, {255, 255, 0});
+    Shown p = finish();
+    check(is(p.at(100, 100), 255, 0, 0) && is(p.at(149, 139), 255, 0, 0) && is(p.at(99, 120), 0, 0, 0) && is(p.at(150, 120), 0, 0, 0) && is(p.at(120, 140), 0, 0, 0), "the scissor");
+    check(is(p.at(200, 100), 0, 255, 0) && is(p.at(299, 199), 0, 255, 0) && is(p.at(300, 150), 0, 0, 0) && is(p.at(199, 150), 0, 0, 0), "the scissor box's offset");
+    check(is(p.at(401, 301), 0, 0, 255) && is(p.at(559, 365), 0, 0, 255) && is(p.at(480, 367), 0, 0, 0), "a viewport");
+    check(is(p.at(180, 498), 255, 255, 0) && is(p.at(180, 435), 255, 255, 0) && is(p.at(180, 432), 0, 0, 0), "a viewport upside down");
+    for (const uint8_t cull : {uint8_t(1), uint8_t(2), uint8_t(3)}) {
+        s = plain(), s.cull = cull;
+        const float x = 100.0f * cull;
+        quad(s, x, 100, x + 50, 150, 0, {255, 255, 255});                                                          // clockwise: the front
+        draw(s, gx::kQuads, {{x, 200, 0}, {x, 250, 0}, {x + 50, 250, 0}, {x + 50, 200, 0}});                        // the back
+    }
+    p = finish();
+    check(is(p.at(120, 120), 0, 0, 0) && is(p.at(120, 220), 255, 255, 255) && is(p.at(220, 120), 255, 255, 255) && is(p.at(220, 220), 0, 0, 0) && is(p.at(320, 120), 0, 0, 0) &&
+              is(p.at(320, 220), 0, 0, 0),
+          "culling the front, the back, all");
+}
+
+void depth() {
+    gx::State s = plain();
+    with_depth(s);
+    quad(s, 100, 100, 200, 200, 0.3f, {0, 255, 0});
+    quad(s, 100, 100, 300, 200, 0.6f, {255, 0, 0});
+    with_depth(s, false);
+    quad(s, 300, 100, 400, 200, 0.2f, {0, 0, 255});  // (writes no depth)
+    with_depth(s);
+    quad(s, 350, 100, 450, 200, 0.6f, {255, 255, 0});
+    s.z_func = 6;  // greater or equal
+    quad(s, 100, 150, 150, 200, 0.5f, {255, 255, 255});
+    Shown p = finish();
+    check(is(p.at(120, 120), 0, 255, 0) && is(p.at(250, 120), 255, 0, 0), "the depth test keeps what is nearer");
+    check(is(p.at(320, 120), 0, 0, 255) && is(p.at(370, 120), 255, 255, 0), "a draw without depth updates hides nothing");
+    check(is(p.at(120, 170), 255, 255, 255) && is(p.at(170, 170), 0, 255, 0), "the depth compared the other way");
+    // The alpha test's dropped pixels: with Z before texturing their depth is written, after it not.
+    for (const bool before : {false, true}) {
+        s = plain(), with_depth(s);
+        s.z_comp_before_tex = before, s.alpha_comp0 = 4, s.alpha_ref0 = 128;
+        quad(s, 100, 100, 200, 200, 0.2f, {0, 255, 0, 100}), quad(s, 300, 100, 400, 200, 0.2f, {0, 255, 0, 200});
+        s = plain(), with_depth(s);
+        quad(s, 0, 0, 640, 528, 0.5f, {255, 0, 0});
+        p = finish();
+        check(is(p.at(150, 150), before ? 0 : 255, 0, 0) && is(p.at(350, 150), 0, 255, 0) && is(p.at(500, 150), 255, 0, 0),
+              std::string("a pixel the alpha test drops, Z ") + (before ? "before" : "after") + " texturing: " + rgb(p.at(150, 150)));
+    }
+    // Depth and colour stay from frame to frame where nothing clears them.
+    s = plain(), with_depth(s);
+    quad(s, 100, 100, 200, 200, 0.3f, {0, 255, 0});
+    finish(false);
+    quad(s, 100, 100, 300, 200, 0.6f, {255, 0, 0});
+    p = finish();
+    check(is(p.at(150, 150), 0, 255, 0) && is(p.at(250, 150), 255, 0, 0), "an EFB that isn't cleared keeps its colour and depth");
+}
+
+void blending() {
+    gx::State s = plain();
+    quad(s, 0, 0, 640, 100, 0, {200, 100, 50});
+    blend(s, 1, 4, 5);
+    quad(s, 0, 0, 100, 100, 0, {0, 255, 255, 128});
+    blend(s, 1, 1, 1);
+    quad(s, 100, 0, 200, 100, 0, {100, 100, 100});
+    blend(s, 3);
+    quad(s, 200, 0, 300, 100, 0, {50, 150, 0});
+    blend(s, 1, 2, 0);  // the destination's colour times the source
+    quad(s, 300, 0, 400, 100, 0, {128, 128, 128});
+    s = plain(), s.color_update = false;
+    quad(s, 400, 0, 500, 100, 0, {255, 255, 255});
+    Shown p = finish();
+    check(is(p.at(50, 50), 100, 178, 153), "alpha blending: " + rgb(p.at(50, 50)));
+    check(is(p.at(150, 50), 255, 200, 150), "additive blending: " + rgb(p.at(150, 50)));
+    check(is(p.at(250, 50), 150, 0, 50), "subtraction: " + rgb(p.at(250, 50)));
+    check(is(p.at(350, 50), 100, 50, 25), "the destination's colour as a factor: " + rgb(p.at(350, 50)));
+    check(is(p.at(450, 50), 200, 100, 50), "no colour updates");
+    // The EFB's alpha as a factor: GX_PF_RGBA6_Z24 keeps it, GX_PF_RGB8_Z24 reads it as 255. GXSetDstAlpha.
+    for (const uint8_t format : {uint8_t(0), uint8_t(1)}) {
+        s = plain(), s.pixel_fmt = format;
+        quad(s, 0, 0, 100, 100, 0, {0, 0, 0, 64});
+        s.dst_alpha_enable = true, s.dst_alpha = 200;
+        quad(s, 100, 0, 200, 100, 0, {0, 0, 0, 64});
+        blend(s, 1, 4, 5);
+        quad(s, 200, 0, 300, 100, 0, {0, 0, 0, 64});
+        s.dst_alpha_enable = false, blend(s, 1, 6, 0);
+        quad(s, 0, 0, 300, 50, 0, {255, 255, 255});
+        p = finish();
+        const int a = format ? 64 : 255, b = format ? 200 : 255;
+        check(is(p.at(50, 20), a, a, a) && is(p.at(150, 20), b, b, b) && is(p.at(250, 20), b, b, b),
+              "the EFB's alpha, pixel format " + std::to_string(format) + ": " + rgb(p.at(50, 20)) + " | " + rgb(p.at(150, 20)) + " | " + rgb(p.at(250, 20)));
+    }
+    // The constant with each kind of blending, over a depth: written where the draw is seen, there alone.
+    struct Kind {
+        uint8_t type, src, dst;
+        const char* name;
+        int colour;
+    };
+    constexpr Kind kinds[] = {{0, 1, 0, "no blending", 100}, {1, 1, 1, "added", 150}, {1, 4, 5, "by the source's alpha", 63}, {1, 4, 7, "by both alphas", 45}, {3, 0, 0, "subtracted", 0}};
+    for (const Kind& c : kinds) {
+        s = plain(), s.pixel_fmt = 1, with_depth(s);
+        quad(s, 0, 0, 200, 100, 0.5f, {50, 50, 50, 150}), quad(s, 100, 0, 200, 100, 0.1f, {50, 50, 50, 150});
+        blend(s, c.type, c.src, c.dst), s.dst_alpha_enable = true, s.dst_alpha = 90;
+        quad(s, 0, 0, 200, 100, 0.3f, {100, 100, 100, 64}), quad(s, 0, 50, 200, 100, 0.2f, {0, 0, 0, 0});
+        copy_texture(s, kCopies, 0, 0, 200, 40, 0x27);
+        paste(kCopies, 200, 40, gx::kTexI8, 0, 200);
+        p = finish();
+        check(is(p.at(50, 20), c.colour, c.colour, c.colour) && is(p.at(150, 20), 50, 50, 50) && is(p.at(50, 220), 90, 90, 90) && is(p.at(150, 220), 150, 150, 150),
+              std::string("a constant alpha, ") + c.name + ": " + rgb(p.at(50, 20)) + " | " + rgb(p.at(50, 220)) + " | " + rgb(p.at(150, 220)));
+    }
+    // Draws alike become one, others not: the order stays.
+    s = plain(), blend(s, 1, 1, 1);
+    for (int i = 0; i < 10; ++i) quad(s, 100, 100, 200, 200, 0, {20, 0, 0});
+    blend(s, 0);
+    quad(s, 150, 100, 200, 200, 0, {0, 0, 200});
+    blend(s, 1, 1, 1);
+    for (int i = 0; i < 5; ++i) quad(s, 100, 100, 200, 200, 0, {0, 30, 0});
+    p = finish();
+    check(is(p.at(120, 150), 200, 150, 0) && is(p.at(180, 150), 0, 150, 200), "draws in their order: " + rgb(p.at(120, 150)) + " | " + rgb(p.at(180, 150)));
+    try {
+        s = plain();
+        quad(s, 0, 0, 100, 100, 0, {0xF0, 0x0F, 0xFF});
+        s.blend_type = 2, s.logic_op = 6;
+        quad(s, 0, 0, 100, 100, 0, {0x3C, 0x3C, 0x3C});
+        p = finish();
+        check(is(p.at(50, 50), 0xCC, 0x33, 0xC3, 0), "a logic op (XOR): " + rgb(p.at(50, 50)));
+    } catch (const rt::Stop&) {
+        finish();
+        std::printf("     (no logic ops on this device)\n");
+    }
+}
+
+void tev() {
+    gx::State s = plain();
+    s.kcolor[0] = {40, 80, 120, 160}, s.tev[0].kcolor_sel = 12, s.tev[0].kalpha_sel = 28;
+    s.tev[0].color_in[3] = 14;
+    quad(s, 0, 0, 100, 100, 0, {255, 255, 255});
+    s.tev[0].color_in[0] = 14, s.tev[0].color_in[3] = 10;  // the raster colour and the constant added, then doubled
+    s.tev[0].color_scale = 1;
+    quad(s, 100, 0, 200, 100, 0, {10, 20, 30});
+    // Two stages: the constant into a register, then the raster colour less it.
+    s = plain(), s.num_tev_stages = 2, s.tev[1] = s.tev[0];
+    s.tev_color[1] = {50, 60, 70, 255};
+    s.tev[0].color_in[3] = 2, s.tev[0].color_out = 2;
+    s.tev[1].color_in[0] = 4, s.tev[1].color_op = 1;
+    quad(s, 200, 0, 300, 100, 0, {200, 50, 100});
+    // Red and blue exchanged by a swap table.
+    s = plain(), s.swap_table[1] = {2, 1, 0, 3}, s.tev[0].ras_swap = 1;
+    quad(s, 300, 0, 400, 100, 0, {200, 50, 100});
+    // Linear fog, orthographic: half way.
+    s = plain(), s.fog_type = 10, s.fog_regs[0] = 0;
+    const auto f = gx::fog_registers(10, 0, 1, 0, 1);
+    std::copy(f.begin(), f.end(), s.fog_regs), s.fog_color = {255, 0, 0, 0};
+    quad(s, 400, 0, 500, 100, 0.5f, {0, 255, 0});
+    // The alpha test: between two values.
+    s = plain(), s.alpha_comp0 = 4, s.alpha_ref0 = 50, s.alpha_op = 0, s.alpha_comp1 = 1, s.alpha_ref1 = 100;
+    quad(s, 500, 0, 520, 100, 0, {255, 255, 255, 50}), quad(s, 520, 0, 540, 100, 0, {255, 255, 255, 75}), quad(s, 540, 0, 560, 100, 0, {255, 255, 255, 100});
+    // A light straight on: the ambient and the light on a white material.
+    s = plain(), s.desc[gx::kNrm] = gx::kDirect, s.has_nrm = true, s.fmt[0][gx::kNrm] = {0, gx::kF32, 0};
+    s.chan[0] = {true, 0, 0, 2, 2, 1}, s.amb[0] = {64, 0, 0, 255}, s.mat[0] = {255, 255, 255, 255};
+    s.lights[0].loaded = true, s.lights[0].pos[2] = 1e7f, s.lights[0].color = {100, 50, 0, 255};
+    quad(s, 0, 200, 100, 300, 0, {1, 2, 3});
+    const Shown p = finish();
+    check(is(p.at(50, 50), 40, 80, 120), "a constant colour: " + rgb(p.at(50, 50)));
+    check(is(p.at(150, 50), 100, 200, 255), "added, doubled, limited: " + rgb(p.at(150, 50)));
+    check(is(p.at(250, 50), 150, 0, 30), "two stages: " + rgb(p.at(250, 50)));
+    check(is(p.at(350, 50), 100, 50, 200), "a swap table: " + rgb(p.at(350, 50)));
+    check(is(p.at(450, 50), 128, 127, 0, 3), "fog half way: " + rgb(p.at(450, 50)));
+    check(is(p.at(510, 50), 0, 0, 0) && is(p.at(530, 50), 255, 255, 255) && is(p.at(550, 50), 0, 0, 0), "the alpha test, two compares");
+    check(is(p.at(50, 250), 164, 50, 0, 2), "a light and the ambient: " + rgb(p.at(50, 250)));
+}
+
+void rgba8_tile(uint32_t at, const std::array<C, 16>& texels) {
+    uint8_t* p = rt::g_mem + at;
+    for (size_t i = 0; i < 16; ++i) p[2 * i] = texels[i].a, p[2 * i + 1] = texels[i].r, p[32 + 2 * i] = texels[i].g, p[33 + 2 * i] = texels[i].b;
+    rt::note_guest_write(at, 64);
+}
+void textures() {
+    std::array<C, 16> t{};
+    for (size_t i = 0; i < 16; ++i) t[i] = {uint8_t(16 * i), uint8_t(255 - 16 * i), uint8_t(i % 2 ? 255 : 0), uint8_t(i < 8 ? 255 : 128)};
+    rgba8_tile(kTexels, t);
+    gx::State s = plain();
+    with_texture(s, kTexels, 4, 4, gx::kTexRgba8);
+    quad(s, 0, 0, 40, 40, 0, {255, 255, 255});
+    with_texture(s, kTexels, 4, 4, gx::kTexRgba8, 1 | 2 << 2);  // repeated across, mirrored down
+    quad(s, 100, 0, 180, 80, 0, {255, 255, 255}, 2, 2);
+    with_texture(s, kTexels, 4, 4, gx::kTexRgba8, 0, true);
+    quad(s, 200, 0, 240, 40, 0, {128, 64, 255});
+    // An indexed one, twice with two palettes.
+    uint8_t* c4 = rt::g_mem + kTexels + 0x100;
+    for (int i = 0; i < 32; ++i) c4[i] = 0x01;
+    uint8_t* pal = rt::g_mem + kTexels + 0x200;
+    const uint8_t two[2][4] = {{0xF8, 0x00, 0x07, 0xE0}, {0x00, 0x1F, 0xFF, 0xFF}};  // RGB565: red, green; blue, white
+    for (int i = 0; i < 2; ++i) {
+        std::memcpy(pal + 0x40 * i, two[i], 4);
+        with_texture(s, kTexels + 0x100, 8, 8, gx::kTexC4);
+        s.tex[0].tlut = 0, s.tlut[0] = {}, s.tlut[0].loaded = true, s.tlut[0].data = kTexels + 0x200 + 0x40 * uint32_t(i), s.tlut[0].format = 1, s.tlut[0].entries = 16;
+        quad(s, 300.0f + 100.0f * float(i), 0, 380.0f + 100.0f * float(i), 80, 0, {255, 255, 255});
+    }
+    Shown p = finish();
+    bool nearest = true, wrapped = true;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) nearest = nearest && is(p.at(10 * x + 5, 10 * y + 5), t[size_t(4 * y + x)].r, t[size_t(4 * y + x)].g, t[size_t(4 * y + x)].b, 0);
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x) {
+            const C c = t[size_t(4 * (y < 4 ? y : 7 - y) + x % 4)];
+            wrapped = wrapped && is(p.at(100 + 10 * x + 5, 10 * y + 5), c.r, c.g, c.b, 0);
+        }
+    check(nearest, "a texture's texels in their places");
+    check(wrapped, "repeated across, mirrored down");
+    check(is(p.at(235, 35), 240 * 128 / 255, 15 * 64 / 255, 255, 2), "a texture times the vertices' colour: " + rgb(p.at(235, 35)));
+    check(is(p.at(305, 5), 255, 0, 0) && is(p.at(315, 5), 0, 255, 0) && is(p.at(405, 5), 0, 0, 255) && is(p.at(415, 5), 255, 255, 255), "an indexed texture with two palettes");
+    // Rewritten and flushed: the new texels.
+    for (C& c : t) c = {9, 99, 199, 255};
+    rgba8_tile(kTexels, t);
+    s = plain(), with_texture(s, kTexels, 4, 4, gx::kTexRgba8);
+    quad(s, 0, 0, 40, 40, 0, {255, 255, 255});
+    p = finish();
+    check(is(p.at(20, 20), 9, 99, 199, 0), "a texture written again: " + rgb(p.at(20, 20)));
+}
+
+void copies() {
+    gx::State s = plain();
+    s.pixel_fmt = 1;  // (with alpha)
+    quad(s, 0, 0, 64, 32, 0, {100, 150, 200, 77}), quad(s, 64, 0, 128, 32, 0, {200, 100, 50, 255});
+    struct Case {
+        uint32_t format, read;
+        int left[3];
+        const char* name;
+    };
+    constexpr Case cases[] = {
+        {gx::kTexRgba8, gx::kTexRgba8, {100, 150, 200}, "RGBA8"}, {gx::kTexRgb565, gx::kTexRgb565, {99, 150, 206}, "RGB565"}, {gx::kTexI8, gx::kTexI8, {137, 137, 137}, "I8"},
+        {0x28, gx::kTexI8, {100, 100, 100}, "R8"},                {0x29, gx::kTexI8, {150, 150, 150}, "G8"},                  {0x2A, gx::kTexI8, {200, 200, 200}, "B8"},
+        {0x27, gx::kTexI8, {77, 77, 77}, "A8"},                   {0x2B, gx::kTexIA8, {150, 150, 150}, "RG8"},
+    };
+    uint32_t n = 0;
+    for (const Case& c : cases) copy_texture(s, kCopies + 0x10000 * n++, 0, 0, 128, 32, c.format);
+    n = 0;
+    for (const Case& c : cases) paste(kCopies + 0x10000 * n, 128, 32, c.read, float(128 * (n % 4)), float(100 + 50 * (n / 4))), ++n;
+    Shown p = finish();
+    n = 0;
+    for (const Case& c : cases) {
+        const uint8_t* q = p.at(int(128 * (n % 4)) + 30, int(100 + 50 * (n / 4)) + 16);
+        check(is(q, c.left[0], c.left[1], c.left[2]), std::string("a copy in ") + c.name + ": " + rgb(q)), ++n;
+    }
+    // Without alpha in the EFB a copy's alpha is 255.
+    s = plain();
+    quad(s, 0, 0, 64, 32, 0, {100, 150, 200, 77});
+    copy_texture(s, kCopies, 0, 0, 64, 32, 0x27);
+    paste(kCopies, 64, 32, gx::kTexI8, 200, 200);
+    // The depth's copies: 0.3 of 24 bits is 4CCCCD.
+    s = plain(), with_depth(s);
+    quad(s, 0, 50, 64, 82, 0.3f, {1, 1, 1});
+    copy_texture(s, kCopies + 0x10000, 0, 50, 64, 32, gx::kTexZ24X8), copy_texture(s, kCopies + 0x20000, 0, 50, 64, 32, gx::kTexZ8);
+    copy_texture(s, kCopies + 0x30000, 0, 50, 64, 32, gx::kTexZ16), copy_texture(s, kCopies + 0x40000, 0, 50, 128, 32, gx::kTexZ8);
+    paste(kCopies + 0x10000, 64, 32, gx::kTexZ24X8, 300, 200), paste(kCopies + 0x20000, 64, 32, gx::kTexZ8, 400, 200);
+    paste(kCopies + 0x30000, 64, 32, gx::kTexZ16, 500, 200), paste(kCopies + 0x40000, 128, 32, gx::kTexZ8, 300, 300);
+    // One narrower than the picture is, then the same place with another size.
+    quad(plain(), 0, 400, 16, 416, 0, {255, 0, 0});
+    copy_texture(plain(), kCopies + 0x50000, 0, 400, 16, 16, gx::kTexRgb565);
+    paste(kCopies + 0x50000, 16, 16, gx::kTexRgb565, 100, 400);
+    quad(plain(), 0, 400, 32, 432, 0, {0, 255, 0});
+    copy_texture(plain(), kCopies + 0x50000, 0, 400, 32, 32, gx::kTexRgb565);
+    paste(kCopies + 0x50000, 32, 32, gx::kTexRgb565, 200, 400);
+    p = finish();
+    check(is(p.at(230, 216), 255, 255, 255), "an EFB without alpha copies it as 255");
+    check(is(p.at(330, 216), 0x4C, 0xCC, 0xCD), "the depth as Z24X8: " + rgb(p.at(330, 216)));
+    check(is(p.at(430, 216), 0x4C, 0x4C, 0x4C) && is(p.at(530, 216), 0xCC, 0xCC, 0xCC), "the depth as Z8 and Z16");
+    check(is(p.at(330, 316), 0x4C, 0x4C, 0x4C) && is(p.at(400, 316), 255, 255, 255), "beside the draw the depth is the far plane's: " + rgb(p.at(400, 316)));
+    check(is(p.at(108, 408), 255, 0, 0) && is(p.at(224, 424), 0, 255, 0), "copies of two sizes to one place in one frame");
+    if (gx::internal_scale() == 1) {  // (above it the box is finer than the console's pixels)
+        for (int x = 0; x < 64; x += 2) quad(plain(), float(x), 0, float(x + 1), 64, 0, {255, 255, 255});
+        copy_texture(plain(), kCopies, 0, 0, 64, 64, gx::kTexRgba8, false, true);
+        paste(kCopies, 32, 32, gx::kTexRgba8, 200, 200);
+        p = finish();
+        check(is(p.at(210, 210), 128, 128, 128) && is(p.at(211, 210), 128, 128, 128), "a halving copy averages: " + rgb(p.at(210, 210)));
+    }
+    // A texture copy that clears, the alpha alone, the colour alone, all; what it doesn't cover stays.
+    s = plain(), s.pixel_fmt = 1, s.clear_color = {10, 20, 30, 40};
+    quad(s, 0, 0, 640, 528, 0, {200, 100, 50, 150});
+    copy_texture(s, kCopies, 0, 0, 64, 64, gx::kTexRgba8, true);
+    s.color_update = false;
+    copy_texture(s, kCopies, 100, 0, 64, 64, gx::kTexRgba8, true);
+    s.color_update = true, s.alpha_update = false;
+    copy_texture(s, kCopies, 200, 0, 64, 64, gx::kTexRgba8, true);
+    s.alpha_update = true;
+    copy_texture(s, kCopies, 0, 0, 320, 64, 0x27);
+    paste(kCopies, 320, 64, gx::kTexI8, 0, 200);
+    p = finish();
+    check(is(p.at(32, 32), 10, 20, 30) && is(p.at(132, 32), 200, 100, 50) && is(p.at(232, 32), 10, 20, 30) && is(p.at(80, 32), 200, 100, 50) && is(p.at(32, 70), 200, 100, 50),
+          "copies' clears: the colour where they are");
+    check(is(p.at(32, 232), 40, 40, 40) && is(p.at(132, 232), 40, 40, 40) && is(p.at(232, 232), 150, 150, 150) && is(p.at(80, 232), 150, 150, 150),
+          "copies' clears: the alpha: " + rgb(p.at(32, 232)) + " | " + rgb(p.at(132, 232)) + " | " + rgb(p.at(232, 232)));
+}
+
+void displays() {
+    // The copy filter on an edge, the gamma, the vertical scale.
+    quad(plain(), 0, 200, 640, 528, 0, {255, 255, 255});
+    gx::State s = plain();
+    s.vfilter_enable = true;
+    const uint8_t taps[7] = {8, 8, 10, 12, 10, 8, 8};
+    std::copy_n(taps, 7, s.vfilter);
+    gx::sink().copy_display(s, kXfb, true);
+    Shown p = shown();
+    const int edge = 200 * int(p.scale);
+    check(is(p.raw(50, edge - 2), 0, 0, 0) && is(p.raw(50, edge - 1), 64, 64, 64) && is(p.raw(50, edge), 191, 191, 191) && is(p.raw(50, edge + 1), 255, 255, 255),
+          "the copy filter on an edge: " + rgb(p.raw(50, edge - 1)) + " | " + rgb(p.raw(50, edge)));
+    quad(plain(), 0, 0, 640, 528, 0, {64, 128, 255});
+    s = plain(), s.gamma = 2;
+    gx::sink().copy_display(s, kXfb, true);
+    p = shown();
+    check(is(p.at(50, 50), 136, 186, 255), "the display copy's gamma: " + rgb(p.at(50, 50)));
+    quad(plain(), 0, 0, 640, 132, 0, {255, 0, 0}), quad(plain(), 0, 132, 640, 264, 0, {0, 255, 0});
+    s = plain(), s.disp_src[3] = 264, s.disp_yscale = 128;
+    gx::sink().copy_display(s, kXfb, true);
+    p = shown();
+    check(p.p.height == 527 * p.scale && is(p.at(50, 260), 255, 0, 0) && is(p.at(50, 267), 0, 255, 0), "a display copy twice as high: " + std::to_string(p.p.height));
+    // The frame buffer VI scans is the one shown; black; and back.
+    quad(plain(), 0, 0, 640, 528, 0, {255, 0, 0});
+    gx::sink().copy_display(plain(), kXfb, true);
+    quad(plain(), 0, 0, 640, 528, 0, {0, 255, 0});
+    gx::sink().copy_display(plain(), kXfb2, true);
+    p = shown(kXfb);
+    check(is(p.at(50, 50), 255, 0, 0), "the frame buffer VI scans is shown");
+    p = shown(kXfb2);
+    check(is(p.at(50, 50), 0, 255, 0), "and the other after it");
+    p = shown(kXfb2, true);
+    check(is(p.at(50, 50), 0, 0, 0), "a blanked screen is black");
+    p = shown(kXfb2);
+    check(is(p.at(50, 50), 0, 255, 0), "and the picture comes back");
+    finish();
+}
+
+// Clears and what follows them: nothing between, copies of what was cleared, draws that reach past them, a frame between.
+void clears() {
+    clear_of(0, 0, 640, 528, {255, 0, 0}, 0x800000), clear_of(0, 100, 640, 200, {0, 255, 0}), clear_of(100, 150, 50, 50, {0, 0, 255});
+    Shown p = finish(false);
+    check(is(p.at(50, 50), 255, 0, 0) && is(p.at(50, 150), 0, 255, 0) && is(p.at(120, 170), 0, 0, 255) && is(p.at(50, 350), 255, 0, 0), "clears of different parts, nothing drawn");
+    gx::State s = plain();
+    with_depth(s);
+    quad(s, 300, 0, 400, 528, 0.75f, {255, 255, 255});  // (the first clear's depth is half way: hidden but where the second was)
+    p = finish();
+    check(is(p.at(350, 50), 255, 0, 0) && is(p.at(350, 150), 255, 255, 255) && is(p.at(350, 400), 255, 0, 0), "and their depths, a frame later");
+    clear_of(0, 0, 640, 528, {50, 60, 70}, 0x400000);
+    copy_texture(plain(), kCopies, 0, 0, 64, 32, gx::kTexRgba8), copy_texture(plain(), kCopies + 0x10000, 0, 0, 64, 32, gx::kTexZ8);
+    clear_of(0, 0, 640, 528, {0, 0, 0});
+    paste(kCopies, 64, 32, gx::kTexRgba8, 100, 100), paste(kCopies + 0x10000, 64, 32, gx::kTexZ8, 200, 100);
+    p = finish();
+    check(is(p.at(130, 116), 50, 60, 70) && is(p.at(230, 116), 64, 64, 64) && is(p.at(300, 300), 0, 0, 0), "copies of a cleared EFB: " + rgb(p.at(130, 116)) + " | " + rgb(p.at(230, 116)));
+    // A clear of the picture's part, a small draw in it, then one over everything.
+    quad(plain(), 0, 0, 640, 528, 0, {9, 9, 9});
+    clear_of(0, 0, 608, 448, {255, 0, 0});
+    s = plain(), scissor(s, 100, 100, 200, 200);
+    quad(s, 0, 0, 640, 528, 0, {0, 255, 0});
+    s = plain(), blend(s, 1, 1, 1);
+    quad(s, 0, 0, 640, 528, 0, {0, 0, 100});
+    p = finish();
+    check(is(p.at(50, 50), 255, 0, 100) && is(p.at(150, 150), 0, 255, 100) && is(p.at(620, 50), 9, 9, 109) && is(p.at(50, 500), 9, 9, 109),
+          "a clear of a part, a small draw, one over everything: " + rgb(p.at(50, 50)) + " | " + rgb(p.at(150, 150)) + " | " + rgb(p.at(620, 50)));
+    // The colour alone and the alpha alone, over a clear with nothing drawn between.
+    s = plain(), s.pixel_fmt = 1, s.clear_color = {1, 2, 3, 200};
+    gx::sink().copy_display(s, kXfb2, true);
+    s.clear_color = {100, 110, 120, 7}, s.alpha_update = false, s.disp_src[2] = 320;
+    gx::sink().copy_display(s, kXfb2, true);
+    s.alpha_update = true, s.color_update = false, s.disp_src[2] = 160;
+    gx::sink().copy_display(s, kXfb2, true);
+    copy_texture(s, kCopies, 0, 0, 640, 32, 0x27);
+    paste(kCopies, 640, 32, gx::kTexI8, 0, 300);
+    p = finish();
+    check(is(p.at(80, 50), 100, 110, 120) && is(p.at(240, 50), 100, 110, 120) && is(p.at(500, 50), 1, 2, 3) && is(p.at(80, 310), 7, 7, 7) && is(p.at(240, 310), 200, 200, 200) &&
+              is(p.at(500, 310), 200, 200, 200),
+          "clears of the colour or the alpha over a whole one");
+    // Draws into two parts far from each other: the rest stays.
+    quad(plain(), 0, 0, 640, 528, 0, {40, 40, 40});
+    copy_texture(plain(), kCopies, 0, 0, 16, 16, gx::kTexRgba8);
+    s = plain(), scissor(s, 0, 0, 20, 20);
+    quad(s, 0, 0, 640, 528, 0, {255, 0, 0});
+    scissor(s, 600, 500, 640, 528);
+    quad(s, 0, 0, 640, 528, 0, {0, 255, 0});
+    p = finish();
+    check(is(p.at(10, 10), 255, 0, 0) && is(p.at(620, 510), 0, 255, 0) && is(p.at(300, 300), 40, 40, 40) && is(p.at(20, 20), 40, 40, 40), "two small draws far apart leave the rest");
+}
+
+// What the passes are for: a frame over a cleared EFB is one, reads nothing back and covers only what was cleared.
+void passes() {
+    const uint64_t k = gx::internal_scale();
+    const auto frame = [](uint32_t height, bool past) {
+        gx::State s = plain();
+        s.disp_src[3] = uint16_t(height), scissor(s, 0, 0, 640, height);
+        quad(s, 0, 0, 640, 528, 0, {0, 0, 200});
+        scissor(s, 100, 100, 200, 200);
+        quad(s, 0, 0, 640, 528, 0, {0, 200, 0});
+        if (past) scissor(s, 0, 0, 640, 528), quad(s, 300, 0, 310, 528, 0, {200, 0, 0});
+        gx::sink().copy_display(s, kXfb, true);
+        return shown();
+    };
+    finish(), frame(456, false);
+    const gx::EfbTraffic a = gx::efb_traffic();
+    Shown p = frame(456, false);
+    const gx::EfbTraffic b = gx::efb_traffic();
+    const uint64_t one = 640 * 456 * 4 * k * k, whole = 640 * 528 * 4 * k * k;
+    const auto said = [](const gx::EfbTraffic& from, const gx::EfbTraffic& to) {
+        return std::to_string(to.passes - from.passes) + " passes, " + std::to_string(to.read - from.read) + " bytes read, " + std::to_string(to.written - from.written) + " written";
+    };
+    const char* mode = std::getenv("QILIN_EFB_PASSES");
+    const bool planned = !mode || std::strcmp(mode, "whole") != 0;
+    check(is(p.at(50, 50), 0, 0, 200) && is(p.at(150, 150), 0, 200, 0) && (!planned || (b.passes - a.passes == 1 && b.read == a.read && b.written - a.written == 2 * one)),
+          "a frame over a cleared EFB: " + said(a, b));
+    frame(456, true);
+    const gx::EfbTraffic c = gx::efb_traffic();
+    check(!planned || (c.passes - b.passes == 2 && c.read - b.read == 2 * whole && c.written - b.written == 2 * (one + whole)), "one with a draw past what was cleared: " + said(b, c));
+    p = finish();
+    check(is(p.at(305, 500), 200, 0, 0) && is(p.at(305, 400), 0, 0, 0) && is(p.at(290, 500), 0, 0, 0), "and that draw is there, below the frame's picture");
+}
+
+// More vertices in a frame than the ring holds (its buffers grow), every quad in its place.
+void many() {
+    gx::State s = plain();
+    std::vector<V> vs;
+    for (int y = 0; y < 120; ++y)
+        for (int x = 0; x < 128; ++x) {
+            const float l = float(4 * x), t = float(4 * y);
+            const uint8_t r = uint8_t(2 * x), g = uint8_t(2 * y);
+            for (const auto& [dx, dy] : {std::pair{0.0f, 0.0f}, {4.0f, 0.0f}, {4.0f, 4.0f}, {0.0f, 4.0f}}) vs.push_back({l + dx, t + dy, 0, r, g, 0});
+        }
+    for (int i = 0; i < 4; ++i) draw(s, gx::kQuads, vs), s.fog_color.r = uint8_t(i + 1), s.cull = uint8_t(i % 2 ? 2 : 0);
+    const Shown p = finish();
+    int wrong = 0;
+    for (int y = 0; y < 120; ++y)
+        for (int x = 0; x < 128; ++x) wrong += !is(p.at(4 * x + 2, 4 * y + 2), 2 * x, 2 * y, 0, 0);
+    check(wrong == 0, "61,440 quads in a frame: " + std::to_string(wrong) + " in the wrong place or colour");
+}
+
+int run(SDL_Window* window) {
+    if (!gx::init_vulkan(window)) {
+        std::printf("no Vulkan 1.3 device: skipped (%s)\n", gx::init_problem().c_str());
+        return 77;
+    }
+    for (const uint32_t scale : {1u, 2u, 3u, 1u}) {
+        // (A clear not yet drawn over as the resolution changes: the new EFB is black.)
+        clear_of(0, 0, 640, 528, {255, 0, 255});
+        shown(kXfb2);
+        rt::settings().internal_scale = scale;
+        gx::apply_display_settings();
+        when = ", " + std::to_string(gx::internal_scale()) + "x";
+        const Shown p = finish();
+        check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
+        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
+    }
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path folder = fs::temp_directory_path(ec) / ("qilin-render-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+#if defined(_WIN32)
+    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
+#else
+    setenv("BEATTHEBEAT_SAVE_DIR", folder.string().c_str(), 1);
+#endif
+    int code = 77;
+    if (!rt::map_guest_memory()) {
+        std::printf("no room for the guest's memory: skipped\n");
+    } else if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::printf("no display: skipped (%s)\n", SDL_GetError());
+    } else if (SDL_Window* window = SDL_CreateWindow("render test", 640, 480, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN); !window) {
+        std::printf("no window for Vulkan: skipped (%s)\n", SDL_GetError());
+    } else {
+        try {
+            code = run(window);
+        } catch (const rt::Stop& s) {
+            std::printf("FAIL stopped: kind %u, value %08X\n", unsigned(s.kind), unsigned(s.value));
+            code = 1;
+        }
+    }
+    std::fflush(stdout), std::fflush(stderr);
+    fs::remove_all(folder, ec);
+    // The render thread waits for work for ever, as when the game ends.
+    std::_Exit(code);
+}
