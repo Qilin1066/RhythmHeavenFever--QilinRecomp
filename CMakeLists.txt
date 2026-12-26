@@ -1036,6 +1036,8 @@ endforeach()
 find_package(Java QUIET COMPONENTS Runtime Development)
 if(Python3_Interpreter_FOUND)
     # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
+    # The Android app's texts: every one has a phrase in each language (tools/player-kit/android, Say.java).
+    add_test(NAME qilin_android_text_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_text_test.py)
     add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
     set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
 endif()

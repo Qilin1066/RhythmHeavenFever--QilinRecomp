@@ -80,7 +80,6 @@ From comparing the eighteen sister ports in December 2026: what they have that t
 - **Waiting for the present** (present ids, `vkWaitForPresentKHR`) for less lag: the render thread's present times steer the game's clock, so it has to be measured with a disc and several displays.
 - **Vsync switched without a new swapchain** (switchable present modes): it saves one hitch when the setting changes.
 - **Touch controls on the iPad:** the Android overlay is Java; the same layout would be drawn by the menu's library. **Arranging the Android buttons by finger**, and **removing the game's files on the phone** while the saves stay.
-- **The menu, and the Android app's screens, in the player's language.**
 - **Brightness, contrast, gamma, saturation and a colour-blindness aid** (a term in the last pass, a shader to compile); **night mode and balance** for the sound (mono is the console's own setting).
 - **A second copy of the settings** at each good start, read when the file is damaged (writes are atomic already), and **a word at the next start** outside Windows that the last one crashed.
 - **The host's call stack** in a crash report, beside the guest's, which is there.
