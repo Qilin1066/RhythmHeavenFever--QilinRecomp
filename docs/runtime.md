@@ -15,6 +15,10 @@ Next: **the Vulkan renderer** for GX, now that the game draws every frame; **the
 - **Every guest thread** at the time limit: its state, priority, queue and call stack, and the scheduler's state (current thread, run-queue bits, reschedule count). This is how the loop-poll problem below was found.
 - **The game's own reports** (`OSReport`, MSL's `printf`): `OSReport` is lifted and formats through MSL; MSL's console writes to the debug UART, which here goes to stderr prefixed `[game]`, as a development kit's serial port shows it. A deliberate difference from retail, where the UART isn't there; the only effect the game could see is `printf`'s return value, which `OSReport` ignores. (MSL also calls the debugger stub's console write on every console: on retail it reads the stub's "serial I/O" byte, 0, and returns; lifted as such.)
 
+## Where a start's time goes: `QILIN_START_STEPS`
+
+`QILIN_START_STEPS=1` has the log say each step of the start as it is reached (the settings and the game's program, the disc and the save, the window, the graphics card, the sound device, the first picture handed over, the first with something of the game's drawn; `start_steps.hpp`), with the milliseconds since the program began and since the step before (on Windows its loading by the system included). Unset, a step costs one test. The first start after the computer's is the slow one: the files aren't in the system's memory yet.
+
 ## Building and running
 
 The runtime has its own lift, next to the differential test's. The test lifts every library, to check the lifter on as much code as possible. The runtime's lift (`--runtime`) turns the functions of replaced and dropped libraries (`code-analysis.md`) into calls to native code, except the units and functions the plan lifts out of them.

@@ -34,6 +34,7 @@
 #endif
 #include <vulkan/vulkan.h>
 #include "driver_ahead.hpp"
+#include "start_steps.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3981,6 +3982,11 @@ void finish_frame(Frame& f) {
         else missed = r == VK_ERROR_SURFACE_LOST_KHR ? "its surface was lost" : "its swapchain is out of date each time";
         g_presented.fetch_add(1, std::memory_order_relaxed);
         note_frame_time();
+        if (start_steps() && reached) {
+            static bool shown = false, drawn = false;
+            if (!std::exchange(shown, true)) start_step("the first picture handed over");
+            if (!drawn && stats().draws) drawn = true, start_step("the first picture with something of the game's drawn");
+        }
     }
     // A window that is there to be seen and gets no picture (ShowWatch): said, and the swapchain made
     // again, then, where the player is at the window, its surface as well. Before, a display that

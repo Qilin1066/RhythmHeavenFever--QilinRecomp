@@ -42,6 +42,7 @@
 #include "profile.hpp"
 #include "report.hpp"
 #include "restart.hpp"
+#include "start_began.hpp"
 #include "save_history.hpp"
 #include "settings.hpp"
 #include "short_memory.hpp"
@@ -187,6 +188,7 @@ static int qilin_run_main(int argc, char** argv) {  // Android's main (below) ru
 #else
 int main(int argc, char** argv) {
 #endif
+    qilin::start_began();
     // UTF-8 on Windows too (not the ANSI code page): a disc folder may have any name.
     rt::remember_command_line(argc, argv);  // (as given: OSRestart starts the program again with it)
     // Windows' command line read again as UTF-16: one it can't give or convert threw out of main,
@@ -290,6 +292,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "qilin_run: %s has no sys/main.dol: %s\n", utf8_path(arg).c_str(), folder_advice(arg).c_str());
         return 2;
     }
+    qilin::start_step("the settings and the game's program");
     if (folder && !rt::open_disc(arg)) return 2;
     // The build's description (builds.hpp), chosen by main.dol: a pinned
     // build by its SHA-256, an unchecked one by the SHA-1 its decomp records.
@@ -351,6 +354,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    qilin::start_step("the disc, the save and the game's memory");
     const Startup& start = build->startup;
     rt::Context c;
     c.r[1] = start.stack_top - 8;

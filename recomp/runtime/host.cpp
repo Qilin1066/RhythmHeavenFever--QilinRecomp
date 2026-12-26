@@ -61,6 +61,7 @@
 #include "picture_rate.hpp"
 #include "report.hpp"
 #include "restart.hpp"
+#include "start_steps.hpp"
 #include "screen_rest.hpp"
 #include "pause.hpp"
 #include "nand.hpp"
@@ -1866,11 +1867,14 @@ bool run(const std::function<void()>& game) {
     // another (started from the launcher, or the player went elsewhere while it loaded) played
     // its sound with "mute when not in front" on until it had been in front once.
     g_unfocused.store((SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) == 0 && !hidden(), std::memory_order_relaxed);
+    start_step("the window");
     if (!gx::init_vulkan(g_window)) {
         show_fatal(("The game's picture can't be started: " + gx::init_problem() + kVulkanAdvice).c_str());
         return false;
     }
+    start_step("the graphics card");
     if (!hidden()) open_audio();
+    start_step("the sound device");
     rebuild_controls();
     attach_connected();
     std::fprintf(stderr,
