@@ -334,6 +334,8 @@ std::string settings_text(const Settings& s) {
     line(std::string("performance_overlay = ") + b(s.performance_overlay));
     line("# The size of the settings menu and the frame times, percent of the usual (75-200).");
     line("menu_scale = " + std::to_string(s.menu_scale));
+    line("# The menu's own language: system, english, german, french, spanish or italian.");
+    line(std::string("menu_language = ") + (s.menu_language >= 1 && s.menu_language <= std::size(kMenuLanguages) ? kMenuLanguages[s.menu_language - 1] : "system"));
     line("# The frame buffer at 1-8x the console's 640x528 (more is sharper, and more work for the GPU);");
     line("# 0: from the screen's height (3x on a 1440-line screen).");
     line("internal_scale = " + std::to_string(s.internal_scale));
@@ -604,6 +606,12 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.performance_overlay);
         } else if (section == "display" && key == "menu_scale") {
             number(s.menu_scale, Settings::kMenuScaleLeast, Settings::kMenuScaleMost);
+        } else if (section == "display" && key == "menu_language") {
+            bool known = word == "system";
+            if (known) s.menu_language = 0;
+            for (unsigned i = 0; i < std::size(kMenuLanguages); ++i)
+                if (word == kMenuLanguages[i]) s.menu_language = i + 1, known = true;
+            if (!known) return bad("menu_language is system, english, german, french, spanish or italian");
         } else if (section == "display" && key == "texture_packs") {
             boolean(s.texture_packs);
         } else if (section == "display" && key == "dump_textures") {

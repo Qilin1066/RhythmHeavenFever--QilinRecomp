@@ -103,6 +103,9 @@ using Controls = std::array<std::vector<Binding>, kControlCount>;
 // The default layout: the keyboard and a controller (README's table).
 Controls default_controls();
 
+// [display] menu_language's names (menu_text.hpp's languages).
+inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -119,6 +122,7 @@ struct Settings {
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     uint32_t menu_scale = 100;        // this menu's and the frame times' size, percent of the usual (kMenuScaleLeast-kMenuScaleMost)
     static constexpr uint32_t kMenuScaleLeast = 75, kMenuScaleMost = 200;
+    unsigned menu_language = 0;       // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
     uint32_t internal_scale = 1;      // the frame buffer at 1-8x the console's 640x528; 0: from the screen's height
     uint32_t anisotropy = 1;          // texture filtering: 1 (the console's), 2, 4, 8 or 16
     bool texture_packs = true;        // PNG files in textures/load in the data folder drawn in their textures' place (texture_packs.hpp)

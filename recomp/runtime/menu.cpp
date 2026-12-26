@@ -26,6 +26,8 @@
 #include "held_save.hpp"
 #include "host.hpp"
 #include "machine.hpp"
+#include "menu_language.hpp"
+#include "menu_widgets.hpp"
 #include "nand.hpp"
 #include "native.hpp"
 #include "path.hpp"
@@ -40,6 +42,7 @@
 #endif
 
 namespace qilin::rt {
+namespace ImGui = qilin::widgets;  // (each text shown is said in the menu's language)
 
 namespace {
 
@@ -47,10 +50,15 @@ constexpr uint64_t kHintMs = 8000;     // how long the hint shows at the start
 constexpr uint64_t kCaptureMs = 6000;  // how long a control waits to be pressed
 #if defined(QILIN_IOS)
 constexpr const char* kHint = "Controller: Back + Start (a keyboard: Esc): settings";
-#elif defined(QILIN_ANDROID)
-constexpr const char* kHint = "Settings, at the top right (controller: Back + Start): settings";
+#elif defined(QILIN_MENU_HANDHELD)
+constexpr const char* kHint = "Settings: at the top right (controller: Back + Start)";
 #else
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+#endif
+#if defined(QILIN_MENU_HANDHELD)
+constexpr const char* kCloseLabel = "Close";
+#else
+constexpr const char* kCloseLabel = "Close (Esc)";
 #endif
 constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
 constexpr uint64_t kBannerMs = 6000;      // how long a capture's file name shows
@@ -141,13 +149,19 @@ void follow_pad_layout(SDL_JoystickID id) {
 // camera's cut-out); the picture uses the whole screen. After each NewFrame,
 // which sets the viewport's work area.
 void keep_to_safe_area([[maybe_unused]] SDL_Window* w) {
-#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+#if defined(QILIN_MENU_HANDHELD)
     SDL_Rect r{};
     if (!SDL_GetWindowSafeArea(w, &r) || r.w <= 0 || r.h <= 0) return;
     ImGuiViewport* vp = ImGui::GetMainViewport();
     vp->WorkPos = ImVec2(vp->Pos.x + float(r.x), vp->Pos.y + float(r.y));
     vp->WorkSize = ImVec2(float(r.w), float(r.h));
 #endif
+}
+
+// A question over the menu, its words no wider than what is free (after it, end_question).
+bool begin_question(const char* name) {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    return ImGui::begin_question(name, vp->WorkPos, vp->WorkSize);
 }
 
 // The mouse and the pad's navigation are the control's while one is being set.
@@ -249,6 +263,7 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     io.LogFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
     dpi_ = menu_scale(window);
+    text::choose_language(settings().menu_language);
     scale_style(dpi_);
 
     sdl_backend_ = ImGui_ImplSDL3_InitForVulkan(window);
@@ -342,6 +357,7 @@ void Menu::save() {
 
 bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
+    if (e.type == SDL_EVENT_LOCALE_CHANGED && settings().menu_language == 0) text::choose_language(0);
     idle_cursor_.event(e);
     const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
                             e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
@@ -809,11 +825,11 @@ void Menu::build_hint() {
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));  // (a long banner, in a small window)
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
-    ImGui::PopTextWrapPos();
     // The settings file's problems for the hint's time only: under every later banner (an F9
     // capture's name, a failed save) they came back, the whole list again each time.
     if (hint_)
         for (const std::string& line : settings_problems()) ImGui::TextUnformatted(line.c_str());
+    ImGui::PopTextWrapPos();
     ImGui::End();
 }
 
@@ -830,7 +846,7 @@ void Menu::build_frame_times() {
     if (s.frames == 0) {
         ImGui::TextUnformatted("frame times: waiting for frames");
     } else {
-        ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
+        ::ImGui::Text("%.1f fps  %.2f ms", s.fps, s.average_ms);
         ImGui::Text("1%% low %.1f  0.1%% low %.1f", s.low1_fps, s.low01_fps);
         ImGui::Text("worst %.1f ms", s.worst_ms);
         // The game draws a frame a field, as on the Wii: 60 a second, or 50
@@ -873,18 +889,18 @@ void Menu::draw_menu() {
     ImGui::TextUnformatted("Beat the Beat: Rhythm Paradise - settings (the game is paused)");
     // Close and Quit, top right on every page.
     const ImGuiStyle& st = ImGui::GetStyle();
-    const float buttons = ImGui::CalcTextSize("Close (Esc)").x + ImGui::CalcTextSize("Quit the game").x +
+    const float buttons = ImGui::CalcTextSize(kCloseLabel).x + ImGui::CalcTextSize("Quit the game").x +
                           4 * st.FramePadding.x + st.ItemSpacing.x;
     const float available = ImGui::GetContentRegionAvail().x;
     const float offset = available - buttons;
     if (offset >= ImGui::GetItemRectMax().x - ImGui::GetCursorScreenPos().x + st.ItemSpacing.x)
         ImGui::SameLine(ImGui::GetCursorPosX() + offset);
-    if (ImGui::Button("Close (Esc)")) close_asked_ = true;  // tick() closes it, outside the draw lock
+    if (ImGui::Button(kCloseLabel)) close_asked_ = true;  // tick() closes it, outside the draw lock
     if (available >= buttons) ImGui::SameLine();
     // Asked first: the button is one step of the d-pad from Close, and the game, a song half
     // played and anything not yet saved went at once on a slip.
     if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
-    if (ImGui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (begin_question("Quit the game?")) {
         ImGui::TextUnformatted("Quit Beat the Beat? Progress the game hasn't saved yet is lost.");
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
         // (A modal popup takes no "cancel" by itself: Escape, and a controller's B, are said here.)
@@ -894,7 +910,7 @@ void Menu::draw_menu() {
             quit_ = true;
             ImGui::CloseCurrentPopup();
         }
-        ImGui::EndPopup();
+        ImGui::end_question();
     }
     ImGui::Separator();
     // A controller's shoulder buttons (LB, RB), or Ctrl+Page Up and Page Down, turn the page: the
@@ -940,7 +956,7 @@ void Menu::controls_page() {
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
 #if defined(QILIN_IOS)
     if (n == 0) ImGui::TextDisabled("None connected. The game needs a controller (or a keyboard): a tap on the screen only presses A.");
-#elif defined(QILIN_ANDROID)
+#elif defined(QILIN_MENU_HANDHELD)
     if (n == 0) ImGui::TextDisabled("None connected: the buttons on the screen play the Wii Remote (unless the start screen turned them off).");
 #else
     if (n == 0) ImGui::TextDisabled("None connected: the keyboard and mouse play the Wii Remote.");
@@ -1034,7 +1050,7 @@ void Menu::controls_page() {
     if (!note_.empty()) ImGui::TextUnformatted(note_.c_str());
     // Asked first: every binding set by hand goes at once, a step of the d-pad from the table.
     if (ImGui::Button("Back to the defaults")) ImGui::OpenPopup("Back to the default controls?");
-    if (ImGui::BeginPopupModal("Back to the default controls?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (begin_question("Back to the default controls?")) {
         ImGui::TextUnformatted("Every control goes back to its default: the inputs you added or removed are lost.");
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep mine is the one chosen
         if (ImGui::Button("Keep mine") || cancel_pressed()) ImGui::CloseCurrentPopup();
@@ -1045,12 +1061,12 @@ void Menu::controls_page() {
             note_ = "The controls are the defaults again.";
             ImGui::CloseCurrentPopup();
         }
-        ImGui::EndPopup();
+        ImGui::end_question();
     }
 #if defined(QILIN_IOS)
     ImGui::TextDisabled("An input added to one button moves there from another. A tap on the screen counts as the mouse's click.");
     ImGui::TextDisabled("Controller: Back + Start (a keyboard: F1 or Esc): this menu, LB and RB its pages. A keyboard's F3: frame times.");
-#elif defined(QILIN_ANDROID)
+#elif defined(QILIN_MENU_HANDHELD)
     ImGui::TextDisabled("An input added to one button moves there from another. The buttons on the screen are the app's own, not set here.");
     ImGui::TextDisabled("Settings at the top right, or a controller's Back + Start (a keyboard: F1 or Esc): this menu, LB and RB its pages.");
 #else
@@ -1067,7 +1083,7 @@ void Menu::display_page() {
     // Original sets only the picture's enhancements: those are shown greyed, and the window,
     // refresh, sound and device settings stay at hand (the whole page went).
     if (original) ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the whole screen, always, on the one display
+#if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
     bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
@@ -1092,7 +1108,7 @@ void Menu::display_page() {
             int i = 0;
             for (const auto& [id, name] : displays) {
                 ImGui::PushID(i++);
-                if (ImGui::Selectable(name.c_str(), name == s.monitor)) {
+                if (::ImGui::Selectable(name.c_str(), name == s.monitor)) {
                     s.monitor = name;
                     host::place_window(id);
                 }
@@ -1108,7 +1124,7 @@ void Menu::display_page() {
     }
     ImGui::Checkbox("Pause when another window has the focus", &s.pause_unfocused);
     ImGui::Checkbox("Pause when the computer sleeps", &s.pause_asleep);
-#elif defined(QILIN_ANDROID)  // (iPadOS holds an app out of the front by itself)
+#elif !defined(QILIN_IOS)  // (iPadOS holds an app out of the front by itself)
     ImGui::Checkbox("Pause when another app is in front", &s.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
 
@@ -1153,7 +1169,11 @@ void Menu::display_page() {
     // The lock to the display and the refresh mode follow vsync at once (the check below took
     // its value after this had changed it, and so never saw a change).
     if (ImGui::Checkbox("Vsync", &s.vsync)) host::display_settings_changed();
+#if defined(QILIN_MENU_HANDHELD)
+    ImGui::Checkbox("Frame times", &s.performance_overlay);
+#else
     ImGui::Checkbox("Frame times (F3)", &s.performance_overlay);
+#endif
     // (Steps, not a slider: it would grow and slip away under the pointer that drags it.)
     static constexpr uint32_t kSizes[] = {75, 100, 125, 150, 175, 200};
     static_assert(kSizes[0] == Settings::kMenuScaleLeast && kSizes[std::size(kSizes) - 1] == Settings::kMenuScaleMost);
@@ -1174,9 +1194,13 @@ void Menu::display_page() {
     ImGui::BeginDisabled(original);
     if (ImGui::Button("Picture back to the defaults")) ImGui::OpenPopup("Back to the default picture?");
     ImGui::EndDisabled();
-    if (ImGui::BeginPopupModal("Back to the default picture?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextUnformatted("The picture and enhancement settings go back to their defaults. The window, the refresh rate,\n"
+    if (begin_question("Back to the default picture?")) {
+#if defined(QILIN_MENU_HANDHELD)
+        ImGui::TextUnformatted("The picture and enhancement settings go back to their defaults. The sound and the graphics device stay as they are.");
+#else
+        ImGui::TextUnformatted("The picture and enhancement settings go back to their defaults. The window, the refresh rate, "
                                "the sound and the graphics device stay as they are.");
+#endif
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep mine is the one chosen
         if (ImGui::Button("Keep mine") || cancel_pressed()) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
@@ -1188,10 +1212,10 @@ void Menu::display_page() {
             s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.copy_filter = d.copy_filter;
             ImGui::CloseCurrentPopup();
         }
-        ImGui::EndPopup();
+        ImGui::end_question();
     }
 
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)  // iPadOS and Android: the display's own refresh, no modes to choose
+#if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the display's own refresh, no modes to choose
     ImGui::SeparatorText("Refresh rate");
     const bool was_lock = s.lock_to_display, was_match = s.match_refresh, was_vrr = s.variable_refresh;
     ImGui::Checkbox("Variable refresh (G-Sync, FreeSync, VRR: on in the driver too)", &s.variable_refresh);
@@ -1232,7 +1256,9 @@ void Menu::display_page() {
     else if (s.exclusive_audio && !output.exclusive)
         ImGui::TextDisabled("Taken as this menu closes, unless another program has the device to itself.");
 #endif
-    ImGui::Checkbox("Mute when the game isn't in front", &s.mute_unfocused);
+#if !defined(QILIN_MENU_HANDHELD)
+    ImGui::Checkbox("Mute when another window has the keyboard", &s.mute_unfocused);
+#endif
 #if !defined(QILIN_IOS)  // iPadOS: the system's own output, chosen in Control Centre
     {
         const std::string chosen = s.sound_device.empty() ? "The system's default" : s.sound_device;
@@ -1240,7 +1266,7 @@ void Menu::display_page() {
             if (ImGui::Selectable("The system's default", s.sound_device.empty())) s.sound_device.clear();
             for (const auto& [id, name] : host::sound_devices()) {
                 ImGui::PushID(int(id));
-                if (ImGui::Selectable(name.c_str(), s.sound_device == name)) s.sound_device = name;
+                if (::ImGui::Selectable(name.c_str(), s.sound_device == name)) s.sound_device = name;
                 ImGui::PopID();
             }
             ImGui::EndCombo();
@@ -1308,7 +1334,7 @@ void Menu::display_page() {
     if (ImGui::BeginCombo("Device", chosen.c_str())) {
         if (ImGui::Selectable("The best one", s.gpu.empty())) s.gpu.clear();
         for (const std::string& name : gx::gpu_names())
-            if (ImGui::Selectable(name.c_str(), name == s.gpu)) s.gpu = name;
+            if (::ImGui::Selectable(name.c_str(), name == s.gpu)) s.gpu = name;
         ImGui::EndCombo();
     }
     ImGui::TextDisabled("In use: %s. A change takes effect the next time the game starts.", in_use.c_str());
@@ -1334,6 +1360,7 @@ void Menu::game_page() {
             if ((region.languages >> i & 1u) && ImGui::Selectable(kLanguages[i], i == lang)) s.language = uint8_t(i);
         ImGui::EndCombo();
     }
+    text::language_list(s.menu_language);
     if (region.ntsc)
         ImGui::TextDisabled("60 Hz: this release is for NTSC consoles.");
     else
@@ -1379,7 +1406,7 @@ void Menu::game_page() {
             }
             ImGui::PopID();
         }
-        if (ImGui::BeginPopupModal("Restore this save?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (begin_question("Restore this save?")) {
             const bool listed = restore_choice_ < save_history_.size();
             ImGui::TextUnformatted("The game closes, and starts next time with this copy of the save:");
             ImGui::TextUnformatted(listed ? save_history_[restore_choice_].label.c_str() : "(no longer listed)");
@@ -1396,7 +1423,7 @@ void Menu::game_page() {
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndDisabled();
-            ImGui::EndPopup();
+            ImGui::end_question();
         }
         ImGui::TreePop();
     }
@@ -1428,12 +1455,17 @@ void Menu::game_page() {
         ImGui::TextWrapped("The log: on the console only (QILIN_LOG=console, or no data folder): nothing is written to a file.");
 
     ImGui::SeparatorText("About");
+#if defined(QILIN_MENU_HANDHELD)
+    ImGui::TextWrapped("Beat the Beat: Rhythm Paradise QilinRecomp %s: a static recompilation, the game's own code compiled for this device.",
+                       QILIN_VERSION);
+#else
     ImGui::TextWrapped("Beat the Beat: Rhythm Paradise QilinRecomp %s: a static recompilation, the game's own code compiled for this computer.",
                        QILIN_VERSION);
+#endif
     ImGui::TextWrapped("Graphics: Vulkan. Window, sound and input: SDL3 (zlib). Menu: Dear ImGui (MIT).");
     ImGui::TextWrapped("Settings file: %s", qilin::utf8_path(settings_path()).c_str());
     ImGui::TextWrapped("Saves and the pipeline cache: %s", qilin::utf8_path(game_data_dir()).c_str());
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+#if !defined(QILIN_MENU_HANDHELD)
     ImGui::BeginDisabled(game_data_dir().empty());
     if (ImGui::Button("Open the data folder")) {
         const bool opened = SDL_OpenURL(folder_url(qilin::utf8_path(game_data_dir())).c_str());
