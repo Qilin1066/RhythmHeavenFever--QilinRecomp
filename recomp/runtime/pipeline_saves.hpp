@@ -34,6 +34,19 @@ public:
         const std::lock_guard hold(lock_);
         known_ = std::move(keys);
     }
+    // Keys the program itself knows of (pipeline_seeds.hpp), after load: those no run has saved
+    // are made ahead with the others.
+    void seed(const std::vector<Key>& keys) {
+        const std::lock_guard hold(lock_);
+        for (const Key& key : keys)
+            if (std::find(known_.begin(), known_.end(), key) == known_.end()) known_.push_back(key), seeded_ = true;
+    }
+    // All of known() were made: the seeds among them, and what the driver made of them, are to be
+    // saved, or every start would compile them again.
+    void made_ahead() {
+        const std::lock_guard hold(lock_);
+        if (std::exchange(seeded_, false)) keys_dirty_ = cache_dirty_ = true;
+    }
     std::vector<Key> known() const {
         const std::lock_guard hold(lock_);
         return known_;
@@ -68,6 +81,7 @@ private:
     mutable std::mutex lock_;
     std::vector<Key> known_;
     bool keys_dirty_ = false, cache_dirty_ = false;
+    bool seeded_ = false;  // keys no save has written yet, being made
 };
 
 // What a file holds, known by its hash. Every start makes its pipelines anew, which counts as

@@ -72,6 +72,7 @@
 #include "gpu_rules.hpp"
 #include "host_wait.hpp"
 #include "pipeline_saves.hpp"
+#include "pipeline_seeds.hpp"
 #include "sealed_file.hpp"
 #include "short_memory.hpp"
 #include "console.hpp"
@@ -1286,6 +1287,15 @@ void stop_precompiling() {
 
 void start_precompiling() {
     load_pipeline_keys();
+    std::vector<PipelineKey> seeds;
+    for (const PipelineSeed& seed : kPipelineSeeds) {
+        PipelineKey& k = seeds.emplace_back();
+        k.blend = kSeedBlend;
+        k.spec.v[kSpecStages] = seed.stages;
+        for (uint32_t i = 0; i < seed.stages; ++i) std::copy_n(seed.stage[i], 4, k.spec.v.begin() + kSpecStage0 + i * 4);
+        k.spec.v[kSpecSwaps] = seed.swaps, k.spec.v[kSpecAlphaCompare] = seed.alpha_compare;
+    }
+    g_pipeline_keys.seed(seeds);
     std::vector<PipelineKey> known = g_pipeline_keys.known();
     if (known.empty()) return;
     auto precompile = [keys = std::move(known)] {
@@ -1321,6 +1331,7 @@ void start_precompiling() {
             std::fprintf(stderr, "qilin_run: precompiling pipelines stopped after %zu of %zu\n", made, keys.size());
             return;
         }
+        if (!precompiling().stop.load(std::memory_order_relaxed)) g_pipeline_keys.made_ahead();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "qilin_run: %zu pipelines made ahead in %.0f ms\n", made, ms);
     };
