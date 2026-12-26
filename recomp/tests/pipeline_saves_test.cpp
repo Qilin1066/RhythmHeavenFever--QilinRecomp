@@ -66,6 +66,24 @@ int main() {
         check(s.take(t) && t.keys && t.list == std::vector<int>{10, 11}, "and the next save writes it");
     }
     {
+        // The program's own list beside the last run's: the new ones are made ahead too, and saved once.
+        Saves s;
+        s.load({1, 2});
+        s.seed({2, 3});
+        check(s.known() == std::vector<int>{1, 2, 3} && !s.dirty(), "the seeds the list lacks come after it, nothing to save until they are made");
+        s.made_ahead();
+        Saves::Taken t;
+        check(s.take(t) && t.keys && t.cache && t.list == std::vector<int>{1, 2, 3}, "made: the list and the driver's cache are saved");
+        s.written(t, true, true);
+        s.made_ahead();
+        check(!s.dirty(), "and only once");
+        Saves next;
+        next.load(t.list);
+        next.seed({2, 3});
+        next.made_ahead();
+        check(!next.dirty(), "the next start has them from its list");
+    }
+    {
         qilin::rt::gx::FileHolds file;
         check(!file.same("") && !file.same("driver's bytes"), "a file not read yet: anything is written");
         file.set("driver's bytes");

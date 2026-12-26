@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The first time you play, the picture no longer catches where a menu or a game draws something for the first time: the shaders known for them are made as the game starts, on every system.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - An extracted disc whose sys/boot.bin another program (a virus scanner, a cloud folder) holds is named as that. The file was called missing or damaged.
 - When the disc's main.dol can't be read, the launcher says why: another program may have it open, or it isn't yours to read.
