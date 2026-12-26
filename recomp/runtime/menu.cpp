@@ -28,6 +28,7 @@
 #include "machine.hpp"
 #include "menu_language.hpp"
 #include "menu_widgets.hpp"
+#include "pad_words.hpp"
 #include "nand.hpp"
 #include "native.hpp"
 #include "path.hpp"
@@ -594,6 +595,7 @@ void Menu::tick() {
         {
             std::lock_guard l(g_draw_lock);
             follow_scale(window_, dpi_);
+            qilin::text::name_buttons();
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
             if (!((SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting())
@@ -623,6 +625,7 @@ void Menu::tick() {
         return;
     }
     follow_scale(window_, dpi_);
+    qilin::text::name_buttons();
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     if (!((SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting())
