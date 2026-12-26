@@ -504,7 +504,7 @@ public final class LauncherActivity extends Activity {
         // copy in use now is removed once this one is in place.
         long build = DeviceBuild.buildSpace(app);
         long need = copy + Math.max(0, build - (build > 0 ? DeviceBuild.treeSize(discFolder(app)) : 0));
-        long free = temporary.getParentFile() != null ? DeviceBuild.makeRoom(app, temporary.getParentFile(), need) : 0;
+        long free = temporary.getParentFile() != null ? DeviceBuild.makeRoomForCopy(app, temporary.getParentFile(), need) : 0;
         if (free > 0 && need > free)
             throw new IOException((build > 0 ? "Copying the game and building it need " : "Copying the game needs ") + ((need >> 20) + 1)
                 + " MB free on this phone, and " + (free >> 20) + " MB are. Free some space and choose the folder again.");
@@ -530,7 +530,7 @@ public final class LauncherActivity extends Activity {
         long size = DocumentTree.fileSize(app.getContentResolver(), document);
         long build = DeviceBuild.buildSpace(app);
         long need = Math.max(2 * size, size + build - DeviceBuild.treeSize(discFolder(app)));
-        long free = DeviceBuild.makeRoom(app, temporary.getParentFile(), need);
+        long free = DeviceBuild.makeRoomForCopy(app, temporary.getParentFile(), need);
         if (free > 0 && need > free)
             throw new IOException("Copying and unpacking the disc image needs about " + ((need >> 20) + 1) + " MB free on this phone, and "
                 + (free >> 20) + " MB are. Free some space and choose the image again.");
