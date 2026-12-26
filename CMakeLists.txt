@@ -863,17 +863,17 @@ target_link_libraries(qilin_os_font_test PRIVATE qilin_runtime qilin_warnings)
 qilin_tool(qilin_os_font_test)
 add_test(NAME qilin_os_font_test COMMAND qilin_os_font_test)
 # GX display lists (gx_fifo.cpp) called from synthetic guest memory.
-add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
+add_executable(qilin_gx_fifo_test recomp/tests/gx_fifo_test.cpp host/src/thread_priority.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
     recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp)
 target_link_libraries(qilin_gx_fifo_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_gx_fifo_test)
 add_test(NAME qilin_gx_fifo_test COMMAND qilin_gx_fifo_test)
-add_executable(qilin_fifo_store_test recomp/tests/fifo_store_test.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
+add_executable(qilin_fifo_store_test recomp/tests/fifo_store_test.cpp host/src/thread_priority.cpp recomp/runtime/gx.cpp recomp/runtime/native.cpp
     recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp recomp/runtime/settings.cpp)
 target_link_libraries(qilin_fifo_store_test PRIVATE qilin_core qilin_runtime qilin_warnings)
 qilin_tool(qilin_fifo_store_test)
 add_test(NAME qilin_fifo_store_test COMMAND qilin_fifo_store_test)
-add_executable(qilin_gx_texture_test recomp/tests/gx_texture_test.cpp recomp/runtime/gx.cpp recomp/runtime/gx_texture.cpp
+add_executable(qilin_gx_texture_test recomp/tests/gx_texture_test.cpp host/src/thread_priority.cpp recomp/runtime/gx.cpp recomp/runtime/gx_texture.cpp
     recomp/runtime/native.cpp recomp/runtime/interrupts.cpp recomp/runtime/timebase.cpp recomp/runtime/coherence.cpp
     recomp/runtime/settings.cpp)
 target_link_libraries(qilin_gx_texture_test PRIVATE qilin_core qilin_runtime qilin_warnings)
