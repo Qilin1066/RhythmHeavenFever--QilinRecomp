@@ -15,6 +15,7 @@
 #include "gpu_rules.hpp"
 #include "host_gap.hpp"
 #include "linux_pads.hpp"
+#include "pause_rest.hpp"
 #include "sealed_file.hpp"
 #include "short_memory.hpp"
 #include "window_place.hpp"
@@ -171,6 +172,17 @@ void pads_and_addresses() {
     check(folder_url("C:\\Users\\Zo\xC3\xAB\\qilin") == "file:///C:/Users/Zo%C3%AB/qilin", "Windows' drive, a name beyond ASCII");
     check(folder_url("\\\\server\\share") == "file://server/share", "a network share");
 }
+void screen_rests() {
+    using qilin::host::PauseRest;
+    constexpr uint64_t kSecond = 1'000'000'000;
+    PauseRest rest;
+    check(!rest.may(500 * kSecond, 0, false), "never while the game runs");
+    check(!rest.may(600 * kSecond, 0, true) && !rest.may(659 * kSecond, 0, true) && rest.may(660 * kSecond, 0, true), "a minute after the pause began");
+    check(!rest.may(661 * kSecond, 661 * kSecond, true) && !rest.may(720 * kSecond, 661 * kSecond, true) && rest.may(721 * kSecond, 661 * kSecond, true),
+          "touched: a minute after that");
+    check(!rest.may(722 * kSecond, 661 * kSecond, false) && !rest.may(723 * kSecond, 661 * kSecond, true), "a new pause begins a new minute");
+}
+
 }  // namespace
 
 int main() {
@@ -180,6 +192,7 @@ int main() {
     threads();
     windows_and_names();
     pads_and_addresses();
+    screen_rests();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

@@ -58,8 +58,10 @@
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "picture_rate.hpp"
 #include "report.hpp"
 #include "restart.hpp"
+#include "screen_rest.hpp"
 #include "pause.hpp"
 #include "nand.hpp"
 #include "settings.hpp"
@@ -1096,6 +1098,7 @@ void choose_fullscreen_mode() {
 // that must replay alike (hidden, the bot).
 void apply_display_mode() {
     if (hidden() || bot::active()) return;
+    qilin::host::ask_picture_rate(int(std::lround(field_hz())));
     choose_fullscreen_mode();
     const bool full = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
     double hz = 0;
@@ -2153,6 +2156,8 @@ bool run(const std::function<void()>& game) {
             flush_log();
             std::_Exit(1);
         }
+        // (Parked under the menu, or for the focus: the game and its sound wait, and the screen may go off.)
+        qilin::host::rest_screen((menu.is_open() || g_unfocused.load(std::memory_order_relaxed)) && game_parked());
         if (menu.quit_requested()) {
             menu.finish_pending_capture();
             quit();
