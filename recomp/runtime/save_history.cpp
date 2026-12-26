@@ -2,6 +2,7 @@
 // (rp/src/save_history.cpp) for this runtime's NAND. Runtime code: no
 // std::format.
 #include "save_history.hpp"
+#include "file_time.hpp"
 #include "held_save.hpp"
 #include "path.hpp"
 #include "settings.hpp"
@@ -531,17 +532,7 @@ std::vector<SaveBackup> save_backups(const fs::path& nand) {
             char formatted[64]{};
             // A copy named after a later one than the clock says now (made with the clock set
             // back: make_snapshot) is labelled by when it was written, not by a date to come.
-            if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0) {
-                const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
-                                     std::chrono::system_clock::now().time_since_epoch()).count();
-                std::error_code time_ec;
-                const auto written = fs::last_write_time(it->path(), time_ec);
-                if (ticks > now + 60 * 1000000LL && !time_ec) {
-                    // (By its age on the file clock: clock_cast isn't in every C++ library yet.)
-                    const auto age = std::chrono::duration_cast<std::chrono::microseconds>(fs::file_time_type::clock::now() - written);
-                    ticks = std::clamp<int64_t>(now - age.count(), 0, ticks);
-                }
-            }
+            ticks = qilin::kept_at(it->path(), ticks);
             if (parsed.ec == std::errc{} && parsed.ptr == stamp_end && ticks >= 0 && std::in_range<std::time_t>(ticks / 1000000)) {
                 const auto seconds = static_cast<std::time_t>(ticks / 1000000);
                 std::tm calendar{};
