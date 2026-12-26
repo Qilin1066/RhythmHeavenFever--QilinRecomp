@@ -280,7 +280,7 @@ Port the decomp's US function names to PAL addresses. `qilin symbols` is the C++
 | `QILIN_DVD_TRACE=1` | log the disc's operations |
 | `QILIN_LOG=console` | the log on stderr only: no `qilin_run.log` in the data folder (the bot sets it) |
 | `QILIN_MENU_TOGGLE=5,8.5` | open or close the settings menu at those seconds after start (scripted runs of the pause and the overlay) |
-| `QILIN_PRIORITY=normal` | Windows: keep the game at normal priority (it runs above normal by default, so other programs' threads don't hold up its window, disc and log) |
+| `QILIN_PRIORITY=normal` | Keep the game at normal priority (by default it goes ahead of other programs: on Windows the whole program, so that their threads don't hold up its window, disc and log; elsewhere the game's threads, as far as the system allows it) |
 | `BEATTHEBEAT_SAVE_DIR=<folder>` | another data folder (saves, settings, cache, log), e.g. for a second copy of the game beside the first |
 
 One copy of the game runs on a data folder at a time: a second one started on the same folder says so and ends (exit status 4), since the two would overwrite each other's saves and settings. Runs with `QILIN_HEADLESS`, `QILIN_HIDDEN` or `QILIN_BOT` aren't held to it, so scripts and bots still run side by side and beside a game being played.

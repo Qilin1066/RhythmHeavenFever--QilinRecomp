@@ -10,6 +10,7 @@
 #include "machine.hpp"
 #include "native.hpp"
 #include "threads.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 namespace {
 
@@ -41,9 +42,11 @@ struct Vi {
 // The field rate: NTSC timing at 60 Hz (59.94: an NTSC console, or EuRGB60),
 // PAL at 50 Hz. As a fraction of ticks (add_periodic's), exactly: 1013512.5
 // ticks a field at 59.94 Hz.
+int64_t g_field_ns = 0;
 void set_field_rate(bool sixty, uint64_t& ticks, uint64_t& per) {
     if (sixty) ticks = kTimeBaseHz * 1001, per = 60000;
     else ticks = kTimeBaseHz, per = 50;
+    g_field_ns = int64_t(ticks * 1000 / per * 1000000 / (kTimeBaseHz / 1000));
 }
 size_t g_retrace_source = 0;
 
@@ -53,6 +56,7 @@ size_t g_retrace_source = 0;
 void retrace(Context& c) {
     ++vi.retraces;
     ++stats().retraces;
+    qilin::host::report_game_work(g_field_ns);  // (Android: what the field's work took)
     static uint32_t wakeup = 0;
     if (!wakeup) wakeup = require_function("OSWakeupThread");
     if (vi.pre_cb) {

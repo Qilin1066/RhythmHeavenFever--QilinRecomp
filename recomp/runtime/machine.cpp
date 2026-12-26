@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "path.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "report.hpp"
 #include "settings.hpp"
 
@@ -59,7 +60,6 @@ void fine_timers() {
 }
 
 void run_above_background() {
-#if defined(_WIN32)
     // QILIN_PRIORITY=normal keeps the process at normal priority (any case, spaces around it);
     // anything else is said, not silently taken as the default.
     if (const char* e = std::getenv("QILIN_PRIORITY"); e && *e) {
@@ -67,10 +67,18 @@ void run_above_background() {
         v.erase(0, v.find_first_not_of(" \t"));
         v.erase(v.find_last_not_of(" \t") + 1);
         for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        if (v == "normal") return;
+        if (v == "normal") {  // (thread_priority.hpp, which the threads ask, knows it so written)
+#if defined(_WIN32)
+            _putenv_s("QILIN_PRIORITY", "normal");
+#else
+            setenv("QILIN_PRIORITY", "normal", 1);
+#endif
+            return;
+        }
         if (v != "above_normal" && v != "above")
             std::fprintf(stderr, "qilin_run: QILIN_PRIORITY=%s isn't \"normal\": the process runs above normal\n", e);
     }
+#if defined(_WIN32)
     if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
         std::fprintf(stderr, "qilin_run: the process's priority stays normal (error %lu)\n", static_cast<unsigned long>(GetLastError()));
 #endif
@@ -371,6 +379,9 @@ void* guest_thread_entry(void* arg) {
 #endif
     const std::unique_ptr<std::function<void()>> fn(static_cast<std::function<void()>*>(arg));
     prepare_crash_stack();  // lifted calls nest deep: a used-up stack is reported too
+#if !defined(_WIN32)
+    qilin::host::raise_this_thread(qilin::host::ThreadRole::game);
+#endif
     (*fn)();
     return {};
 }

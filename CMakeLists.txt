@@ -196,7 +196,7 @@ target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 # ---- Guest runtime (header-only) and the floating-point rules lifted code needs ----
 # Lifted code must be bit-exact: no multiply-add contraction and no fast-math.
 add_library(qilin_runtime INTERFACE)
-target_include_directories(qilin_runtime INTERFACE recomp/runtime)
+target_include_directories(qilin_runtime INTERFACE recomp/runtime host/include)
 if(MSVC)
     target_compile_options(qilin_runtime INTERFACE /fp:precise)
 else()
@@ -260,6 +260,7 @@ include(tools/player-kit/launcher/launcher.cmake)
 set(QILIN_RUN_SOURCES
     recomp/runtime/run.cpp
     recomp/runtime/machine.cpp
+    host/src/thread_priority.cpp
     recomp/runtime/native.cpp
     recomp/runtime/os.cpp
     recomp/runtime/os_font.cpp
@@ -282,7 +283,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/restart.cpp
     recomp/runtime/short_memory.cpp
 )
-set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/gx_texture.cpp
+set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp host/src/thread_priority_desktop.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
                            recomp/runtime/capture.cpp recomp/runtime/fsr_constants.cpp)
 # AMD's FSR 1 header, built for the CPU as its sample does: its warnings aren't ours.
@@ -891,7 +892,7 @@ add_test(NAME qilin_os_test COMMAND qilin_os_test)
 # which take these faults themselves.
 if(NOT QILIN_SANITIZE)
 add_executable(qilin_crash_report_test recomp/tests/crash_report_test.cpp recomp/runtime/report.cpp recomp/runtime/machine.cpp
-               recomp/runtime/settings.cpp)
+               host/src/thread_priority.cpp recomp/runtime/settings.cpp)
 target_include_directories(qilin_crash_report_test PRIVATE recomp/runtime)
 find_package(Threads REQUIRED)
 target_link_libraries(qilin_crash_report_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
@@ -1101,3 +1102,11 @@ target_link_libraries(qilin_texture_shutdown_test PRIVATE qilin_warnings Threads
 qilin_tool(qilin_texture_shutdown_test)
 add_test(NAME qilin_texture_shutdown_test COMMAND qilin_texture_shutdown_test "${CMAKE_CURRENT_BINARY_DIR}/packs-shutdown-check-$<CONFIG>")
 set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 60)
+
+# The threads a picture waits for, ahead of the rest (host/include/qilin/host/thread_priority.hpp).
+add_executable(qilin_thread_priority_test host/tests/thread_priority_test.cpp host/src/thread_priority.cpp)
+target_include_directories(qilin_thread_priority_test PRIVATE host/include)
+target_link_libraries(qilin_thread_priority_test PRIVATE qilin_warnings Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME qilin_thread_priority_test COMMAND qilin_thread_priority_test)
+add_test(NAME qilin_thread_priority_off_test COMMAND qilin_thread_priority_test off)
+set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILIN_PRIORITY=normal")

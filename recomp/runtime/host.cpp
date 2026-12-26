@@ -6,6 +6,7 @@
 // standard layout; the keyboard drives player 1 too, so no controller is
 // needed. Runtime code: no std::format.
 #include "host.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "audio_band_limit.hpp"
 #include "audio_clock.hpp"
 #include "audio_health.hpp"
@@ -1894,6 +1895,10 @@ bool run(const std::function<void()>& game) {
 
     apply_display_mode();  // before the game's threads: the clock's speed is set here first
     g_report_extra = gx::vblank_report;
+#if !defined(_WIN32)
+    qilin::host::raise_through_desktop();                          // (Linux: where the player has no right to one)
+    qilin::host::raise_this_thread(qilin::host::ThreadRole::game);  // (this loop: input, and the picture where it is shown from here)
+#endif
     start_guest_thread(game);  // the guest's stack size (machine.hpp), not the system's default
     Menu menu(g_window);
     for (uint64_t& at : toggles) at += SDL_GetTicks();  // (from now)

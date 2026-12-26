@@ -27,7 +27,8 @@ void fine_timers();
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it normal), so a busy machine's other programs (a build) don't
 // keep the threads outside MMCSS's "Games" class (the window's, the disc's,
-// the log's) from the processor. Nothing elsewhere.
+// the log's) from the processor. Elsewhere the game's threads are raised one
+// by one (start_guest_thread, thread_priority.hpp), and here only the switch read.
 void run_above_background();
 // Called on each host thread that runs guest code as it starts: on Windows,
 // the multimedia scheduler's "Games" class, so background work doesn't
