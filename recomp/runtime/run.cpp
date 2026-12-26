@@ -52,6 +52,9 @@
 
 #include <string>
 #endif
+#if !defined(QILIN_HEADLESS_ONLY)
+#include "player_language.hpp"
+#endif
 #if defined(QILIN_IOS)
 #include <SDL3/SDL_main.h>  // SDL's own main starts UIKit, then calls ours on the main thread
 
@@ -313,6 +316,17 @@ int main(int argc, char** argv) {
                      int(build->source.size()), build->source.data(), dol->sha256.c_str());
     set_running_build(*build);
     rt::g_console_region = {build->video == Video::Ntsc, build->default_language, build->languages};
+#if !defined(QILIN_HEADLESS_ONLY)
+    // No settings yet: the game in the computer's own language, if this console has it (read once, by console()).
+    if (rt::host::windowed() && !rt::bot::active() && !rt::env_flag("QILIN_HIDDEN") && rt::first_start()) {
+        const int own = qilin::host::players_language({"", "en", "de", "fr", "es", "it"}, [&](unsigned code) { return (build->languages >> code & 1u) != 0; });
+        if (own > 0 && own != rt::settings().language) {
+            rt::settings().language = static_cast<uint8_t>(own);
+            rt::save_settings();
+            std::fprintf(stderr, "qilin_run: the first start, in this computer's language (%d)\n", own);
+        }
+    }
+#endif
     // One save for every region: the flash's title folder is the build's
     // save_game_code's (nand.cpp), whichever disc's ID the game sees.
     rt::init_nand(build->disc_id, build->save_game_code);

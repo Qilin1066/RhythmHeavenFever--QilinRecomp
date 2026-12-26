@@ -80,6 +80,8 @@ write_game_txt() {
         printf 'step.1={qilin} symbols {input}/sys/main.dol --decomp {kit}/rhf -o {work}/pal_symbols.txt\n'
         printf 'step.2={qilin} lift {input}/sys/main.dol --out {gen} --runtime --symbols {work}/pal_symbols.txt\n'
         printf 'compile_memory_mb=800\nbuild_space_mb=2048\ncache_mb=2048\nrun_args={input}\n'
+        # "Save crash report" once the game stopped with an error, with its newest F9 capture (its data folder's).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         printf '# Nothing from before the launcher is in a download folder (install.cmd installed elsewhere).\n'
         printf 'old_files=\nold_input_file=\n'
         printf 'compiler=%s\n' "$3"

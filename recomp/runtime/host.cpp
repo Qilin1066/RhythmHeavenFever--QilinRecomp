@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -1215,7 +1216,15 @@ SDL_Window* open_window() {
     if (!w) w = SDL_CreateWindow(kGameName, size_w, size_h, flags);
     if (w) {
         SDL_SetWindowMinimumSize(w, 160, 120);
-        if (!hidden() && settings().fullscreen && !SDL_SetWindowFullscreen(w, true))  // borderless, at the desktop's mode
+        bool full = settings().fullscreen;
+#if defined(__linux__) && !defined(__ANDROID__)
+        // Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
+        // small and enlarged, blurred.
+        const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
+        const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        full = full || (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
+#endif
+        if (!hidden() && full && !SDL_SetWindowFullscreen(w, true))  // borderless, at the desktop's mode
             std::fprintf(stderr, "qilin_run: can't start full screen: %s\n", SDL_GetError());
     }
     return w;
