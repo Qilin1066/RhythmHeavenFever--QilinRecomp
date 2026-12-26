@@ -33,7 +33,12 @@ with tempfile.TemporaryDirectory() as tmp:
                       '    public static final String VERSION_NAME = "development";\n'
                       '    public static final String DISC_ID = "SOME01";\n'
                       '}\n', encoding='utf-8')
-    sources = sorted(str(f) for f in [*app.rglob('*.java'), *sdl.rglob('*.java'), config])
+    # The resources in files (R.raw.<name>), from the folder: one that is missing there fails here.
+    raw = app.parent / 'res/raw'
+    names = config.with_name('R.java')
+    names.write_text('package io.github.qilin1066.beatthebeat;\npublic final class R { public static final class raw { '
+                     + ' '.join(f'public static final int {f.stem} = {n};' for n, f in enumerate(sorted(raw.glob('*.txt')), 1)) + ' } }\n', encoding='utf-8')
+    sources = sorted(str(f) for f in [*app.rglob('*.java'), *sdl.rglob('*.java'), config, names])
     listing = Path(tmp) / 'sources.txt'
     listing.write_text('\n'.join('"' + s.replace('\\', '/') + '"' for s in sources) + '\n', encoding='utf-8')
     out = Path(tmp) / 'classes'
