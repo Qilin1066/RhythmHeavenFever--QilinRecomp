@@ -528,11 +528,11 @@ void test_identify() {
         const FakeDisc d("held");
         d.header("held.iso", "SOMP01", 0, "Fixture");
         d.header("held.img", "SOMP01", 0, "Fixture");
-        for (const char* name : {"held.iso", "held.img", "sys/main.dol"}) {
+        for (const char* name : {"held.iso", "held.img", "sys/main.dol", "sys/boot.bin"}) {
             const std::filesystem::path file = d.dir / native_path(name);
             std::FILE* held = _wfsopen(file.c_str(), L"rb", _SH_DENYRW);
             CHECK(held != nullptr);
-            const Identity i = identify(std::string_view(name) == "sys/main.dol" ? d.dir : file, "", ours);
+            const Identity i = identify(std::string_view(name).starts_with("sys/") ? d.dir : file, "", ours);
             CHECK(i.code == 2 && i.message.starts_with("Can't read ") && i.message.contains("another program may have it open"));
             CHECK(qilin::saves::held_by_another(file));  // (as a save in use is told from a damaged one)
             if (held) std::fclose(held);

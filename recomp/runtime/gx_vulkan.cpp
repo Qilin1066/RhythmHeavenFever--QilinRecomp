@@ -1768,6 +1768,9 @@ void r_begin_rendering() {
     if (g_rendering) return;
     g_rec.valid = false;  // a new pass: everything is set again
     VkCommandBuffer cb = rcur().cb;
+    // After a pass that only cleared (clear_efb) nothing has changed the layouts, so no transition stands
+    // between its writes and this pass, which loads them.
+    if (g.efb_color.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL || g.efb_depth.layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) writes_done(cb);
     transition(cb, g.efb_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     transition(cb, g.efb_depth, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT);
     VkRenderingAttachmentInfo color = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
