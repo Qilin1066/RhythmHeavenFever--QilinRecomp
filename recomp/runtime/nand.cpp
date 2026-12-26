@@ -1022,7 +1022,7 @@ void init_nand(std::string_view disc_id, std::string_view save_game_code) {
             for (std::filesystem::recursive_directory_iterator it(nand.root, std::filesystem::directory_options::skip_permission_denied, walk), end;
                  !walk && it != end; it.increment(walk)) {
                 std::error_code entry;
-                if (it->path().filename().u8string().starts_with(u8".qilin-nand-") && it->is_regular_file(entry)) stages.push_back(it->path());
+                if (it->path().filename().native().starts_with(std::filesystem::path(".qilin-nand-").native()) && it->is_regular_file(entry)) stages.push_back(it->path());
             }
             for (const std::filesystem::path& stage : stages) std::filesystem::remove(stage, walk);
             if (!stages.empty())

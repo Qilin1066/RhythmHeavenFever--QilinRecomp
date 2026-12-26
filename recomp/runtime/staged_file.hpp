@@ -67,8 +67,9 @@ inline void remove_stale_staged_outputs(const std::filesystem::path& folder) {
     const auto now = fs::file_time_type::clock::now();
     std::vector<fs::path> stale;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-        const auto name = it->path().filename().u8string();
-        if (!name.starts_with(u8".qilin.tmp.write.") && !name.starts_with(u8".qilin-settings-backup-")) continue;
+        const fs::path file = it->path().filename();  // (compared as the system has it: u8string() throws at half a UTF-16 pair)
+        const auto& name = file.native();
+        if (!name.starts_with(fs::path(".qilin.tmp.write.").native()) && !name.starts_with(fs::path(".qilin-settings-backup-").native())) continue;
         std::error_code entry_ec;
         if (!fs::is_regular_file(it->symlink_status(entry_ec)) || entry_ec) continue;
         const auto written = fs::last_write_time(it->path(), entry_ec);

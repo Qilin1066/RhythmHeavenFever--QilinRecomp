@@ -13,6 +13,6 @@ root = Path(__file__).resolve().parents[2]
 with tempfile.TemporaryDirectory() as tmp:
     app = root / 'tools/player-kit/android/app/src/main/java/io/github/qilin1066/beatthebeat'
     for name in ('TouchLayout', 'SaveArchive', 'VulkanSupport', 'DiscImage', 'LostSource'):
-        subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', tmp, str(app / (name + '.java')),
+        subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', tmp, str(app / (name + '.java')), *([str(app / 'WholeZip.java')] if name == 'SaveArchive' else []),
                         str(root / 'tools/tests/android' / (name + 'Test.java'))], check=True)
         subprocess.run([a.java, '-cp', tmp, 'io.github.qilin1066.beatthebeat.' + name + 'Test'], check=True)

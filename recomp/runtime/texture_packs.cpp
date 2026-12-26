@@ -410,7 +410,8 @@ void TexturePacks::read_index(const std::filesystem::path& load, const std::file
             out.dolphin |= name.starts_with("tex1_");
             if (const auto [at, fresh] = out.names.emplace(name, it->path()); !fresh) {
                 auto ignored = it->path();
-                if (ignored.lexically_relative(load).generic_u8string() < at->second.lexically_relative(load).generic_u8string())
+                if (ignored.lexically_relative(load).generic_string<std::filesystem::path::value_type>() <
+                    at->second.lexically_relative(load).generic_string<std::filesystem::path::value_type>())
                     std::swap(at->second, ignored);
                 std::fprintf(stderr, "qilin_run: texture packs: using %s; ignoring duplicate %s\n", qilin::utf8_path(at->second).c_str(),
                              qilin::utf8_path(ignored).c_str());

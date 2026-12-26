@@ -30,8 +30,7 @@ std::unexpected<std::string> fail(std::string message) { return std::unexpected(
 std::string DolSection::name() const { return (text ? "text" : "data") + std::to_string(index); }
 
 std::expected<Dol, std::string> Dol::load(const std::filesystem::path& path) {
-    const auto native = path.u8string();
-    const std::string shown(native.begin(), native.end());
+    const std::string shown = qilin::utf8_path(path);
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) return fail("not a regular DOL file: " + shown);
     std::ifstream f(path, std::ios::binary | std::ios::ate);
