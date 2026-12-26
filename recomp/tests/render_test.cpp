@@ -580,6 +580,38 @@ void clears() {
     check(is(p.at(10, 10), 255, 0, 0) && is(p.at(620, 510), 0, 255, 0) && is(p.at(300, 300), 40, 40, 40) && is(p.at(20, 20), 40, 40, 40), "two small draws far apart leave the rest");
 }
 
+// What the passes are for: a frame over a cleared EFB is one, reads nothing back and covers only what was cleared.
+void passes() {
+    const uint64_t k = gx::internal_scale();
+    const auto frame = [](uint32_t height, bool past) {
+        gx::State s = plain();
+        s.disp_src[3] = uint16_t(height), scissor(s, 0, 0, 640, height);
+        quad(s, 0, 0, 640, 528, 0, {0, 0, 200});
+        scissor(s, 100, 100, 200, 200);
+        quad(s, 0, 0, 640, 528, 0, {0, 200, 0});
+        if (past) scissor(s, 0, 0, 640, 528), quad(s, 300, 0, 310, 528, 0, {200, 0, 0});
+        gx::sink().copy_display(s, kXfb, true);
+        return shown();
+    };
+    finish(), frame(456, false);
+    const gx::EfbTraffic a = gx::efb_traffic();
+    Shown p = frame(456, false);
+    const gx::EfbTraffic b = gx::efb_traffic();
+    const uint64_t one = 640 * 456 * 4 * k * k, whole = 640 * 528 * 4 * k * k;
+    const auto said = [](const gx::EfbTraffic& from, const gx::EfbTraffic& to) {
+        return std::to_string(to.passes - from.passes) + " passes, " + std::to_string(to.read - from.read) + " bytes read, " + std::to_string(to.written - from.written) + " written";
+    };
+    const char* mode = std::getenv("QILIN_EFB_PASSES");
+    const bool planned = !mode || std::strcmp(mode, "whole") != 0;
+    check(is(p.at(50, 50), 0, 0, 200) && is(p.at(150, 150), 0, 200, 0) && (!planned || (b.passes - a.passes == 1 && b.read == a.read && b.written - a.written == 2 * one)),
+          "a frame over a cleared EFB: " + said(a, b));
+    frame(456, true);
+    const gx::EfbTraffic c = gx::efb_traffic();
+    check(!planned || (c.passes - b.passes == 2 && c.read - b.read == 2 * whole && c.written - b.written == 2 * (one + whole)), "one with a draw past what was cleared: " + said(b, c));
+    p = finish();
+    check(is(p.at(305, 500), 200, 0, 0) && is(p.at(305, 400), 0, 0, 0) && is(p.at(290, 500), 0, 0, 0), "and that draw is there, below the frame's picture");
+}
+
 // More vertices in a frame than the ring holds (its buffers grow), every quad in its place.
 void many() {
     gx::State s = plain();
@@ -612,7 +644,7 @@ int run(SDL_Window* window) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), many();
+        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

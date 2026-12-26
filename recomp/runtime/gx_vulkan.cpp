@@ -1727,6 +1727,38 @@ unsigned g_rslot = 0;      // the frame slot being recorded
 // submitted: its layout as recorded isn't yet the GPU's (read_shown_picture).
 bool g_last_frame_unsubmitted = false;
 bool g_rendering = false;  // inside a rendering pass on the EFB
+// The EFB's passes. Loading and storing the whole of both images each time costs a phone's GPU (which draws in
+// its own small memory) more than most draws: a pass covers only what is drawn and cleared, as far as that is
+// known when it begins (r_begin_rendering), and what a copy clears is owed, done as the next pass begins
+// instead of in one of its own (r_clear; r_settle where a copy reads it before that). Nothing is held back:
+// the picture is the same as with QILIN_EFB_PASSES=whole, where every pass covers the whole EFB and clears are
+// done at once.
+struct Owed {
+    bool is = false;
+    VkRect2D rect{};
+    VkClearValue value{};
+};
+Owed g_owed_color, g_owed_depth;
+VkRect2D g_pass_area{};     // what the open pass covers
+VkRect2D g_last_cleared{};  // the last copy's clear: where a game is likely to draw (its picture, mostly)
+std::atomic<uint64_t> g_efb_passes{0}, g_efb_read{0}, g_efb_written{0};  // (efb_traffic)
+bool whole_passes() {
+    static const bool on = [] { const char* e = std::getenv("QILIN_EFB_PASSES"); return e && std::strcmp(e, "whole") == 0; }();
+    return on;
+}
+bool covers(const VkRect2D& a, const VkRect2D& b) {  // all of `b` is in `a`
+    return !b.extent.width || !b.extent.height ||
+           (a.offset.x <= b.offset.x && a.offset.y <= b.offset.y && a.offset.x + int64_t(a.extent.width) >= b.offset.x + int64_t(b.extent.width) &&
+            a.offset.y + int64_t(a.extent.height) >= b.offset.y + int64_t(b.extent.height));
+}
+VkRect2D joined(const VkRect2D& a, const VkRect2D& b) {  // the least rectangle around both
+    if (!a.extent.width || !a.extent.height) return b;
+    if (!b.extent.width || !b.extent.height) return a;
+    const int32_t x = std::min(a.offset.x, b.offset.x), y = std::min(a.offset.y, b.offset.y);
+    const int32_t x1 = std::max(a.offset.x + int32_t(a.extent.width), b.offset.x + int32_t(b.extent.width));
+    const int32_t y1 = std::max(a.offset.y + int32_t(a.extent.height), b.offset.y + int32_t(b.extent.height));
+    return {{x, y}, {uint32_t(x1 - x), uint32_t(y1 - y)}};
+}
 struct Recorded {          // what this rendering pass has bound and set
     bool valid = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
@@ -1756,6 +1788,7 @@ void r_begin_frame(unsigned slot, bool fresh) {
         vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g.timestamps, slot * 2);
     }
     if (fresh) {  // new EFB images: black, depth at the far plane (GX's clear Z default)
+        g_owed_color = g_owed_depth = Owed{}, g_last_cleared = VkRect2D{};  // (the old ones')
         const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         transition(f.cb, g.efb_color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1778,8 +1811,8 @@ void r_end_rendering() {
     g_rec.valid = false;
 }
 
-void r_begin_rendering() {
-    if (g_rendering) return;
+// A pass over `area`, which what is owed lies in: a clear of just that area is the pass' load, a smaller one is done in it.
+void r_begin_pass(const VkRect2D& area) {
     g_rec.valid = false;  // a new pass: everything is set again
     VkCommandBuffer cb = rcur().cb;
     // After a pass that only cleared (clear_efb) nothing has changed the layouts, so no transition stands
@@ -1793,10 +1826,51 @@ void r_begin_rendering() {
     VkRenderingAttachmentInfo depth = color;
     depth.imageView = g.efb_depth.view, depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
     VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
-    ri.renderArea = {{0, 0}, {kEfbWidth * g.scale, kEfbHeight * g.scale}}, ri.layerCount = 1;
+    ri.renderArea = area, ri.layerCount = 1;
     ri.colorAttachmentCount = 1, ri.pColorAttachments = &color, ri.pDepthAttachment = &depth;
+    const uint64_t bytes = uint64_t(area.extent.width) * area.extent.height * 4;
+    const auto load = [&](const Owed& owed, VkRenderingAttachmentInfo& a) {
+        if (owed.is && covers(owed.rect, area)) a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, a.clearValue = owed.value;
+        else g_efb_read.fetch_add(bytes, std::memory_order_relaxed);
+    };
+    load(g_owed_color, color), load(g_owed_depth, depth);
+    g_efb_passes.fetch_add(1, std::memory_order_relaxed), g_efb_written.fetch_add(2 * bytes, std::memory_order_relaxed);
     vkCmdBeginRendering(cb, &ri);
-    g_rendering = true;
+    g_rendering = true, g_pass_area = area;
+    const auto clear = [&](Owed& owed, const VkRenderingAttachmentInfo& a, VkImageAspectFlags aspect) {
+        if (owed.is && a.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            const VkClearAttachment ca{aspect, 0, owed.value};
+            const VkClearRect r{owed.rect, 0, 1};
+            vkCmdClearAttachments(cb, 1, &ca, 1, &r);
+        }
+        owed.is = false;
+    };
+    clear(g_owed_color, color, VK_IMAGE_ASPECT_COLOR_BIT), clear(g_owed_depth, depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+}
+VkRect2D owed_area() { return joined(g_owed_color.is ? g_owed_color.rect : VkRect2D{}, g_owed_depth.is ? g_owed_depth.rect : VkRect2D{}); }
+// The pass a draw into `part` is made in. One that reaches past the open pass ends it, and the next covers
+// everything: a pass is cut in two at most once.
+void r_begin_rendering(const VkRect2D& part) {
+    const VkRect2D whole{{0, 0}, {kEfbWidth * g.scale, kEfbHeight * g.scale}};
+    if (g_rendering) {
+        if (covers(g_pass_area, part)) return;
+        r_end_rendering();
+        r_begin_pass(whole);
+        return;
+    }
+    const VkRect2D area = joined(joined(part, g_last_cleared), owed_area());
+    r_begin_pass(whole_passes() || !area.extent.width || !area.extent.height ? whole : area);
+}
+// The clears owed done now, in a pass of their own. (Outside one: none is owed inside.)
+void r_settle() {
+    if (!g_owed_color.is && !g_owed_depth.is) return;
+    r_begin_pass(owed_area());
+    r_end_rendering();
+}
+// A clear of `rect`, owed to the next pass. One owed before that this one doesn't cover is done first.
+void r_clear(Owed& owed, const VkRect2D& rect, const VkClearValue& value) {
+    if (owed.is && !covers(rect, owed.rect)) r_settle();
+    owed = {true, rect, value};
 }
 
 // ---- the game's side of a frame ----
@@ -1988,7 +2062,7 @@ VkDescriptorSet draw_set(Frame& f, const BatchDraw& b) {
 }
 
 void r_draw(const BatchDraw& b) {
-    r_begin_rendering();
+    r_begin_rendering(b.sc);
     Frame& f = rcur();
     const VkDescriptorSet set = draw_set(f, b);
     const auto ubo_offset = static_cast<uint32_t>(b.ubo_offset);  // (a ring is far below 4 GB)
@@ -3030,11 +3104,19 @@ void clear_efb(const State& s, const uint16_t rect[4]) {
     if (!r.rect.extent.width || !r.rect.extent.height) return;
     const VkPipeline masked_clear = rgb != alpha ? (rgb ? g.clear_rgb : g.clear_alpha) : VK_NULL_HANDLE;
     record([c0 = ca[0], c1 = ca[1], count, colour, masked_clear, r] {
-        r_begin_rendering();
-        const VkClearAttachment both[2] = {c0, c1};
-        if (count) vkCmdClearAttachments(rcur().cb, count, both, 1, &r);
-        if (masked_clear) r_masked_fill(masked_clear, colour, r.rect);
         r_end_rendering();
+        const VkClearAttachment both[2] = {c0, c1};
+        for (unsigned i = 0; i < count; ++i) r_clear(both[i].aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ? g_owed_color : g_owed_depth, r.rect, both[i].clearValue);
+        g_last_cleared = r.rect;
+        if (masked_clear) {
+            r_begin_rendering(r.rect);
+            r_masked_fill(masked_clear, colour, r.rect);
+            r_end_rendering();
+        }
+        if (whole_passes()) {
+            if (g_owed_color.is || g_owed_depth.is) r_begin_rendering({});
+            r_end_rendering();
+        }
     });
 }
 
@@ -3048,7 +3130,7 @@ void opaque_efb_alpha(const uint16_t rect[4]) {
     begin_rendering();
     flush_batch();
     record([r] {
-        r_begin_rendering();
+        r_begin_rendering(r);
         r_masked_fill(g.clear_alpha, {0.0f, 0.0f, 0.0f, 1.0f}, r);
         r_end_rendering();
     });
@@ -3082,6 +3164,7 @@ CopyBlock copy_block(const State& s, const uint16_t rect[4], uint32_t conversion
 void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc, bool depth = false) {
     Frame& f = rcur();
     Image& source = depth ? g.efb_depth : g.efb_color;
+    if (depth ? g_owed_depth.is : g_owed_color.is) r_settle();
     transition(f.cb, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
     const VkDescriptorSet set = allocate_set(f, g.copy_set_layout);
     VkDescriptorImageInfo ii{g.efb_sampler, source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4793,6 +4876,7 @@ std::vector<Picture> take_captured(bool stop) {
 }
 
 std::string init_problem() { return g_init_problem.empty() ? std::string("the log says why") : g_init_problem; }
+EfbTraffic efb_traffic() { return {g_efb_passes.load(), g_efb_read.load(), g_efb_written.load()}; }
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
 
 // A copy of last_frame into a buffer, on a command buffer of its own,
