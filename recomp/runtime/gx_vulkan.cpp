@@ -999,14 +999,22 @@ bool efb_without_alpha(const State& s) { return s.pixel_fmt == 0 || s.pixel_fmt 
 // write masks. The rest (viewport, scissor, culling, depth) is dynamic state.
 // Bits: the blend type (0-1), source and destination factors (2-4, 5-7), the
 // colour and alpha writes (8, 9), the logic op (10-13), destination alpha under
-// blending (14, its value in 16-23: blend_dst_alpha), the depth test before the
+// blending (14: DstAlpha::Written), the depth test before the
 // shader (15: early_depth), the depth from a Z texture (24: gx_ztex.frag).
-// GXSetDstAlpha while blending (GX_BM_BLEND, GX_BM_SUBTRACT): the colour blends with the TEV's
-// alpha and the EFB's alpha is written with the constant. Under GX_BM_BLEND the constant was
-// ignored (the EFB kept the blended alpha, and a later copy or DSTALPHA blend read that); under
-// GX_BM_SUBTRACT the shader wrote it as its alpha and the EFB got its alpha less the constant.
-bool blend_dst_alpha(const State& s) {
-    return s.dst_alpha_enable && (s.blend_type == 1 || s.blend_type == 3) && !efb_without_alpha(s);
+// GXSetDstAlpha: the EFB's alpha is written with the constant, whatever the blending makes of the
+// colour, and the colour blends with the TEV's alpha. The shader's alpha is both the blend factor
+// and what is written, so:
+// - Written: the colour's factors don't read it. The shader puts the constant there (kFlagDestAlpha)
+//   and the alpha isn't blended (pipeline_key's bit 14).
+// - Apart: they do (GX_BL_SRCALPHA, GX_BL_INVSRCALPHA). The draw writes the colour, and the same
+//   triangles once more the alpha alone (translate_draw, flush_batch). The constant was a blend factor there,
+//   which the TEV's alpha is multiplied by: the EFB's alpha got their product.
+enum class DstAlpha { None, Written, Apart };
+DstAlpha dst_alpha_way(const State& s) {
+    if (!s.dst_alpha_enable || efb_without_alpha(s)) return DstAlpha::None;  // (without alpha there is nothing to set)
+    const auto by_alpha = [](uint8_t f) { return (f & 7) == 4 || (f & 7) == 5; };
+    if (s.blend_type != 1 || !(by_alpha(s.blend_src) || by_alpha(s.blend_dst))) return DstAlpha::Written;
+    return s.alpha_update ? DstAlpha::Apart : DstAlpha::None;
 }
 // GXSetZCompLoc(GX_TRUE) (GXInit's) with depth updates and an alpha compare that can fail: the
 // console tests and writes depth before texturing, so pixels the alpha compare drops still hide
@@ -1033,8 +1041,9 @@ uint32_t pipeline_key(const State& s) {
         const auto fixed = [](uint32_t f) { return f == 6 ? 1u : f == 7 ? 0u : f; };
         src = fixed(src), dst = fixed(dst);
     }
-    const uint32_t dst_alpha = blend_dst_alpha(s) ? 1u << 14 | uint32_t(s.dst_alpha) << 16 : 0u;
-    return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update) << 9 | logic << 10 | dst_alpha |
+    const DstAlpha dst_alpha = dst_alpha_way(s);
+    return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update && dst_alpha != DstAlpha::Apart) << 9 | logic << 10 |
+           uint32_t(dst_alpha == DstAlpha::Written && (type == 1 || type == 3)) << 14 |
            uint32_t(early_depth(s)) << 15 | uint32_t(s.ztex_op != 0) << 24;
 }
 
@@ -1168,10 +1177,9 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
     }
     VkPipelineColorBlendStateCreateInfo cb = vk_struct<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     cb.attachmentCount = 1, cb.pAttachments = &att;
-    if (((key >> 14) & 1) && att.blendEnable) {  // destination alpha: the constant written, not blended (blend_dst_alpha)
-        att.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA, att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    if (((key >> 14) & 1) && att.blendEnable) {  // destination alpha: the shader's constant written, not blended
+        att.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         att.alphaBlendOp = VK_BLEND_OP_ADD;
-        cb.blendConstants[3] = float((key >> 16) & 0xFF) / 255.0f;
     }
     if (type == 2) {  // GX_BM_LOGIC: on the EFB's 8-bit values (blending is off then, as on GX)
         if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", (key >> 10) & 15);
@@ -1897,6 +1905,8 @@ void begin_frame() {
 struct Batch {
     bool open = false;
     VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline alpha_pipeline = VK_NULL_HANDLE;  // draws the constant alpha alone (DstAlpha::Apart)
+    bool alpha_last = false;                     // after the colour, not before
     VkBuffer ubo = VK_NULL_HANDLE;  // the uniform block, written by the game side
     VkDeviceSize ubo_offset = 0;
     DrawBlock block{};
@@ -1915,7 +1925,8 @@ uint64_t g_batch_ubo_frame = 0;  // the frame (number + 1) g_batch.ubo's block w
 
 // What a batch's draw needs on the render thread (the block is in the ring).
 struct BatchDraw {
-    VkPipeline pipeline;
+    VkPipeline pipeline, alpha_pipeline;
+    bool alpha_last;
     VkBuffer ubo;
     VkDeviceSize ubo_offset;
     VkImageView views[8];
@@ -2005,10 +2016,23 @@ void flush_batch() {
     g_batch.open = false;
     ++stats().draw_batches;
     const Batch& b = g_batch;
-    BatchDraw d{b.pipeline, b.ubo, b.ubo_offset, {}, {}, b.vp, b.sc, b.cull, b.ztest, b.zwrite, b.zop, b.vbuf, b.voffset, b.count};
+    BatchDraw d{b.pipeline, b.alpha_pipeline, b.alpha_last, b.ubo, b.ubo_offset, {}, {}, b.vp, b.sc, b.cull, b.ztest, b.zwrite, b.zop, b.vbuf, b.voffset, b.count};
     std::memcpy(d.views, b.views, sizeof d.views);
     std::memcpy(d.samps, b.samps, sizeof d.samps);
-    record([d] { r_draw(d); });
+    if (!d.alpha_pipeline) {
+        record([d] { r_draw(d); });
+        return;
+    }
+    // The alpha apart, without depth writes: before the colour, whose depth isn't there yet to hide
+    // it; after it where the colour blends with the EFB's alpha. (APPROX: then a draw that writes a
+    // depth its own compare refuses, GX_LESS, keeps the EFB's alpha.)
+    record([d] {
+        BatchDraw alpha = d;
+        alpha.pipeline = d.alpha_pipeline, alpha.zwrite = VK_FALSE;
+        if (!d.alpha_last) r_draw(alpha);
+        r_draw(d);
+        if (d.alpha_last) r_draw(alpha);
+    });
 }
 
 // The game side's end of a rendering pass: the open batch, then the end.
@@ -2776,9 +2800,10 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     k.v[kSpecStages] = s.num_tev_stages;
     k.v[kSpecAlphaCompare] = uint32_t(s.alpha_comp0 & 7) | uint32_t(s.alpha_comp1 & 7) << 3 | uint32_t(s.alpha_op & 3) << 6;
     b.misc[0] = uint32_t(s.alpha_ref0) | uint32_t(s.alpha_ref1) << 8;
-    // Destination alpha: the shader's alpha where nothing blends; under blending the pipeline
-    // writes it (blend_dst_alpha). (None without alpha in the EFB: there is nothing for it to set.)
-    if (s.dst_alpha_enable && !blend_dst_alpha(s) && !efb_without_alpha(s)) k.v[kSpecFlags] |= kFlagDestAlpha, b.misc[1] = s.dst_alpha;
+    // Destination alpha: the shader's alpha, but where the colour blends by the TEV's (dst_alpha_way).
+    const DstAlpha dst_alpha = dst_alpha_way(s);
+    if (dst_alpha != DstAlpha::None) b.misc[1] = s.dst_alpha;
+    if (dst_alpha == DstAlpha::Written) k.v[kSpecFlags] |= kFlagDestAlpha;
     // Fog, from its registers (State::fog_regs, as GXSetFog or a display list wrote them): with
     // the depth zs from 0 at near to 1 at far, the distance into the fog (eye distance - start) /
     // (end - start) is A / (B - zs) - C in perspective (A = far * near / ((far - near) (end -
@@ -2900,7 +2925,7 @@ struct DrawStateCache {
     uint8_t pixel_fmt = 0;  // (pipeline_key's blend factors and pack_draw's destination alpha follow it)
     DrawBlock block;
     PipelineKey key;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE, alpha_pipeline = VK_NULL_HANDLE;  // (Batch's)
 } g_state_cache;
 
 bool check_state_cache() {
@@ -2935,7 +2960,13 @@ const DrawStateCache& translate_draw(const State& s) {
     c.valid = false;  // (pack_draw may stop the game: not kept half-made)
     pack_draw(s, c.block, c.key.spec);
     c.key.blend = pipeline_key(s);
-    c.pipeline = pipeline(c.key);
+    c.pipeline = pipeline(c.key), c.alpha_pipeline = VK_NULL_HANDLE;
+    if (dst_alpha_way(s) == DstAlpha::Apart) {
+        PipelineKey alpha = c.key;
+        alpha.blend = (c.key.blend & (1u << 15 | 1u << 24)) | 1u << 9;  // the same depth, no blending, the alpha alone
+        alpha.spec.v[kSpecFlags] |= kFlagDestAlpha;
+        c.alpha_pipeline = pipeline(alpha);
+    }
     std::memcpy(c.tev, bytes + kTevBytesFrom, sizeof c.tev);
     std::memcpy(c.scales, bytes + kScaleBytesFrom, sizeof c.scales);
     std::memcpy(c.depth, &s.viewport[4], sizeof c.depth);
@@ -3236,6 +3267,9 @@ void Renderer::draw(const State& s, const Draw& d) {
     const DrawBlock* blockp = &translated.block;
     static DrawBlock scaled;  // (the game's thread's, as the vertex buffers above)
     VkPipeline pipe = translated.pipeline;  // (pipelines are never destroyed while the game runs)
+    const VkPipeline alpha_pipe = translated.alpha_pipeline;
+    const auto by_efb_alpha = [](uint8_t factor) { return (factor & 7) >= 6; };
+    const bool alpha_last = alpha_pipe && (by_efb_alpha(s.blend_src) || by_efb_alpha(s.blend_dst));
     // The setup unit's coordinate scales as this draw leaves them (kept from draw to draw: a
     // coordinate no stage scales keeps an earlier draw's, as the registers do).
     static std::array<uint32_t, 8> su{};
@@ -3321,7 +3355,8 @@ void Renderer::draw(const State& s, const Draw& d) {
     // The same as the open batch, its vertices right after the batch's: one
     // draw longer.
     Batch& b = g_batch;
-    if (b.open && b.pipeline == pipe && b.vbuf == vs.buf && vs.offset == b.voffset + VkDeviceSize(b.count) * sizeof(GpuVertex) &&
+    if (b.open && b.pipeline == pipe && b.alpha_pipeline == alpha_pipe && b.alpha_last == alpha_last && b.vbuf == vs.buf &&
+        vs.offset == b.voffset + VkDeviceSize(b.count) * sizeof(GpuVertex) &&
         b.cull == cull && b.ztest == ztest && b.zwrite == zwrite && b.zop == zop && std::memcmp(&b.vp, &vp, sizeof vp) == 0 &&
         std::memcmp(&b.sc, &sc, sizeof sc) == 0 && std::memcmp(b.views, views, sizeof views) == 0 &&
         std::memcmp(b.samps, samps, sizeof samps) == 0 && std::memcmp(&b.block, &block, sizeof block) == 0) {
@@ -3338,7 +3373,8 @@ void Renderer::draw(const State& s, const Draw& d) {
         std::memcpy(us.ptr, &block, sizeof block);
         b.ubo = us.buf, b.ubo_offset = us.offset, g_batch_ubo_frame = g.frame_number + 1;
     }
-    b.open = true, b.pipeline = pipe, b.block = block, b.vp = vp, b.sc = sc, b.cull = cull;
+    b.open = true, b.pipeline = pipe, b.alpha_pipeline = alpha_pipe, b.alpha_last = alpha_last;
+    b.block = block, b.vp = vp, b.sc = sc, b.cull = cull;
     b.ztest = ztest, b.zwrite = zwrite, b.zop = zop, b.vbuf = vs.buf, b.voffset = vs.offset, b.count = n;
     std::memcpy(b.views, views, sizeof views);
     std::memcpy(b.samps, samps, sizeof samps);
@@ -4147,6 +4183,9 @@ void Renderer::show_display(uint32_t xfb, bool black) {
     // buffer, the menu couldn't pause the game and the frame counters stood still.
     const int at = g.xfb_book.show(xfb, black);
     const bool repeat = at == -1;
+    // Nothing drawn or copied since the last one (two VIFlush in a row, a screen blanked while the
+    // game loads): the frame is begun here, or its end went into a command buffer never begun.
+    begin_frame();
     {
         const Timed timed(Section::Present);
         Frame& f = cur();
