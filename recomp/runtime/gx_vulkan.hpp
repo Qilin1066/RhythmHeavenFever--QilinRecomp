@@ -18,6 +18,24 @@ namespace qilin::rt::gx {
 // Why init_vulkan failed, for the player.
 std::string init_problem();
 bool init_vulkan(SDL_Window* window);
+
+// ---- the graphics device lost while the game runs ----
+// The driver stopped or reset the GPU (its fault or update, a card overheating, the PC woken from
+// sleep). What is drawn from then on is dropped, and the game parks at its frame's end (pause.hpp's
+// request_lost_pause). Then the main loop (host.cpp) lets go of the device, looks for a card, and has
+// everything made again. All on the main thread, the game parked.
+bool device_lost();
+// Everything of the lost device's goes. `first`: run once nothing draws any more (the menu's part).
+void let_go_device(const std::function<void()>& first);
+// Whether a graphics card can be drawn with just now.
+bool card_there();
+// The renderer on a new device, as init_vulkan made it, with the EFB copies the game made once and
+// draws from then on. False (everything let go of again): not yet, or lost again.
+bool start_again();
+// Tests: the next frame's end is taken for a lost device. How many EFB copies would come back with
+// their pictures.
+void lose_device();
+size_t copies_kept();
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
 // The pipelines made since the last periodic save (every 5 s) written to pipelines.keys and

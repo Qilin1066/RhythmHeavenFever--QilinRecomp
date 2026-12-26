@@ -36,6 +36,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - "Room on the disk" in the launcher also shows the download itself and what updates that didn't finish left beside it, which can be removed there.
 - The launcher's line on which file to choose is in German, French, Spanish and Italian too.
 - Windows: the game starts a little sooner.
+- When the graphics driver stops or restarts while you play (a driver update, an overheating card, a PC woken from sleep), the game pauses, starts drawing again on the restarted driver and goes on where it was, with the settings menu still open if it was. While no graphics card is there the window waits and can be closed. Before, the game ended there and the song was lost.
 - Windows: when another program has several saves in use, the message names them. Of more than three it names two and says how many more there are. A save in a very deep folder is waited for too.
 - Windows: a disc in a very deep folder (paths of more than 260 characters) can be built and played. The launcher finds its files there, on a network drive too.
 - Windows: a file with half a character in its name (rare) no longer ends the program when it lies beside a disc.

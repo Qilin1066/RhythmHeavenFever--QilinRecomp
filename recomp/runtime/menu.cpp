@@ -271,11 +271,24 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     // Every controller works the menu, not only the first one SDL lists
     // (which can be a virtual pad, or a wheel's base).
     if (sdl_backend_) ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
+    if (!start_drawing(t)) return;
+    ok_ = true;
+    // At the first start (this one wrote the settings file), and where that file had problems: at
+    // every start it lay over the picture's corner for a player who has long known it.
+    hint_ = first_start() || !settings_problems().empty();
+    // What reading the settings file had to say stays up longer (20 s, as
+    // Mario Kart's note): it is the only place a player sees it.
+    hint_until_ = SDL_GetTicks() + (settings_problems().empty() ? kHintMs : kProblemsMs);
+    std::fprintf(stderr, "qilin_run: %s\n", kHint);
+}
+
+// The menu's part on the graphics device: at the start, and on a new one after a loss (graphics_back).
+bool Menu::start_drawing(const gx::OverlayTarget& t) {
     g_gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(t.get_instance_proc_addr);
     g_instance = static_cast<VkInstance>(t.instance);
     if (!sdl_backend_ || !ImGui_ImplVulkan_LoadFunctions(VK_API_VERSION_1_3, load)) {
         std::fprintf(stderr, "qilin_run: the settings menu can't start (its SDL or Vulkan side)\n");
-        return;
+        return false;
     }
     ImGui_ImplVulkan_InitInfo ii{};
     ii.ApiVersion = VK_API_VERSION_1_3;
@@ -299,7 +312,7 @@ Menu::Menu(SDL_Window* window) : window_(window) {
     vulkan_backend_ = ImGui_ImplVulkan_Init(&ii);
     if (!vulkan_backend_) {
         std::fprintf(stderr, "qilin_run: the settings menu can't start (its Vulkan side)\n");
-        return;
+        return false;
     }
     gx::set_overlay([device = ii.Device, format](void* cb) mutable {
         std::lock_guard l(g_draw_lock);
@@ -319,14 +332,28 @@ Menu::Menu(SDL_Window* window) : window_(window) {
         }
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), static_cast<VkCommandBuffer>(cb));
     });
-    ok_ = true;
-    // At the first start (this one wrote the settings file), and where that file had problems: at
-    // every start it lay over the picture's corner for a player who has long known it.
-    hint_ = first_start() || !settings_problems().empty();
-    // What reading the settings file had to say stays up longer (20 s, as
-    // Mario Kart's note): it is the only place a player sees it.
-    hint_until_ = SDL_GetTicks() + (settings_problems().empty() ? kHintMs : kProblemsMs);
-    std::fprintf(stderr, "qilin_run: %s\n", kHint);
+    return true;
+}
+
+// The device lost, nothing drawing any more: what the menu had on it goes. An open menu stays open.
+void Menu::graphics_gone() {
+    gx::set_overlay(nullptr);
+    std::lock_guard l(g_draw_lock);
+    g_has_draw = false;
+    if (std::exchange(vulkan_backend_, false)) ImGui_ImplVulkan_Shutdown();
+}
+
+// Everything made again: the menu too, and the player told.
+void Menu::graphics_back() {
+    if (!ok_) return;
+    gx::OverlayTarget t{};
+    if (gx::overlay_target(t) && start_drawing(t)) {
+        show_banner("The graphics driver stopped and was started again. The game goes on where it was.");
+        return;
+    }
+    std::fprintf(stderr, "qilin_run: the settings menu isn't there with the graphics device made again\n");
+    ok_ = open_ = opening_ = false;
+    request_pause(false);
 }
 
 Menu::~Menu() {

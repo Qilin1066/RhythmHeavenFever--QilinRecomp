@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include "gx_vulkan.hpp"
 #include "machine.hpp"
 #include "native.hpp"
+#include "pause.hpp"
 #include "settings.hpp"
 
 // What `qilin lift --runtime` would supply: nothing is called here.
@@ -682,6 +684,70 @@ void many() {
     check(wrong == 0, "61,440 quads in a frame: " + std::to_string(wrong) + " in the wrong place or colour");
 }
 
+// The graphics device lost, as a driver that stopped leaves it: the game parks, everything is made again, and the
+// picture is the one it was: textures, and a copy of the EFB made once, long before.
+void lost_device() {
+    constexpr uint32_t kStill = kCopies + 0x200000;
+    std::array<C, 16> t{};
+    t.fill({10, 200, 90});
+    rgba8_tile(kTexels + 0x800, t);
+    quad(plain(), 0, 0, 64, 32, 0, {100, 150, 200}), quad(plain(), 64, 0, 128, 32, 0, {200, 100, 50});
+    copy_texture(plain(), kStill, 0, 0, 128, 32, gx::kTexRgba8);
+    finish();
+    const auto frame = [&] {
+        gx::State s = plain();
+        quad(s, 0, 0, 640, 528, 0.5f, {30, 40, 50});
+        with_texture(s, kTexels + 0x800, 4, 4, gx::kTexRgba8);
+        quad(s, 300, 300, 400, 400, 0, {255, 255, 255});
+        paste(kStill, 128, 32, gx::kTexRgba8, 100, 100);
+        return finish();
+    };
+    Shown before;
+    const size_t kept = gx::copies_kept();
+    for (int i = 0; i < 90; ++i) before = frame();
+    check(gx::copies_kept() > kept, "a copy made once is read back");
+    check(is(before.at(120, 116), 100, 150, 200) && is(before.at(200, 116), 200, 100, 50) && is(before.at(350, 350), 10, 200, 90), "the picture before the loss");
+    // The main loop's part, beside the game's thread, which parks at its frame's end.
+    std::atomic<bool> done{false};
+    std::atomic<int> times{0};
+    std::thread main_loop([&] {
+        while (!done) {
+            if (gx::device_lost() && rt::game_parked()) {
+                gx::let_go_device({});
+                if (gx::card_there() && gx::start_again()) ++times, rt::request_lost_pause(false);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+    gx::lose_device();
+    for (int i = 0; i < 200 && !times; ++i) {
+        quad(plain(), 0, 0, 640, 528, 0, {255, 0, 255});
+        gx::sink().copy_display(plain(), kXfb, true);
+        gx::sink().show_display(kXfb, false);
+    }
+    done = true;
+    main_loop.join();
+    check(times == 1 && !gx::device_lost(), "the device lost, and made again " + std::to_string(times) + " time(s)");
+    Shown after = frame();
+    check(after.p.rgba == before.p.rgba, "the same picture after it");
+    // Lost with draws of a pass in hand, a clear owed and a batch open: none of them comes back.
+    quad(plain(), 0, 0, 640, 528, 0, {255, 0, 0});
+    gx::sink().copy_display(plain(), kXfb2, true);
+    for (int i = 0; i < 100; ++i) {
+        gx::State s = plain();
+        s.fog_color.r = uint8_t(i), s.cull = uint8_t(i % 2 ? 2 : 0);
+        quad(s, float(i), 0, 640, 528, 0, {255, 0, 0});
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    gx::let_go_device({});
+    check(gx::device_lost() && gx::start_again() && !gx::device_lost(), "again, in the middle of a frame");
+    rt::request_lost_pause(false);
+    const Shown empty = finish();
+    check(is(empty.at(320, 260), 0, 0, 0, 0), "nothing of that frame is drawn");
+    after = frame();
+    check(after.p.rgba == before.p.rgba, "and the same picture after it");
+}
+
 int run(SDL_Window* window) {
     if (!gx::init_vulkan(window)) {
         std::printf("no Vulkan 1.3 device: skipped (%s)\n", gx::init_problem().c_str());
@@ -697,6 +763,7 @@ int run(SDL_Window* window) {
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
         primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
+        if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

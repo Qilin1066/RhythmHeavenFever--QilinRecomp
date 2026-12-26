@@ -125,7 +125,7 @@ namespace {
     X(vkGetPhysicalDeviceSurfaceSupportKHR) X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR) X(vkDestroySurfaceKHR)      \
     X(vkGetPhysicalDeviceSurfaceFormatsKHR) X(vkGetPhysicalDeviceSurfacePresentModesKHR)                             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceFeatures2)     \
-    X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties)
+    X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkEnumerateDeviceExtensionProperties) X(vkDestroyInstance)
 #define QILIN_VK_DEVICE(X)                                                                                           \
     X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR)                  \
     X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) X(vkQueueSubmit2) X(vkDeviceWaitIdle) X(vkCreateCommandPool)        \
@@ -143,7 +143,9 @@ namespace {
     X(vkCmdBlitImage) X(vkCmdCopyBufferToImage) X(vkCmdClearAttachments) X(vkCmdClearColorImage) X(vkCmdPushConstants)    \
     X(vkCmdClearDepthStencilImage) X(vkDestroyBuffer) X(vkCmdCopyImage) X(vkDestroySampler) X(vkCreateQueryPool) X(vkCmdResetQueryPool)                    \
     X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) X(vkCreatePipelineCache) X(vkGetPipelineCacheData)              \
-    X(vkDestroyDevice) X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCmdDispatch)
+    X(vkDestroyDevice) X(vkCmdCopyImageToBuffer) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCmdDispatch) \
+    X(vkDestroyCommandPool) X(vkDestroyDescriptorPool) X(vkDestroyDescriptorSetLayout) X(vkDestroyPipelineLayout)    \
+    X(vkDestroyPipelineCache) X(vkDestroyQueryPool)
 
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
 #define QILIN_VK_DECLARE(f) PFN_##f f = nullptr;
@@ -189,17 +191,39 @@ const char* result_name(VkResult r) {
     }
 }
 
-// A Vulkan failure while the game runs: nothing to fall back to. Said by
-// name, with what a player can do about the commonest: a driver that stopped
-// is the driver's (or the GPU's) failure, not something this program can
-// prevent next time.
+// The graphics device lost (VK_ERROR_DEVICE_LOST): the driver stopped or reset the GPU. A Stop where
+// nothing takes it (the start). While the game runs what draws takes it (on_card and the render
+// thread): what is drawn from there on goes undrawn, the game parks at its frame's end, and the main
+// loop has everything made again on a new device (let_go_device, start_again).
+struct DeviceLost : Stop {
+    DeviceLost() : Stop{Stop::Unsupported, 0, static_cast<uint32_t>(VK_ERROR_DEVICE_LOST)} {}
+};
+std::atomic<bool> g_lost{false};
+void note_lost() {
+    if (!g_lost.exchange(true)) request_lost_pause(true);
+}
+// What uses the device while the game runs, called from outside the renderer: a loss is noted here
+// and goes no further, and nothing is done while there is no device.
+template <class F>
+void on_card(F&& use) {
+    if (g_lost.load(std::memory_order_acquire)) return;
+    try {
+        use();
+    } catch (const DeviceLost&) {
+        note_lost();
+    }
+}
+
+// A Vulkan failure while the game runs: nothing to fall back to, except for a lost device. Said by
+// name, with what a player can do about the commonest.
 void vk_check(VkResult r, const char* what) {
     if (r == VK_SUCCESS) return;
-    const char* hint = r == VK_ERROR_DEVICE_LOST
-                           ? ": the graphics driver stopped or reset the GPU (a driver crash or timeout, the GPU removed, or "
-                             "the PC woken from sleep with a driver that loses its devices). Start the game again; if it "
-                             "happens again, update the graphics driver"
-                       : r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
+    if (r == VK_ERROR_DEVICE_LOST) {
+        std::fprintf(stderr, "qilin_run: Vulkan: %s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (a driver crash, "
+                             "timeout or update, the GPU removed, or the PC woken from sleep)\n", what);
+        throw DeviceLost();
+    }
+    const char* hint = r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
                            ? ": out of memory (a lower internal resolution in the settings, F1, needs less)"
                            : "";
     std::fprintf(stderr, "qilin_run: Vulkan: %s failed with %s (%d)%s\n", what, result_name(r), static_cast<int>(r), hint);
@@ -535,7 +559,8 @@ bool has_memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
 // and dumps) is put in cached memory where the GPU has it: the CPU reads
 // uncached (write-combined) memory very slowly, and densely sampled runs ran
 // at half speed on it.
-Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback = false) {
+// `optional`: an empty one when there is no memory for it, instead of the end.
+Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback = false, bool optional = false) {
     Buffer b;
     b.size = size;
     VkBufferCreateInfo bi = vk_struct<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
@@ -545,7 +570,19 @@ Buffer make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback = 
     vkGetBufferMemoryRequirements(g.device, b.buf, &req);
     constexpr VkMemoryPropertyFlags kShared = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const bool cached = readback && has_memory_type(req.memoryTypeBits, kShared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
-    b.mem = allocate(req, cached ? kShared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : kShared);
+    const VkMemoryPropertyFlags want = cached ? kShared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : kShared;
+    if (optional) {
+        VkMemoryAllocateInfo ai = vk_struct<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        ai.allocationSize = req.size, ai.memoryTypeIndex = memory_type(req.memoryTypeBits, want);
+        const VkResult r = vkAllocateMemory(g.device, &ai, nullptr, &b.mem);
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_TOO_MANY_OBJECTS) {
+            vkDestroyBuffer(g.device, b.buf, nullptr);
+            return {};
+        }
+        vk_check(r, "vkAllocateMemory");
+    } else {
+        b.mem = allocate(req, want);
+    }
     vk_check(vkBindBufferMemory(g.device, b.buf, b.mem, 0), "vkBindBufferMemory");
     void* p;
     vk_check(vkMapMemory(g.device, b.mem, 0, VK_WHOLE_SIZE, 0, &p), "vkMapMemory");
@@ -1082,6 +1119,7 @@ std::vector<uint8_t> read_pipeline_cache() {
 }
 
 void create_pipeline_cache() {
+    g_pipeline_cache_name = "pipelines.bin";  // (a card used before may have had its own)
     std::vector<uint8_t> data = read_pipeline_cache();
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g.gpu, &props);
@@ -1263,6 +1301,7 @@ bool save_pipeline_keys(const std::vector<PipelineKey>& list) {
 // it's said once and not tried again.
 void save_pipelines() {
     const std::lock_guard l(g_pipeline_save_lock);
+    if (!g.pipeline_cache) return;  // (the device lost, none made since: saved once there is one)
     PipelineSaves<PipelineKey>::Taken taken;
     if (g.pipeline_saves.given_up() || !g_pipeline_keys.take(taken)) return;
     const bool keys = !taken.keys || save_pipeline_keys(taken.list), cache = !taken.cache || save_pipeline_cache();
@@ -1294,7 +1333,9 @@ void stop_precompiling() {
 }
 
 void start_precompiling() {
-    load_pipeline_keys();
+    precompiling().stop.store(false);
+    // (Once: made again after a lost device, the list has this run's as well.)
+    if (static bool read = false; !std::exchange(read, true)) load_pipeline_keys();
     std::vector<PipelineKey> seeds;
     for (const PipelineSeed& seed : kPipelineSeeds) {
         PipelineKey& k = seeds.emplace_back();
@@ -1333,6 +1374,9 @@ void start_precompiling() {
                 if (g_prebuilt.emplace(k, p).second) ++made;
                 else vkDestroyPipeline(g.device, p, nullptr);  // the game made it meanwhile (never bound: safe)
             }
+        } catch (const DeviceLost&) {
+            note_lost();
+            return;
         } catch (const Stop&) {
             // A configuration the driver refuses now (a new driver?): the game
             // meets it on first use and stops there with the reason.
@@ -1686,12 +1730,20 @@ void render_loop() {
             std::unique_lock l(g_rq.m);
             g_rq.busy = false;
             g_rq.done.notify_all();
-            g_rq.work.wait(l, [] { return !g_rq.queued.empty(); });
+            g_rq.work.wait(l, [] { return !g_rq.error && !g_rq.queued.empty(); });
             work.swap(g_rq.queued);
             g_rq.busy = true;
         }
         try {
             for (Command& c : work) c();
+        } catch (const DeviceLost&) {
+            // The game side takes the error at its next call and draws nothing more. This thread waits
+            // for the device made again (start_again), with new work.
+            {
+                std::lock_guard l(g_rq.m);
+                g_rq.error = std::current_exception();
+            }
+            note_lost();
         } catch (...) {
             {
                 std::lock_guard l(g_rq.m);
@@ -2312,8 +2364,15 @@ struct EfbCopy {
     // console. Taken for a write, it made the texture the stale bytes in memory until the next copy.
     uint64_t made = 0, hash = 0;
     uint64_t last_used = 0;  // the frame it was last made or drawn in (copies unused for 10 s go)
+    // Its picture read back, for one made once and drawn from then on (a still picture, a layout drawn
+    // ahead): a lost device takes the image with it, and the game wouldn't make it again
+    // (keep_still_copy, bring_back_copies).
+    uint64_t made_frame = 0, kept_frame = 0;  // the frame (number + 1) it was made in, and that whose picture `kept` is
+    std::vector<uint8_t> kept;
 };
 std::unordered_map<uint32_t, EfbCopy> g_copies;
+constexpr VkImageUsageFlags kCopyUse =
+    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
 // EFB copies unused as long as an idle texture (begin_frame, every second): a copy to a place no
 // copy or draw has used for 10 s (a heap's render target that moved on) kept its image, at the
@@ -2327,6 +2386,91 @@ void retire_idle_copies() {
         if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
         return true;
     });
+}
+
+// A copy half a second old and not made since is read back, one at a time, in the background: the card
+// copies it with a frame, and once that frame is done its bytes are taken a part at a time, so that no
+// frame is late for it. (The render test looks at how many are kept: copies_kept.)
+constexpr uint64_t kStillFrames = 30;
+constexpr size_t kStillMost = size_t{96} << 20, kStillPart = size_t{2} << 20;  // all of them together; a frame's part
+struct StillCopy {
+    uint32_t at = 0;                    // its place in g_copies
+    uint64_t made_frame = 0, frame = 0;  // which picture, and the frame that reads it back
+    Buffer buffer;
+    size_t bytes = 0;
+    std::vector<uint8_t> taken;
+} g_still;
+bool g_no_stills = false;  // no memory for one: none are kept from there on
+void keep_still_copy() {  // with a frame begun, outside its passes
+    if (g_still.buffer.buf) {
+        if (g_still.frame + kFrames > g.frame_number) return;  // (not done yet)
+        const size_t from = g_still.taken.size(), n = std::min(kStillPart, g_still.bytes - from);
+        g_still.taken.insert(g_still.taken.end(), g_still.buffer.map + from, g_still.buffer.map + from + n);
+        if (g_still.taken.size() < g_still.bytes) return;
+        if (const auto it = g_copies.find(g_still.at); it != g_copies.end() && it->second.made_frame == g_still.made_frame)
+            it->second.kept = std::move(g_still.taken), it->second.kept_frame = g_still.made_frame;
+        free_buffer(g_still.buffer);
+        g_still = {};
+        return;
+    }
+    if (g_no_stills || g.frame_number % 8) return;
+    size_t held = 0;
+    for (const auto& [at, c] : g_copies) held += c.kept.size();
+    for (const auto& [at, c] : g_copies) {
+        const size_t bytes = size_t{c.image.w} * c.image.h * 4;
+        if (!c.image.img || c.kept_frame == c.made_frame || c.made_frame + kStillFrames > g.frame_number || held + bytes > kStillMost) continue;
+        g_still.buffer = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
+        if (!g_still.buffer.buf) {
+            g_no_stills = true;
+            return;
+        }
+        g_still.at = at, g_still.made_frame = c.made_frame, g_still.frame = g.frame_number, g_still.bytes = bytes;
+        g_still.taken.reserve(bytes);
+        record([img = c.image.img, w = c.image.w, h = c.image.h, to = g_still.buffer.buf] {
+            VkCommandBuffer cb = rcur().cb;
+            transition(cb, img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            VkBufferImageCopy back{};
+            back.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            back.imageExtent = {w, h, 1};
+            vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to, 1, &back);
+            transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        });
+        return;
+    }
+}
+// After a lost device, with the first frame begun: the copies' images again, with the pictures kept.
+// The others are transparent black until the game makes them again, as it does every frame with most
+// (what is at their place in memory is no picture of theirs).
+void bring_back_copies() {
+    std::erase_if(g_copies, [](const auto& e) {
+        return !e.second.width || !e.second.height || e.second.width * e.second.scale > g.max_image_2d || e.second.height * e.second.scale > g.max_image_2d;
+    });
+    for (auto& [at, c] : g_copies) {
+        const uint32_t w = c.width * c.scale, h = c.height * c.scale;
+        const size_t bytes = size_t{w} * h * 4;
+        c.image = make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, kCopyUse, VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
+        Slice up{};
+        if (c.kept_frame == c.made_frame && c.kept.size() == bytes) {
+            up = take(cur().upload, bytes, 16);
+            std::memcpy(up.ptr, c.kept.data(), bytes);
+        }
+        record([img = c.image.img, w, h, up] {
+            VkCommandBuffer cb = rcur().cb;
+            transition(cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            if (up.buf) {
+                VkBufferImageCopy copy{};
+                copy.bufferOffset = up.offset;
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {w, h, 1};
+                vkCmdCopyBufferToImage(cb, up.buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            } else {
+                const VkClearColorValue none{};
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &none, 1, &range);
+            }
+            transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        });
+    }
 }
 
 void require_texture_memory(uint32_t addr, uint32_t bytes, const char* what) {
@@ -3117,10 +3261,26 @@ const DrawStateCache& translate_draw(const State& s) {
 // ---- the sink ----
 class Renderer final : public Sink {
 public:
-    void draw(const State& s, const Draw& d) override;
-    void copy_display(const State& s, uint32_t xfb, bool clear) override;
-    void show_display(uint32_t xfb, bool black) override;
-    void copy_texture(const State& s, uint32_t dest, bool clear) override;
+    void draw(const State& s, const Draw& d) override {
+        on_card([&] { draw_now(s, d); });
+    }
+    void copy_display(const State& s, uint32_t xfb, bool clear) override {
+        on_card([&] { copy_display_now(s, xfb, clear); });
+    }
+    void show_display(uint32_t xfb, bool black) override {
+        on_card([&] { show_display_now(xfb, black); });
+        // The device lost, now or while the frame was drawn: the game parks here until there is one again.
+        if (g_lost.load(std::memory_order_acquire)) request_lost_pause(true), park_if_requested();
+    }
+    void copy_texture(const State& s, uint32_t dest, bool clear) override {
+        on_card([&] { copy_texture_now(s, dest, clear); });
+    }
+
+private:
+    void draw_now(const State& s, const Draw& d);
+    void copy_display_now(const State& s, uint32_t xfb, bool clear);
+    void show_display_now(uint32_t xfb, bool black);
+    void copy_texture_now(const State& s, uint32_t dest, bool clear);
 } g_renderer;
 
 // A copy's rectangle (EFB pixels: x, y, width, height) within the EFB, at the internal resolution.
@@ -3256,7 +3416,7 @@ void r_copy_pass(VkImageView view, uint32_t w, uint32_t h, const CopyBlock& pc, 
 // bits the format keeps, laid out as the texture format of its size reads them (copy_format_of).
 // They stopped the game. APPROX: the depth isn't averaged by the halving box nor put through the
 // copy filter (the top-left texel of each 2x2 is taken).
-void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
+void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     ++stats().texture_copies;
     const CopyFormat cf = copy_format(s.tex_dst_format);
     const bool depth = cf.depth();
@@ -3277,8 +3437,7 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     c.scale = g.scale;
     const bool fresh = !c.image.img;  // a new image: nothing in it yet; else it was left ready to sample
     if (fresh)
-        c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
+        c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, kCopyUse, VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
     c.width = w, c.height = h, c.format = s.tex_dst_format;
     // The guest bytes' hash (texture() compares it after a write there): hashed again only if they
     // may have changed since the copy before to the same place (a copy every frame costs none).
@@ -3287,6 +3446,8 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
         c.hash = guest_range_ok(at, bytes) ? hash_bytes(g_mem + at, bytes, 0) : 0;
     c.guest_bytes = bytes;
     c.made = write_generation(), c.last_used = g.frame_number;
+    c.made_frame = g.frame_number + 1;
+    if (!c.kept.empty()) std::vector<uint8_t>().swap(c.kept);  // (the picture before)
 
     // The copy keeps the internal resolution; its colour is cut to the format's bits, as the
     // console's copy writes them (they were kept whole: an RGB565 or I4 copy sampled back smoother
@@ -3309,7 +3470,7 @@ void Renderer::copy_texture(const State& s, uint32_t dest, bool clear) {
     if (clear) clear_efb(s, s.tex_src);
 }
 
-void Renderer::draw(const State& s, const Draw& d) {
+void Renderer::draw_now(const State& s, const Draw& d) {
     const Timed timed(Section::Draw);
     ++stats().draws;
     stats().vertices += d.count;
@@ -3823,6 +3984,7 @@ void make_smaa() {
         pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
         pi.pDynamicState = &dy, pi.layout = g_post.smaa_layout;
         vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_post.smaa[pass]), "vkCreateGraphicsPipelines");
+        for (const VkPipelineShaderStageCreateInfo& stage : stages) vkDestroyShaderModule(g.device, stage.module, nullptr);
     }
     // The tables: the area texture (two channels) and the search texture (one).
     g_post.area = make_image(kAreaW, kAreaH, VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -3850,6 +4012,7 @@ void make_fsr() {
         ci.stage.pName = "main";
         ci.layout = g_post.fsr_layout;
         vk_check(vkCreateComputePipelines(g.device, g.pipeline_cache, 1, &ci, nullptr, &g_post.fsr[i]), "vkCreateComputePipelines");
+        vkDestroyShaderModule(g.device, ci.stage.module, nullptr);
     }
 }
 
@@ -4022,6 +4185,29 @@ void note_frame_time() {
     if (g_ft_count < kFrameTimeWindow) ++g_ft_count;
 }
 
+// Tests: a frame's end is taken for a lost device, at lose_device's word or once the game has shown as
+// many seconds of frames (60 a second) as QILIN_TEST_DEVICE_LOST says (several: with commas between).
+std::atomic<bool> g_lose{false};
+bool lose_now() {
+    static std::vector<double> at = [] {
+        std::vector<double> seconds;
+        const char* v = std::getenv("QILIN_TEST_DEVICE_LOST");
+        for (char* end = nullptr; v && *v; v = *end == ',' ? end + 1 : end) {
+            const double s = std::strtod(v, &end);
+            if (end == v || !(s >= 0)) {
+                std::fprintf(stderr, "qilin_run: QILIN_TEST_DEVICE_LOST is seconds, with commas between them\n");
+                break;
+            }
+            seconds.push_back(s);
+        }
+        return seconds;
+    }();
+    if (g_lose.exchange(false)) return true;
+    if (at.empty()) return false;
+    const std::lock_guard l(g_rq.m);
+    return std::erase_if(at, [](double s) { return double(g_rq.frames_submitted) / 60.0 >= s; }) > 0;
+}
+
 // The end of a frame: a window image gets the last picture (and the menu
 // over it, if one is open), then the frame is submitted and presented.
 void finish_frame(Frame& f) {
@@ -4135,6 +4321,7 @@ void finish_frame(Frame& f) {
         si.waitSemaphoreInfoCount = 1, si.pWaitSemaphoreInfos = &wait;
         si.signalSemaphoreInfoCount = 1, si.pSignalSemaphoreInfos = &signal;
     }
+    if (lose_now()) vk_check(VK_ERROR_DEVICE_LOST, "vkQueueSubmit2 (a test)");
     queue_submit(g.device, g.queue, si, f.fence);
     g_last_frame_unsubmitted = false;
     bool reached = false;
@@ -4286,7 +4473,7 @@ void steer_to_vblank() {
 // it: a game may copy several times in a frame. Rhythm Heaven Fever's CDynTex::update (Shrimp
 // Shuffle) copies twice around drawing a texture, only to clear the EFB; shown, those copies made
 // the picture flicker black, and at 180 frames a second with vsync off (#9).
-void Renderer::copy_display(const State& s, uint32_t xfb, bool clear) {
+void Renderer::copy_display_now(const State& s, uint32_t xfb, bool clear) {
     const Timed timed(Section::Present);
     ++stats().display_copies;
     if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
@@ -4319,7 +4506,7 @@ uint32_t g_shown_w = 0, g_shown_h = 0;
 // VIFlush: the frame. The XFB VI scans goes to the window (nothing new to show if it is the
 // picture shown already: no copy to it since); black while VISetBlack blanks the screen. Then the
 // game parks here if the menu asked.
-void Renderer::show_display(uint32_t xfb, bool black) {
+void Renderer::show_display_now(uint32_t xfb, bool black) {
     // -1: nothing new (the same XFB again, or the screen still blanked): the picture on screen is
     // shown again, as VI scans the same memory. The frame still ends here: before, nothing was
     // submitted while the screen stayed black or unchanged, every draw piled into one command
@@ -4366,6 +4553,7 @@ void Renderer::show_display(uint32_t xfb, bool black) {
             g.last_w = rw, g.last_h = rh;
             g_last_frame_unsubmitted = true;
         });
+        keep_still_copy();
         // QILIN_FRAME_STATS / QILIN_FRAME_DUMP: the picture read back with
         // the frame, looked at when its fence is next waited on (sample_frame).
         const bool sampled = sample_every() && g.frame_number % sample_every() == 0;
@@ -4802,6 +4990,8 @@ void wait_gpu_idle() {
         // The system may end an app in the background without a word: the pipelines made since
         // the last save are written now, as a quit writes them.
         save_pipelines();
+    } catch (const DeviceLost&) {
+        note_lost();
     } catch (...) {
         // A failure here (a Stop, or what the render thread threw) shows
         // again at the next frame, which stops the game; nothing may be
@@ -4878,7 +5068,7 @@ std::string vblank_report() {
 
 // ---- for the settings menu (on the main thread, while the game is parked) ----
 bool overlay_target(OverlayTarget& t) {
-    if (!g.device) return false;
+    if (!g.device || g_lost.load()) return false;
     // (Minimised from the start there are no images yet: the surface says whether they'll take drawing.)
     VkSurfaceCapabilitiesKHR caps{};
     const bool drawable = !g.swap_images.empty() ? g.swap_drawable
@@ -4903,7 +5093,7 @@ void set_overlay(std::function<void(void* command_buffer)> draw) {
 // While the game is parked the main thread produces the frames (the game's
 // thread is still, so the queue has one producer still); each is run to the
 // end before the next.
-void present_paused() {
+static void present_paused_now() {
     begin_frame();
     end_rendering();
     const unsigned slot = g.frame;
@@ -4918,6 +5108,8 @@ void present_paused() {
     g.frame = (g.frame + 1) % kFrames;
     ++g.frame_number;
 }
+
+void present_paused() { on_card(present_paused_now); }
 
 void capture_frames(unsigned frames) {
     std::lock_guard l(g_capture.m);
@@ -4945,7 +5137,7 @@ uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed);
 // images' recorded layouts are its) and no command it has recorded but not
 // submitted has touched last_frame; the game's thread may be anywhere, as
 // it records nothing itself (a publish waits for the lock).
-bool read_shown_picture(Picture& out) {
+static bool read_shown_picture_now(Picture& out) {
     std::lock_guard l(g_rq.m);
     if (g_rq.error || g_rq.busy || !g_rq.queued.empty() || g_last_frame_unsubmitted || !g.last_w || !g.last_h ||
         g_capture.gpu_hung)
@@ -4995,7 +5187,13 @@ bool read_shown_picture(Picture& out) {
     return true;
 }
 
-void apply_display_settings() {
+bool read_shown_picture(Picture& out) {
+    bool read = false;
+    on_card([&] { read = read_shown_picture_now(out); });
+    return read;
+}
+
+static void apply_display_settings_now() {
     const Settings& s = settings();
     drain();  // nothing in hand on the render thread while images and samplers are remade
     vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
@@ -5014,6 +5212,9 @@ void apply_display_settings() {
         g.samplers.clear();
     }
     g.resized = true;  // vsync (the present mode) is the swapchain's: made again at the next frame
+}
+void apply_display_settings() {
+    on_card(apply_display_settings_now);  // (a device made after a loss has the settings as they are then)
     configure_texture_packs();  // (taken up by the game's thread at its next frame)
 }
 
@@ -5067,23 +5268,21 @@ void load_driver_ahead() {
     driver_ahead::begin();
 }
 
-bool init_vulkan(SDL_Window* window) {
-    leave_out_as_asked();
-    driver_ahead::wait();
-    g.window = window;
-    g.scale = resolve_scale(settings().internal_scale);
+// The Vulkan instance, with what the window's surface needs of it. Null, with the reason said.
+static VkInstance make_instance() {
+    const auto none = [](const char* why) { return fail(why), VkInstance{}; };
 #if defined(QILIN_IOS)
     vkGetInstanceProcAddr = moltenvk_loader();  // linked in: nothing to look for (moltenvk.cpp)
 #else
     vkGetInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
 #endif
-    if (!vkGetInstanceProcAddr) return fail("the system has no Vulkan (no graphics driver with it is installed)");
+    if (!vkGetInstanceProcAddr) return none("the system has no Vulkan (no graphics driver with it is installed)");
 #define QILIN_VK_LOAD_GLOBAL(f) f = reinterpret_cast<PFN_##f>(vkGetInstanceProcAddr(nullptr, #f));
     QILIN_VK_GLOBAL(QILIN_VK_LOAD_GLOBAL)
 #undef QILIN_VK_LOAD_GLOBAL
     uint32_t version = VK_API_VERSION_1_0;
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&version);
-    if (version < VK_API_VERSION_1_3) return fail("the system's Vulkan is older than 1.3");
+    if (version < VK_API_VERSION_1_3) return none("the system's Vulkan is older than 1.3");
     // The layers the loader offers, for the log: another program's comes into the game unasked, and
     // one that misbehaves can stop it with nothing said.
     if (const auto enumerate = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
@@ -5150,7 +5349,25 @@ bool init_vulkan(SDL_Window* window) {
     app.pApplicationName = "qilin_run", app.apiVersion = VK_API_VERSION_1_3;
     ii.pApplicationInfo = &app;
     ii.enabledExtensionCount = static_cast<uint32_t>(exts.size()), ii.ppEnabledExtensionNames = exts.data();
-    if (vkCreateInstance(&ii, nullptr, &g.instance) != VK_SUCCESS) return fail("vkCreateInstance failed");
+    VkInstance instance = VK_NULL_HANDLE;
+    if (vkCreateInstance(&ii, nullptr, &instance) != VK_SUCCESS) return none("vkCreateInstance failed");
+    return instance;
+}
+
+// An instance no longer needed is destroyed when the next one is let go of: with the process's last
+// NVIDIA's driver is unloaded, now and then while a thread of its own still runs in it, and the game
+// went down with that.
+static void let_go_of_instance(VkInstance instance) {
+    static VkInstance kept = VK_NULL_HANDLE;
+    if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
+}
+
+// Everything that draws, on the window: the instance, the device, what is made on it, the swapchain.
+static bool start_on_card(SDL_Window* window) {
+    g.window = window;
+    g.scale = resolve_scale(settings().internal_scale);
+    g.instance = make_instance();
+    if (!g.instance) return false;
 #define QILIN_VK_LOAD_INSTANCE(f)                                                                   \
     f = reinterpret_cast<PFN_##f>(vkGetInstanceProcAddr(g.instance, #f));                          \
     if (!f) return fail("instance function " #f " is missing");
@@ -5158,7 +5375,7 @@ bool init_vulkan(SDL_Window* window) {
 #undef QILIN_VK_LOAD_INSTANCE
 #if defined(QILIN_IOS)
     {
-        SDL_MetalView view = SDL_Metal_CreateView(window);  // kept for the app's life
+        static const SDL_MetalView view = SDL_Metal_CreateView(window);  // kept for the app's life
         const void* layer = view ? SDL_Metal_GetLayer(view) : nullptr;
         const auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(vkGetInstanceProcAddr(g.instance, "vkCreateMetalSurfaceEXT"));
         if (!layer || !create) {
@@ -5187,6 +5404,13 @@ bool init_vulkan(SDL_Window* window) {
         stop_precompiling();
         return false;
     }
+    return true;
+}
+
+bool init_vulkan(SDL_Window* window) {
+    leave_out_as_asked();
+    driver_ahead::wait();
+    if (!start_on_card(window)) return false;
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     start_guest_thread(render_loop);  // not the system's 512 KB (Android's 1 MB): the CRT pass's shaders are compiled here
 #else
@@ -5195,6 +5419,157 @@ bool init_vulkan(SDL_Window* window) {
     set_sink(&g_renderer);
     configure_texture_packs();
     return true;
+}
+
+// ---- the device lost while the game runs ----
+// The main thread's (host.cpp), with the game parked. What the GPU had is gone; the renderer's own
+// books are emptied with it, and what the game had drawn into the EFB and its copies' images with them.
+
+bool device_lost() { return g_lost.load(std::memory_order_acquire); }
+void lose_device() { g_lose = true; }
+size_t copies_kept() {
+    return size_t(std::count_if(g_copies.begin(), g_copies.end(), [](const auto& e) { return e.second.kept_frame && e.second.kept_frame == e.second.made_frame; }));
+}
+
+// Everything of the device's: nothing is submitted, and what is waited for is bounded (a lost device
+// answers at once; one a test calls lost is done with its work first).
+static void destroy_device() {
+    const auto gone = [](auto& handle, auto destroy) {
+        if (handle) destroy(g.device, handle, nullptr);
+        handle = VK_NULL_HANDLE;
+    };
+    if (g.device) {
+        (void)vkDeviceWaitIdle(g.device);
+        if (std::exchange(g.present_fences, false) && !g.presented.empty())
+            (void)vkWaitForFences(g.device, uint32_t(g.presented.size()), g.presented.data(), VK_TRUE, 200'000'000);
+        drop_swapchain();
+        for (VkFence& f : g.presented) gone(f, vkDestroyFence);
+        for (Frame& f : g.frames) {
+            gone(f.fence, vkDestroyFence), gone(f.acquired, vkDestroySemaphore);
+            for (VkDescriptorPool& p : f.pools) gone(p, vkDestroyDescriptorPool);
+            for (Ring* r : {&f.vtx, &f.ubo, &f.upload}) {
+                for (Buffer& b : r->spill) free_buffer(b);
+                free_buffer(r->buf);
+            }
+            free_buffer(f.readback);
+        }
+        gone(g_capture.fence, vkDestroyFence);
+        gone(g.cmd_pool, vkDestroyCommandPool);  // (its command buffers with it)
+
+        for (auto& [key, tex] : g.textures) free_image(tex.image);
+        for (auto& [at, copy] : g_copies) free_image(copy.image);
+        for (auto& [frame, image] : g.garbage) free_image(image);
+        for (Image& im : g.xfb) free_image(im);
+        for (Image* im : {&g.efb_color, &g.efb_depth, &g.last_frame, &g.blank, &g_post.input, &g_post.area, &g_post.search}) free_image(*im);
+        for (Image& im : g_post.smaa_images) free_image(im);
+        for (Image& im : g_post.fsr_images) free_image(im);
+        free_buffer(g_post.tables), free_buffer(g_still.buffer);
+        for (const auto& b : g_image_blocks) vkFreeMemory(g.device, b->mem, nullptr);
+        g_image_blocks.clear();
+
+        // (Those made ahead and those made when drawn: most are in both lists.)
+        std::vector<VkPipeline> pipelines;
+        for (const auto& [key, p] : g.pipelines) pipelines.push_back(p);
+        for (const auto& [key, p] : g_prebuilt) pipelines.push_back(p);
+        std::ranges::sort(pipelines);
+        const auto twice = std::ranges::unique(pipelines);
+        pipelines.erase(twice.begin(), twice.end());
+        for (const VkPipeline p : pipelines) vkDestroyPipeline(g.device, p, nullptr);
+        for (VkPipeline* p : {&g.copy_pipeline, &g.clear_rgb, &g.clear_alpha, &g_crt.pipeline, &g_crt.plain, &g_post.smaa[0], &g_post.smaa[1],
+                              &g_post.smaa[2], &g_post.fsr[0], &g_post.fsr[1]})
+            gone(*p, vkDestroyPipeline);
+        for (auto& [key, sampler] : g.samplers) gone(sampler, vkDestroySampler);
+        for (VkSampler* s : {&g.efb_sampler, &g_crt.sampler, &g_post.linear, &g_post.nearest}) gone(*s, vkDestroySampler);
+        for (VkPipelineLayout* l : {&g.layout, &g.copy_layout, &g_crt.layout, &g_post.smaa_layout, &g_post.fsr_layout}) gone(*l, vkDestroyPipelineLayout);
+        for (VkDescriptorSetLayout* l : {&g.set_layout, &g.copy_set_layout, &g_crt.set_layout, &g_post.smaa_set_layout, &g_post.fsr_set_layout})
+            gone(*l, vkDestroyDescriptorSetLayout);
+        for (VkShaderModule* m : {&g.vert, &g.frag, &g.frag_early, &g.frag_ztex, &g.copy_vert, &g.copy_frag, &g_crt.vert, &g_crt.frag, &g_crt.plain_frag})
+            gone(*m, vkDestroyShaderModule);
+        gone(g.pipeline_cache, vkDestroyPipelineCache), gone(g.timestamps, vkDestroyQueryPool);
+        vkDestroyDevice(g.device, nullptr);
+        g.device = VK_NULL_HANDLE;
+    }
+    if (g.surface) vkDestroySurfaceKHR(g.instance, g.surface, nullptr);
+    if (g.instance) let_go_of_instance(g.instance);
+}
+
+void let_go_device(const std::function<void()>& first) {
+    note_lost();
+    {
+        std::unique_lock l(g_rq.m);  // the render thread done with what it has in hand, and no more given to it
+        if (!g_rq.error) g_rq.error = std::make_exception_ptr(DeviceLost());
+        g_rq.queued.clear();
+        g_rq.done.wait(l, [] { return !g_rq.busy; });
+    }
+    stop_precompiling();
+    if (first) first();
+    const std::lock_guard saving(g_pipeline_save_lock);  // (a save of the pipelines on the file thread)
+    destroy_device();
+    g_pending.clear();
+    // The renderer as before its start, but for the window and the frames' count (textures' and copies' ages).
+    SDL_Window* const window = g.window;
+    const uint64_t frame_number = g.frame_number;
+    const SaveFailures saves = g.pipeline_saves;
+    std::destroy_at(&g);
+    std::construct_at(&g);
+    g.window = window, g.frame_number = frame_number, g.pipeline_saves = saves;
+    g_prebuilt.clear();
+    g_crt = {}, g_post = {}, g_still = {};
+    g_no_smaa = g_no_fsr = g_no_stills = false;
+    g_refused_scale = 0;
+    // The draws kept for a pass, the clears owed to the next, the batch still open: none of it can be drawn.
+    g_pass = {}, g_owed_color = g_owed_depth = Owed{};
+    g_rec = {}, g_sets.clear(), g_rslot = 0, g_rendering = false, g_last_frame_unsubmitted = false;
+    g_batch = {}, g_batch_ubo_frame = 0;
+    g_state_cache.valid = false;  // (it holds pipelines)
+    g_shown_w = g_shown_h = 0;
+    {
+        const std::lock_guard l(g_capture.m);
+        g_capture.cb = VK_NULL_HANDLE, g_capture.gpu_hung = false;
+    }
+}
+
+bool card_there() {
+    // QILIN_TEST_NO_CARD=n (tests): the first n looks find none.
+    static uint64_t refuse = env_count("QILIN_TEST_NO_CARD", 0);
+    if (refuse) return --refuse, false;
+    const VkInstance instance = make_instance();
+    if (!instance) return false;
+    bool there = false;
+    const auto list = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(vkGetInstanceProcAddr(instance, "vkEnumeratePhysicalDevices"));
+    const auto look = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties"));
+    uint32_t n = 0;
+    if (list && look && list(instance, &n, nullptr) == VK_SUCCESS) {
+        std::vector<VkPhysicalDevice> cards(n);
+        if (list(instance, &n, cards.data()) < VK_SUCCESS) n = 0;
+        cards.resize(n);
+        there = std::ranges::any_of(cards, [look](VkPhysicalDevice card) {
+            VkPhysicalDeviceProperties p;
+            look(card, &p);
+            return p.apiVersion >= VK_API_VERSION_1_3;
+        });
+    }
+    let_go_of_instance(instance);
+    return there;
+}
+
+bool start_again() {
+    {
+        const std::lock_guard l(g_rq.m);
+        g_rq.error = nullptr;
+        g_rq.frames_submitted = g.frame_number;  // (none is waited for)
+    }
+    g_lost = false;  // (from here on a loss is a new one)
+    bool started = false;
+    try {
+        started = start_on_card(g.window);
+        if (started) bring_back_copies();
+    } catch (const Stop&) {  // (lost again already)
+        started = false;
+    }
+    if (started && !g_lost.load()) return true;
+    let_go_device({});
+    return false;
 }
 
 }  // namespace qilin::rt::gx

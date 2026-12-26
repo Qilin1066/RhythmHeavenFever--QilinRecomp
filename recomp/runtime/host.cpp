@@ -1948,6 +1948,69 @@ bool run(const std::function<void()>& game) {
             }
         }
     });
+    // The graphics device lost while the game runs (gx_vulkan.hpp), and the game parked: everything that
+    // draws is made again on a new one, and the game goes on where it was. A driver being updated can be
+    // away for a while: the window waits for a card, answers and can be closed. Lost again and again
+    // (kLosses in two minutes), the player is told and the program ends.
+    constexpr size_t kLosses = 3;
+    std::vector<uint64_t> losses;  // SDL ticks
+    const auto draw_again = [&] {
+        const uint64_t began = SDL_GetTicks();
+        std::erase_if(losses, [began](uint64_t t) { return began - t > 120'000; });
+        losses.push_back(began);
+        std::fprintf(stderr, "qilin_run: the graphics device was lost (%zu in the last two minutes): the game is paused, everything that draws is made again\n",
+                     losses.size());
+        stop_rumble_now();
+        gx::let_go_device([&menu] { menu.graphics_gone(); });
+        const auto give_up = [&menu](const std::string& why) {
+            std::fprintf(stderr, "qilin_run: %s: the game ends here (saves are kept)\n", why.c_str());
+            if (menu.is_open()) save_settings();
+            (void)qilin::host::file_writes().wait(std::chrono::seconds(5));
+            (void)finish_nand_commits(5000);
+            finish_settings_saves(2000);
+            std::fflush(stderr);
+            show_fatal(("The graphics driver stopped, and the game can't go on drawing. Your saves are safe: start the game again. If it keeps "
+                        "happening, update the graphics driver, or lower the internal resolution in the settings.\n\n" + why + ".").c_str());
+            flush_log();
+            std::_Exit(1);
+        };
+        if (losses.size() >= kLosses) give_up("The graphics device was lost " + std::to_string(losses.size()) + " times in two minutes");
+        unsigned refused = 0;  // a card is there, and doesn't start
+        bool told = false;
+        for (uint64_t next = 0;; SDL_Delay(10)) {
+            main_passes.fetch_add(1, std::memory_order_relaxed);
+            SDL_PumpEvents();
+            // (The rest of what comes waits for the main loop: controllers that come and go, the window's
+            // changes. What only says where something is now would fill the queue.)
+            for (const uint32_t moved : {SDL_EVENT_MOUSE_MOTION, SDL_EVENT_FINGER_MOTION, SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_AXIS_MOTION,
+                                         SDL_EVENT_GAMEPAD_SENSOR_UPDATE})
+                SDL_FlushEvent(moved);
+            if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED) || SDL_HasEvent(SDL_EVENT_TERMINATING) || host_quits() > 0) {
+                std::fprintf(stderr, "qilin_run: closed, or asked to end, while waiting for the graphics driver\n");
+                if (menu.is_open()) save_settings();
+                quit();
+            }
+            if (g_background.load(std::memory_order_relaxed)) continue;  // (no window to draw to there)
+            const uint64_t now = SDL_GetTicks();
+            if (now < next) continue;
+            const bool there = gx::card_there();
+            if (there && gx::start_again()) break;
+            next = SDL_GetTicks() + 1000;
+            if (!std::exchange(told, true)) {
+                std::fprintf(stderr, "qilin_run: no graphics card can be drawn with just now: the game waits until one can\n");
+                SDL_SetWindowTitle(g_window, (std::string(kGameName) + " (waiting for the graphics driver)").c_str());
+            }
+            if (there && ++refused >= 30) give_up("The graphics card is there, and the game's picture can't be started on it: " + gx::init_problem());
+            if (hidden() && now - began >= 90'000) give_up("No graphics card in 90 seconds");  // (nobody to close it)
+        }
+        if (told) SDL_SetWindowTitle(g_window, kGameName);
+        menu.graphics_back();
+        apply_display_mode();
+        update_keys(), update_pad();
+        for (OpenPad& open : g_open) open.axis_taps = open.axes;
+        std::fprintf(stderr, "qilin_run: drawing again after the lost device, %.1f s later\n", double(SDL_GetTicks() - began) / 1000.0);
+        request_lost_pause(false);  // (lost again meanwhile: asked for again at the next pass)
+    };
     for (;;) {
         main_passes.fetch_add(1, std::memory_order_relaxed);
         SDL_Event e;
@@ -2170,6 +2233,10 @@ bool run(const std::function<void()>& game) {
             std::fflush(stderr);
             flush_log();
             std::_Exit(1);
+        }
+        if (gx::device_lost()) {
+            request_lost_pause(true);
+            if (game_parked() && !g_background.load(std::memory_order_relaxed)) draw_again();
         }
         // (Parked under the menu, or for the focus: the game and its sound wait, and the screen may go off.)
         qilin::host::rest_screen((menu.is_open() || g_unfocused.load(std::memory_order_relaxed)) && game_parked());
