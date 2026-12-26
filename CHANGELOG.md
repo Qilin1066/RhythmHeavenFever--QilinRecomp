@@ -51,6 +51,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The download has the full licence texts of the Vulkan headers.
 - The screen may turn off, as in other programs, once the game has been paused and untouched for a minute: its menu is open or it waits behind another window. The game kept it lit, on a phone until the battery was empty. The game and its sound wait where they were.
 - Android: the phone's screen is asked for the rate of the game's pictures. A 90 Hz screen can then show each for the same time, and one at 120 Hz needn't refresh twice for each.
+- Two screen updates in a row with nothing drawn between them no longer end the game.
 
 ## [0.23.1] - 2026-12-25
 
