@@ -33,6 +33,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 #include <vulkan/vulkan.h>
+#include "driver_ahead.hpp"
 
 #include <algorithm>
 #include <array>
@@ -4862,9 +4863,20 @@ void leave_out_overlays() {
     std::fprintf(stderr, "qilin_run: Vulkan: other programs' overlays and recorders are left out of the game\n");
 }
 
-bool init_vulkan(SDL_Window* window) {
-    // (Any value of the variable that means off: it is a switch that is on by itself.)
+// QILIN_VULKAN_LAYERS=off, once. (Any value of the variable that means off: it is a switch that is on by itself.)
+static void leave_out_as_asked() {
+    static bool looked = false;
+    if (std::exchange(looked, true)) return;
     if (const char* layers = std::getenv("QILIN_VULKAN_LAYERS"); layers && *layers && flag_value(layers) == false) leave_out_overlays();
+}
+void load_driver_ahead() {
+    leave_out_as_asked();
+    driver_ahead::begin();
+}
+
+bool init_vulkan(SDL_Window* window) {
+    leave_out_as_asked();
+    driver_ahead::wait();
     g.window = window;
     g.scale = resolve_scale(settings().internal_scale);
 #if defined(QILIN_IOS)

@@ -1840,9 +1840,15 @@ bool run(const std::function<void()>& game) {
                      SDL_GetSystemRAM(), battery ? ", on its battery" : "");
         std::fprintf(stderr, "qilin_run: settings changed from the defaults: %s\n", changed_settings(settings()).c_str());
     }
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+    note_starting();
+    g_starting = true;
+    if (!hidden()) gx::load_driver_ahead();  // (while the window is made)
+#endif
     g_window = open_window();
     if (!g_window) {
         const std::string why = SDL_GetError();
+        started();  // (not the graphics' fault: no mark for the next start)
         std::fprintf(stderr, "qilin_run: no window: %s\n", why.c_str());
         show_fatal(("The game's window can't be opened: " + why + kVulkanAdvice).c_str());
         return false;
@@ -1853,10 +1859,6 @@ bool run(const std::function<void()>& game) {
         watch_session_end();
         if (!started_by_launcher()) show_crashes(log_to_file());
     }
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-    note_starting();
-    g_starting = true;
-#endif
     // The focus as the window opens: its events only say a change, so a window that opened behind
     // another (started from the launcher, or the player went elsewhere while it loaded) played
     // its sound with "mute when not in front" on until it had been in front once.

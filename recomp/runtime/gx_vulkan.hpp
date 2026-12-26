@@ -83,6 +83,9 @@ std::string graphics_memory_note();
 // Other programs' overlays and recorders kept out of the game, before init_vulkan (the start file
 // of a game that didn't start last time: run.cpp; QILIN_VULKAN_LAYERS=off asks for it itself).
 void leave_out_overlays();
+// The graphics driver loaded on a thread of its own from here on, while the window is made (driver_ahead.hpp): after
+// the decision about other programs' layers. The renderer waits for it.
+void load_driver_ahead();
 // ---- F9's capture for a report (menu.cpp) ----
 // A picture as RGBA8 rows, top first: the EFB's display copy, at the
 // internal resolution (as QILIN_FRAME_DUMP writes them).
