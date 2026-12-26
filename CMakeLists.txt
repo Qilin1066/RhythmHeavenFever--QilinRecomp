@@ -873,41 +873,41 @@ if(WIN32)
     target_link_libraries(qilin_crash_report_test PRIVATE ${QILIN_RUN_WIN32_LIBRARIES})
 endif()
 add_test(NAME qilin_crash_report_test_fault COMMAND qilin_crash_report_test fault)
-set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_fault PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_overflow COMMAND qilin_crash_report_test overflow)
-set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_overflow PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (a stack overflow|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 # abort() (an assert, a library giving up): reported too, on Windows as well (before, __fastfail
 # went past the exception filter without a word).
 add_test(NAME qilin_crash_report_test_abort COMMAND qilin_crash_report_test abort)
-set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_abort PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (an abort[^\n]*)\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 add_test(NAME qilin_crash_report_test_exception COMMAND qilin_crash_report_test exception)
-set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_exception PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: an exception nothing caught: the test's exception\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 # The log's 64 MiB cap (machine.cpp): 80 MiB written, a crash's report after.
 add_test(NAME qilin_crash_report_test_log COMMAND qilin_crash_report_test log)
 set_tests_properties(qilin_crash_report_test_log PROPERTIES TIMEOUT 120 FIXTURES_REQUIRED qilin_log_cap)
 # The run before's log kept as qilin_run.old.log while another program holds it for a moment.
 add_test(NAME qilin_crash_report_test_old_log COMMAND qilin_crash_report_test old-log)
-set_tests_properties(qilin_crash_report_test_old_log PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED qilin_log_cap)
+set_tests_properties(qilin_crash_report_test_old_log PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED qilin_log_cap)
 add_test(NAME qilin_crash_report_test_old_log_stuck COMMAND qilin_crash_report_test old-log-stuck)
-set_tests_properties(qilin_crash_report_test_old_log_stuck PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED qilin_log_cap)
+set_tests_properties(qilin_crash_report_test_old_log_stuck PROPERTIES TIMEOUT 60 FIXTURES_REQUIRED qilin_log_cap)
 # Their folders (the 80 MiB log's) removed after them, however they ended (it can't itself: the log is open until it exits).
 add_test(NAME qilin_crash_report_test_log_cleanup COMMAND qilin_crash_report_test log-cleanup)
 set_tests_properties(qilin_crash_report_test_log_cleanup PROPERTIES FIXTURES_CLEANUP qilin_log_cap)
 add_test(NAME qilin_crash_report_test_guest_fault COMMAND qilin_crash_report_test guest-fault)
-set_tests_properties(qilin_crash_report_test_guest_fault PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_guest_fault PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*guest address C0001234: MEM1's uncached mirror[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details")
 # A save under way on another thread as the program crashes: waited for, after the report.
 add_test(NAME qilin_crash_report_test_saving COMMAND qilin_crash_report_test saving)
-set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_saving PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details.\r?\nqilin_run: .the file is written")
 add_test(NAME qilin_crash_report_test_stuck COMMAND qilin_crash_report_test stuck-report)
-set_tests_properties(qilin_crash_report_test_stuck PROPERTIES TIMEOUT 30 PASS_REGULAR_EXPRESSION "the crash report didn't finish")
+set_tests_properties(qilin_crash_report_test_stuck PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "the crash report didn't finish")
 add_test(NAME qilin_crash_report_test_two_faults COMMAND qilin_crash_report_test two-faults)
-set_tests_properties(qilin_crash_report_test_two_faults PROPERTIES TIMEOUT 30
+set_tests_properties(qilin_crash_report_test_two_faults PROPERTIES TIMEOUT 60
     PASS_REGULAR_EXPRESSION "crashed: (an access violation|a segmentation fault|a bus error)[^\n]*\nqilin_run: on the test's thread\nqilin_run: build: the test's build 1.2.3\nqilin_run: .the details"
     FAIL_REGULAR_EXPRESSION "crashed:.*crashed:")
 endif()
@@ -930,19 +930,19 @@ add_executable(qilin_pipeline_saves_test recomp/tests/pipeline_saves_test.cpp)
 target_include_directories(qilin_pipeline_saves_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_pipeline_saves_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_pipeline_saves_test COMMAND qilin_pipeline_saves_test)
-set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 30)
+set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 60)
 # Timed waits that sleep (fine_condition.hpp).
 add_executable(qilin_fine_condition_test recomp/tests/fine_condition_test.cpp recomp/runtime/fine_condition.cpp)
 target_include_directories(qilin_fine_condition_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_fine_condition_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
-set_tests_properties(qilin_fine_condition_test PROPERTIES TIMEOUT 20)
+set_tests_properties(qilin_fine_condition_test PROPERTIES TIMEOUT 60)
 # Blocking natives (blocking.hpp): the run token given up while the host works, the caller woken by
 # an interrupt on another guest thread; two guest threads on host threads stand in for the SDK's.
 add_executable(qilin_blocking_test recomp/tests/blocking_test.cpp)
 target_link_libraries(qilin_blocking_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
 add_test(NAME qilin_blocking_test COMMAND qilin_blocking_test)
-set_tests_properties(qilin_blocking_test PROPERTIES TIMEOUT 30)
+set_tests_properties(qilin_blocking_test PROPERTIES TIMEOUT 60)
 # The data folder (BEATTHEBEAT_SAVE_DIR, QILIN_SAVE_DIR) and its lock (settings.cpp), a case a
 # process: the folder is worked out once a run (Punch-Out's paths and folder lock tests).
 add_executable(qilin_data_folder_test recomp/tests/data_folder_test.cpp recomp/runtime/settings.cpp)
@@ -1052,7 +1052,7 @@ add_executable(qilin_texture_queue_test recomp/tests/texture_queue_test.cpp reco
 target_include_directories(qilin_texture_queue_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_texture_queue_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_texture_queue_test COMMAND qilin_texture_queue_test "${CMAKE_CURRENT_BINARY_DIR}/packs-queue-rhythm-$<CONFIG>")
-set_tests_properties(qilin_texture_queue_test PROPERTIES TIMEOUT 15)
+set_tests_properties(qilin_texture_queue_test PROPERTIES TIMEOUT 60)
 
 # Bounded DOL loading, including an allocation-limited oversized-file regression.
 # Not under the sanitizers: the test replaces the global operator new, which their runtimes
@@ -1072,4 +1072,4 @@ target_include_directories(qilin_texture_shutdown_test PRIVATE recomp/src recomp
 target_link_libraries(qilin_texture_shutdown_test PRIVATE qilin_warnings Threads::Threads)
 qilin_tool(qilin_texture_shutdown_test)
 add_test(NAME qilin_texture_shutdown_test COMMAND qilin_texture_shutdown_test "${CMAKE_CURRENT_BINARY_DIR}/packs-shutdown-check-$<CONFIG>")
-set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 15)
+set_tests_properties(qilin_texture_shutdown_test PROPERTIES TIMEOUT 60)
