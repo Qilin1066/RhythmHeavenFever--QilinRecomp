@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- A save that can't be written (a full drive, a folder that can't be written to) is told on the screen, with the reason and what to do.
+- The first time you start the game, its language is your system's, if your disc has it. It was always English. A language you have chosen stays.
+- Phones and tablets: a new installation pauses the game when a call or another app comes over it. The setting is in the menu, as before.
+- Steam Deck: in game mode the game starts full screen. Its small window was enlarged and blurred.
+- When the game stops with an error, the launcher offers "Save crash report": one file with the logs and your newest F9 capture, to send with a report. Nothing is sent by itself.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
 - An extracted disc whose sys/boot.bin another program (a virus scanner, a cloud folder) holds is named as that. The file was called missing or damaged.
 - When the disc's main.dol can't be read, the launcher says why: another program may have it open, or it isn't yours to read.

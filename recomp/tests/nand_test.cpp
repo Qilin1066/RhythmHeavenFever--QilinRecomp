@@ -152,6 +152,8 @@ int main() {
         check(call(qilin_native_NANDDelete, name) == -1 && call(qilin_native_NANDOpen, name, info, 2) == -1 && fs::file_size(save) == 5,
               "a save the game couldn't read isn't deleted or written");
         check(!qilin::saves::unread_saves().take_note().empty(), "the player is told that it wasn't saved");
+        qilin::saves::unread_saves().failed("title/full.dat", "the disk is full");
+        check(qilin::saves::unread_saves().take_note().starts_with("full.dat couldn't be saved (the disk is full)."), "and with the reason, when the disk refused it");
         check(call(qilin_native_NANDOpen, name, info, 3) == 0 && call(qilin_native_NANDWrite, info, buffer, 1) == -1 &&
                   call(qilin_native_NANDRead, info, buffer, 5) == 5 && call(qilin_native_NANDSeek, info, 0, 0) == 0 &&
                   call(qilin_native_NANDWrite, info, buffer, 5) == 5 && call(qilin_native_NANDClose, info) == 0,

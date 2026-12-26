@@ -564,10 +564,12 @@ int32_t commit(const Commit& k) {
     if (k.ok && k.written) {
         if (!sync_path(k.stage)) result = kUnknown;
         else if (!move_data_file(k.stage, k.path, true, &ec)) result = ec ? host_error(ec) : kUnknown;
+        if (result != kOk) saves::unread_saves().failed(k.path, ec ? ec.message() : "its bytes didn't reach the disk");
         if (result != kOk)
             std::fprintf(stderr, "qilin_run: NAND: %s couldn't be saved (%s): the file is kept as it was\n", qilin::utf8_path(k.path).c_str(),
                          ec ? ec.message().c_str() : "its bytes didn't reach the disk");
     } else if (k.written) {
+        saves::unread_saves().failed(k.path, "is the disk full?");
         std::fprintf(stderr, "qilin_run: NAND: a write to %s failed: the file is kept as it was\n", qilin::utf8_path(k.path).c_str());
     }
     if (result != kOk || !k.written) std::filesystem::remove(k.stage, ec);
@@ -830,6 +832,7 @@ int32_t open_at(const std::filesystem::path& p, uint32_t fi, uint32_t mode) {
         if (!copied && held) return refused();
         if (stage.empty()) {
             std::fprintf(stderr, "qilin_run: NAND: %s can't be opened for writing (%s)\n", qilin::utf8_path(p).c_str(), ec.message().c_str());
+            saves::unread_saves().failed(p, ec.message());
             return host_error(ec);
         }
     }
