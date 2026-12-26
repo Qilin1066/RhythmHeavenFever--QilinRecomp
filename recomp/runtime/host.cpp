@@ -2117,12 +2117,11 @@ bool run(const std::function<void()>& game) {
             quit();
         }
         if (gx::frames_shown() > 0) started();
-#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
-        // The settings' pause while another window is in front. Only once this one has been: started
+#if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
+        // The settings' pause while another window (Android: another app) is in front. Only once this one has been: started
         // behind another, the game stood still before its first picture.
         if (!hidden() && !bot::active()) {
             static bool had_focus = false, asked = false;
-            static uint64_t next_look = 0;
             const bool away = g_unfocused.load(std::memory_order_relaxed);
             had_focus |= !away;
             if (const bool now = settings().pause_unfocused && had_focus && away; now != asked) {
@@ -2131,7 +2130,10 @@ bool run(const std::function<void()>& game) {
                 std::fprintf(stderr, "qilin_run: %s\n", now ? "the window lost the focus: the game is paused (pause_unfocused)"
                                                             : "the window has the focus: the game goes on");
             }
+#if !defined(QILIN_ANDROID)
+            static uint64_t next_look = 0;
             if (const uint64_t now = SDL_GetTicks(); now >= next_look) next_look = now + 1000, follow_window();
+#endif
         }
 #endif
 #if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
