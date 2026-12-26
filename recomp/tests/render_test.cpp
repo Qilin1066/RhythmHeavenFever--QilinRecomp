@@ -603,13 +603,65 @@ void passes() {
     };
     const char* mode = std::getenv("QILIN_EFB_PASSES");
     const bool planned = !mode || std::strcmp(mode, "whole") != 0;
-    check(is(p.at(50, 50), 0, 0, 200) && is(p.at(150, 150), 0, 200, 0) && (!planned || (b.passes - a.passes == 1 && b.read == a.read && b.written - a.written == 2 * one)),
+    check(is(p.at(50, 50), 0, 0, 200) && is(p.at(150, 150), 0, 200, 0) && (!planned || (b.passes - a.passes == 1 && b.read == a.read && b.written - a.written == one)),
           "a frame over a cleared EFB: " + said(a, b));
     frame(456, true);
     const gx::EfbTraffic c = gx::efb_traffic();
-    check(!planned || (c.passes - b.passes == 2 && c.read - b.read == 2 * whole && c.written - b.written == 2 * (one + whole)), "one with a draw past what was cleared: " + said(b, c));
+    check(!planned || (c.passes - b.passes == 1 && c.read - b.read == 2 * whole && c.written - b.written == 2 * whole), "one with a draw past what was cleared: " + said(b, c));
     p = finish();
     check(is(p.at(305, 500), 200, 0, 0) && is(p.at(305, 400), 0, 0, 0) && is(p.at(290, 500), 0, 0, 0), "and that draw is there, below the frame's picture");
+    // The depth is written back where something may read it later: drawn, and not cleared by the copy.
+    for (const bool draws : {true, false}) {
+        gx::State s = plain();
+        with_depth(s, draws);
+        const gx::EfbTraffic d = gx::efb_traffic();
+        quad(s, 100, 100, 200, 200, 0.3f, {0, 255, 0});
+        finish(false);
+        const gx::EfbTraffic e = gx::efb_traffic();
+        s = plain(), with_depth(s), scissor(s, 100, 100, 300, 200);
+        quad(s, 100, 100, 300, 200, 0.6f, {255, 0, 0});
+        const Shown q = finish(false);
+        const gx::EfbTraffic f = gx::efb_traffic();
+        scissor(s, 0, 0, 640, 528), quad(s, 400, 100, 500, 200, 0.6f, {0, 0, 255});
+        gx::State only_a_part = plain();
+        only_a_part.disp_src[3] = 150;
+        gx::sink().copy_display(only_a_part, kXfb, true);  // (its clear leaves the lines below)
+        quad(s, 400, 100, 500, 200, 0.7f, {255, 255, 0});
+        const Shown last = finish();
+        // (the first of each has the clear before it still to store)
+        check(!planned || (e.written - d.written == 2 * whole && f.written - e.written == 2 * 200 * 100 * 4 * k * k), "the depth stored where it is read later: " + said(d, e) + "; " + said(e, f));
+        check(is(q.at(150, 150), draws ? 0 : 255, draws ? 255 : 0, 0) && is(q.at(250, 150), 255, 0, 0), "and it is there");
+        check(is(last.at(450, 120), 255, 255, 0) && is(last.at(450, 180), 0, 0, 255), "also below a copy that clears a part");
+    }
+    {
+        gx::State s = plain();
+        with_depth(s, false);
+        quad(s, 0, 0, 640, 528, 0, {9, 9, 9});
+        finish(false);
+        const gx::EfbTraffic d = gx::efb_traffic();
+        scissor(s, 100, 100, 200, 200), quad(s, 100, 100, 200, 200, 0.3f, {0, 255, 0});
+        finish(false);
+        const gx::EfbTraffic e = gx::efb_traffic();
+        check(!planned || e.written - d.written == 100 * 100 * 4 * k * k, "a depth only read isn't stored: " + said(d, e));
+        finish();
+    }
+    // A texture written again between two draws of it; and another one new meanwhile, for which the pass isn't cut.
+    {
+        std::array<C, 16> t{};
+        gx::State s = plain();
+        const gx::EfbTraffic d = gx::efb_traffic();
+        for (int i = 0; i < 3; ++i) {
+            t.fill(i == 0 ? C{255, 0, 0} : i == 1 ? C{0, 255, 0} : C{0, 0, 255});
+            const uint32_t at = i == 2 ? kTexels + 0x400 : kTexels;
+            rgba8_tile(at, t);
+            with_texture(s, at, 4, 4, gx::kTexRgba8);
+            quad(s, 100.0f * float(i), 0, 100.0f * float(i) + 50, 50, 0, {255, 255, 255});
+        }
+        const Shown q = finish();
+        const gx::EfbTraffic e = gx::efb_traffic();
+        check(is(q.at(25, 25), 255, 0, 0) && is(q.at(125, 25), 0, 255, 0) && is(q.at(225, 25), 0, 0, 255) && (!planned || e.passes - d.passes <= 2),
+              "a texture written again between its draws: " + said(d, e));
+    }
 }
 
 // More vertices in a frame than the ring holds (its buffers grow), every quad in its place.
