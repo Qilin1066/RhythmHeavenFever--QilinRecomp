@@ -191,6 +191,45 @@ void saved_file() {
     fs::remove_all(folder, ec);
 }
 
+// A file a power cut or a full disk left empty, full of zeros or cut short: the settings are the last good copy's.
+void damaged_file() {
+    namespace fs = std::filesystem;
+    const fs::path folder = fs::temp_directory_path() / ("qilin_settings_damaged-" + std::to_string(std::random_device{}()));
+    const fs::path file = folder / "game.ini";
+    fs::create_directories(folder);
+    const auto write = [&](const std::string& text) { std::ofstream(file, std::ios::binary | std::ios::trunc) << text; };
+    qilin::rt::Settings s;
+    s.internal_scale = 5, s.audio_volume = 30, s.muted = true, s.audio_shape = {true, true, -40}, s.phone_rumble = true;
+    s.brightness = 120, s.contrast = 90, s.gamma = 140, s.saturation = 0, s.colour_aid = qilin::rt::ColourAid::tritan, s.colour_aid_strength = 60;
+    s.controls[qilin::rt::kCtlMute].push_back({qilin::rt::Binding::kKey, 0, "M"});
+    const std::string whole = qilin::rt::settings_text(s);
+    check(qilin::rt::save_settings_file(file, s), "the settings are saved");
+    const auto reads_whole = [&](bool told) {
+        std::vector<std::string> problems;
+        const bool same = qilin::rt::settings_text(qilin::rt::load_settings_file(file, &problems)) == whole;
+        std::string now;
+        std::getline(std::ifstream(file, std::ios::binary), now, '\0');
+        return same && now == whole && problems.empty() != told;
+    };
+    check(reads_whole(false), "and read back, the new ones too");
+    for (const std::string& damaged : {std::string(), std::string(whole.size(), '\0'), std::string("\r\n \n"), whole.substr(0, whole.size() / 2 + 3),
+                                       whole.substr(0, 200) + std::string(300, '\0')}) {
+        write(damaged);
+        check(reads_whole(true), "a damaged file: the last good copy's settings, written back, and the player told");
+    }
+    // An edit by hand is no damage, though its last line has no end and it is shorter.
+    write("[audio]\nvolume = 77");
+    const qilin::rt::Settings edited = qilin::rt::load_settings_file(file);
+    check(edited.audio_volume == 77 && edited.internal_scale == qilin::rt::Settings{}.internal_scale, "a short file somebody wrote is theirs");
+    write("[audio]\nvolume = 77\nbalance = -101\n[display]\ncolour_aid = red\nbrightness = 10\n");
+    std::vector<std::string> problems;
+    const qilin::rt::Settings wrong = qilin::rt::load_settings_file(file, &problems);
+    check(wrong.audio_shape.balance == 0 && wrong.brightness == 100 && wrong.colour_aid == qilin::rt::ColourAid::none && problems.size() >= 4,
+          "values out of range are told of, and the defaults used");
+    std::error_code ec;
+    fs::remove_all(folder, ec);
+}
+
 void profile_counters() {
     // The render thread notes while another reads; the peaks are the largest, the sums whole.
     constexpr uint64_t kEach = 20000;
@@ -218,6 +257,7 @@ int main() {
     wrong_section();
     new_settings();
     saved_file();
+    damaged_file();
     profile_counters();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

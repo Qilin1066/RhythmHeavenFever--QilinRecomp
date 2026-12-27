@@ -20,6 +20,9 @@
 #include <system_error>
 #include <vector>
 
+#include "audio_shape.hpp"
+#include "picture_colours.hpp"
+
 namespace qilin::rt {
 
 // How the picture fills the window.
@@ -31,11 +34,13 @@ enum class Look : uint8_t { plain, crt };
 // The Wii Remote's buttons, held upright, as the settings and the menu name
 // them; each is pressed by any of its bindings.
 enum Control : unsigned {
-    kCtlA, kCtlB, kCtlOne, kCtlTwo, kCtlPlus, kCtlMinus, kCtlHome, kCtlUp, kCtlDown, kCtlLeft, kCtlRight, kControlCount
+    kCtlA, kCtlB, kCtlOne, kCtlTwo, kCtlPlus, kCtlMinus, kCtlHome, kCtlUp, kCtlDown, kCtlLeft, kCtlRight,
+    kCtlMute,  // no button of the remote's: the sound off and on
+    kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "a"
 const char* control_label(Control c);  // as the menu shows it: "A"
-uint16_t control_button(Control c);    // the Wii Remote's button bit (input.hpp)
+uint16_t control_button(Control c);    // the Wii Remote's button bit (input.hpp); 0 for kCtlMute
 
 // A controller's buttons, by an Xbox pad's names (any SDL gamepad maps onto
 // them; the face buttons by label where they have letters: face_buttons).
@@ -119,6 +124,10 @@ struct Settings {
     Look look = Look::plain;          // plain, or a CRT television
     uint32_t scanlines = 60;          // CRT: how dark the gaps between raster lines are, 0-100
     uint32_t mask = 30;               // CRT: the phosphor stripes' strength, 0-100
+    // The player's own colours, percent (picture_colours.hpp; 100, and no aid: the game's, bit for bit).
+    uint32_t brightness = 100, contrast = 100, gamma = 100, saturation = 100;
+    ColourAid colour_aid = ColourAid::none;  // for eyes that see some colours alike
+    uint32_t colour_aid_strength = 100;      // 0-100
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
     uint32_t menu_scale = 100;        // this menu's and the frame times' size, percent of the usual (kMenuScaleLeast-kMenuScaleMost)
     static constexpr uint32_t kMenuScaleLeast = 75, kMenuScaleMost = 200;
@@ -147,6 +156,8 @@ struct Settings {
     bool pause_asleep = true;         // the settings menu opens when the computer has slept
     // [audio]
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
+    bool muted = false;               // the sound off, the volume kept (kCtlMute turns it off and on)
+    AudioShape audio_shape;           // one channel for both ears, the sides' balance, the night mode (audio_shape.hpp)
     // Windows defaults to shared output with extra queue headroom for scheduling stalls.
 #if defined(_WIN32)
     uint32_t audio_latency_ms = 55;
@@ -159,6 +170,7 @@ struct Settings {
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
     uint32_t rumble_strength = 100;  // 0-100
+    bool phone_rumble = false;       // Android: the phone's own motor plays it while no controller does
     bool pause_on_disconnect = false;  // the settings menu opens when a controller that plays is disconnected
     // The Wii Remote the keyboard and mouse play: 1 (with the first controller pressed, merged), or 2
     // (Dual Play with one controller: the controllers then take Wii Remote 1, 3 and 4).

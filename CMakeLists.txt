@@ -285,7 +285,8 @@ set(QILIN_RUN_SOURCES
 )
 set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp host/src/thread_priority_desktop.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
-                           recomp/runtime/capture.cpp recomp/runtime/fsr_constants.cpp)
+                           recomp/runtime/capture.cpp recomp/runtime/png_read.cpp recomp/runtime/png_write.cpp recomp/runtime/phone.cpp
+                           recomp/runtime/fsr_constants.cpp)
 # AMD's FSR 1 header, built for the CPU as its sample does: its warnings aren't ours.
 set_source_files_properties(recomp/runtime/fsr_constants.cpp PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/W0,-w>")
 if(WIN32)
@@ -406,7 +407,9 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
         "smaa1_vert|post/smaa.glsl|-DPASS=1,-DVERTEX,-S,vert" "smaa1_frag|post/smaa.glsl|-DPASS=1,-DFRAGMENT,-S,frag"
         "smaa2_vert|post/smaa.glsl|-DPASS=2,-DVERTEX,-S,vert" "smaa2_frag|post/smaa.glsl|-DPASS=2,-DFRAGMENT,-S,frag"
         "smaa3_vert|post/smaa.glsl|-DPASS=3,-DVERTEX,-S,vert" "smaa3_frag|post/smaa.glsl|-DPASS=3,-DFRAGMENT,-S,frag"
-        "fsr_easu|post/fsr.comp|-DEASU" "fsr_rcas|post/fsr.comp|-DRCAS")
+        "fsr_easu|post/fsr.comp|-DEASU" "fsr_rcas|post/fsr.comp|-DRCAS"
+        # The picture's last pass with the player's own colours (grade.glsl).
+        "plain_graded_frag|plain.frag|-DGRADED" "crt_graded_frag|crt.frag|-DGRADED")
     # Their authors' own sources (SMAA's and FSR 1's, both MIT), pinned by URL
     # and SHA-256 in shaders/post/third_party.txt and never committed: the
     # shaders include them, and the runtime compiles in SMAA's tables and
@@ -414,7 +417,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
     set(QILIN_POST_SOURCES "${CMAKE_BINARY_DIR}/_deps/qilin_post")
     qilin_fetch_pinned_sources("${QILIN_SHADER_SRC}/post/third_party.txt" "${QILIN_POST_SOURCES}")
     set(stamp "")
-    foreach(shader ${QILIN_SHADERS} gx_tev.glsl post/smaa.glsl post/fsr.comp)
+    foreach(shader ${QILIN_SHADERS} gx_tev.glsl grade.glsl post/smaa.glsl post/fsr.comp)
         file(READ "${QILIN_SHADER_SRC}/${shader}" text)
         string(REPLACE "\r" "" text "${text}")
         string(SHA256 hash "${text}")
@@ -453,7 +456,7 @@ if((QILIN_RUNTIME_GEN_DIR AND NOT QILIN_HEADLESS_ONLY) OR QILIN_PLAYER_KIT OR QI
             add_custom_command(OUTPUT "${out}"
                 COMMAND glslang-standalone -V --target-env vulkan1.3 --vn "k_${name}" ${options}
                         "-I${QILIN_POST_SOURCES}/smaa" "-I${QILIN_POST_SOURCES}/fsr1" -o "${out}" "${QILIN_SHADER_SRC}/${source}"
-                DEPENDS "${QILIN_SHADER_SRC}/${source}" glslang-standalone
+                DEPENDS "${QILIN_SHADER_SRC}/${source}" "${QILIN_SHADER_SRC}/grade.glsl" glslang-standalone
                 VERBATIM)
             list(APPEND QILIN_SHADER_HEADERS "${out}")
         endforeach()
@@ -691,6 +694,11 @@ int main() { return 0; }" QILIN_WIN32_WINNT_IS_WIN10)
         qilin_tool(qilin_render_test)
         add_test(NAME qilin_render_test COMMAND qilin_render_test)
         set_tests_properties(qilin_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        add_executable(qilin_png_test recomp/tests/png_test.cpp)
+        target_include_directories(qilin_png_test PRIVATE recomp/runtime)
+        target_link_libraries(qilin_png_test PRIVATE beatthebeat_runtime qilin_runtime SDL3::SDL3 qilin_warnings)
+        qilin_tool(qilin_png_test)
+        add_test(NAME qilin_png_test COMMAND qilin_png_test)
         # The settings menu in its languages: every text has its phrase (menu_text.hpp), and every page fits a
         # computer's window and, drawn as a phone or tablet has it, theirs. No window and no graphics card.
         add_executable(qilin_menu_text_test recomp/tests/menu_text_test.cpp)
@@ -941,10 +949,15 @@ endif()
 # A capture's files (F9: capture.cpp's PNG and tar writers), read back by an
 # independent reading of each format (Ridge Racer 7's, Mario Kart: Double
 # Dash!!'s and Billy Hatcher's test, copied).
-add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/capture.cpp)
+add_executable(qilin_capture_test recomp/tests/capture_test.cpp recomp/runtime/capture.cpp recomp/runtime/png_write.cpp)
 target_include_directories(qilin_capture_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_capture_test PRIVATE qilin_warnings Threads::Threads)  # (F9's PNGs made on a thread, as the file thread does)
 add_test(NAME qilin_capture_test COMMAND qilin_capture_test)
+# The rules of the sound's shape, the picture's colours, a menu at rest and what holds the frame rate back.
+add_executable(qilin_sound_picture_test recomp/tests/sound_picture_test.cpp)
+target_include_directories(qilin_sound_picture_test PRIVATE recomp/runtime)
+target_link_libraries(qilin_sound_picture_test PRIVATE qilin_warnings)
+add_test(NAME qilin_sound_picture_test COMMAND qilin_sound_picture_test)
 # The file thread F9 captures are written on in play (recomp/runtime/file_worker.hpp).
 find_package(Threads REQUIRED)
 add_executable(qilin_file_worker_test recomp/tests/file_worker_test.cpp)

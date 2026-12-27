@@ -108,6 +108,8 @@ struct MenuLayoutTest {
         page("Display", tab(1));
         page("Display, back to the defaults", press_on(1, "Picture back to the defaults"));
         asked("the picture");
+        s.colour_aid = ColourAid::deutan;
+        page("Display, the colours", press_on(1, "Colours"));
         s.look = Look::crt, s.fsr = true, s.internal_scale = 3, s.performance_overlay = true;
         page("Display, a television", {});
         page("Game", tab(2));

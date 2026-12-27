@@ -748,6 +748,30 @@ void lost_device() {
     check(after.p.rgba == before.p.rgba, "and the same picture after it");
 }
 
+// The picture's last passes with the player's own colours, with SMAA and without: they run, the memory of what is
+// turned off goes, and the game's own picture (as a screenshot has it) is the same.
+void own_colours() {
+    const rt::Settings before = rt::settings();
+    const auto frame = [] {
+        gx::State s = plain();
+        quad(s, 0, 0, 640, 528, 0, {180, 90, 40});
+        return finish();
+    };
+    const std::vector<uint8_t> plainly = frame().p.rgba;
+    bool same = true;
+    for (int way = 0; way < 6; ++way) {
+        rt::Settings& s = rt::settings();
+        s.look = way & 1 ? rt::Look::crt : rt::Look::plain;
+        s.smaa = way == 2 || way == 3, s.smooth = way != 4;
+        s.brightness = 120, s.contrast = 80, s.gamma = 140, s.saturation = 150, s.colour_aid = rt::ColourAid(1 + way % 3);
+        gx::apply_display_settings();
+        same = same && frame().p.rgba == plainly && frame().p.rgba == plainly;
+    }
+    rt::settings() = before;
+    gx::apply_display_settings();
+    check(same && frame().p.rgba == plainly, "the player's colours change the window's picture alone");
+}
+
 int run(SDL_Window* window) {
     if (!gx::init_vulkan(window)) {
         std::printf("no Vulkan 1.3 device: skipped (%s)\n", gx::init_problem().c_str());
@@ -763,6 +787,7 @@ int run(SDL_Window* window) {
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
         primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
+        if (scale == 2) own_colours();
         if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");

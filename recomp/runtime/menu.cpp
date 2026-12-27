@@ -22,6 +22,7 @@
 #include "console.hpp"
 #include "file_worker.hpp"
 #include "folder_url.hpp"
+#include "frame_holder.hpp"
 #include "gx_vulkan.hpp"
 #include "held_save.hpp"
 #include "host.hpp"
@@ -62,6 +63,7 @@ constexpr const char* kCloseLabel = "Close";
 constexpr const char* kCloseLabel = "Close (Esc)";
 #endif
 constexpr uint64_t kProblemsMs = 20000;  // the hint with the settings file's problems under it
+constexpr int kStickInUse = 7000;           // of 32767: a stick this far over is held (ImGui's own dead zone ends just past it)
 constexpr uint64_t kBannerMs = 6000;      // how long a capture's file name shows
 constexpr unsigned kCaptureFrames = 4;    // F9: this many pictures in a row
 constexpr uint64_t kCaptureIdleMs = 1000, kCaptureDeadlineMs = 3000;
@@ -297,6 +299,7 @@ bool Menu::start_drawing(const gx::OverlayTarget& t) {
     ii.Device = static_cast<VkDevice>(t.device);
     ii.QueueFamily = t.queue_family;
     ii.Queue = static_cast<VkQueue>(t.queue);
+    ii.PipelineCache = static_cast<VkPipelineCache>(t.pipeline_cache);  // (kept for the next start with the renderer's own)
     ii.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     ii.MinImageCount = std::max(2u, t.images);
     ii.ImageCount = ii.MinImageCount;
@@ -314,6 +317,7 @@ bool Menu::start_drawing(const gx::OverlayTarget& t) {
         std::fprintf(stderr, "qilin_run: the settings menu can't start (its Vulkan side)\n");
         return false;
     }
+    if (format != VK_FORMAT_UNDEFINED) gx::overlay_pipeline_made();
     gx::set_overlay([device = ii.Device, format](void* cb) mutable {
         std::lock_guard l(g_draw_lock);
         if (!g_has_draw) return;
@@ -329,6 +333,7 @@ bool Menu::start_drawing(const gx::OverlayTarget& t) {
             pi.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
             pi.PipelineRenderingCreateInfo.colorAttachmentCount = 1, pi.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
             ImGui_ImplVulkan_CreateMainPipeline(&pi);
+            gx::overlay_pipeline_made();
         }
         ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), static_cast<VkCommandBuffer>(cb));
     });
@@ -387,6 +392,19 @@ bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
     if (e.type == SDL_EVENT_LOCALE_CHANGED && settings().menu_language == 0) text::choose_language(0);
     idle_cursor_.event(e);
+    // (A resting stick's drift, a pad's gyroscope and the like are nothing done in the menu.)
+    switch (e.type) {
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (std::abs(int(e.gaxis.value)) > kStickInUse) rest_.stir(SDL_GetTicks());
+        break;
+    case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+    case SDL_EVENT_JOYSTICK_UPDATE_COMPLETE:
+    case SDL_EVENT_GAMEPAD_UPDATE_COMPLETE:
+    case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+    case SDL_EVENT_SENSOR_UPDATE:
+    case SDL_EVENT_JOYSTICK_BATTERY_UPDATED: break;
+    default: rest_.stir(SDL_GetTicks()); break;
+    }
     const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
                             e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
     if (lost_focus) {
@@ -563,8 +581,26 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
     wait_release_ = true;
 }
 
+// Something in the open menu goes on without an event to say so: it is drawn at the screen's rate (menu_rest.hpp).
+bool Menu::in_use() const {
+    if (testing_ || capture_ >= 0 || wait_release_ || peek_ || preview_input_.waiting() || frames_wanted_ || shot_since_ || shot_asked_ ||
+        close_asked_ || quit_ || focus_next_ || host::pad_bits_held() != 0 || ImGui::IsAnyItemActive() || ImGui::IsAnyMouseDown())
+        return true;
+    // (A stick held over moves on through the page, and sends no more events.)
+    bool over = false;
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    for (int i = 0; i < n && !over; ++i)
+        if (SDL_Gamepad* pad = SDL_GetGamepadFromID(ids[i]))
+            for (const SDL_GamepadAxis axis : {SDL_GAMEPAD_AXIS_LEFTX, SDL_GAMEPAD_AXIS_LEFTY})
+                over |= std::abs(int(SDL_GetGamepadAxis(pad, axis))) > kStickInUse;
+    SDL_free(ids);
+    return over;
+}
+
 void Menu::tick() {
     if (!ok_) return;
+    gx::time_gpu(settings().performance_overlay);
     idle_cursor_.update(window_);
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
     if (idle_cursor_.hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
@@ -588,6 +624,7 @@ void Menu::tick() {
     if (opening_ && game_parked()) {
         if (banner_ == kOpeningNote) banner_until_ = 0;  // (the note above, done with)
         opening_ = false, open_ = true, hint_ = false;
+        rest_.stir(SDL_GetTicks());
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
         ImGui::GetIO().ClearEventsQueue();
         ImGui::GetIO().ClearInputKeys();
@@ -618,7 +655,9 @@ void Menu::tick() {
     }
     if (frames_wanted_) capture_tick();
     if (shot_since_) screenshot_tick();
+    if (open_ && !rest_.draw(SDL_GetTicks(), in_use())) return;  // (nothing changes: the picture on the screen stays)
     if (open_) {
+        testing_ = false;  // (its page says so again)
         {
             std::lock_guard l(g_draw_lock);
             follow_scale(window_, dpi_);
@@ -666,7 +705,7 @@ void Menu::tick() {
 }
 
 bool Menu::busy() const {
-    return open_ || opening_ || hint_ || settings().performance_overlay || frames_wanted_ || shot_since_ || SDL_GetTicks() < banner_until_;
+    return (open_ && !rest_.resting(SDL_GetTicks())) || opening_ || (!open_ && (hint_ || settings().performance_overlay || SDL_GetTicks() < banner_until_)) || frames_wanted_ || shot_since_;
 }
 
 // F9's pictures kept as read back: the PNG is made on the file thread with the archive (capture.hpp's
@@ -893,6 +932,18 @@ void Menu::build_frame_times() {
             else ImGui::Text("display %.0f Hz", hz);
         }
         const std::vector<float> recent = gx::recent_frame_times(240);
+        // What to do about a low rate: the card's time for a frame, and which of the three it waits for (the last 4 s or so).
+        const double gpu = gx::gpu_frame_ms();
+        if (gpu > 0) ImGui::Text("graphics card: %.1f ms a frame", gpu);
+        double lately = 0;
+        for (const float ms : recent) lately += double(ms);
+        const double rate = recent.size() >= 60 && lately > 0 ? 1000.0 * double(recent.size()) / lately : 0;
+        switch (frame_holder(rate, game_hz, settings().vsync && !settings().variable_refresh ? hz : 0, gpu)) {
+        case FrameHolder::display: ImGui::TextUnformatted("held back by the display's refresh rate"); break;
+        case FrameHolder::graphics: ImGui::TextUnformatted("held back by the graphics card: lower the internal resolution"); break;
+        case FrameHolder::processor: ImGui::TextUnformatted("held back by the processor, not the graphics card"); break;
+        case FrameHolder::none: break;
+        }
         ImGui::PlotLines("##ft", recent.data(), int(recent.size()), 0, nullptr, 0.0f, 50.0f, ImVec2(240.0f, 48.0f));
     }
     if (const double slack = gx::vblank_slack_ms(); slack > 0) ImGui::Text("presented %.1f ms before the vblank", slack);
@@ -979,6 +1030,39 @@ void Menu::draw_menu() {
     ImGui::End();
 }
 
+// What each controller sends, as it is read: for a stick that drifts, a button that doesn't work, a low battery.
+void Menu::test_controllers(const uint32_t* ids, int count) {
+    testing_ = true;
+    for (int i = 0; i < count; ++i) {
+        SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]);
+        if (!pad) continue;
+        const char* const name = SDL_GetGamepadName(pad);
+        ImGui::PushID(int(ids[i]));
+        ::ImGui::TextWrapped("%s", name ? name : "?");
+        int percent = -1;
+        switch (SDL_GetGamepadPowerInfo(pad, &percent)) {
+        case SDL_POWERSTATE_ON_BATTERY:
+            if (percent >= 0) ImGui::Text("Battery: %d%%", percent);
+            break;
+        case SDL_POWERSTATE_CHARGING:
+            if (percent >= 0) ImGui::Text("Battery: %d%%, charging", percent);
+            break;
+        case SDL_POWERSTATE_CHARGED: ImGui::TextUnformatted("Battery: full"); break;
+        default: break;  // (a cable's pad, or one that doesn't say)
+        }
+        const auto axis = [pad](SDL_GamepadAxis a) { return std::clamp(float(SDL_GetGamepadAxis(pad, a)) / 32767.0f, -1.0f, 1.0f); };
+        ImGui::Text("Left stick: %.2f, %.2f", axis(SDL_GAMEPAD_AXIS_LEFTX), axis(SDL_GAMEPAD_AXIS_LEFTY));
+        ImGui::Text("Right stick: %.2f, %.2f", axis(SDL_GAMEPAD_AXIS_RIGHTX), axis(SDL_GAMEPAD_AXIS_RIGHTY));
+        ImGui::Text("Triggers: %.2f, %.2f", axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
+        std::string held;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
+            if (const char* const button = SDL_GetGamepadStringForButton(SDL_GamepadButton(b)); button && SDL_GetGamepadButton(pad, SDL_GamepadButton(b)))
+                held += (held.empty() ? "" : ", ") + std::string(button);
+        ImGui::Text("Buttons held: %s", held.empty() ? "-" : held.c_str());
+        ImGui::PopID();
+    }
+}
+
 void Menu::controls_page() {
     Settings& s = settings();
     ImGui::SeparatorText("Controllers");
@@ -999,6 +1083,10 @@ void Menu::controls_page() {
             ImGui::BulletText("%s: Wii Remote %d", name ? name : "A controller", channel + 1);
         else
             ImGui::BulletText("%s: no Wii Remote yet (its first button press takes a free one)", name ? name : "A controller");
+    }
+    if (n > 0 && ImGui::TreeNode("Test the controllers")) {
+        test_controllers(ids, n);
+        ImGui::TreePop();
     }
     SDL_free(ids);
     if (n == 0) {
@@ -1027,6 +1115,9 @@ void Menu::controls_page() {
         ImGui::EndDisabled();
     }
 
+#if defined(QILIN_ANDROID)
+    ImGui::Checkbox("The phone itself rumbles while no controller plays", &s.phone_rumble);
+#endif
     ImGui::Checkbox("Open this menu when a playing controller is disconnected", &s.pause_on_disconnect);
 
     ImGui::SeparatorText("The Wii Remote's buttons (held upright)");
@@ -1104,6 +1195,27 @@ void Menu::controls_page() {
     ImGui::TextDisabled("F1 or Esc (controller: Back + Start): this menu. F3: frame times. F9: capture frames for a report. F11 or Alt+Enter: full screen. F12: a screenshot (unless a button above has it).");
     ImGui::TextDisabled("The pages: a controller's LB and RB, or Ctrl+Page Up and Page Down.");
 #endif
+}
+
+// The player's own colours (picture_colours.hpp), on the picture alone: the menu keeps its own.
+void Menu::colours() {
+    Settings& s = settings();
+    const auto percent = [](const char* label, uint32_t& value, int least, int most) {
+        int v = int(value);
+        if (ImGui::SliderInt(label, &v, least, most, "%d%%", ImGuiSliderFlags_AlwaysClamp)) value = uint32_t(v);
+    };
+    percent("Brightness", s.brightness, 50, 150);
+    percent("Contrast", s.contrast, 50, 150);
+    percent("Gamma", s.gamma, 50, 200);
+    percent("Saturation", s.saturation, 0, 200);
+    static constexpr const char* kAids[] = {"Off", "Weak red (protan)", "Weak green (deutan)", "Weak blue (tritan)"};
+    int aid = std::clamp(int(s.colour_aid), 0, 3);
+    if (ImGui::Combo("Colour-blind aid", &aid, kAids, 4)) s.colour_aid = ColourAid(aid);
+    if (s.colour_aid != ColourAid::none) percent("Strength of the aid", s.colour_aid_strength, 0, 100);
+    if (ImGui::Button("The game's own colours")) {
+        s.brightness = s.contrast = s.gamma = s.saturation = s.colour_aid_strength = 100;
+        s.colour_aid = ColourAid::none;
+    }
 }
 
 void Menu::display_page() {
@@ -1193,7 +1305,10 @@ void Menu::display_page() {
         ImGui::TextDisabled("The raster is the console's own lines: it shows best at Whole multiples, or a large window.");
     } else {
         ImGui::Checkbox("Smooth", &s.smooth);
-        ImGui::SameLine();
+    }
+    if (ImGui::TreeNode("Colours")) {
+        colours();
+        ImGui::TreePop();
     }
     ImGui::EndDisabled();
     // The lock to the display and the refresh mode follow vsync at once (the check below took
@@ -1239,6 +1354,8 @@ void Menu::display_page() {
             s.scaling = d.scaling, s.smooth = d.smooth, s.smaa = d.smaa, s.fsr = d.fsr, s.sharpness = d.sharpness;
             s.look = d.look, s.scanlines = d.scanlines, s.mask = d.mask;
             s.internal_scale = d.internal_scale, s.anisotropy = d.anisotropy;
+            s.brightness = d.brightness, s.contrast = d.contrast, s.gamma = d.gamma, s.saturation = d.saturation;
+            s.colour_aid = d.colour_aid, s.colour_aid_strength = d.colour_aid_strength;
             s.texture_packs = d.texture_packs, s.dump_textures = d.dump_textures, s.copy_filter = d.copy_filter;
             ImGui::CloseCurrentPopup();
         }
@@ -1260,10 +1377,22 @@ void Menu::display_page() {
 
     ImGui::SeparatorText("Sound");
     int volume = int(s.audio_volume);
-    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume), s.muted = false;
+    ImGui::Checkbox("Sound off", &s.muted);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(the volume is kept; a key or button of your choice does it in the game: Controls)");
+    ImGui::Checkbox("One channel for both ears (mono)", &s.audio_shape.mono);
+    ImGui::Checkbox("Night mode (loud moments quieter, quiet ones louder)", &s.audio_shape.night);
+    ImGui::SliderInt("Balance (left, right)", &s.audio_shape.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
     int latency = int(s.audio_latency_ms);
     if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
         s.audio_latency_ms = uint32_t(latency);
+    if (ImGui::Button("Least delay")) {
+        s.audio_latency_ms = 5;
+#if !defined(QILIN_MENU_HANDHELD)
+        if (!s.lock_to_display) s.lock_to_display = true, host::display_settings_changed();
+#endif
+    }
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
     const host::AudioOutput output = host::audio_output();
     // The lag used, where the device can't be held as low as the setting (the slider said 5 ms
@@ -1322,6 +1451,18 @@ void Menu::display_page() {
 
     ImGui::SeparatorText("Enhancements");
     ImGui::BeginDisabled(original);
+    // One press for those who don't want to weigh each: what costs the graphics card something, together.
+    const auto all_at_once = [&s](uint32_t resolution, uint32_t filtering, bool smaa) {
+        s.internal_scale = resolution, s.anisotropy = filtering, s.smaa = smaa, s.fsr = false;
+    };
+    ImGui::TextUnformatted("Set in one press:");
+    ImGui::SameLine();
+    if (ImGui::Button("Light")) all_at_once(1, 1, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Balanced")) all_at_once(2, 4, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Best")) all_at_once(0, 16, true);
+    ImGui::TextDisabled("Light: the console's resolution, for a weak graphics card or a battery. Best: the screen's own, with fine textures and smooth edges.");
     int scale = int(s.internal_scale);
     char label[96];
     if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", gx::internal_scale());

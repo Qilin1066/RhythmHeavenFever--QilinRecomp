@@ -39,6 +39,18 @@ int main() {
         check(s.known() == std::vector<int>{1, 2, 3, 4}, "every key kept, in the order made");
     }
     {
+        // While the game plays the list alone; the driver's cache once it stands still.
+        Saves s;
+        s.made(1);
+        Saves::Taken t;
+        check(s.list_dirty() && s.take(t, true) && t.keys && !t.cache, "while it plays: the list, not the driver's cache");
+        s.written(t, true, true);
+        check(!s.list_dirty() && s.dirty() && !s.take(t, true), "the cache is still to be written, and not while it plays");
+        check(s.take(t) && !t.keys && t.cache && !s.dirty(), "standing still: the cache too");
+        s.made_apart();
+        check(!s.list_dirty() && s.take(t) && !t.keys && t.cache, "a pipeline of the menu's or SMAA's: the cache alone");
+    }
+    {
         // A save on another thread, slow to write (a hard disk's sync): the game's thread makes a
         // pipeline meanwhile without waiting for it, and the next save writes that one.
         Saves s;

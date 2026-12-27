@@ -11,6 +11,7 @@
 #include "audio_clock.hpp"
 #include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
+#include "audio_shape.hpp"
 #include "env_flag.hpp"
 #include "file_worker.hpp"
 
@@ -60,6 +61,7 @@
 #include "menu.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "phone.hpp"
 #include "picture_rate.hpp"
 #include "report.hpp"
 #include "restart.hpp"
@@ -168,6 +170,11 @@ std::array<std::atomic<uint16_t>, kRemoteChannels> g_pad_taps{};
 // The battery of each channel's controller in percent, -1 if unknown (controller_battery).
 std::array<std::atomic<int>, kRemoteChannels> g_battery{-1, -1, -1, -1};
 std::array<std::atomic<bool>, kRemoteChannels> g_rumble{};
+// Switched on since the main thread last looked: a knock shorter than its pass (on and off again before it came round)
+// was never felt.
+std::array<std::atomic<bool>, kRemoteChannels> g_rumble_knock{};
+std::atomic<bool> g_muted{false};  // the settings' muted, for the game's thread (the main thread's, each pass)
+bool g_mute_pressed = false;       // the main thread: the Mute control pressed (an odd number of times) in this pass
 std::atomic<uint16_t> g_keys{0}, g_mouse_buttons{0};
 // The keyboard's presses not yet seen by a remote report (key_taps): a key pressed and let go
 // between two reports, or both pumped before the main loop read the keyboard (its state is
@@ -197,6 +204,7 @@ struct AudioClock {
     float gain = -1;      // the volume the last sample was queued at (-1: a new output, which takes it at once)
 } g_clock;
 AudioBandLimit g_band_limit;  // the game's thread (play_audio): for a device of a low rate
+AudioShaper g_shaper;  // the game's thread (play_audio): mono, the balance, the night mode
 std::atomic<int> g_exclusive_hz{0};  // the exclusive output's rate, which SDL doesn't know
 AudioCushion g_cushion;  // the game's thread (play_audio), kept from one output to the next
 
@@ -209,6 +217,8 @@ bool hidden();
 struct CompiledControls {
     std::vector<std::pair<SDL_Scancode, uint16_t>> keys;  // key -> Wii buttons
     std::array<uint16_t, 32> pad{};                       // PadButton bit index -> Wii buttons
+    std::vector<SDL_Scancode> mute_keys;                  // kCtlMute's, which is no button of the remote's
+    uint32_t mute_pad = 0;                                // and its PadButton bits
 } g_controls;
 std::atomic<uint32_t> g_pad_bits{0};  // the controllers' buttons held (PadButton bits), the mouse's as kPadClick
 bool g_mouse_held = false;
@@ -224,10 +234,12 @@ void rebuild_controls() {
                 if (code == SDL_SCANCODE_UNKNOWN)
                     std::fprintf(stderr, "qilin_run: controls: SDL doesn't know a key named \"%s\" (%s): it does nothing\n",
                                  b.key.c_str(), control_name(Control(i)));
+                else if (Control(i) == kCtlMute) c.mute_keys.push_back(code);
                 else c.keys.emplace_back(code, button);
             } else {
                 const uint32_t bit = b.kind == Binding::kMouse ? uint32_t(kPadClick) : b.pad;
-                if (bit) c.pad[std::countr_zero(bit)] |= button;
+                if (Control(i) == kCtlMute) c.mute_pad |= bit;
+                else if (bit) c.pad[std::countr_zero(bit)] |= button;
             }
         }
     }
@@ -468,6 +480,7 @@ void pad_event(const SDL_Event& e) {
         g_pad_taps[size_t(slot - g_pads.begin())].fetch_or(remote_buttons(bits), std::memory_order_release);
         return true;
     };
+    if (bits & g_controls.mute_pad) g_mute_pressed = !g_mute_pressed;
     const bool tapped = tap();
     update_pad();  // (a first press takes a channel here)
     if (!tapped) tap();
@@ -594,6 +607,7 @@ void attach_connected() {
 // game is paused, and would hold it on for as long as the menu stays).
 constexpr uint32_t kRumbleMs = 300;       // each request
 constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
+constexpr uint64_t kKnockMs = 40;         // a knock the game ended before it was played
 bool g_rumbling = false, g_menu_open = false;  // the main thread's
 uint64_t g_rumble_tried_until = 0;             // SDL ticks: try_rumble's own request runs until then
 uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
@@ -606,12 +620,17 @@ void apply_rumble() {
     const bool enabled = settings().rumble && !g_menu_open && !g_background.load(std::memory_order_relaxed);
     // The motor's speed: 0xA000 at full strength (settings: rumble_strength).
     const auto strength = uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100);
+    static std::array<uint64_t, kRemoteChannels> knock_until{};  // SDL ticks: a missed knock plays until then
+    const uint64_t now = SDL_GetTicks();
     g_rumbling = false;
     for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
         if (SDL_Gamepad* pad = g_pads[ch]) {
-            const bool on = enabled && g_rumble[ch];
+            // (One the motor played already, on when this looked, isn't played again.)
+            const bool missed = g_rumble_knock[ch].exchange(false), held = g_rumble[ch];
+            if (missed && !held) knock_until[ch] = now + kKnockMs;
+            const bool knock = !held && now < knock_until[ch], on = enabled && (held || knock);
             const uint16_t level = on ? strength : 0;
-            SDL_RumbleGamepad(pad, level, level, on ? kRumbleMs : 0);
+            SDL_RumbleGamepad(pad, level, level, !on ? 0 : held ? kRumbleMs : uint32_t(knock_until[ch] - now));
             g_rumbling |= on;
         }
     }
@@ -637,6 +656,11 @@ void renew_rumble() {
         return;
     }
     if (g_rumbling && SDL_GetTicks() - g_rumble_asked >= kRumbleRenewMs) apply_rumble();
+#if defined(QILIN_ANDROID)
+    // Touch play: the phone's own motor, if asked for, while no controller plays the first remote.
+    phone::rumble(settings().phone_rumble && settings().rumble && !g_menu_open && !was_background && !g_pads[0] && g_rumble[0].load(),
+                  std::min<uint32_t>(settings().rumble_strength, 100));
+#endif
 }
 // Opens the default output. `retry`: a later attempt after the device
 // couldn't be opened (said only when it works). When Windows can't open the
@@ -1439,6 +1463,8 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         g_clock.stream = audio;
         g_clock.serial = serial;
         g_band_limit.restart();
+        g_shaper.set_rate(kSampleRate);
+        g_shaper.jump(settings().audio_shape);
     }
     Stats& st = stats();
     const double waited_ms = g_watch.game_block(SDL_GetTicksNS());  // (-1: the first since a pause or the opening)
@@ -1502,22 +1528,25 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     // Silent (the clock kept) while another window has the focus, if asked.
     // A change of either reaches the samples over 10 ms: in one step, in the
     // middle of a waveform, it clicked.
-    const bool muted = settings().mute_unfocused && g_unfocused.load(std::memory_order_relaxed);
+    const bool muted = g_muted.load(std::memory_order_relaxed) || (settings().mute_unfocused && g_unfocused.load(std::memory_order_relaxed));
     const float gain = muted ? 0.0f : float(std::min<uint32_t>(settings().audio_volume, 100)) / 100.0f;
     if (g_clock.gain < 0) g_clock.gain = gain;
     // A device of a low rate (a headset whose microphone is in use): what it can't play is taken out.
     if (const int hz = g_exclusive_hz.load(std::memory_order_relaxed)) g_band_limit.set(kSampleRate, unsigned(hz));
     else g_band_limit.follow(audio, kSampleRate);
-    if (gain == 1.0f && g_clock.gain == 1.0f && g_band_limit.idle()) {
+    g_shaper.set(settings().audio_shape);
+    if (gain == 1.0f && g_clock.gain == 1.0f && g_band_limit.idle() && g_shaper.idle()) {
         SDL_PutAudioStreamData(audio, lr, bytes);
     } else {
         constexpr float kStep = 1.0f / float(kSampleRate / 100);
         int16_t part[2 * 256];
         for (uint32_t done = 0; done < frames;) {
             const uint32_t n = std::min<uint32_t>(frames - done, 256);
+            std::copy_n(lr + size_t{2} * done, size_t{2} * n, part);
+            g_shaper.process(part, n, 2);
             for (uint32_t i = 0; i < n; ++i) {
                 if (g_clock.gain != gain) g_clock.gain = g_clock.gain < gain ? std::min(gain, g_clock.gain + kStep) : std::max(gain, g_clock.gain - kStep);
-                for (uint32_t c = 0; c < 2; ++c) part[2 * i + c] = static_cast<int16_t>(float(lr[2 * (done + i) + c]) * g_clock.gain);
+                for (uint32_t c = 0; c < 2; ++c) part[2 * i + c] = static_cast<int16_t>(std::lrint(float(part[2 * i + c]) * g_clock.gain));  // (cut off towards 0, quiet sound was distorted)
             }
             g_band_limit.process(part, n, 2);
             SDL_PutAudioStreamData(audio, part, int(n * 4));
@@ -1757,6 +1786,7 @@ void stop_rumble() {
 
 void rumble(unsigned channel, bool on) {
     if (g_rumble[channel].exchange(on) == on || !g_wake_event) return;
+    if (on) g_rumble_knock[channel] = true;
     SDL_Event e{};
     e.type = g_wake_event;  // the main thread applies it (SDL_PushEvent is thread-safe)
     SDL_PushEvent(&e);
@@ -1886,6 +1916,7 @@ bool run(const std::function<void()>& game) {
     if (!hidden()) open_audio();
     start_step("the sound device");
     rebuild_controls();
+    g_muted.store(settings().muted, std::memory_order_relaxed);
     attach_connected();
     std::fprintf(stderr,
                  "qilin_run: settings: %s (%ux internal resolution, %ux anisotropic filtering)\n"
@@ -1916,6 +1947,11 @@ bool run(const std::function<void()>& game) {
         // parked game runs no code, so no save is half done.
         request_pause(true);
         for (int i = 0; i < 200 && !game_parked(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+#if !defined(QILIN_IOS) && !defined(QILIN_ANDROID)
+        // Gone from the screen now: what is left to write (a save, the graphics card's prepared work) is written behind
+        // it. On a slow disk the window stood there, dead, for as long as that took.
+        if (!hidden()) SDL_HideWindow(g_window);
+#endif
         save_pipelines();  // those made in the last seconds, not compiled again at the next start
         (void)finish_nand_commits(soon ? 2500 : 5000);  // and a save the game just closed, still going to the disk
         finish_settings_saves(soon ? 500 : 2000);  // an F3 or F11 just before is still kept
@@ -2074,9 +2110,11 @@ bool run(const std::function<void()>& game) {
                     break;  // Alt+Enter isn't the remote's +
                 }
 #endif
-                if (!e.key.repeat)
+                if (!e.key.repeat) {
                     for (const auto& [code, button] : g_controls.keys)
                         if (code == e.key.scancode) g_key_taps.fetch_or(button, std::memory_order_relaxed);
+                    if (std::ranges::count(g_controls.mute_keys, e.key.scancode)) g_mute_pressed = !g_mute_pressed;
+                }
                 update_keys();
                 break;
             case SDL_EVENT_KEY_UP: update_keys(); break;
@@ -2136,6 +2174,7 @@ bool run(const std::function<void()>& game) {
                     // keyboard's remote): its press and release pumped together, or both between
                     // two 5 ms reports, never reached the game.
                     if (g_mouse_held) g_key_taps.fetch_or(remote_buttons(kPadClick), std::memory_order_relaxed);
+                    if (g_mouse_held && (g_controls.mute_pad & kPadClick)) g_mute_pressed = !g_mute_pressed;
                     update_pad();
                 }
                 break;
@@ -2177,6 +2216,22 @@ bool run(const std::function<void()>& game) {
             }
             got = SDL_PollEvent(&e);
         }
+        // (Over the game only: the open menu takes the keys, and has the tick for it.)
+        if (std::exchange(g_mute_pressed, false)) {
+            settings().muted = !settings().muted;
+            menu.say(settings().muted ? "Sound off" : "Sound on");
+            save_settings_later();
+        }
+        g_muted.store(settings().muted, std::memory_order_relaxed);
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+        {
+            static uint64_t next_heat = 0;
+            if (const uint64_t now = SDL_GetTicks(); now >= next_heat) {
+                next_heat = now + 1000;
+                if (phone::look()) std::fprintf(stderr, "qilin_run: the device is %s\n", phone::sparing() ? "hot (or saves its battery): SMAA and FSR rest" : "cool again");
+            }
+        }
+#endif
         // Asked to end by the system, or from the console the game was started in: as the window's close.
         if (host_quits() > 0) {
             std::fprintf(stderr, "qilin_run: %s: the game closes\n", host_quit_soon() ? "the system or the console is closing" : "asked to end from the console");

@@ -23,6 +23,7 @@
 #pragma once
 
 #include "idle_cursor.hpp"
+#include "menu_rest.hpp"
 #include "menu_shortcut.hpp"
 #include "menu_preview_input.hpp"
 
@@ -81,6 +82,8 @@ public:
     void graphics_back();
 
     void finish_pending_capture();
+    // A line over the picture for a few seconds (Mute, pressed in the game).
+    void say(std::string text) { show_banner(std::move(text)); }
 
 private:
     friend struct MenuLayoutTest;
@@ -92,6 +95,9 @@ private:
     void controls_page();
     void display_page();
     void game_page();
+    void test_controllers(const uint32_t* ids, int count);
+    void colours();
+    bool in_use() const;
     void build_hint();
     void build_frame_times();
     bool capture_ready();
@@ -107,6 +113,8 @@ private:
 
     SDL_Window* window_;
     IdleCursor idle_cursor_;
+    MenuRest rest_;
+    bool testing_ = false;  // the controllers' test is on show: drawn at the screen's rate
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false, shot_asked_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;

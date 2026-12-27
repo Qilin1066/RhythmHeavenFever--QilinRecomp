@@ -72,9 +72,9 @@ std::filesystem::path user_data_base() {
 // ---- controls ----
 namespace {
 
-constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right"};
+constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right", "mute"};
 constexpr const char* kControlLabels[kControlCount] = {"A", "B (the trigger)", "1", "2", "+", "-", "Home",
-                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right"};
+                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Sound off and on"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -105,7 +105,7 @@ const char* control_label(Control c) { return kControlLabels[c]; }
 uint16_t control_button(Control c) {
     static constexpr uint16_t kButtons[kControlCount] = {kButtonA,    kButtonB,     kButton1,  kButton2,
                                                          kButtonPlus, kButtonMinus, kButtonHome, kButtonUp,
-                                                         kButtonDown, kButtonLeft,  kButtonRight};
+                                                         kButtonDown, kButtonLeft,  kButtonRight, 0};
     return kButtons[c];
 }
 
@@ -240,6 +240,11 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
 }
 }  // namespace
 
+static void set_own_colours(Settings& s, const Settings& from) {
+    s.brightness = from.brightness, s.contrast = from.contrast, s.gamma = from.gamma, s.saturation = from.saturation;
+    s.colour_aid = from.colour_aid, s.colour_aid_strength = from.colour_aid_strength;
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -252,6 +257,7 @@ void set_original_display(Settings& s, bool original) {
         s.internal_scale = 1;
         s.texture_packs = false;
         s.copy_filter = true;  // (the console's picture has it)
+        set_own_colours(s, Settings{});
         s.look = Settings{}.look;
         return;
     }
@@ -265,6 +271,7 @@ void set_original_display(Settings& s, bool original) {
     s.texture_packs = enhanced->texture_packs;
     s.copy_filter = enhanced->copy_filter;
     s.look = enhanced->look;
+    set_own_colours(s, *enhanced);
 }
 
 // Expand preset keys from older settings files.
@@ -330,6 +337,15 @@ std::string settings_text(const Settings& s) {
     line("# CRT: how dark the gaps between the raster lines are, and the phosphor stripes' strength (0-100).");
     line("scanlines = " + std::to_string(s.scanlines));
     line("mask = " + std::to_string(s.mask));
+    line("# The picture's colours, in percent (100: the game's own): brightness and contrast 50-150, gamma 50-200 (higher:");
+    line("# lighter shadows), saturation 0-200. colour_aid: none, protan (weak red), deutan (weak green) or tritan (weak");
+    line("# blue): what such eyes don't tell apart is moved into colours they do, as strongly as said (0-100).");
+    line("brightness = " + std::to_string(s.brightness));
+    line("contrast = " + std::to_string(s.contrast));
+    line("gamma = " + std::to_string(s.gamma));
+    line("saturation = " + std::to_string(s.saturation));
+    line(std::string("colour_aid = ") + kColourAids[size_t(s.colour_aid)]);
+    line("colour_aid_strength = " + std::to_string(s.colour_aid_strength));
     line("# The frame rate, its 1% and 0.1% lows and the frame times in a corner (F3 switches it).");
     line(std::string("performance_overlay = ") + b(s.performance_overlay));
     line("# The size of the settings menu and the frame times, percent of the usual (75-200).");
@@ -381,6 +397,13 @@ std::string settings_text(const Settings& s) {
     line("[audio]");
     line("# The game's volume, 0 to 100.");
     line("volume = " + std::to_string(s.audio_volume));
+    line("# The sound off, with the volume kept (a key or button of your choice switches it: mute, below).");
+    line(std::string("muted = ") + b(s.muted));
+    line("# One channel for both ears; the sides' balance, -100 (left only) to 100 (right only); and a night mode:");
+    line("# loud moments quieter, quiet ones louder, to play at a low volume.");
+    line(std::string("mono_output = ") + b(s.audio_shape.mono));
+    line("balance = " + std::to_string(s.audio_shape.balance));
+    line(std::string("night_mode = ") + b(s.audio_shape.night));
     line("# Milliseconds of sound queued ahead of the speakers, held there by resampling a little.");
     line("# Lower is less lag between a press and its sound (5-200); a value below what the sound device can keep up is raised to it (said at start). Raise it if the sound crackles.");
     line("latency_ms = " + std::to_string(s.audio_latency_ms));
@@ -399,6 +422,8 @@ std::string settings_text(const Settings& s) {
     line(std::string("rumble = ") + b(s.rumble));
     line("# How strongly, 0 to 100.");
     line("rumble_strength = " + std::to_string(s.rumble_strength));
+    line("# Android: the phone's own motor plays the rumble while no controller does.");
+    line(std::string("phone_rumble = ") + b(s.phone_rumble));
     line("# Open the settings menu, the game paused, when a controller that plays is disconnected.");
     line(std::string("pause_on_disconnect = ") + b(s.pause_on_disconnect));
     line("# The Wii Remote the keyboard and mouse play: 1 (shared with the first controller pressed), or 2");
@@ -411,6 +436,7 @@ std::string settings_text(const Settings& s) {
     line("# key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program (F12 is a screenshot unless it's bound here).");
     line("# The settings menu sets these by pressing them.");
+    line("# mute is no button of the remote's: it turns the sound off and on (nothing presses it at first).");
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string list;
         for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
@@ -602,6 +628,21 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             number(s.scanlines, 0, 100);
         } else if (section == "display" && key == "mask") {
             number(s.mask, 0, 100);
+        } else if (section == "display" && key == "brightness") {
+            number(s.brightness, 50, 150);
+        } else if (section == "display" && key == "contrast") {
+            number(s.contrast, 50, 150);
+        } else if (section == "display" && key == "gamma") {
+            number(s.gamma, 50, 200);
+        } else if (section == "display" && key == "saturation") {
+            number(s.saturation, 0, 200);
+        } else if (section == "display" && key == "colour_aid_strength") {
+            number(s.colour_aid_strength, 0, 100);
+        } else if (section == "display" && key == "colour_aid") {
+            size_t aid = 0;
+            while (aid < std::size(kColourAids) && word != kColourAids[aid]) ++aid;
+            if (aid == std::size(kColourAids)) return bad("colour_aid is none, protan, deutan or tritan");
+            s.colour_aid = ColourAid(aid);
         } else if (section == "display" && key == "performance_overlay") {
             boolean(s.performance_overlay);
         } else if (section == "display" && key == "menu_scale") {
@@ -644,6 +685,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.rumble);
         } else if (section == "controls" && key == "rumble_strength") {
             number(s.rumble_strength, 0, 100);
+        } else if (section == "controls" && key == "phone_rumble") {
+            boolean(s.phone_rumble);
         } else if (section == "controls" && key == "keyboard_remote") {
             number(s.keyboard_remote, 1, 2);
         } else if (section == "controls" && control_of(key) < kControlCount) {
@@ -688,6 +731,17 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             s.sound_device = value;
         } else if (section == "audio" && key == "volume") {
             number(s.audio_volume, 0, 100);
+        } else if (section == "audio" && key == "muted") {
+            boolean(s.muted);
+        } else if (section == "audio" && key == "mono_output") {
+            boolean(s.audio_shape.mono);
+        } else if (section == "audio" && key == "night_mode") {
+            boolean(s.audio_shape.night);
+        } else if (section == "audio" && key == "balance") {
+            char* end = nullptr;
+            const long v = std::strtol(value.c_str(), &end, 10);
+            if (value.empty() || *end || v < -100 || v > 100) return bad("balance is a whole number from -100 to 100");
+            s.audio_shape.balance = int(v);
         } else if (section == "audio" && key == "latency_ms") {
             number(s.audio_latency_ms, 5, 200);  // raised to what the device can keep up (host.cpp)
         } else if (section == "console" && key == "language") {
@@ -882,6 +936,46 @@ void note_seen(const std::filesystem::path& path, const std::string& text) {
 }
 }  // namespace
 
+// ---- the last good copy ----
+// <file>.good: the settings file as it last read without a mistake. A power cut or a full disk can leave the file
+// empty, filled with zeros or cut short: every setting then read as its default, and the next save made that last.
+namespace {
+std::filesystem::path good_copy(const std::filesystem::path& path) {
+    std::filesystem::path copy = path;
+    copy += ".good";
+    return copy;
+}
+bool emptied(const std::string& text) { return text.find_first_not_of(std::string_view("\0 \t\r\n", 5)) == std::string::npos; }
+// A part lost: zeros in it (text has none, but for UTF-16, which begins with its mark), or the start of the good copy
+// ending within a line. (Lines that merely don't read are the player's, and are told of one by one.)
+bool torn(const std::string& text, const std::string& good) {
+    const bool wide = text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF");
+    if (!wide && text.find('\0') != std::string::npos) return true;
+    return good.size() > text.size() + 1 && !text.ends_with('\n') && good.starts_with(text);
+}
+// The settings of the good copy, if the file `text` is damaged and there is one that reads.
+std::optional<Settings> from_good_copy(const std::filesystem::path& path, const std::string& text) {
+    if (!emptied(text) && text.find('\0') == std::string::npos && text.ends_with('\n')) return std::nullopt;
+    std::string good;
+    bool missing = false;
+    if (!qilin::settings_io::read_text(good_copy(path), good, missing) || emptied(good) || (!emptied(text) && !torn(text, good))) return std::nullopt;
+    Settings s;
+    std::string error;
+    unsigned line = 0;
+    std::istringstream in(qilin::settings_io::plain_text(good));
+    if (!parse_settings(in, s, error, line)) return std::nullopt;
+    return s;
+}
+// (Written only when it differs: once after each change of the settings.)
+void keep_good_copy(const std::filesystem::path& path, const std::string& text) {
+    if (emptied(text)) return;
+    std::string there;
+    bool missing = false;
+    if (qilin::settings_io::read_text(good_copy(path), there, missing) && there == text) return;
+    (void)write_data_file_atomically(good_copy(path), text);
+}
+}  // namespace
+
 bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
     if (!s.save_allowed) return false;
     const auto text = settings_text(s);
@@ -913,6 +1007,7 @@ bool save_settings_file(const std::filesystem::path& path, const Settings& s) {
     }
     if (!write_data_file_atomically(path, text)) return false;
     note_seen(path, text);
+    keep_good_copy(path, text);
     return true;
 }
 
@@ -953,11 +1048,21 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
         return Settings{};
     }
     note_seen(path, text);
+    if (std::optional<Settings> good = from_good_copy(path, text)) {
+        const bool kept = save_settings_file(path, *good);
+        std::fprintf(stderr, "qilin_run: settings: %s was empty or cut short: its last good copy is used%s\n", name.c_str(),
+                     kept ? ", and written back" : "");
+        if (problems) problems->push_back(leaf + " was damaged (a power cut or a full disk): the settings are those of its last good copy.");
+        return *std::move(good);
+    }
     Settings s;
     std::vector<std::string> errors;
     std::istringstream in(qilin::settings_io::plain_text(text));
     parse_settings_keeping_going(in, s, errors);
-    if (errors.empty()) return s;
+    if (errors.empty()) {
+        keep_good_copy(path, text);  // (written only after an edit by hand: a save keeps its own)
+        return s;
+    }
     // A mistake in the file (an edit, a setting from another version) doesn't
     // stop the game (Mario Kart's): the lines that read are kept, the others
     // stay at their defaults, the file as it was is kept beside it as

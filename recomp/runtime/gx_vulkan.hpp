@@ -67,6 +67,10 @@ struct FrameTimeSummary {
 };
 FrameTimeSummary frame_time_summary();
 std::vector<float> recent_frame_times(size_t n);  // the last n, oldest first (ms)
+// The graphics card's time for a frame, about the last 16's (ms): 0 until known, or where it can't be. Measured only
+// while asked for (the main thread, each pass).
+void time_gpu(bool on);
+double gpu_frame_ms();
 // The internal resolution the frame buffer has now (settings: 0 is from the
 // screen's height, worked out at start).
 uint32_t internal_scale();
@@ -79,6 +83,7 @@ uint32_t internal_scale();
 // start); overlay_format says what it is at each overlay.
 struct OverlayTarget {
     void *instance, *physical_device, *device, *queue;
+    void* pipeline_cache;  // the renderer's: a pipeline made with it is kept for the next start (say so: overlay_pipeline_made)
     uint32_t queue_family, images, format;
     void (*get_instance_proc_addr)();  // PFN_vkGetInstanceProcAddr, as the renderer loaded it
 };
@@ -89,6 +94,7 @@ void set_overlay(std::function<void(void* command_buffer)> draw);
 // Inside the overlay: the format (a VkFormat) of the window's image it draws
 // into. A swapchain made again (on another display) can have another.
 uint32_t overlay_format();
+void overlay_pipeline_made();
 // While the game is parked (pause.hpp), on the main thread: a frame of the
 // picture last shown with the overlay over it.
 void present_paused();

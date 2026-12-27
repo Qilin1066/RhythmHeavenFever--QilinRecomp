@@ -7,6 +7,7 @@
 
 #include <atomic>
 
+#include "phone.hpp"
 #include "touch.hpp"
 
 #if defined(QILIN_ANDROID)
@@ -103,6 +104,9 @@ JNIEXPORT jint JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeU
 }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeSettings(JNIEnv*, jclass) {
     qilin::rt::android_touch::request_menu();
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeSaving(JNIEnv*, jclass, jboolean saving) {
+    qilin::rt::phone::set_saving(saving != JNI_FALSE);
 }
 }
 #endif

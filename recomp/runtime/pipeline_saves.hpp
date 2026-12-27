@@ -5,7 +5,10 @@
 // and writes it with the lock let go of. The save every 5 s used to run on the game's thread, both
 // files written and synced to the disk there (tens of milliseconds, more on a hard disk), and with
 // the lock held throughout, so a new pipeline made meanwhile by the game waited for it too. Now
-// that save runs on the file thread and the game's thread only takes this lock for a moment.
+// that save runs on the file thread and the game's thread only takes this lock for a moment. And while
+// the game plays it writes the list alone, a few kilobytes: the driver's cache is tens of megabytes with
+// some drivers, which lock out a pipeline being made while they hand it over. It waits for the game to
+// stand still (the menu) or to end; what a crash loses of it is made again from the list, ahead.
 // A write that fails leaves what it held as new for the next save; what is made during a save is
 // saved by the next one. Header only: its test needs no Vulkan.
 #pragma once
@@ -57,17 +60,27 @@ public:
         if (std::find(known_.begin(), known_.end(), key) == known_.end()) known_.push_back(key), keys_dirty_ = true;
         cache_dirty_ = true;
     }
+    // Another pipeline than those of the list (the menu's, SMAA's, FSR's, the picture's passes) was made with the cache.
+    void made_apart() {
+        const std::lock_guard hold(lock_);
+        cache_dirty_ = true;
+    }
+    bool list_dirty() const {
+        const std::lock_guard hold(lock_);
+        return keys_dirty_;
+    }
     bool dirty() const {
         const std::lock_guard hold(lock_);
         return keys_dirty_ || cache_dirty_;
     }
-    // What is to be written now, marked as written; false when there is nothing.
-    bool take(Taken& out) {
+    // What is to be written now, marked as written; false when there is nothing. `list_only`: while the game plays.
+    bool take(Taken& out, bool list_only = false) {
         const std::lock_guard hold(lock_);
-        out.keys = keys_dirty_, out.cache = cache_dirty_;
+        out.keys = keys_dirty_, out.cache = cache_dirty_ && !list_only;
         if (!out.keys && !out.cache) return false;
         if (out.keys) out.list = known_;
-        keys_dirty_ = cache_dirty_ = false;
+        keys_dirty_ = false;
+        if (out.cache) cache_dirty_ = false;
         return true;
     }
     // How the save went: what it couldn't write is new again.

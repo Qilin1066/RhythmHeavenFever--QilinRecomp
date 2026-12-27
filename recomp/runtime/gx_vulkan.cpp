@@ -80,6 +80,8 @@
 #include "machine.hpp"
 #include "native.hpp"
 #include "path.hpp"
+#include "phone.hpp"
+#include "picture_colours.hpp"
 #include "bot.hpp"
 #include "pause.hpp"
 #include "profile.hpp"
@@ -90,6 +92,7 @@
 #include "copy_frag.h"
 #include "copy_vert.h"
 #include "crt_frag.h"
+#include "crt_graded_frag.h"
 #include "fsr_constants.hpp"
 #include "fsr_easu.h"
 #include "fsr_rcas.h"
@@ -101,6 +104,7 @@
 #include "smaa3_frag.h"
 #include "smaa3_vert.h"
 #include "plain_frag.h"
+#include "plain_graded_frag.h"
 #include "gx_frag.h"
 #include "gx_vert.h"
 // gx.frag writing the pixel's depth from a Z texture (shaders/gx_ztex.frag): without it (shaders
@@ -407,7 +411,8 @@ struct Frame {
     Ring vtx, ubo, upload;
     Buffer readback;
     uint32_t sets = 0;
-    bool timed = false;  // its command buffer wrote the two GPU timestamps (QILIN_PROFILE)
+    bool stamped = false;  // its command buffer writes the two GPU timestamps (QILIN_PROFILE, or the frame times on show)
+    bool timed = false;    // and they were written
     // A picture read back for QILIN_FRAME_STATS/QILIN_FRAME_DUMP, looked at
     // when this frame's fence is next waited on (begin_frame): never a stall.
     bool sampled = false;
@@ -534,6 +539,8 @@ struct Vk {
     Image blank;  // what unused texture maps sample
     std::vector<std::pair<uint64_t, Image>> garbage;  // images to free once their frame is done
 } g;
+std::atomic<bool> g_time_gpu{false};       // the frame times are on show: each frame's GPU time is taken (time_gpu)
+std::atomic<float> g_gpu_recent_ms{0.0f};  // and that of about the last 16
 
 // ---- memory, buffers and images ----
 uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want) {
@@ -1299,11 +1306,11 @@ bool save_pipeline_keys(const std::vector<PipelineKey>& list) {
 
 // Both, when there's something new; after three failures in a row (a read-only or full folder)
 // it's said once and not tried again.
-void save_pipelines() {
+void save_pipelines(bool list_only = false) {
     const std::lock_guard l(g_pipeline_save_lock);
     if (!g.pipeline_cache) return;  // (the device lost, none made since: saved once there is one)
     PipelineSaves<PipelineKey>::Taken taken;
-    if (g.pipeline_saves.given_up() || !g_pipeline_keys.take(taken)) return;
+    if (g.pipeline_saves.given_up() || !g_pipeline_keys.take(taken, list_only)) return;
     const bool keys = !taken.keys || save_pipeline_keys(taken.list), cache = !taken.cache || save_pipeline_cache();
     g_pipeline_keys.written(taken, keys, cache);
     if (g.pipeline_saves.record(keys && cache))
@@ -1845,7 +1852,8 @@ void r_begin_frame(unsigned slot, bool fresh) {
     vk_check(vkResetCommandBuffer(f.cb, 0), "vkResetCommandBuffer");
     vk_check(vkBeginCommandBuffer(f.cb, &bi), "vkBeginCommandBuffer");
     g_rendering = false, g_rec.valid = false;
-    if (g.timestamps) {
+    f.stamped = g.timestamps && (profiling() || g_time_gpu.load(std::memory_order_relaxed));
+    if (f.stamped) {
         vkCmdResetQueryPool(f.cb, g.timestamps, slot * 2, 2);
         vkCmdWriteTimestamp2(f.cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, g.timestamps, slot * 2);
     }
@@ -1977,8 +1985,12 @@ void begin_frame() {
     if (f.timed) {  // that frame's GPU work is done (its fence): read how long it took
         uint64_t ts[2] = {};
         if (vkGetQueryPoolResults(g.device, g.timestamps, slot * 2, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) ==
-            VK_SUCCESS)
-            note_gpu_frame(static_cast<uint64_t>(double(ts[1] - ts[0]) * g.timestamp_ns));
+            VK_SUCCESS) {
+            const double ns = double(ts[1] - ts[0]) * g.timestamp_ns;
+            note_gpu_frame(static_cast<uint64_t>(ns));
+            const float ms = float(ns / 1e6), before = g_gpu_recent_ms.load(std::memory_order_relaxed);
+            g_gpu_recent_ms.store(before > 0 ? before + (ms - before) / 16.0f : ms, std::memory_order_relaxed);
+        }
         f.timed = false;
     }
     note_ring_peaks(f.vtx.demand, f.ubo.demand, f.upload.demand, f.sets);
@@ -3770,16 +3782,25 @@ struct CrtPass {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipeline plain = VK_NULL_HANDLE;  // shaders/plain.frag: the picture shown smaller than drawn, averaged
-    VkSampler sampler = VK_NULL_HANDLE;
-    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, plain_frag = VK_NULL_HANDLE;
+    VkPipeline graded[2] = {};          // the averaging one and the CRT with the player's own colours: made when first asked for
+    VkSampler sampler = VK_NULL_HANDLE, nearest = VK_NULL_HANDLE;
+    VkShaderModule vert = VK_NULL_HANDLE, frag = VK_NULL_HANDLE, plain_frag = VK_NULL_HANDLE, graded_frag[2] = {};
 } g_crt;
 struct CrtPush {
     float uv_scale[2];
-    float lines, scanlines, mask;
+    float lines, scanlines, mask, unused[3];
+    float rows[3][4], power;  // the player's colours (shaders/grade.glsl; from byte 32 there)
 };
+static_assert(offsetof(CrtPush, rows) == 32 && sizeof(CrtPush) == 84);
+// Only what colours_of makes of the settings; nothing asked for: any is false, and the passes are those without it.
+Colours own_colours() {
+    const Settings& s = settings();
+    return colours_of(s.brightness, s.contrast, s.gamma, s.saturation, s.colour_aid, s.colour_aid_strength);
+}
 
-void make_crt_pass() {
-    if (g_crt.pipeline && g_crt.format == g.swap_format) return;
+void make_crt_pass(bool graded) {
+    const bool same_format = g_crt.format == g.swap_format;
+    if (g_crt.pipeline && same_format && (!graded || g_crt.graded[0])) return;
     if (!g_crt.set_layout) {
         VkDescriptorSetLayoutBinding b{};
         b.binding = 0, b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, b.descriptorCount = 1;
@@ -3795,12 +3816,15 @@ void make_crt_pass() {
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;  // along a line: the frame's own detail
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         vk_check(vkCreateSampler(g.device, &si, nullptr, &g_crt.sampler), "vkCreateSampler");
+        si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+        vk_check(vkCreateSampler(g.device, &si, nullptr, &g_crt.nearest), "vkCreateSampler");
         g_crt.vert = shader(k_present_vert, sizeof k_present_vert);
         g_crt.frag = shader(k_crt_frag, sizeof k_crt_frag);
         g_crt.plain_frag = shader(k_plain_frag, sizeof k_plain_frag);
     }
-    if (g_crt.plain) vkDestroyPipeline(g.device, g_crt.plain, nullptr);
-    if (g_crt.pipeline) vkDestroyPipeline(g.device, g_crt.pipeline, nullptr);  // the window's format changed (the GPU is idle then)
+    if (!same_format)  // the window's format changed (the GPU is idle then)
+        for (VkPipeline* p : {&g_crt.plain, &g_crt.pipeline, &g_crt.graded[0], &g_crt.graded[1]})
+            if (const VkPipeline old = std::exchange(*p, VkPipeline(VK_NULL_HANDLE))) vkDestroyPipeline(g.device, old, nullptr);
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT, stages[0].module = g_crt.vert, stages[0].pName = "main";
@@ -3827,9 +3851,21 @@ void make_crt_pass() {
     pi.pNext = &ri, pi.stageCount = 2, pi.pStages = stages, pi.pVertexInputState = &vin, pi.pInputAssemblyState = &ia;
     pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy, pi.layout = g_crt.layout;
-    vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_crt.pipeline), "vkCreateGraphicsPipelines");
-    stages[1].module = g_crt.plain_frag;
-    vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_crt.plain), "vkCreateGraphicsPipelines");
+    const auto make = [&](VkPipeline& into, VkShaderModule frag) {
+        if (into) return;
+        stages[1].module = frag;
+        vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &into), "vkCreateGraphicsPipelines");
+        g_pipeline_keys.made_apart();
+    };
+    make(g_crt.pipeline, g_crt.frag);
+    make(g_crt.plain, g_crt.plain_frag);
+    if (graded) {
+        if (!g_crt.graded_frag[0]) {
+            g_crt.graded_frag[0] = shader(k_plain_graded_frag, sizeof k_plain_graded_frag);
+            g_crt.graded_frag[1] = shader(k_crt_graded_frag, sizeof k_crt_graded_frag);
+        }
+        for (int i = 0; i < 2; ++i) make(g_crt.graded[i], g_crt.graded_frag[i]);
+    }
     g_crt.format = g.swap_format;
 }
 
@@ -3842,13 +3878,13 @@ struct Shown {
 
 // The picture through the CRT shader (or, `crt` false, the averaging one) into
 // the window's image `image` (its layout TRANSFER_DST before and after), within `r`.
-void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, const Shown& shown, bool crt = true) {
-    make_crt_pass();
+void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, const Shown& shown, const Colours& colours, bool crt = true) {
+    make_crt_pass(colours.any);
     const VkImage dst = g.swap_images[image];
     transition(cb, *shown.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
     const VkDescriptorSet set = allocate_set(f, g_crt.set_layout);
-    const VkDescriptorImageInfo ii{g_crt.sampler, shown.image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo ii{crt || settings().smooth ? g_crt.sampler : g_crt.nearest, shown.image->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w = vk_struct<VkWriteDescriptorSet>(VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
     w.dstSet = set, w.descriptorCount = 1, w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, w.pImageInfo = &ii;
     vkUpdateDescriptorSets(g.device, 1, &w, 0, nullptr);
@@ -3858,14 +3894,15 @@ void crt_pass(Frame& f, VkCommandBuffer cb, uint32_t image, const VkRect2D& r, c
     VkRenderingInfo ri = vk_struct<VkRenderingInfo>(VK_STRUCTURE_TYPE_RENDERING_INFO);
     ri.renderArea = {{0, 0}, g.extent}, ri.layerCount = 1, ri.colorAttachmentCount = 1, ri.pColorAttachments = &color;
     vkCmdBeginRendering(cb, &ri);
-    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, crt ? g_crt.pipeline : g_crt.plain);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, colours.any ? g_crt.graded[crt] : crt ? g_crt.pipeline : g_crt.plain);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_crt.layout, 0, 1, &set, 0, nullptr);
     const VkViewport vp{float(r.offset.x), float(r.offset.y), float(r.extent.width), float(r.extent.height), 0, 1};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &r);
     const Settings& s = settings();
-    const CrtPush push{{float(shown.w) / float(shown.image->w), float(shown.h) / float(shown.image->h)},
-                       float(g.last_h) / float(g.scale), float(s.scanlines) / 100.0f, float(s.mask) / 100.0f};
+    CrtPush push{{float(shown.w) / float(shown.image->w), float(shown.h) / float(shown.image->h)},
+                 float(g.last_h) / float(g.scale), float(s.scanlines) / 100.0f, float(s.mask) / 100.0f, {}, {}, colours.power};
+    for (size_t i = 0; i < 3; ++i) std::copy(colours.rows[i].begin(), colours.rows[i].end(), push.rows[i]);
     vkCmdPushConstants(cb, g_crt.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, &push);
     vkCmdDraw(cb, 3, 1, 0, 0);
     vkCmdEndRendering(cb);
@@ -3984,6 +4021,7 @@ void make_smaa() {
         pi.pViewportState = &vp, pi.pRasterizationState = &rs, pi.pMultisampleState = &ms, pi.pColorBlendState = &cb;
         pi.pDynamicState = &dy, pi.layout = g_post.smaa_layout;
         vk_check(vkCreateGraphicsPipelines(g.device, g.pipeline_cache, 1, &pi, nullptr, &g_post.smaa[pass]), "vkCreateGraphicsPipelines");
+        g_pipeline_keys.made_apart();
         for (const VkPipelineShaderStageCreateInfo& stage : stages) vkDestroyShaderModule(g.device, stage.module, nullptr);
     }
     // The tables: the area texture (two channels) and the search texture (one).
@@ -4012,6 +4050,7 @@ void make_fsr() {
         ci.stage.pName = "main";
         ci.layout = g_post.fsr_layout;
         vk_check(vkCreateComputePipelines(g.device, g.pipeline_cache, 1, &ci, nullptr, &g_post.fsr[i]), "vkCreateComputePipelines");
+        g_pipeline_keys.made_apart();
         vkDestroyShaderModule(g.device, ci.stage.module, nullptr);
     }
 }
@@ -4056,7 +4095,9 @@ bool fsr_runs(const Settings& s, uint32_t w, uint32_t h, const VkRect2D& r) {
 Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
     const Settings& s = settings();
     const uint32_t w = g.last_w, h = g.last_h;
-    bool smaa = s.smaa && !g_no_smaa, fsr = fsr_runs(s, w, h, r) && !g_no_fsr;
+    // (A hot phone, or one saving its battery, does the game's own work only.)
+    const bool sparing = phone::sparing();
+    bool smaa = s.smaa && !g_no_smaa && !sparing, fsr = fsr_runs(s, w, h, r) && !g_no_fsr && !sparing;
     // Their images first, before anything is recorded into them: a pass without room is left out.
     if ((smaa || fsr) && !post_image(g_post.input, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
         if (smaa) leave_out(g_no_smaa, "SMAA", g_post.smaa_images, 3);
@@ -4262,11 +4303,12 @@ void finish_frame(Frame& f) {
         if (g.last_w && g.last_h) {
             const VkRect2D r = picture_rect();
             const Shown shown = post_pass(f, cb, r);  // SMAA and FSR, if asked
+            const Colours colours = own_colours();
             if (settings().look == Look::crt && g.swap_drawable) {
-                crt_pass(f, cb, image, r, shown);
-            } else if (settings().smooth && g.swap_drawable && r.extent.width && r.extent.height &&
-                       (shown.w > r.extent.width || shown.h > r.extent.height)) {
-                crt_pass(f, cb, image, r, shown, false);  // drawn larger than it is shown: averaged down
+                crt_pass(f, cb, image, r, shown, colours);
+            } else if (g.swap_drawable && r.extent.width && r.extent.height &&
+                       (colours.any || (settings().smooth && (shown.w > r.extent.width || shown.h > r.extent.height)))) {
+                crt_pass(f, cb, image, r, shown, colours, false);  // drawn larger than it is shown: averaged down
             } else {
                 transition(cb, *shown.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
                 VkImageBlit blit{};
@@ -4298,7 +4340,7 @@ void finish_frame(Frame& f) {
             transition(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
         }
     }
-    if (g.timestamps) {
+    if (f.stamped) {
         vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g.timestamps, g_rslot * 2 + 1);
         f.timed = true;
     }
@@ -4597,11 +4639,13 @@ void Renderer::show_display_now(uint32_t xfb, bool black) {
         g.frame = (g.frame + 1) % kFrames;
         ++g.frame_number;
         packs().update();  // (texture packs: the settings' changes, and the replacements read since)
-        // Every 5 s, what is new (or a save that failed), on the file thread: the files are
-        // synced to the disk, which held up the game's frame here.
-        if (g.frame_number % 300 == 0 && g_pipeline_keys.dirty())
-            qilin::host::file_writes().post([] {
-                save_pipelines();
+        // Every 5 s the list, if it is new (or its save failed), on the file thread: a file is synced to
+        // the disk, which held up the game's frame here. The driver's cache too as the game is about to
+        // stand still (pipeline_saves.hpp).
+        const bool still = pause_requested();
+        if (still ? g_pipeline_keys.dirty() : g.frame_number % 300 == 0 && g_pipeline_keys.list_dirty())
+            qilin::host::file_writes().post([still] {
+                save_pipelines(!still);
                 return std::string();
             }, qilin::host::kPipelinesSlot);
     }
@@ -4940,7 +4984,7 @@ bool create_resources() {
     create_pipeline_cache();
     start_precompiling();
     create_copy_pipeline();
-    if (profiling()) {  // GPU time per frame, where the queue can stamp time
+    {  // GPU time per frame, where the queue can stamp time (taken only while asked for: Frame::stamped)
         uint32_t qn = 0;
         vkGetPhysicalDeviceQueueFamilyProperties(g.gpu, &qn, nullptr);
         std::vector<VkQueueFamilyProperties> qs(qn);
@@ -5019,6 +5063,11 @@ double vblank_slack_ms() {  // the main thread's readout; 0 without a lock
     return base != 0 ? g_vbl_last_slack.load(std::memory_order_relaxed) : 0.0;
 }
 
+void time_gpu(bool on) {
+    if (g_time_gpu.exchange(on, std::memory_order_relaxed) != on) g_gpu_recent_ms.store(0, std::memory_order_relaxed);
+}
+double gpu_frame_ms() { return double(g_gpu_recent_ms.load(std::memory_order_relaxed)); }
+
 FrameTimeSummary frame_time_summary() {
     std::vector<float> t;
     {
@@ -5076,11 +5125,13 @@ bool overlay_target(OverlayTarget& t) {
                                                        (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (!drawable) return false;
     t.instance = g.instance, t.physical_device = g.gpu, t.device = g.device, t.queue = g.queue;
-    t.queue_family = g.family, t.images = static_cast<uint32_t>(g.swap_images.size());
+    t.pipeline_cache = g.pipeline_cache, t.queue_family = g.family, t.images = static_cast<uint32_t>(g.swap_images.size());
     t.format = static_cast<uint32_t>(g.swap_format);
     t.get_instance_proc_addr = reinterpret_cast<void (*)()>(vkGetInstanceProcAddr);
     return true;
 }
+
+void overlay_pipeline_made() { g_pipeline_keys.made_apart(); }
 
 uint32_t overlay_format() { return static_cast<uint32_t>(g.swap_format); }
 
@@ -5157,7 +5208,8 @@ static bool read_shown_picture_now(Picture& out) {
         g_capture.fence = fence;
     }
     const uint32_t w = g.last_w, h = g.last_h;
-    Buffer buf = make_buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    Buffer buf = make_buffer(VkDeviceSize(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
+    if (!buf.map) return false;  // (a screenshot at a high resolution with the graphics memory full: it ended the game)
     VkCommandBuffer cb = g_capture.cb;
     VkCommandBufferBeginInfo bi = vk_struct<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -5205,6 +5257,12 @@ static void apply_display_settings_now() {
         if (!made) std::fprintf(stderr, "qilin_run: no graphics memory for an internal resolution of %ux: it stays at %ux\n", scale, g.scale);
     }
     g_no_smaa = g_no_fsr = false;  // (left out for want of graphics memory: tried again)
+    // What the passes turned off kept: at 8x and in a 4K window more than 500 MB of graphics memory.
+    if (!s.smaa)
+        for (Image& im : g_post.smaa_images) free_image(im);
+    if (!s.fsr)
+        for (Image& im : g_post.fsr_images) free_image(im);
+    if (!s.smaa && !s.fsr) free_image(g_post.input);
     const float aniso = std::min(float(s.anisotropy), g.anisotropy_limit);
     if (aniso != g.max_anisotropy) {  // samplers are made again as draws ask for them
         g.max_anisotropy = aniso;
@@ -5475,15 +5533,15 @@ static void destroy_device() {
         const auto twice = std::ranges::unique(pipelines);
         pipelines.erase(twice.begin(), twice.end());
         for (const VkPipeline p : pipelines) vkDestroyPipeline(g.device, p, nullptr);
-        for (VkPipeline* p : {&g.copy_pipeline, &g.clear_rgb, &g.clear_alpha, &g_crt.pipeline, &g_crt.plain, &g_post.smaa[0], &g_post.smaa[1],
+        for (VkPipeline* p : {&g.copy_pipeline, &g.clear_rgb, &g.clear_alpha, &g_crt.pipeline, &g_crt.plain, &g_crt.graded[0], &g_crt.graded[1], &g_post.smaa[0], &g_post.smaa[1],
                               &g_post.smaa[2], &g_post.fsr[0], &g_post.fsr[1]})
             gone(*p, vkDestroyPipeline);
         for (auto& [key, sampler] : g.samplers) gone(sampler, vkDestroySampler);
-        for (VkSampler* s : {&g.efb_sampler, &g_crt.sampler, &g_post.linear, &g_post.nearest}) gone(*s, vkDestroySampler);
+        for (VkSampler* s : {&g.efb_sampler, &g_crt.sampler, &g_crt.nearest, &g_post.linear, &g_post.nearest}) gone(*s, vkDestroySampler);
         for (VkPipelineLayout* l : {&g.layout, &g.copy_layout, &g_crt.layout, &g_post.smaa_layout, &g_post.fsr_layout}) gone(*l, vkDestroyPipelineLayout);
         for (VkDescriptorSetLayout* l : {&g.set_layout, &g.copy_set_layout, &g_crt.set_layout, &g_post.smaa_set_layout, &g_post.fsr_set_layout})
             gone(*l, vkDestroyDescriptorSetLayout);
-        for (VkShaderModule* m : {&g.vert, &g.frag, &g.frag_early, &g.frag_ztex, &g.copy_vert, &g.copy_frag, &g_crt.vert, &g_crt.frag, &g_crt.plain_frag})
+        for (VkShaderModule* m : {&g.vert, &g.frag, &g.frag_early, &g.frag_ztex, &g.copy_vert, &g.copy_frag, &g_crt.vert, &g_crt.frag, &g_crt.plain_frag, &g_crt.graded_frag[0], &g_crt.graded_frag[1]})
             gone(*m, vkDestroyShaderModule);
         gone(g.pipeline_cache, vkDestroyPipelineCache), gone(g.timestamps, vkDestroyQueryPool);
         vkDestroyDevice(g.device, nullptr);

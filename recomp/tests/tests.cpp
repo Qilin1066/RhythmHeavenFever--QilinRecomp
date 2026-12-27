@@ -3193,6 +3193,8 @@ void test_settings() {
     w.window_width = 1281, w.window_height = 721, w.window_x = -1500, w.window_y = 40, w.window_maximized = true;
     w.pause_unfocused = true, w.pause_asleep = false, w.pause_on_disconnect = true;
     w.keyboard_remote = 2, w.copy_filter = false, w.speaker_volume = 30;
+    w.brightness = 110, w.contrast = 90, w.gamma = 120, w.saturation = 80, w.colour_aid = rt::ColourAid::deutan, w.colour_aid_strength = 60;
+    w.muted = true, w.audio_shape = {.mono = true, .night = true, .balance = -20}, w.phone_rumble = true;
     for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
     w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
