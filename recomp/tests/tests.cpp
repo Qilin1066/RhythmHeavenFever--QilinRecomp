@@ -1339,6 +1339,40 @@ void test_cfg_table_bounds() {
         const Function* f = cfg_function(cfg, 0x80003260);
         CHECK(f && f->jtabs.empty() && std::ranges::find(f->itails, 0x80003284u) != f->itails.end());
     }
+    // A loop around a switch whose table's upper half was set before it, in a register that held another address
+    // until then: found, unless a path that skips the lis comes to the loop too.
+    for (const bool skipped : {false, true}) {
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x3CA08001);  // lis r5,0x8001
+        p.word(0x80003264, 0x38A50010);  // addi r5,r5,0x10
+        p.word(0x80003268, 0x2C850000);  // cmpwi cr1,r5,0
+        p.word(0x8000326C, skipped ? Program::bc(0x8000326C, 12, 6, 0x80003274) : 0x60000000u);  // beq cr1, past the lis
+        p.word(0x80003270, 0x3CA08000);  // lis r5,0x8000
+        p.word(0x80003274, 0x28030001);  // cmplwi r3,1 (the loop's head)
+        p.word(0x80003278, Program::bc(0x80003278, 12, 1, 0x800032A0));  // bgt default
+        p.word(0x8000327C, 0x5460103A);  // slwi r0,r3,2
+        p.word(0x80003280, 0x38855040);  // addi r4,r5,0x5040
+        p.word(0x80003284, 0x7C04002E);  // lwzx r0,r4,r0
+        p.word(0x80003288, 0x7C0903A6);  // mtctr r0
+        p.word(0x8000328C, 0x4E800420);  // bctr
+        p.word(0x80003290, Program::li(3, 0));
+        p.word(0x80003294, Program::bc(0x80003294, 20, 0, 0x800032A0));
+        p.word(0x80003298, Program::li(3, 1));
+        p.word(0x8000329C, 0x60000000);
+        p.word(0x800032A0, 0x2C060000);  // cmpwi r6,0
+        p.word(0x800032A4, Program::bc(0x800032A4, 12, 0, 0x80003274));  // blt, to the loop's head
+        p.word(0x800032A8, 0x4E800020);
+        p.word(0x80005040, 0x80003290);
+        p.word(0x80005044, 0x80003298);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && (skipped ? f->jtabs.empty() : f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2));
+    }
 }
 
 void test_cfg_nop_padding() {

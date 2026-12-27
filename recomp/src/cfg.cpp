@@ -4,6 +4,7 @@
 #include <format>
 #include <optional>
 #include <ranges>
+#include <set>
 #include <tuple>
 
 namespace qilin {
@@ -279,6 +280,40 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         }
         return std::nullopt;
     };
+    // The one instruction whose value GPR r holds at `before` on every path of the function that comes there
+    // (a loop's head, say, which its last branch reaches too), or none. A switch's cases, which nothing
+    // branches to, come from the bctr above them.
+    auto reaching = [&](unsigned r, uint32_t before) -> std::optional<uint32_t> {
+        std::optional<uint32_t> found;
+        std::set<uint32_t> seen;
+        std::vector<uint32_t> work{before};
+        while (!work.empty()) {
+            const uint32_t p = work.back();
+            work.pop_back();
+            if (!seen.insert(p).second) continue;
+            if (p <= start) return std::nullopt;  // as the caller left it
+            // Instruction q ran before p: it wrote the register, or what is before q did.
+            const auto from = [&](uint32_t q) {
+                if (!insn(q).valid()) return false;
+                if (!writes_gpr(insn(q), r, not_calls_.contains(q))) return work.push_back(q), true;
+                if (found && *found != q) return false;
+                found = q;
+                return true;
+            };
+            const bool falls = !ends_straight_line(insn(p - 4));
+            if (falls && !from(p - 4)) return std::nullopt;
+            const auto joined = branches_to.find(p);
+            if (joined != branches_to.end()) {
+                for (const uint32_t q : joined->second)
+                    if (!from(q)) return std::nullopt;
+            } else if (!falls) {
+                uint32_t q = p - 4;
+                while (q > start && !(insn(q).op == Op::bcctr && !insn(q).lk())) q -= 4;
+                if (q <= start || !from(q)) return std::nullopt;
+            }
+        }
+        return found;
+    };
     // mtctr rT, with nothing else writing CTR in between, and no branch into the line after it
     // (the bctr included): another path there brings a CTR from somewhere else.
     std::optional<uint32_t> mt;
@@ -314,6 +349,10 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
             high_value = high.uimm() << 16;
         } else {
             high_value = constant_reg(start, at, high_reg);  // a data-pool base set up earlier
+        }
+        if (!high_value) {  // a register set more than once in the function, but on all ways here by the same lis
+            const auto hi_def = reaching(high_reg, *base_def);
+            if (hi_def && insn(*hi_def).op == Op::addis && insn(*hi_def).ra() == 0) high_value = insn(*hi_def).uimm() << 16;
         }
         if (!high_value) return false;
         const uint32_t table = base.op == Op::ori ? (*high_value | low) : (*high_value + low);
