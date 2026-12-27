@@ -2228,7 +2228,7 @@ bool run(const std::function<void()>& game) {
             static uint64_t next_heat = 0;
             if (const uint64_t now = SDL_GetTicks(); now >= next_heat) {
                 next_heat = now + 1000;
-                if (phone::look()) std::fprintf(stderr, "qilin_run: the device is %s\n", phone::sparing() ? "hot (or saves its battery): SMAA and FSR rest" : "cool again");
+                if (phone::look() && settings().ease_off) std::fprintf(stderr, "qilin_run: the device is %s\n", phone::sparing() ? "hot (or saves its battery): SMAA and FSR rest" : "cool again");
             }
         }
 #endif

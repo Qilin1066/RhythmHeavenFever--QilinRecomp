@@ -119,6 +119,7 @@ struct Settings {
     Scaling scaling = Scaling::fit;   // the picture's size in the window
     bool smooth = true;               // filtered at sizes that aren't whole multiples
     bool smaa = false;                // SMAA 1x anti-aliasing, at the picture's own size
+    bool ease_off = false;            // Android, iPad: SMAA and FSR rest while the device is hot or saves its battery
     bool fsr = false;                 // AMD FSR 1 where the picture is shown larger than it's drawn (not at whole multiples)
     uint32_t sharpness = 80;          // FSR's sharpening, 0-100
     Look look = Look::plain;          // plain, or a CRT television

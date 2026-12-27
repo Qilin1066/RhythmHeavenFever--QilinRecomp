@@ -184,6 +184,7 @@ The five latest previous copies of each save, and one a day for the week before 
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
 | `smaa` | `true`: SMAA anti-aliasing |
+| `ease_off` | `true`: on a phone or tablet, SMAA and FSR rest while it is hot or saves its battery (`false` by default) |
 | `brightness`, `contrast`, `gamma`, `saturation` | the picture's colours in percent; 100 is the game's own |
 | `colour_aid` | `none`, or `protan`, `deutan`, `tritan` for eyes weak in red, green or blue; `colour_aid_strength` 0 to 100 |
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |

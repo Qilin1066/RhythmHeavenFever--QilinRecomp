@@ -330,6 +330,8 @@ std::string settings_text(const Settings& s) {
     line("# smaa: SMAA anti-aliasing (smooths jagged edges). fsr: AMD FSR 1 upscaling where the picture is shown");
     line("# larger than it's drawn (not at whole multiples), with its sharpening, 0 to 100.");
     line(std::string("smaa = ") + b(s.smaa));
+    line("# ease_off: on a phone or tablet, SMAA and FSR rest while it is hot or saves its battery");
+    line(std::string("ease_off = ") + b(s.ease_off));
     line(std::string("fsr = ") + b(s.fsr));
     line("sharpness = " + std::to_string(s.sharpness));
     line("# plain, or crt: a CRT television's raster lines and phosphor stripes (best at whole multiples or a large window).");
@@ -677,6 +679,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.smooth);
         } else if (section == "display" && key == "smaa") {
             boolean(s.smaa);
+        } else if (section == "display" && key == "ease_off") {
+            boolean(s.ease_off);
         } else if (section == "display" && key == "fsr") {
             boolean(s.fsr);
         } else if (section == "display" && key == "sharpness") {

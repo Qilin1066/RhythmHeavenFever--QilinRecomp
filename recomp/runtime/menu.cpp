@@ -1289,6 +1289,9 @@ void Menu::display_page() {
     ImGui::TextDisabled(!gx::fsr_available()              ? "(this graphics device has no compute shaders)"
                         : s.scaling == Scaling::integer ? "(not at whole multiples)"
                                                         : "(where the picture is shown larger than it's drawn)");
+#if defined(QILIN_ANDROID) || defined(QILIN_IOS)
+    ImGui::Checkbox("Rest both while the device is hot or saves its battery", &s.ease_off);
+#endif
     if (s.fsr) {
         int sharp = int(s.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.sharpness = uint32_t(sharp);

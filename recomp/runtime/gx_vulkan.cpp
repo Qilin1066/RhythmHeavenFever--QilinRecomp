@@ -4095,8 +4095,8 @@ bool fsr_runs(const Settings& s, uint32_t w, uint32_t h, const VkRect2D& r) {
 Shown post_pass(Frame& f, VkCommandBuffer cb, const VkRect2D& r) {
     const Settings& s = settings();
     const uint32_t w = g.last_w, h = g.last_h;
-    // (A hot phone, or one saving its battery, does the game's own work only.)
-    const bool sparing = phone::sparing();
+    // (A hot phone, or one saving its battery, does the game's own work only, if the player wants that.)
+    const bool sparing = s.ease_off && phone::sparing();
     bool smaa = s.smaa && !g_no_smaa && !sparing, fsr = fsr_runs(s, w, h, r) && !g_no_fsr && !sparing;
     // Their images first, before anything is recorded into them: a pass without room is left out.
     if ((smaa || fsr) && !post_image(g_post.input, w, h, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {

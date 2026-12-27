@@ -27,7 +27,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - PNG textures load faster, and screenshots and saved textures are smaller files.
 - A screenshot that finds no graphics memory is left out with a message. It ended the game.
 - Android: the buttons on the screen can be moved ("Move the buttons" on the start screen), "Feel each press" ticks at each press, and the phone itself can rumble while no controller plays (Controls page).
-- Android, iPad: SMAA and FSR rest while the device is hot; on Android while it saves its battery too.
+- Android, iPad: SMAA and FSR can rest while the device is hot; on Android while it saves its battery too (Display page, off until you turn it on).
 - docs/troubleshooting.md: what the launcher and the game say when something is wrong, and what helps.
 
 ## [0.24.0] - 2026-12-27
