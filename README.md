@@ -53,7 +53,8 @@ Only these releases work: another region or revision is refused at once, with wh
 **Play**
 
 - **Controllers:** the keyboard or any SDL gamepad in place of the Wii Remote, every button rebound by pressing, with rumble at a strength of your choice.
-- **Sound:** volume, a choice of playback device, and muting while the game isn't in front.
+- **Sound:** volume, a key or button for sound off, mono, balance, a night mode, a choice of playback device, and muting while the game isn't in front.
+- **Colours:** brightness, contrast, gamma, saturation and an aid for colour-blind players.
 - **Settings menu:** in the game (F1 or Esc), pausing it, for every option above.
 - **Platforms:** Windows (with an installer too), Linux on x86-64 and ARM64 (Raspberry Pi 4 and 5 included), macOS on Apple silicon and Intel, and iPad or iPhone through the Mac download.
 
@@ -162,6 +163,8 @@ The Wii Remote is held upright. The menu's Controls page rebinds a button by pre
 | Home | Guide | H |
 | D-pad | d-pad or left stick | I, J, K, L, or the Up and Down arrows |
 
+If something goes wrong, [docs/troubleshooting.md](docs/troubleshooting.md) says what helps.
+
 A controller takes the lowest free Wii Remote at its first press and keeps it until it is unplugged, so a second controller plays Wii Remote 2 (Dual Play); as on a console, that first press only connects the remote, and the next press is the game's; rumble reaches each remote's controller. The keyboard and mouse play Wii Remote 1 with the first controller, or Wii Remote 2 with `keyboard_remote = 2` (the Controls page: Dual Play with the keyboard and one controller, which then takes Wii Remote 1).
 
 ### Saves and settings
@@ -181,13 +184,15 @@ The five latest previous copies of each save, and one a day for the week before 
 | `variable_refresh` | `true` for a G-Sync, FreeSync or VRR display |
 | `look` | `plain` or `crt` |
 | `smaa` | `true`: SMAA anti-aliasing |
+| `brightness`, `contrast`, `gamma`, `saturation` | the picture's colours in percent; 100 is the game's own |
+| `colour_aid` | `none`, or `protan`, `deutan`, `tritan` for eyes weak in red, green or blue; `colour_aid_strength` 0 to 100 |
 | `fsr` | `true`: AMD FSR 1 upscaling where the picture is shown larger than it's drawn (not at whole multiples); `sharpness` 0 to 100 |
 | `window_width`, `window_height`, `window_x`, `window_y`, `window_maximized` | the window as you last left it (`0` and `center`: the largest whole multiple that fits, in the middle) |
 | `menu_scale` | the settings menu's and the frame times' size, 75 to 200 percent |
 | `pause_unfocused` | `true`: the game stands still while another window has the focus |
 | `pause_asleep` | `true` (as it comes): the settings menu opens when the computer has slept |
 
-`[audio]` holds `volume` (0 to 100), `latency_ms` (55 ms on Windows by default, 10 ms elsewhere), `exclusive` (off by default, only available for the Windows default device), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play), `pause_on_disconnect` (`true`: the settings menu opens when a controller that plays is disconnected) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+`[audio]` holds `volume` (0 to 100), `muted`, `mono_output`, `balance` (-100 to 100), `night_mode`, `latency_ms` (55 ms on Windows by default, 10 ms elsewhere), `exclusive` (off by default, only available for the Windows default device), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `phone_rumble` (Android: the phone's own motor), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play), `pause_on_disconnect` (`true`: the settings menu opens when a controller that plays is disconnected) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
 
 ### Installing texture packs
 
@@ -307,6 +312,7 @@ Keep `DIR` out of the repository: its pictures come from the game.
 | `tools/install/` | The Windows installer behind `install.cmd` |
 | `tools/player-kit/` | The downloads: the launcher (`launcher/`, copied unchanged from Toy Commander's), the Android app and its Windows setup (`android/`, `android-builder/`, from Mario Kart: Double Dash!! QilinRecomp's), the packaging scripts and their checks |
 | `third_party/rhf/` | The Rhythm Heaven Fever decomp's symbols and splits (CC0) |
+| `docs/troubleshooting.md` | What the launcher and the game say when something is wrong, and what helps |
 | `docs/` | Roadmap and design targets, prior art, analysis and status notes |
 
 ## Versions and changes

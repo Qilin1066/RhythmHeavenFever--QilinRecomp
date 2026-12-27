@@ -11,6 +11,25 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
+- A key or button of your choice turns the sound off and on in the game (Controls page); the volume stays as it is.
+- Sound: one channel for both ears (mono), the balance between left and right, and a night mode for playing quietly. None of them makes the sound later.
+- At a volume under 100 % quiet sound is rounded to the nearest step. It was always cut off downwards, a slight distortion.
+- Colours (Display page): brightness, contrast, gamma, saturation, and an aid for colour-blind players. Left alone, the picture is exactly the game's.
+- "Light", "Balanced" and "Best" set the picture in one press, "Least delay" the shortest sound delay.
+- "Test the controllers" (Controls page) shows what each controller sends, and its battery.
+- The frame times (F3) show the graphics card's time for a frame, and what holds the frame rate back when it is low.
+- A very short rumble, over before the game's window looked again, is felt too.
+- The window closes at once when you quit; what is left to save is saved behind it.
+- The settings menu no longer draws all the time while nothing in it changes: less work for the graphics card, less heat.
+- The graphics driver's large cache is no longer written to the disk while you play, only in the menu and when you quit, and has the menu's and the anti-aliasing's work in it too.
+- SMAA and FSR give their graphics memory back when you turn them off.
+- PNG textures load faster, and screenshots and saved textures are smaller files.
+- A screenshot that finds no graphics memory is left out with a message. It ended the game.
+- Android: the buttons on the screen can be moved ("Move the buttons" on the start screen), "Feel each press" ticks at each press, and the phone itself can rumble while no controller plays (Controls page).
+- Android, iPad: SMAA and FSR rest while the device is hot; on Android while it saves its battery too.
+- docs/troubleshooting.md: what the launcher and the game say when something is wrong, and what helps.
+
 ## [0.24.0] - 2026-12-27
 
 - The game no longer stops with an error on the game selection screen when a medal appears (issue #15).
