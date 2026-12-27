@@ -1,0 +1,7 @@
+// The player's own colours (picture_colours.hpp's colours_of): the last thing done to the picture, in the pass that
+// draws it into the window. Only in the shaders made with GRADED: the others are as they were without it.
+// `red`, `green`, `blue`: each result's share of the three, and what is added; `power`: 1 / gamma.
+vec3 graded(vec3 c, vec4 red, vec4 green, vec4 blue, float power) {
+    const vec4 from = vec4(c, 1.0);
+    return pow(clamp(vec3(dot(red, from), dot(green, from), dot(blue, from)), 0.0, 1.0), vec3(power));
+}

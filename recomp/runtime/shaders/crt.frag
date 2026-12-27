@@ -1,4 +1,8 @@
 #version 450
+#ifdef GRADED
+#extension GL_GOOGLE_include_directive : require
+#include "grade.glsl"
+#endif
 // The CRT look (settings: look = crt), as the other Qilin recomps have it: the
 // console's raster lines drawn as beams with darker gaps between them, and an
 // aperture grille's red, green and blue stripes down the screen, one window
@@ -16,6 +20,10 @@ layout(push_constant) uniform Push {
     float lines;      // the console's raster lines in the picture
     float scanlines;  // 0-1: how dark the gaps are
     float mask;       // 0-1: the stripes' strength
+#ifdef GRADED
+    layout(offset = 32) vec4 red, green, blue;
+    float power;
+#endif
 } push;
 
 layout(location = 0) in vec2 uv;
@@ -50,4 +58,7 @@ void main() {
     light *= grille * (3.0 / (1.0 + 2.0 * dim));  // the stripes keep the average brightness
 
     colour = vec4(pow(clamp(light, 0.0, 1.0), vec3(1.0 / 2.4)), 1.0);
+#ifdef GRADED
+    colour.rgb = graded(colour.rgb, push.red, push.green, push.blue, push.power);
+#endif
 }

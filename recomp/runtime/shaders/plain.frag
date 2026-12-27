@@ -1,4 +1,8 @@
 #version 450
+#ifdef GRADED
+#extension GL_GOOGLE_include_directive : require
+#include "grade.glsl"
+#endif
 // The picture shown smaller than it was drawn (an internal resolution above the window's). The
 // window's own bilinear copy reads four of the picture's pixels for each of the window's and skips
 // the rest, so edges stayed jagged and shimmered as they moved. Here each window pixel takes the
@@ -7,6 +11,10 @@
 layout(set = 0, binding = 0) uniform sampler2D frame;
 layout(push_constant) uniform Push {
     vec2 uv_scale;  // the picture's part of the frame image (it is larger)
+#ifdef GRADED
+    layout(offset = 32) vec4 red, green, blue;
+    float power;
+#endif
 } push;
 
 layout(location = 0) in vec2 uv;
@@ -29,4 +37,7 @@ void main() {
             sum += pow(textureLod(frame, at / whole, 0.0).rgb, vec3(2.2));
         }
     colour = vec4(pow(sum / float(n.x * n.y), vec3(1.0 / 2.2)), 1.0);
+#ifdef GRADED
+    colour.rgb = graded(colour.rgb, push.red, push.green, push.blue, push.power);
+#endif
 }
