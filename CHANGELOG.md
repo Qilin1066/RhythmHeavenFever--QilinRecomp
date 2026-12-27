@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Load PNG images with short repeating patterns faster.
 - PNG texture packs and dumps work in long Windows paths.
 - An interrupted save restoration can finish after its staged file has been moved.
 - The option to ease off can respond to Low Power Mode on iPad.
