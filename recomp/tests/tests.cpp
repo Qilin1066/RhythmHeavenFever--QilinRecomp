@@ -1373,6 +1373,60 @@ void test_cfg_table_bounds() {
         const Function* f = cfg_function(cfg, 0x80003260);
         CHECK(f && (skipped ? f->jtabs.empty() : f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2));
     }
+    // A loop whose compiler keeps the index twice: r24 goes by 1 and is compared, r19 goes by 4 and is the
+    // table's. Found when the two go together from the same start, up or down; not otherwise.
+    struct Stepped {
+        const char* what;
+        std::vector<std::pair<uint32_t, uint32_t>> changed;
+        bool found;
+    };
+    const uint32_t slwi = 0x5713103A;  // slwi r19,r24,2
+    const std::vector<Stepped> cases = {
+        {"up from 0", {}, true},
+        {"by 8", {{0x80003294, 0x3A730008}}, false},
+        {"down, the one made of the other", {{0x80003260, Program::li(24, 5)}, {0x80003264, slwi}, {0x80003290, 0x3B18FFFF}, {0x80003294, 0x3A73FFFC}}, true},
+        {"one up, one down", {{0x80003260, Program::li(24, 5)}, {0x80003264, slwi}, {0x80003294, 0x3A73FFFC}}, false},
+        {"made of a third register", {{0x80003264, 0x56F3103A}}, false},  // slwi r19,r23,2
+        {"not from 0", {{0x80003264, Program::li(19, 4)}}, false},
+        {"written in a case too", {{0x80003284, Program::li(24, 0)}}, false},
+        {"entered from before its start", {{0x8000325C, Program::bc(0x8000325C, 12, 6, 0x80003268)}}, false},
+        {"a pointer to a case elsewhere", {{0x80005060, 0x80003284}}, false},
+    };
+    for (const Stepped& c : cases) {
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003258);
+        p.word(0x80003258, 0x2C850000);          // cmpwi cr1,r5,0
+        p.word(0x8000325C, 0x60000000);
+        p.word(0x80003260, Program::li(24, 0));
+        p.word(0x80003264, Program::li(19, 0));
+        p.word(0x80003268, 0x28180001);          // cmplwi r24,1 (the loop's head)
+        p.word(0x8000326C, Program::bc(0x8000326C, 12, 1, 0x80003290));  // bgt, past the switch
+        p.word(0x80003270, 0x3C608000);          // lis r3,0x8000
+        p.word(0x80003274, 0x38635040);          // addi r3,r3,0x5040
+        p.word(0x80003278, 0x7C63982E);          // lwzx r3,r3,r19
+        p.word(0x8000327C, 0x7C6903A6);          // mtctr r3
+        p.word(0x80003280, 0x4E800420);          // bctr
+        p.word(0x80003284, Program::li(5, 0));
+        p.word(0x80003288, Program::bc(0x80003288, 20, 0, 0x80003290));
+        p.word(0x8000328C, Program::li(5, 1));
+        p.word(0x80003290, 0x3B180001);          // addi r24,r24,1
+        p.word(0x80003294, 0x3A730004);          // addi r19,r19,4
+        p.word(0x80003298, 0x2C180007);          // cmpwi r24,7
+        p.word(0x8000329C, Program::bc(0x8000329C, 12, 0, 0x80003268));  // blt, to the loop's head
+        p.word(0x800032A0, 0x4E800020);
+        p.word(0x80005040, 0x80003284);
+        p.word(0x80005044, 0x8000328C);
+        for (const auto& [address, word] : c.changed) p.word(address, word);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003258);
+        const bool right = f && (c.found ? f->jtabs.size() == 1 && f->jtabs[0].proven && f->jtabs[0].entries.size() == 2 : f->jtabs.empty());
+        if (!right) std::printf("a stepped index: %s\n", c.what);
+        CHECK(right);
+    }
 }
 
 void test_cfg_nop_padding() {

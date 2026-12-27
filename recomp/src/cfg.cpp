@@ -6,6 +6,7 @@
 #include <ranges>
 #include <set>
 #include <tuple>
+#include <utility>
 
 namespace qilin {
 
@@ -314,6 +315,70 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         }
         return found;
     };
+    // A switch in a loop whose index the compiler made step by itself: the table is indexed by rB, which goes
+    // by 4 a turn, and the bound is checked on another register, rI, which goes by 1. rB is 4 * rI at the
+    // switch when: the last writes of rB and rI above it set both to 0, or rB to rI << 2; every branch that comes
+    // into the code between there and the loop's last branch back starts in it; in it each is written once, one
+    // step, the two steps on one line; no call is in it, unless both registers live through calls; and no data
+    // but this table points into it. Whether that is so for rB and rI.
+    auto steps_with = [&](unsigned rb, unsigned ri, uint32_t table) {
+        if (rb == ri || rb < 3 || ri < 3 || rb == 13 || ri == 13) return false;
+        const auto is_call = [&](uint32_t p) {
+            return insn(p).valid() && (ppc::spec(insn(p).op).flags & ppc::kLk) && insn(p).lk() && !not_calls_.contains(p);
+        };
+        // No branch leaves or joins between the instructions x and y.
+        const auto one_line = [&](uint32_t x, uint32_t y) {
+            for (uint32_t p = std::min(x, y); p < std::max(x, y); p += 4) {
+                const Insn in = insn(p);
+                if (!in.valid() || ends_straight_line(in) || in.op == Op::bc || in.op == Op::bclr || in.op == Op::bcctr || is_call(p) ||
+                    branches_to.contains(p + 4))
+                    return false;
+            }
+            return true;
+        };
+        const auto adds = [&](uint32_t p, unsigned r, unsigned from, int32_t by) {
+            const Insn in = insn(p);
+            return in.op == Op::addi && in.rd() == r && in.ra() == from && in.simm() == by;
+        };
+        std::optional<uint32_t> set_b, set_i;
+        for (uint32_t p = start; p < at; p += 4) {
+            if (!insn(p).valid()) return false;
+            if (writes_gpr(insn(p), rb, not_calls_.contains(p))) set_b = p;
+            if (writes_gpr(insn(p), ri, not_calls_.contains(p))) set_i = p;
+        }
+        if (!set_b || !set_i) return false;
+        const Insn b = insn(*set_b);
+        const bool shifted = b.op == Op::rlwinm && b.ra() == rb && b.rd() == ri && b.rb() == 2 && b.mb() == 0 && b.me() == 29 && *set_i < *set_b;
+        if (!shifted && !(adds(*set_b, rb, 0, 0) && adds(*set_i, ri, 0, 0) && one_line(*set_b, *set_i))) return false;
+        const uint32_t first = shifted ? *set_b : std::min(*set_b, *set_i), head = std::max(*set_b, *set_i) + 4;
+        uint32_t end = at;
+        for (bool grew = true; grew;) {
+            grew = false;
+            for (auto it = branches_to.lower_bound(head); it != branches_to.end() && it->first <= end; ++it)
+                for (const uint32_t from : it->second) {
+                    if (from < first) return false;  // comes in past the first values
+                    if (from > end) end = from, grew = true;
+                }
+        }
+        std::optional<uint32_t> step_b, step_i;
+        for (uint32_t p = head; p <= end; p += 4) {
+            if (!insn(p).valid() || (is_call(p) && (rb < 14 || ri < 14))) return false;
+            if (writes_gpr(insn(p), rb, not_calls_.contains(p)) && std::exchange(step_b, p)) return false;
+            if (writes_gpr(insn(p), ri, not_calls_.contains(p)) && std::exchange(step_i, p)) return false;
+        }
+        if (!step_b || !step_i || !one_line(*step_b, *step_i)) return false;
+        if (!(adds(*step_b, rb, rb, 4) && adds(*step_i, ri, ri, 1)) && !(adds(*step_b, rb, rb, -4) && adds(*step_i, ri, ri, -1))) return false;
+        for (const DolSection& s : dol_.sections) {
+            if (s.text) continue;
+            bool own = false;  // in this switch's table, which may well point there
+            for (uint32_t a = (s.address + 3) & ~3u; a + 4 <= s.address + s.size && dol_.mapped(a, 4); a += 4) {
+                const uint32_t v = dol_.u32(a);
+                own = a == table || (own && v >= start && v < bound && v % 4 == 0);
+                if (!own && v >= head && v <= end) return false;
+            }
+        }
+        return true;
+    };
     // mtctr rT, with nothing else writing CTR in between, and no branch into the line after it
     // (the bctr included): another path there brings a CTR from somewhere else.
     std::optional<uint32_t> mt;
@@ -360,13 +425,14 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         if (!data || data->text || table % 4) return false;
         // The index: slwi rB, rI, 2, or clrlslwi rB, rI, n, 2 (rlwinm rB, rI, 2, n - 2, 29),
         // which keeps the index below 2^(32 - n) by itself (a switch on a byte).
+        // Or no such line above it: an index that steps by 4 in a loop (steps_with).
         const auto shift_def = def_of(index_r, *lw);
-        if (!shift_def) return false;
-        const Insn shift = insn(*shift_def);
-        if (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() > 29 || shift.me() != 29) return false;
-        const unsigned index = shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
+        const Insn shift = insn(shift_def.value_or(*lw));
+        const bool stepped = !shift_def;
+        if (!stepped && (shift.op != Op::rlwinm || shift.rb() != 2 || shift.mb() > 29 || shift.me() != 29)) return false;
+        unsigned index = stepped ? 0u : shift.rd();  // rlwinm rA, rS, ...: rS is in the rD field
         std::optional<uint32_t> mask_count;
-        if (shift.mb() > 0 && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
+        if (!stepped && shift.mb() > 0 && 30 - shift.mb() <= 10) mask_count = 1u << (30 - shift.mb());
 
         // The bound: cmplwi crN, rI, N, then a conditional branch out of the
         // straight line, bgt crN (index > N) or bge crN (index >= N), with
@@ -382,6 +448,11 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         }
         const auto on_line = [&](uint32_t a) { return std::ranges::find(line, a) != line.end(); };
         const auto index_kept = [&](uint32_t c) {  // rI unchanged between the compare at c and the shift
+            if (stepped) {  // (or the load)
+                for (uint32_t q = c + 4; q < *lw; q += 4)
+                    if (writes_gpr(insn(q), index_r, not_calls_.contains(q)) || writes_gpr(insn(q), index, not_calls_.contains(q))) return false;
+                return c < *lw;
+            }
             if (!on_line(*shift_def)) return false;
             const uint32_t from = std::min(c, *shift_def) + 4, to = std::max(c, *shift_def);
             for (uint32_t q = from; q < to; q += 4)
@@ -391,7 +462,9 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
         std::optional<uint32_t> count;
         for (size_t k = 0; k < line.size() && !count; ++k) {
             const Insn cmp = insn(line[k]);
-            if (cmp.op != Op::cmpli || cmp.ra() != index || !index_kept(line[k])) continue;
+            if (cmp.op != Op::cmpli) continue;
+            if (stepped) index = cmp.ra();
+            if (cmp.ra() != index || !index_kept(line[k]) || (stepped && !steps_with(index_r, index, table))) continue;
             const unsigned crf = cmp.crfd();
             // A branch after the compare that tests crN before anything rewrites it.
             for (size_t j = k; j-- > 0;) {
@@ -405,6 +478,7 @@ bool Cfg::resolve_table(uint32_t start, uint32_t bound, uint32_t at, JumpTable& 
                 if (writes_cr_field(in, crf)) break;
             }
         }
+        if (stepped && !count) return false;
         if (count && mask_count) count = std::min(*count, *mask_count);
         JumpTable t;
         t.at = at;
