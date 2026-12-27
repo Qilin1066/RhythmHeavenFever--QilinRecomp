@@ -20,6 +20,25 @@ namespace qilin::rt::gx {
 
 namespace {
 
+bool valid_png_path(const std::filesystem::path& file) {
+    return !file.empty() && file.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+
+std::filesystem::path png_path(const std::filesystem::path& file) {
+#if defined(_WIN32)
+    const auto& name = file.native();
+    if (name.starts_with(L"\\\\?\\") || name.starts_with(L"\\\\.\\")) return file;
+    std::error_code ec;
+    auto absolute = std::filesystem::absolute(file, ec).lexically_normal().make_preferred();
+    if (ec || absolute.native().size() < 248) return file;
+    const auto& full = absolute.native();
+    if (full.starts_with(L"\\\\")) return L"\\\\?\\UNC\\" + full.substr(2);
+    return L"\\\\?\\" + full;
+#else
+    return file;
+#endif
+}
+
 using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
 bool encode_png(uint32_t width, uint32_t height, const uint32_t* rgba, std::FILE* staged, std::string& error) {
     std::vector<uint8_t> png;
@@ -36,16 +55,19 @@ bool encode_png(uint32_t width, uint32_t height, const uint32_t* rgba, std::FILE
 }  // namespace
 
 bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+    if (!valid_png_path(file)) return error = "Invalid PNG destination path", false;
     if (width == 0 || height == 0 || width > 16384 || height > 16384) return error = "an empty or too large picture", false;
     if (!rgba) return error = "missing picture pixels", false;
     error.clear();
-    const bool ok = qilin::host::replace_capture(file, [&](std::FILE* staged) { return encode_png(width, height, rgba, staged, error); });
+    const bool ok = qilin::host::replace_capture(png_path(file), [&](std::FILE* staged) { return encode_png(width, height, rgba, staged, error); });
     if (!ok && error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return ok;
 }
 
 
-NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+NewPng save_new_png(const std::filesystem::path& requested, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error) {
+    if (!valid_png_path(requested)) return error = "Invalid PNG destination path", NewPng::failed;
+    const auto file = png_path(requested);
     const auto existing = [&]() -> std::optional<NewPng> {
         std::error_code ec;
         const auto status = std::filesystem::symlink_status(file, ec);
@@ -74,14 +96,17 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
     if (error.empty()) error = "Could not publish PNG: " + qilin::utf8_path(file);
     return NewPng::failed;
 }
-bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba,
+bool load_png(const std::filesystem::path& requested, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba,
               std::string& error) {
+    if (!valid_png_path(requested)) return error = "Invalid PNG source path", false;
+    const auto file = png_path(requested);
     std::error_code file_error;
     if (!std::filesystem::is_regular_file(file, file_error))
         return error = "Cannot read PNG file: " + qilin::utf8_path(file), false;
     const std::unique_ptr<SDL_IOStream, decltype(&SDL_CloseIO)> stream(SDL_IOFromFile(qilin::utf8_path(file).c_str(), "rb"), SDL_CloseIO);
     if (!stream) return error = SDL_GetError(), false;
     const auto size = SDL_GetIOSize(stream.get());
+    if (size > std::numeric_limits<int32_t>::max()) return error = "PNG file is larger than 2 GB", false;
     if (size < 24) return error = "invalid PNG file", false;
     uint8_t header[24];
     constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};

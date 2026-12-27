@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- PNG texture packs and dumps work in long Windows paths.
+- An interrupted save restoration can finish after its staged file has been moved.
+- The option to ease off can respond to Low Power Mode on iPad.
+
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
 - A key or button of your choice turns the sound off and on in the game (Controls page); the volume stays as it is.
 - Sound: one channel for both ears (mono), the balance between left and right, and a night mode for playing quietly. None of them makes the sound later.

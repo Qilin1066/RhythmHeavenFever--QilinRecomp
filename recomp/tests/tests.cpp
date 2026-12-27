@@ -1339,6 +1339,45 @@ void test_cfg_table_bounds() {
         const Function* f = cfg_function(cfg, 0x80003260);
         CHECK(f && f->jtabs.empty() && std::ranges::find(f->itails, 0x80003284u) != f->itails.end());
     }
+    // The table's upper half set once above several paths, one of which uses the register for another address and
+    // leaves: found, unless a path that skips the lis comes to the switch too, or that other path goes on into it.
+    for (const int way : {0, 1, 2}) {
+        using P = Program;
+        constexpr uint32_t blr = 0x4E800020u, bctr = 0x4E800420u;
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x3CA08001);
+        p.word(0x80003264, way == 1 ? P::bc(0x80003264, 12, 6, 0x8000327C) : 0x60000000u);
+        p.word(0x80003268, 0x3CA08000);
+        p.word(0x8000326C, P::bc(0x8000326C, 12, 2, 0x8000327C));
+        p.word(0x80003270, 0x3CA08002);
+        p.word(0x80003274, way == 2 ? P::bc(0x80003274, 20, 0, 0x8000327C) : blr);
+        p.word(0x80003278, 0x60000000);
+        p.word(0x8000327C, 0x28030001);
+        p.word(0x80003280, P::bc(0x80003280, 12, 1, 0x800032A8));
+        p.word(0x80003284, 0x5460103A);
+        p.word(0x80003288, 0x38855040);
+        p.word(0x8000328C, 0x7C04002E);
+        p.word(0x80003290, 0x7C0903A6);
+        p.word(0x80003294, bctr);
+        p.word(0x80003298, P::li(3, 0));
+        p.word(0x8000329C, P::bc(0x8000329C, 20, 0, 0x800032A8));
+        p.word(0x800032A0, P::li(3, 1));
+        p.word(0x800032A4, 0x60000000);
+        p.word(0x800032A8, 0x2C060000);
+        p.word(0x800032AC, P::bc(0x800032AC, 12, 0, 0x8000327C));
+        p.word(0x800032B0, blr);
+        p.word(0x80005040, 0x80003298);
+        p.word(0x80005044, 0x800032A0);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && (way != 0 ? f->jtabs.empty() : f->jtabs.size() == 1 && f->jtabs[0].proven &&
+            f->jtabs[0].entries == (std::vector<uint32_t>{0x80003298, 0x800032A0})));
+    }
     // A loop around a switch whose table's upper half was set before it, in a register that held another address
     // until then: found, unless a path that skips the lis comes to the loop too.
     for (const bool skipped : {false, true}) {
