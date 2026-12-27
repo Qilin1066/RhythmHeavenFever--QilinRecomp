@@ -74,3 +74,8 @@ It can be built now.	Es kann jetzt gebaut werden.	Il peut maintenant être compi
 Your saves are still here.	Deine Spielstände sind noch da.	Vos parties sont toujours là.	Tus partidas siguen aquí.	I tuoi salvataggi sono ancora qui.
 sys/boot.bin can't be read.	sys/boot.bin lässt sich nicht lesen.	sys/boot.bin est illisible.	No se puede leer sys/boot.bin.	Impossibile leggere sys/boot.bin.
 sys/boot.bin is too short.	sys/boot.bin ist zu kurz.	sys/boot.bin est trop court.	sys/boot.bin es demasiado corto.	sys/boot.bin è troppo corto.
+Move the buttons	Tasten verschieben	Déplacer les boutons	Mover los botones	Sposta i pulsanti
+Feel each press	Jeden Druck spüren	Sentir chaque pression	Sentir cada pulsación	Senti ogni pressione
+Drag the buttons to where your thumbs are.	Zieh die Tasten dorthin, wo deine Daumen sind.	Faites glisser les boutons là où sont vos pouces.	Arrastra los botones a donde están tus pulgares.	Trascina i pulsanti dove sono i tuoi pollici.
+Done	Fertig	Terminé	Listo	Fatto
+Back to their places	Zurück an ihre Plätze	Les remettre en place	Devolverlos a su sitio	Rimettili al loro posto

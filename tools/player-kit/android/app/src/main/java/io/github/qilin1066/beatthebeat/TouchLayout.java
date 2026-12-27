@@ -51,6 +51,11 @@ final class TouchLayout {
     private static final float THUMB = 24;  // dp: the least radius
     private final float density, left, top, right, bottom, width, height;
     TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, int size) {
+        this(width,height,density,left,top,right,bottom,size,"");
+    }
+    // moved: where the player put the buttons (places()). Used where all of them fit so (not in a window of quite
+    // another shape: the buttons are where they were designed then).
+    TouchLayout(float width, float height, float density, float left, float top, float right, float bottom, int size, String moved) {
         this.width = width; this.height = height; this.density = density;
         this.left = left; this.top = top; this.right = right; this.bottom = bottom;
         float chosen = Math.max(SMALLEST,Math.min(LARGEST,size))/100f;
@@ -63,7 +68,8 @@ final class TouchLayout {
                 if (placed == null && fits(tried)) placed = tried;
             }
         }
-        buttons = placed != null ? placed : place(0,false);
+        Button[] own = moved(placed != null ? placed : place(0,false), moved);
+        buttons = own != null ? own : placed != null ? placed : place(0,false);
         a = buttons[0]; b = buttons[1]; both = buttons[2];
     }
     // The buttons with none under `least` in radius; narrow: -, HOME and + above the arrows, not in the middle.
@@ -87,6 +93,44 @@ final class TouchLayout {
             new Button("HOME", HOME, mid, row, small),
             new Button("+", PLUS, mid+apart, row, small)
         };
+    }
+    // `designed` with the places of `moved`, or null if there are none or they don't fit here.
+    private Button[] moved(Button[] designed, String moved) {
+        if (moved == null || moved.isEmpty()) return null;
+        Button[] out = designed.clone();
+        try {
+            for (String one : moved.split(";")) {
+                String[] part = one.split(":");
+                int code = Integer.parseInt(part[0]);
+                float x = left+(width-left-right)*Integer.parseInt(part[1])/10000f, y = top+(height-top-bottom)*Integer.parseInt(part[2])/10000f;
+                for (int i = 0; i < out.length; ++i)
+                    if (out[i].code == code) out[i] = new Button(out[i].label,code,x,y,out[i].radius);
+            }
+        } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
+            return null;
+        }
+        return fits(out) ? out : null;
+    }
+    // Where the buttons are, for the next layout's `moved`: in ten thousandths of the safe area.
+    String places() {
+        StringBuilder out = new StringBuilder();
+        for (Button b : buttons)
+            out.append(out.length() > 0 ? ";" : "").append(b.code).append(':').append(Math.round((b.x-left)*10000/(width-left-right)))
+                .append(':').append(Math.round((b.y-top)*10000/(height-top-bottom)));
+        return out.toString();
+    }
+    // The button at x, y, or -1; and that one put elsewhere, if it is clear of the others and of Settings there.
+    int at(float x, float y) {
+        for (int i = buttons.length-1; i >= 0; --i) if (buttons[i].contains(x,y)) return i;
+        return -1;
+    }
+    boolean put(int which, float x, float y) {
+        Button was = buttons[which];
+        buttons[which] = new Button(was.label,was.code,Math.max(left+was.radius,Math.min(width-right-was.radius,x)),
+            Math.max(top+was.radius,Math.min(height-bottom-was.radius,y)),was.radius);
+        if (fits(buttons)) return true;
+        buttons[which] = was;
+        return false;
     }
     // Whether all are in the safe area, apart from each other and clear of GameActivity's Settings button
     // (96 x 48 dp, 8 dp down and 12 dp in from the top right).

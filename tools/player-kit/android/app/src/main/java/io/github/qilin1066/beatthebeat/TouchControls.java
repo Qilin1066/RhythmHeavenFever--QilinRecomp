@@ -23,8 +23,14 @@ final class TouchControls extends View {
     private boolean menu;
     // A controller is in use: nothing is drawn over the picture until the next touch.
     private boolean idle;
-    TouchControls(Context context, boolean enabled, int size, int opacity) {
-        super(context); this.enabled=enabled; this.size=size; this.opacity=opacity;
+    private final String places;  // where the player put the buttons (TouchLayout.places)
+    private final boolean feel;   // a short tick of the phone at each press
+    // The buttons being put elsewhere (TouchLayoutActivity), the one under the finger, and what a finger's drag began with.
+    private final boolean moving;
+    private int dragged = -1;
+    private float grabX, grabY;
+    TouchControls(Context context, boolean enabled, int size, int opacity, String places, boolean feel, boolean moving) {
+        super(context); this.enabled=enabled; this.size=size; this.opacity=opacity; this.places=places; this.feel=feel; this.moving=moving;
         setContentDescription("Wii Remote buttons for the game");
         setFocusable(false);
         setVisibility(enabled ? VISIBLE : INVISIBLE);
@@ -32,7 +38,7 @@ final class TouchControls extends View {
     private void rebuild() {
         release();
         if (getWidth() <= 0 || getHeight() <= 0) return;
-        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size);
+        layout = new TouchLayout(getWidth(),getHeight(),getResources().getDisplayMetrics().density,safe.left,safe.top,safe.right,safe.bottom,size,places);
         layout.mode(enabled,menu);
     }
     // A controller in use: the overlay steps aside, unless a finger is on it now.
@@ -47,7 +53,24 @@ final class TouchControls extends View {
         rebuild(); return super.onApplyWindowInsets(insets);
     }
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) { super.onSizeChanged(w,h,oldw,oldh); rebuild(); }
-    void release() { if (layout != null) layout.clear(); GameActivity.nativeTouch(0); invalidate(); }
+    void release() { if (layout != null) layout.clear(); if (!moving) GameActivity.nativeTouch(0); invalidate(); }
+    // Where the buttons are now (TouchLayoutActivity keeps it).
+    String places() { return layout == null ? places : layout.places(); }
+    // A finger puts a button elsewhere: it follows where there is room, and stays at the last such place.
+    private boolean move(MotionEvent event) {
+        float x=event.getX(), y=event.getY();
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                dragged=layout.at(x,y);
+                if (dragged >= 0) { grabX=layout.buttons[dragged].x-x; grabY=layout.buttons[dragged].y-y; }
+                break;
+            case MotionEvent.ACTION_MOVE: if (dragged >= 0) layout.put(dragged,x+grabX,y+grabY); break;
+            case MotionEvent.ACTION_UP: performClick(); dragged=-1; break;
+            case MotionEvent.ACTION_CANCEL: dragged=-1; break;
+            default: break;
+        }
+        invalidate(); return true;
+    }
     // The settings menu open or not (GameActivity asks the game 30 times a second).
     void setMenu(boolean open) {
         if (menu == open) return;
@@ -59,6 +82,8 @@ final class TouchControls extends View {
     }
     @Override public boolean onTouchEvent(MotionEvent event) {
         if (layout == null) return false;
+        if (moving) return move(event);
+        int before=layout.held;
         int action=event.getActionMasked(), at=event.getActionIndex();
         if (idle && action == MotionEvent.ACTION_DOWN) { idle=false; invalidate(); }  // (and the touch is taken as ever)
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -70,7 +95,10 @@ final class TouchControls extends View {
             layout.up(event.getPointerId(at));
             if (action == MotionEvent.ACTION_UP) performClick();
         } else if (action == MotionEvent.ACTION_CANCEL) layout.clear();
-        GameActivity.nativeTouch(layout.held); invalidate(); return true;
+        GameActivity.nativeTouch(layout.held);
+        // (After the game has it: the tick never holds the press back.)
+        if (feel && (layout.held & ~before) != 0) performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+        invalidate(); return true;
     }
     @Override public boolean performClick() { super.performClick(); return true; }
     // The buttons' labels in the player's language, looked up once each.
@@ -91,7 +119,7 @@ final class TouchControls extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         if (layout == null || !enabled || layout.menu || idle) return;
-        for (TouchLayout.Button b : layout.buttons) button(canvas,b,(layout.held & b.code) == b.code);
+        for (TouchLayout.Button b : layout.buttons) button(canvas,b,moving ? dragged >= 0 && layout.buttons[dragged] == b : (layout.held & b.code) == b.code);
     }
     @Override protected void onDetachedFromWindow() { release(); super.onDetachedFromWindow(); }
 }

@@ -20,6 +20,9 @@
         <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:process="${qilinGameProcess}"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+        <activity android:name=".TouchLayoutActivity" android:exported="false" android:screenOrientation="sensorLandscape"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
         <!-- OSRestart: starts the game again once its process has ended (RestartActivity.java). -->
         <activity android:name=".RestartActivity" android:exported="false" android:process=":restart"
             android:excludeFromRecents="true" android:noHistory="true"

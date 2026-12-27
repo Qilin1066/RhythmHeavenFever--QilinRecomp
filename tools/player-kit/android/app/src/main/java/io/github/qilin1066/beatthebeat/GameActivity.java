@@ -37,6 +37,15 @@ public final class GameActivity extends SDLActivity {
     static native void nativeResumed(boolean resumed);
     static native int nativeUiState();
     static native void nativeSettings();
+    // Whether the phone saves its battery: the picture's extra passes rest then (phone.hpp).
+    static native void nativeSaving(boolean saving);
+    private final android.content.BroadcastReceiver saver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, android.content.Intent intent) { tellSaving(); }
+    };
+    private void tellSaving() {
+        android.os.PowerManager power = getSystemService(android.os.PowerManager.class);
+        nativeSaving(power != null && power.isPowerSaveMode());
+    }
     // Set on the intent RestartActivity starts the game with (OSRestart).
     static final String RESTARTED = "qilin.restarted";
     // OSRestart asked this many times in a row, each within a few seconds of the start before:
@@ -83,7 +92,8 @@ public final class GameActivity extends SDLActivity {
         android.content.SharedPreferences chosen = getSharedPreferences("controls", MODE_PRIVATE);
         boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
-        controls = new TouchControls(this, enabled, chosen.getInt("size", 100), chosen.getInt("opacity", 100));
+        controls = new TouchControls(this, enabled, chosen.getInt("size", 100), chosen.getInt("opacity", 100),
+            chosen.getString("places", ""), chosen.getBoolean("feel", false), false);
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText(Say.it(this, "Settings")); settings.setAllCaps(false); settings.setTextSize(12);
@@ -131,11 +141,15 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onResume() {
         super.onResume();
-        if (controls != null) { nativeResumed(true); handler.post(refresh); }
+        if (controls != null) {
+            nativeResumed(true); handler.post(refresh);
+            tellSaving();
+            registerReceiver(saver, new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED));
+        }
     }
     @Override protected void onPause() {
         handler.removeCallbacks(refresh);
-        if (controls != null) { controls.release(); nativeResumed(false); }
+        if (controls != null) { controls.release(); nativeResumed(false); unregisterReceiver(saver); }
         super.onPause();
     }
     // The game's word (host.cpp): the pictures a second it shows, 0 for as many as the screen does. The screen's own rate

@@ -154,6 +154,11 @@ public final class LauncherActivity extends Activity {
         touch.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("touch", checked).apply());
         slider(view, preferences, "size", "Size of the buttons on the screen", TouchLayout.SMALLEST, TouchLayout.LARGEST);
         slider(view, preferences, "opacity", "How solid they are drawn", 20, 100);
+        Button move = new Button(this); move.setText(Say.it(this, "Move the buttons")); move.setAllCaps(false); view.addView(move);
+        move.setOnClickListener(v -> startActivity(new Intent(this, TouchLayoutActivity.class)));
+        CheckBox feel = new CheckBox(this); feel.setText(Say.it(this, "Feel each press"));
+        feel.setChecked(preferences.getBoolean("feel", false)); view.addView(feel);
+        feel.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("feel", checked).apply());
         Button help = new Button(this); help.setText(Say.it(this, "Controls & setup help")); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Beat the Beat",
             "Game: your own Rhythm Heaven Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise (the "

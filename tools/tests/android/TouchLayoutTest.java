@@ -82,6 +82,28 @@ public final class TouchLayoutTest {
         l=new TouchLayout(600,300,2,0,0,0,0,100);
         for (TouchLayout.Button x : l.buttons) for (TouchLayout.Button y : l.buttons) if (x != y)
             check(Math.hypot(x.x-y.x,x.y-y.y) > x.radius+y.radius, "a tiny window's buttons are apart");
+        // The player's own places: kept, used again at another size of screen, and never on top of each other.
+        l=new TouchLayout(2400,1080,3,0,0,0,0,100);
+        int bi=l.at(l.b.x,l.b.y);
+        check(bi == 1 && l.at(1200,540) == -1, "the button under a finger");
+        check(l.put(bi,l.b.x+150,l.buttons[bi].y-60) && l.buttons[bi].x > l.b.x, "B is moved");
+        float bx=l.buttons[bi].x;
+        check(!l.put(bi,l.a.x,l.a.y) && l.buttons[bi].x == bx, "not onto A: it stays where it was");
+        check(!l.put(5,2400,0), "nor under Settings");
+        check(l.put(4,-500,l.buttons[4].y) && l.buttons[4].x >= l.buttons[4].radius, "nor past the screen's side");
+        String places=l.places();
+        TouchLayout again=new TouchLayout(2400,1080,3,0,0,0,0,100,places);
+        check(Math.abs(again.b.x-bx) < 1 && again.places().equals(places), "the places are used at the next start");
+        TouchLayout larger=new TouchLayout(3200,1440,4,0,0,0,0,100,places);
+        check(Math.abs(larger.b.x-bx*4/3) < 2, "and in proportion on another screen");
+        TouchLayout designed=new TouchLayout(900,2000,2.5f,0,0,0,0,100), upright=new TouchLayout(900,2000,2.5f,0,0,0,0,100,places);
+        for (int i=0; i < upright.buttons.length; ++i) for (int j=0; j < i; ++j)
+            check(Math.hypot(upright.buttons[i].x-upright.buttons[j].x,upright.buttons[i].y-upright.buttons[j].y) > upright.buttons[i].radius+upright.buttons[j].radius,
+                  "where they don't fit, the buttons are as designed");
+        for (String bad : new String[] {"nonsense","1:2","2048:x:y",";;"}) {
+            TouchLayout plain=new TouchLayout(900,2000,2.5f,0,0,0,0,100,bad);
+            check(plain.a.x == designed.a.x && plain.b.y == designed.b.y, "places that don't read are left aside");
+        }
         System.out.println("Touch layout: " + checks + " checks passed");
     }
 }
