@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Retry failed or partial sound-queue refills, and keep each short read paired with its device read when logging charging-related audio diagnostics (#13).
 - Keep the charging-related audio report when the display or sound device also changes (#13). Tested with simulated timing. The affected laptop still needs a retest.
 - Load PNG images with short repeating patterns faster.
 - PNG texture packs and dumps work in long Windows paths.

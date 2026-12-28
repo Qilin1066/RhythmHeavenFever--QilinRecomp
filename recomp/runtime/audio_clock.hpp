@@ -46,6 +46,7 @@ public:
     // (timebase.cpp), which the game makes its sound by.
     After after_block(int queued, int target, double speed) {
         After a;
+        recovery_.queued_block(target, queued);
         if (!primed_) {
             if (queued < target) return a;
             primed_ = true, depth_ = queued, frames_ = 0;

@@ -3734,8 +3734,10 @@ void test_audio_queue_recovery() {
     CHECK(recovery.silence_needed(old_target, 0, incoming, false) == 0);
     CHECK(recovery.silence_needed(old_target, queued, incoming, true) == 0);
     CHECK(recovery.silence_needed(new_target, queued, incoming, true) == new_target - queued - incoming);
+    recovery.queued_block(new_target, new_target);
     CHECK(recovery.silence_needed(new_target, queued, incoming, true) == 0);
     CHECK(recovery.silence_needed(new_target, 0, incoming, true) == new_target - incoming);
+    recovery.queued_block(new_target, new_target);
     CHECK(recovery.silence_needed(old_target, queued, incoming, true) == 0);
     CHECK(recovery.silence_needed(new_target, new_target, incoming, true) == 0);
 }

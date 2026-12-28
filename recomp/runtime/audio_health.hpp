@@ -66,9 +66,10 @@ public:
     double game_block(uint64_t now_ns) { return since(last_block_, now_ns, game_wait_); }
     void device_read(uint64_t now_ns, bool too_little) {
         since(last_read_, now_ns, device_wait_);
-        reads_.fetch_add(1, std::memory_order_relaxed);
         // (Nothing made since the pause or the opening: the queue is empty by right.)
-        if (too_little && last_block_.load(std::memory_order_relaxed)) short_reads_.fetch_add(1, std::memory_order_relaxed);
+        const bool short_read = too_little && last_block_.load(std::memory_order_relaxed);
+        // Keep the read and its short-read flag in the same snapshot, even during a device callback.
+        reads_.fetch_add((uint64_t{1} << 32) | uint64_t(short_read), std::memory_order_relaxed);
     }
     // A new output, or the game stands still: the waits are measured afresh.
     void restart() {
@@ -78,8 +79,9 @@ public:
     // What was seen since the last call.
     Seen take() {
         Seen s;
-        s.reads = reads_.exchange(0, std::memory_order_relaxed);
-        s.short_reads = short_reads_.exchange(0, std::memory_order_relaxed);
+        const uint64_t reads = reads_.exchange(0, std::memory_order_relaxed);
+        s.reads = uint32_t(reads >> 32);
+        s.short_reads = uint32_t(reads);
         s.game_wait_ms = double(game_wait_.exchange(0, std::memory_order_relaxed)) / 1e6;
         s.device_wait_ms = double(device_wait_.exchange(0, std::memory_order_relaxed)) / 1e6;
         return s;
@@ -96,7 +98,7 @@ private:
         return double(wait) / 1e6;
     }
     std::atomic<uint64_t> last_block_{0}, last_read_{0}, game_wait_{0}, device_wait_{0};
-    std::atomic<uint32_t> reads_{0}, short_reads_{0};
+    std::atomic<uint64_t> reads_{0};
 };
 
 class SoundFollowup {

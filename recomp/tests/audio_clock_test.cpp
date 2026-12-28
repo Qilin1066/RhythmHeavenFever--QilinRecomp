@@ -3,11 +3,13 @@
 // display's refresh changing under it, as a laptop's panel does on its charger, and the vblank
 // lock's steering), with the device's clock off the computer's, and with the game's blocks
 // coming in bursts (the game's thread held up between frames). #13.
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
+#include <thread>
 
 #include "audio_clock.hpp"
 #include "audio_health.hpp"
@@ -159,6 +161,23 @@ int main() {
         check(s.underruns > 0 && s.dropped > 0, "a stall: a gap, then the burst after it cut back");
         check(s.low_ms > 40 && std::abs(s.depth_ms - 55) < 3, "after a stall: the queue is back at its target");
     }
+    {
+        AudioQueueClock clock;
+        constexpr int target = 55 * kBytesPerMs;
+        check(clock.after_block(target, target, 1.0).start, "prime the queue before testing a refill");
+        check(clock.before_block(target, 0, kBlockBytes) == target - kBlockBytes, "an underrun requests a refill");
+        // The silence write failed, but the game's block made it into the queue.
+        clock.after_block(kBlockBytes, target, 1.0);
+        check(clock.before_block(target, kBlockBytes, kBlockBytes) == target - 2 * kBlockBytes,
+              "retry the refill even after a block takes the queue above the dry threshold");
+        const int partial = 20 * kBytesPerMs + 2 * kBlockBytes;
+        clock.after_block(partial, target, 1.0);
+        check(clock.before_block(target, partial, kBlockBytes) == target - partial - kBlockBytes,
+              "a partial refill still needs the remaining silence");
+        clock.after_block(target, target, 1.0);
+        check(clock.before_block(target, target - 2 * kBlockBytes, kBlockBytes) == 0,
+              "normal queue variation after a successful refill adds no silence");
+    }
     // The renderer's frame-slot wait (host_wait.hpp): the interrupts are taken a step at a time while
     // it waits, none when there is nothing to wait for, and it gives up to the plain wait at its end.
     {
@@ -192,6 +211,29 @@ int main() {
               "the charger report preserves the short reads before and after the refresh change");
         check(!charger.due(30'200) && display.due(30'200) && display.finish().reads == 50,
               "each report finishes once and counts only reads since its own change");
+    }
+    {
+        using qilin::rt::host::SoundWatch;
+        SoundWatch watch;
+        constexpr unsigned count = 150'000;
+        watch.game_block(1);
+        std::atomic<bool> done{false};
+        std::thread device([&] {
+            for (unsigned n = 0; n < count; ++n) watch.device_read(n + 2, true);
+            done.store(true, std::memory_order_release);
+        });
+        SoundWatch::Seen total;
+        bool paired = true;
+        do {
+            const auto batch = watch.take();
+            paired &= batch.reads == batch.short_reads;
+            total.add(batch);
+        } while (!done.load(std::memory_order_acquire));
+        device.join();
+        const auto last = watch.take();
+        total.add(last);
+        check(paired && last.reads == last.short_reads && total.reads == count && total.short_reads == count,
+              "a short read stays in the same report as its device read during concurrent snapshots");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

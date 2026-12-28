@@ -1513,6 +1513,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     // After a gap the sound comes back over 10 ms (the volume's ramp, below): begun in the middle
     // of a waveform it clicked, once more after the gap's own.
     if (ran_dry) g_clock.gain = 0, g_band_limit.restart();
+    bool padded = false;
     if (padding > 0) {
         // Refill immediately after an underrun or a higher target. The usual
         // drift correction is too slow to fill a larger device buffer.
@@ -1520,7 +1521,7 @@ void play_audio(const int16_t* lr, uint32_t frames) {
         const int fill = std::min(padding, int(silence.size())) & ~3;
         if (fill && SDL_PutAudioStreamData(audio, silence.data(), fill)) {
             queued += fill;
-            g_clock.queue.padded(queued, bytes);
+            padded = true;
         }
     }
     // The game's volume (settings: [audio] volume), on the samples as they
@@ -1537,8 +1538,9 @@ void play_audio(const int16_t* lr, uint32_t frames) {
     if (const int hz = g_exclusive_hz.load(std::memory_order_relaxed)) g_band_limit.set(kSampleRate, unsigned(hz));
     else g_band_limit.follow(audio, kSampleRate);
     g_shaper.set(settings().audio_shape);
+    int added = 0;
     if (gain == 1.0f && g_clock.gain == 1.0f && g_band_limit.idle() && g_shaper.idle()) {
-        SDL_PutAudioStreamData(audio, lr, bytes);
+        if (SDL_PutAudioStreamData(audio, lr, bytes)) added = bytes;
     } else {
         constexpr float kStep = 1.0f / float(kSampleRate / 100);
         int16_t part[2 * 256];
@@ -1551,11 +1553,13 @@ void play_audio(const int16_t* lr, uint32_t frames) {
                 for (uint32_t c = 0; c < 2; ++c) part[2 * i + c] = static_cast<int16_t>(std::lrint(float(part[2 * i + c]) * g_clock.gain));  // (cut off towards 0, quiet sound was distorted)
             }
             g_band_limit.process(part, n, 2);
-            SDL_PutAudioStreamData(audio, part, int(n * 4));
+            if (!SDL_PutAudioStreamData(audio, part, int(n * 4))) break;
+            added += int(n * 4);
             done += n;
         }
     }
-    queued += bytes;
+    if (padded) g_clock.queue.padded(queued, added);
+    queued += added;
     const AudioQueueClock::After after = g_clock.queue.after_block(queued, target, time_base_speed());
     if (after.start) {
 #if defined(_WIN32)

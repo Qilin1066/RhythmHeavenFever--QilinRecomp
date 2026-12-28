@@ -22,11 +22,23 @@ public:
 
     int silence_needed(int target, int queued, int incoming, bool playing) {
         const bool target_grew = target > std::exchange(previous_target_, target);
-        return playing && (target_grew || dry(queued)) ? std::max(0, target - queued - incoming) : 0;
+        if (!playing) {
+            refilling_ = false;
+            return 0;
+        }
+        if (target_grew || dry(queued)) refilling_ = true;
+        queued_block(target, queued);
+        return refilling_ ? std::max(0, target - queued - incoming) : 0;
+    }
+
+    // An attempted refill can fail or be split into several writes. Keep trying until the queue reaches its target.
+    void queued_block(int target, int queued) {
+        if (queued >= target) refilling_ = false;
     }
 
 private:
     int previous_target_ = 0;
+    bool refilling_ = false;
 };
 
 }  // namespace qilin::rt::host
