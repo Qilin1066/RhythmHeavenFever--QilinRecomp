@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Keep the charging-related audio report when the display or sound device also changes (#13). Tested with simulated timing. The affected laptop still needs a retest.
 - Load PNG images with short repeating patterns faster.
 - PNG texture packs and dumps work in long Windows paths.
 - An interrupted save restoration can finish after its staged file has been moved.

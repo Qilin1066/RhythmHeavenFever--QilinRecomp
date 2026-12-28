@@ -10,6 +10,7 @@
 #include <random>
 
 #include "audio_clock.hpp"
+#include "audio_health.hpp"
 #include "host_wait.hpp"
 
 namespace {
@@ -175,6 +176,22 @@ int main() {
         taken = 0;
         check(!wait_taking_interrupts([] { return false; }, [&] { ++taken; }, [] {}, 1000) && taken == 1000,
               "a GPU that never finishes: given up after the last step, to the plain wait's reports");
+    }
+    {
+        using qilin::rt::host::SoundFollowup;
+        SoundFollowup charger("charger"), display("display");
+        charger.start(100);
+        charger.add({100, 4, 21, 12});
+        display.start(200);
+        charger.add({50, 1, 11, 13});
+        display.add({50, 1, 11, 13});
+        check(!charger.due(30'099) && charger.due(30'100) && !display.due(30'100),
+              "a refresh change keeps the earlier charger report's deadline");
+        const auto charge = charger.finish();
+        check(charge.reads == 150 && charge.short_reads == 5 && charge.game_wait_ms == 21 && charge.device_wait_ms == 13,
+              "the charger report preserves the short reads before and after the refresh change");
+        check(!charger.due(30'200) && display.due(30'200) && display.finish().reads == 50,
+              "each report finishes once and counts only reads since its own change");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

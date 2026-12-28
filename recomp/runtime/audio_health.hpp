@@ -99,4 +99,28 @@ private:
     std::atomic<uint32_t> reads_{0}, short_reads_{0};
 };
 
+class SoundFollowup {
+public:
+    explicit SoundFollowup(const char* change) : change_(change) {}
+
+    void start(uint64_t now) {
+        deadline_ = now + 30'000;
+        seen_ = {};
+    }
+    void add(const SoundWatch::Seen& seen) {
+        if (deadline_) seen_.add(seen);
+    }
+    bool due(uint64_t now) const { return deadline_ && now >= deadline_; }
+    SoundWatch::Seen finish() {
+        deadline_ = 0;
+        return seen_;
+    }
+    const char* change() const { return change_; }
+
+private:
+    const char* change_;
+    uint64_t deadline_ = 0;
+    SoundWatch::Seen seen_;
+};
+
 }  // namespace qilin::rt::host

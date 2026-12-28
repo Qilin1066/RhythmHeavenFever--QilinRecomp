@@ -754,16 +754,18 @@ void ios_audio_tick() {
 double seconds_in() { return double(SDL_GetTicks()) / 1000.0; }
 // The next line of the log after a change that can bring crackling (the charger, the refresh, the
 // device): how the sound went for the 30 s from here (report_sound), clean or not.
-uint64_t g_sound_after_at = 0;      // when it is due (SDL_GetTicks; 0: none)
-const char* g_sound_after = "";     // the change
-SoundWatch::Seen g_seen_run, g_seen_after;  // the whole run's, and since the change
-void follow_sound(const char* change) {
-    g_sound_after = change, g_sound_after_at = SDL_GetTicks() + 30'000;
+SoundFollowup g_after_power("the power source's change");
+SoundFollowup g_after_audio("the sound device's change");
+SoundFollowup g_after_display("the display's change");
+constexpr std::array g_sound_followups{&g_after_power, &g_after_audio, &g_after_display};
+SoundWatch::Seen g_seen_run;
+void follow_sound(SoundFollowup& followup) {
     const SoundWatch::Seen before = g_watch.take();  // (what came before isn't the change's)
     g_seen_run.add(before);
+    for (auto* window : g_sound_followups) window->add(before);
+    followup.start(SDL_GetTicks());
     if (before.short_reads)
         std::fprintf(stderr, "qilin_run: audio: just before that, the device found too little sound %u times\n", before.short_reads);
-    g_seen_after = {};
 }
 
 // What an output is opened with, read from the settings on the main thread, and what came of it.
@@ -1030,7 +1032,7 @@ void follow_audio_period(bool format_changed = false) {
     g_device_period_ms = period, g_device_hz = out.freq;
     if (name) g_device_name = name;
     if (longer) set_audio_floor(period);
-    follow_sound("the sound device's change");
+    follow_sound(g_after_audio);
 }
 #endif
 
@@ -1159,7 +1161,7 @@ void apply_display_mode() {
     }
     if (g_mode_note != note) {
         if (g_mode_note.empty()) std::fprintf(stderr, "qilin_run: display %s\n", note);
-        else std::fprintf(stderr, "qilin_run: display, %.0f s in: %s\n", seconds_in(), note), follow_sound("the display's change");
+        else std::fprintf(stderr, "qilin_run: display, %.0f s in: %s\n", seconds_in(), note), follow_sound(g_after_display);
     }
     g_mode_note = note;
 }
@@ -1589,7 +1591,7 @@ void report_sound() {
     if (const PowerSource p = g_power.load(std::memory_order_relaxed); p != power) {
         const char* const name = p == PowerSource::charger ? "on the charger" : p == PowerSource::battery ? "on the battery" : "not known any more";
         std::fprintf(stderr, "qilin_run: power: %.0f s in: %s\n", seconds_in(), name);
-        if (std::exchange(power, p) != PowerSource::unknown) follow_sound("the power source's change");
+        if (std::exchange(power, p) != PowerSource::unknown) follow_sound(g_after_power);
     }
     if (const int c = g_cushion_ms.load(std::memory_order_relaxed); c != cushion) {
         std::fprintf(stderr, "qilin_run: audio: %.0f s in: %s: %d ms queued ahead now\n", seconds_in(),
@@ -1597,18 +1599,20 @@ void report_sound() {
                      g_held_ms.load(std::memory_order_relaxed));
         cushion = c;
     }
-    const bool after_due = g_sound_after_at != 0 && now >= g_sound_after_at;
+    const bool after_due = std::ranges::any_of(g_sound_followups, [now](const auto* window) { return window->due(now); });
     if (now < next && !after_due) return;
     static SoundWatch::Seen seen;  // since the last line
     const SoundWatch::Seen s = g_watch.take();
-    seen.add(s), g_seen_run.add(s), g_seen_after.add(s);
-    if (after_due) {
-        g_sound_after_at = 0;
-        if (g_seen_after.reads)
+    seen.add(s), g_seen_run.add(s);
+    for (auto* window : g_sound_followups) {
+        window->add(s);
+        if (!window->due(now)) continue;
+        const auto after = window->finish();
+        if (after.reads)
             std::fprintf(stderr, "qilin_run: audio: the 30 s after %s: the device found too little sound at %u of %u reads (the game's sound came "
                                  "up to %.0f ms apart, the reads up to %.0f ms)%s\n",
-                         g_sound_after, g_seen_after.short_reads, g_seen_after.reads, g_seen_after.game_wait_ms, g_seen_after.device_wait_ms,
-                         g_seen_after.short_reads ? "" : ": crackling heard then didn't come from a gap in the game's sound");
+                         window->change(), after.short_reads, after.reads, after.game_wait_ms, after.device_wait_ms,
+                         after.short_reads ? "" : ": no short reads were detected");
     }
     if (now < next) return;
     if (seen.short_reads) {
