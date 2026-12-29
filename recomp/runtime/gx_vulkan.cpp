@@ -2386,18 +2386,30 @@ std::unordered_map<uint32_t, EfbCopy> g_copies;
 constexpr VkImageUsageFlags kCopyUse =
     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+bool copy_backing_changed(uint32_t address, EfbCopy& copy) {
+    if (newest_write(address, copy.guest_bytes) <= copy.made) return false;
+    const uint64_t checked = write_generation();
+    if (!guest_range_ok(address, copy.guest_bytes) ||
+        hash_bytes(g_mem + address, copy.guest_bytes, 0) != copy.hash) return true;
+    copy.made = checked;
+    return false;
+}
+
 // EFB copies unused as long as an idle texture (begin_frame, every second): a copy to a place no
 // copy or draw has used for 10 s (a heap's render target that moved on) kept its image, at the
 // internal resolution, for the rest of the run. Only once something has been written over its
 // guest bytes since (the place reused): a copy lives on the GPU alone, so one retired while its
 // place still holds it would come back as the stale bytes in memory the next time it is drawn.
 void retire_idle_copies() {
-    std::erase_if(g_copies, [](auto& e) {
-        if (e.second.last_used + kTextureIdleFrames > g.frame_number) return false;
-        if (newest_write(e.first, e.second.guest_bytes) <= e.second.made) return false;
-        if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
-        return true;
-    });
+    for (auto it = g_copies.begin(); it != g_copies.end();) {
+        EfbCopy& copy = it->second;
+        if (copy.last_used + kTextureIdleFrames > g.frame_number || !copy_backing_changed(it->first, copy)) {
+            ++it;
+            continue;
+        }
+        if (copy.image.img) g.garbage.emplace_back(g.frame_number, copy.image);
+        it = g_copies.erase(it);
+    }
 }
 
 // A copy half a second old and not made since is read back, one at a time, in the background: the card
@@ -2513,13 +2525,7 @@ const Image& texture(const State& s, const TexMap& t) {
     if (!bytes) unsupported("texture format", t.format);
     if (auto it = g_copies.find(norm_addr(t.image)); it != g_copies.end()) {
         EfbCopy& c = it->second;
-        bool rewritten = false;
-        if (newest_write(t.image, c.guest_bytes) > c.made) {  // written there since: by the CPU, or only near it?
-            const uint64_t now = write_generation();
-            rewritten = !guest_range_ok(t.image, c.guest_bytes) || hash_bytes(g_mem + t.image, c.guest_bytes, 0) != c.hash;
-            if (!rewritten) c.made = now;  // (unchanged: not hashed again for the same writes)
-        }
-        if (rewritten) {  // the CPU rewrote it: those bytes are a texture again
+        if (copy_backing_changed(it->first, c)) {  // the CPU rewrote it: those bytes are a texture again
             g.garbage.emplace_back(g.frame_number, c.image);
             g_copies.erase(it);
         } else if (copy_serves(c.guest_bytes, c.width, c.height, t.format, t.width, t.height)) {

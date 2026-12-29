@@ -772,10 +772,37 @@ void own_colours() {
     check(same && frame().p.rgba == plainly, "the player's colours change the window's picture alone");
 }
 
-int run(SDL_Window* window) {
+void idle_copy() {
+    constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
+    std::array<C, 16> initial{};
+    initial.fill({200, 0, 0});
+    for (uint32_t address : {kUnchanged, kChanged}) rgba8_tile(address, initial);
+    quad(plain(), 0, 0, 8, 4, 0, {0, 200, 0});
+    copy_texture(plain(), kUnchanged, 0, 0, 4, 4, gx::kTexRgba8);
+    copy_texture(plain(), kChanged, 4, 0, 4, 4, gx::kTexRgba8);
+    finish();
+    rt::note_guest_write(kUnchanged + 128, 1);  // a write reported on the same page
+    initial.fill({0, 0, 200});
+    rgba8_tile(kChanged, initial);
+    for (unsigned frame = 0; frame < 660; ++frame) {
+        gx::sink().copy_display(plain(), kXfb, false);
+        gx::sink().show_display(kXfb, false);
+    }
+    paste(kUnchanged, 4, 4, gx::kTexRgba8, 100, 100);
+    paste(kChanged, 4, 4, gx::kTexRgba8, 200, 100);
+    const Shown result = finish();
+    check(is(result.at(101, 101), 0, 200, 0), "idle EFB copy survives a write elsewhere on the same page");
+    check(is(result.at(201, 101), 0, 0, 200), "idle EFB copy gives way when the texture bytes change");
+}
+
+int run(SDL_Window* window, bool idle_copy_only) {
     if (!gx::init_vulkan(window)) {
         std::printf("no Vulkan 1.3 device: skipped (%s)\n", gx::init_problem().c_str());
         return 77;
+    }
+    if (idle_copy_only) {
+        idle_copy();
+        return failures ? 1 : 0;
     }
     for (const uint32_t scale : {1u, 2u, 3u, 1u}) {
         // (A clear not yet drawn over as the resolution changes: the new EFB is black.)
@@ -795,7 +822,7 @@ int run(SDL_Window* window) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path folder = fs::temp_directory_path(ec) / ("qilin-render-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -813,7 +840,7 @@ int main() {
         std::printf("no window for Vulkan: skipped (%s)\n", SDL_GetError());
     } else {
         try {
-            code = run(window);
+            code = run(window, argc == 2 && std::string_view(argv[1]) == "--idle-copy");
         } catch (const rt::Stop& s) {
             std::printf("FAIL stopped: kind %u, value %08X\n", unsigned(s.kind), unsigned(s.value));
             code = 1;
