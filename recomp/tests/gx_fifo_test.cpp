@@ -43,7 +43,8 @@ struct Counting : gx::Sink {
     unsigned draws = 0, last_count = 0;
     void draw(const gx::State&, const gx::Draw& d) override { ++draws, last_count = d.count; }
     void copy_display(const gx::State&, uint32_t, bool) override {}
-    void copy_texture(const gx::State&, uint32_t, bool) override {}
+    uint32_t copied_w = 0, copied_across = 0;  // the texture copy's: its source's width, and the texture's
+    void copy_texture(const gx::State& s, uint32_t, bool) override { copied_w = s.tex_src[2], copied_across = s.tex_dst_width; }
 };
 
 // What the renderer is asked: display copies and shows, in order.
@@ -91,6 +92,18 @@ int main() {
     // The same with one byte of its count in the list.
     list[31] = 0x00, list[29] = 0x98;
     check(call_list(kList, 31) && sink.draws == 0, "a draw command with half its count in the list stops");
+
+    // A texture copy in a list, 32x16 as RGBA8 into textures 32 and 64 wide: the width is the stride's.
+    for (const uint32_t across : {32u, 64u}) {
+        std::memset(list, 0, 64);
+        const uint32_t regs[5] = {0x49000000u, 0x4A000000u | 31u | 15u << 10, 0x4B000000u | 0x00200000u >> 5, 0x4D000000u | across / 4 * 2,
+                                  0x52000000u | 6u << 4};
+        for (unsigned i = 0; i < 5; ++i) {
+            list[5 * i] = 0x61;
+            for (unsigned b = 0; b < 4; ++b) list[5 * i + 1 + b] = static_cast<uint8_t>(regs[i] >> (24 - 8 * b));
+        }
+        check(!call_list(kList, 32) && sink.copied_w == 32 && sink.copied_across == across, "a copy in a list keeps the texture's width");
+    }
 
     // Shrimp Shuffle's frame (CDynTex::update, then CGraphicManager's end of
     // frame): a display copy, the texture's copy, another display copy, the

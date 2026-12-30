@@ -2819,6 +2819,32 @@ void test_copy_reads() {
     CHECK(!gx::copy_serves(rgba8, 64, 64, gx::kTexI4, 64, 64));        // an eighth of them, in another layout
     CHECK(!gx::copy_serves(rgb565, 64, 64, gx::kTexI8, 64, 64));
     CHECK(!gx::copy_serves(i8, 64, 64, gx::kTexI8, 32, 64) && !gx::copy_serves(i8, 64, 64, gx::kTexI8, 64, 32));
+    // What a copy writes: as much as its source, its rows as far apart as the texture's.
+    const auto shape = [](uint32_t format, uint16_t w, uint16_t h, uint32_t dst_w, uint32_t dst_h, bool half = false, uint16_t x = 0) {
+        const uint16_t src[4] = {x, 0, w, h};
+        const gx::CopyShape c = gx::copy_shape(format, src, dst_w, dst_h, half, 640, 528);
+        return std::array<uint32_t, 5>{c.w, c.h, c.row, c.stride, c.bytes};
+    };
+    using Shape = std::array<uint32_t, 5>;
+    CHECK(shape(gx::kTexRgba8, 64, 64, 64, 64) == Shape({64, 64, 1024, 1024, rgba8}));
+    CHECK(shape(gx::kTexI8, 128, 128, 64, 64, true) == Shape({64, 64, 256, 256, i8}));
+    CHECK(shape(gx::kTexRgb565, 32, 16, 64, 64) == Shape({32, 16, 256, 512, 3 * 512 + 256}));  // (into a corner)
+    CHECK(shape(gx::kTexRgb565, 128, 16, 64, 64) == Shape({64, 16, 512, 512, 4 * 512}));       // (each row's end written over)
+    CHECK(shape(gx::kTexI8, 60, 30, 64, 32)[0] == 64 && shape(gx::kTexI8, 60, 30, 64, 32)[1] == 32);  // (whole tiles)
+    CHECK(shape(gx::kTexI8, 60, 30, 64, 32, false, 580)[0] == 60);                                     // (the EFB ends there)
+    CHECK(shape(gx::kTexI8, 0, 30, 64, 32)[0] == 0);
+    // Where a copy lies in a texture.
+    std::vector<gx::CopyPatch> at;
+    const auto one = [&](uint32_t fx, uint32_t fy, uint32_t tx, uint32_t ty, uint32_t w, uint32_t h) {
+        return at.size() == 1 && at[0].from_x == fx && at[0].from_y == fy && at[0].to_x == tx && at[0].to_y == ty && at[0].w == w && at[0].h == h;
+    };
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 1, 0x1000, 64, 64, 256, at) == 0 && !at.empty());
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 1, 0x1000 + 256 * 2 + 64, 16, 8, 256, at) == 0 && one(0, 0, 16, 8, 16, 8));
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 1, 0x1000 - 256 * 2, 64, 16, 256, at) == 0 && one(0, 8, 0, 0, 64, 8));  // (begins before it)
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 2, 0x1000 + 64 * 64, 32, 32, 128, at) == 1 && one(0, 0, 0, 0, 32, 32));
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 1, 0x1000 + 64 * 64, 32, 32, 128, at) == 0 && at.empty());  // (past its end)
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 64, 64, 1, 0x1010, 32, 32, 128, at) == 0 && at.empty());            // (between tiles)
+    CHECK(gx::copy_patches(gx::kTexI8, 0x1000, 32, 8, 1, 0x1000, 16, 16, 64, at) == 0 && at.size() == 4 && at[1].to_x == 16 && at[1].to_y == 0 && at[1].from_y == 4);
 }
 
 void test_textures() {

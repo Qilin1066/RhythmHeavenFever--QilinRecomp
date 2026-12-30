@@ -805,6 +805,78 @@ void texture_made_anew() {
     }
 }
 
+// A copy into a part of a texture, copies read as a part of a larger texture or at another place, a texture's
+// smaller level made by a copy, one copy over another, and a texture loaded again where a copy was.
+void copied_parts() {
+    constexpr uint32_t kAt = kCopies + 0x300000;
+    std::array<C, 16> yellow{}, plain_grey{};
+    yellow.fill({200, 200, 0}), plain_grey.fill({90, 90, 90});
+    const auto fill = [](uint32_t at, uint32_t tiles, const std::array<C, 16>& t) {
+        for (uint32_t i = 0; i < tiles; ++i) rgba8_tile(at + 64 * i, t);
+        rt::note_guest_write(at, 64 * tiles);
+    };
+    const auto colours = [] {
+        quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0}), quad(plain(), 16, 0, 32, 16, 0, {0, 255, 0}), quad(plain(), 32, 0, 48, 16, 0, {0, 0, 255});
+    };
+    const auto copy = [](uint32_t dest, uint16_t x, uint16_t w, uint16_t h, uint16_t across) {
+        gx::State s = plain();
+        s.tex_src[0] = x, s.tex_src[1] = 0, s.tex_src[2] = w, s.tex_src[3] = h;
+        s.tex_dst_width = across, s.tex_dst_height = across == w ? h : uint16_t{32}, s.tex_dst_format = gx::kTexRgba8;
+        gx::sink().copy_texture(s, dest, false);
+    };
+    // 16x16 into the corner of a 32x32 texture, and another beside it, one row of tiles down (4 tiles on, 8 across).
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 100, 100);
+    copy(kAt + 64 * 12, 16, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 200, 100);
+    // The same again with another colour: the picture follows (not stuck on the first).
+    copy(kAt, 32, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 300, 100);
+    Shown p = finish();
+    check(is(p.at(108, 108), 255, 0, 0) && is(p.at(124, 108), 200, 200, 0) && is(p.at(108, 124), 200, 200, 0) && is(p.at(115, 115), 255, 0, 0) && is(p.at(116, 115), 200, 200, 0),
+          "a copy into the corner of a texture leaves the rest: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(124, 108)));
+    check(is(p.at(208, 108), 255, 0, 0) && is(p.at(224, 102), 200, 200, 0) && is(p.at(217, 105), 0, 255, 0) && is(p.at(231, 119), 0, 255, 0) && is(p.at(224, 121), 200, 200, 0),
+          "a second copy beside it: " + rgb(p.at(217, 105)) + " | " + rgb(p.at(224, 121)));
+    check(is(p.at(308, 108), 0, 0, 255) && is(p.at(317, 105), 0, 255, 0), "made again, it shows the new picture: " + rgb(p.at(308, 108)));
+    // A copy read as its lower half alone; a texture taller than the copy; a smaller copy over the last.
+    fill(kAt, 64, yellow);
+    quad(plain(), 0, 0, 16, 8, 0, {255, 0, 0}), quad(plain(), 0, 8, 16, 16, 0, {0, 255, 0});
+    copy(kAt, 0, 16, 16, 16);
+    paste(kAt + 64 * 8, 16, 8, gx::kTexRgba8, 100, 200);
+    paste(kAt, 16, 32, gx::kTexRgba8, 200, 200);
+    copy(kAt, 0, 16, 4, 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 200);
+    paste(kAt, 16, 4, gx::kTexRgba8, 400, 200);
+    p = finish();
+    check(is(p.at(108, 204), 0, 255, 0), "the lower half of a copy: " + rgb(p.at(108, 204)));
+    check(is(p.at(208, 204), 255, 0, 0) && is(p.at(208, 212), 0, 255, 0) && is(p.at(208, 224), 200, 200, 0), "a texture taller than its copy: " + rgb(p.at(208, 204)) + " | " + rgb(p.at(208, 224)));
+    check(is(p.at(308, 202), 255, 0, 0) && is(p.at(308, 212), 0, 255, 0) && is(p.at(408, 202), 255, 0, 0), "a smaller copy leaves the rest of the one before: " + rgb(p.at(308, 212)));
+    // The smaller level of a texture, drawn at half its size.
+    fill(kAt, 64, yellow);
+    quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0}), quad(plain(), 16, 0, 24, 8, 0, {0, 0, 255});
+    copy(kAt, 0, 16, 16, 16), copy(kAt + 64 * 16, 16, 8, 8, 8);
+    gx::State s = plain();
+    with_texture(s, kAt, 16, 16, gx::kTexRgba8, 1u << 5);  // (the nearest level)
+    s.tex[0].mipmap = true, s.tex[0].mode1 = 16u << 8;      // (up to the second)
+    quad(s, 100, 300, 116, 316, 0, {255, 255, 255}), quad(s, 200, 300, 200 + 8.0f / float(gx::internal_scale()), 300 + 8.0f / float(gx::internal_scale()), 0, {255, 255, 255});
+    p = finish();
+    check(is(p.at(108, 308), 255, 0, 0) && is(p.raw(200 * int(p.scale) + 4, 300 * int(p.scale) + 4), 0, 0, 255), "a smaller level made by a copy: " + rgb(p.raw(200 * int(p.scale) + 4, 300 * int(p.scale) + 4)));
+    // The same texture loaded again, byte for byte, where a copy was made meanwhile; and a flush of nothing new.
+    fill(kAt, 16, plain_grey);
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 400);
+    colours();
+    copy(kAt, 0, 16, 16, 16);
+    rt::note_guest_write(kAt, 64 * 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 200, 400);
+    fill(kAt, 16, plain_grey);
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 400);
+    p = finish();
+    check(is(p.at(108, 408), 90, 90, 90) && is(p.at(208, 408), 255, 0, 0) && is(p.at(308, 408), 90, 90, 90),
+          "a texture loaded again where a copy was: " + rgb(p.at(208, 408)) + " | " + rgb(p.at(308, 408)));
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -846,7 +918,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
     }
