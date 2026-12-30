@@ -90,7 +90,7 @@ int main() {
     setenv("QILIN_NAND", flash.c_str(), 1);
 #endif
     qilin::rt::init_nand("SOMP");
-    check(qilin::rt::nand.root == flash && fs::is_directory(flash / "tmp") && fs::is_empty(flash / "tmp") &&
+    check(qilin::rt::nand.root == qilin::long_folder(flash) && fs::is_directory(flash / "tmp") && fs::is_empty(flash / "tmp") &&
               fs::exists(home / "save.dat"),
           "a start empties /tmp, as a console does, and keeps the home folder's save");
     // ... but a save in /tmp whose home copy is gone (the run ended between the game's delete of
@@ -105,6 +105,28 @@ int main() {
     }
     std::ofstream(home / "save.dat", std::ios::binary) << "whole";
 #if defined(_WIN32)
+    {
+        // A data folder some 190 characters long: the save's own name fits in Windows' 260, its history copy's didn't,
+        // and every save but the first was refused.
+        fs::path deep = root;
+        while (deep.native().size() < 180) deep /= std::string(std::min<size_t>(40, 189 - deep.native().size()), 'd');
+        deep /= "flash";
+        _wputenv_s(L"QILIN_NAND", deep.c_str());
+        qilin::rt::init_nand("SOMP");
+        const fs::path save = qilin::rt::nand.root / "title" / "00010000" / "534f4d50" / "data" / "save.dat";
+        std::string error;
+        { std::ofstream(save, std::ios::binary) << "first"; }
+        const bool kept = qilin::rt::keep_before_change(qilin::rt::nand.root, save, error);
+        { std::ofstream(save, std::ios::binary) << "second"; }
+        const auto copies = qilin::rt::save_backups(qilin::rt::nand.root);
+        check(kept && copies.size() == 1, "a save in a long data folder is copied before it changes");
+        check(copies.size() == 1 && qilin::rt::request_save_restore(qilin::rt::nand.root, copies[0].file, error) &&
+                  qilin::rt::apply_save_restore(qilin::rt::nand.root, error) && fs::file_size(save) == 5,
+              "and can be put back");
+        check(fs::file_size(deep / "title" / "00010000" / "534f4d50" / "data" / "save.dat") == 5, "the same file by its plain name");
+        _wputenv_s(L"QILIN_NAND", flash.c_str());
+        qilin::rt::init_nand("SOMP");
+    }
     // A file held a moment without write sharing (a virus scanner reading the save just written):
     // its sync waits for it rather than failing (the game was told the save failed).
     {

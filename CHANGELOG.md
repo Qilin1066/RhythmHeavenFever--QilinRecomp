@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
 - The log says more about sound that falls short while the charger or the sound device changes (#13).
 - The log says when a texture is read where a copy of the picture lies (#16).

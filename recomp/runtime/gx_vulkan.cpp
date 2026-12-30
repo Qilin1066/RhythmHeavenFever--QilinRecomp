@@ -1311,7 +1311,13 @@ void save_pipelines(bool list_only = false) {
     if (!g.pipeline_cache) return;  // (the device lost, none made since: saved once there is one)
     PipelineSaves<PipelineKey>::Taken taken;
     if (g.pipeline_saves.given_up() || !g_pipeline_keys.take(taken, list_only)) return;
-    const bool keys = !taken.keys || save_pipeline_keys(taken.list), cache = !taken.cache || save_pipeline_cache();
+    const bool keys = !taken.keys || save_pipeline_keys(taken.list);
+    bool cache = true;
+    try {
+        if (taken.cache) cache = save_pipeline_cache();
+    } catch (const std::bad_alloc&) {  // (tens of megabytes: tried again later, as a failed write is)
+        cache = false;
+    }
     g_pipeline_keys.written(taken, keys, cache);
     if (g.pipeline_saves.record(keys && cache))
         std::fprintf(stderr, "qilin_run: Vulkan: the pipelines can't be saved in %s (a read-only or full folder?): not tried again this session\n",

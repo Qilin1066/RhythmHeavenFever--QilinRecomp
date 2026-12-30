@@ -162,10 +162,11 @@ struct Nand {
     std::string title, save_title;
 } nand;
 
+// (In the form without Windows' length limit where the folder is a long one: the flash, and the history beside it.)
 std::filesystem::path default_root() {
-    if (std::filesystem::path p = env_path("QILIN_NAND"); !p.empty()) return p;  // (wide on Windows: any folder name)
+    if (std::filesystem::path p = env_path("QILIN_NAND"); !p.empty()) return qilin::long_folder(p);  // (wide on Windows: any folder name)
     const std::filesystem::path dir = game_data_dir();
-    return dir.empty() ? dir : dir / "nand";
+    return dir.empty() ? dir : qilin::long_folder(dir / "nand");
 }
 
 void poke_string(uint32_t addr, const std::string& s) {
