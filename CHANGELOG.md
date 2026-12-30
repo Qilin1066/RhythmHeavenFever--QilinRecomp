@@ -16,6 +16,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The log says more about sound that falls short while the charger or the sound device changes (#13).
 - The log says when a texture is read where a copy of the picture lies (#16).
 - A short rumble no longer waits for a controller connected later, and the phone's own motor plays it too.
+- Android: changing the phone's language or text size while the game is in the background no longer ends the game.
 - Android: "Move the buttons" keeps places only when you moved something. Opening it was enough to fix them for every size.
 - Load PNG images with short repeating patterns faster.
 - PNG texture packs and dumps work in long Windows paths.

@@ -2,6 +2,7 @@
 // temporary folder: no game files.
 #include "../runtime/nand.cpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -124,6 +125,8 @@ int main() {
                   qilin::rt::apply_save_restore(qilin::rt::nand.root, error) && fs::file_size(save) == 5,
               "and can be put back");
         check(fs::file_size(deep / "title" / "00010000" / "534f4d50" / "data" / "save.dat") == 5, "the same file by its plain name");
+        std::error_code gone;
+        fs::remove_all(fs::path(L"\\\\?\\" + (root / std::string(40, 'd')).make_preferred().native()), gone);
         _wputenv_s(L"QILIN_NAND", flash.c_str());
         qilin::rt::init_nand("SOMP");
     }
