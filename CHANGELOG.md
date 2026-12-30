@@ -11,8 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- Retry failed or partial sound-queue refills, and keep each short read paired with its device read when logging charging-related audio diagnostics (#13).
-- Keep the charging-related audio report when the display or sound device also changes (#13). Tested with simulated timing. The affected laptop still needs a retest.
+- A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
+- The log says more about sound that falls short while the charger or the sound device changes (#13).
+- The log says when a texture is read where a copy of the picture lies (#16).
+- A short rumble no longer waits for a controller connected later, and the phone's own motor plays it too.
+- Android: "Move the buttons" keeps places only when you moved something. Opening it was enough to fix them for every size.
 - Load PNG images with short repeating patterns faster.
 - PNG texture packs and dumps work in long Windows paths.
 - An interrupted save restoration can finish after its staged file has been moved.

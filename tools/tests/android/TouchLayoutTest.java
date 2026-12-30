@@ -86,7 +86,8 @@ public final class TouchLayoutTest {
         l=new TouchLayout(2400,1080,3,0,0,0,0,100);
         int bi=l.at(l.b.x,l.b.y);
         check(bi == 1 && l.at(1200,540) == -1, "the button under a finger");
-        check(l.put(bi,l.b.x+150,l.buttons[bi].y-60) && l.buttons[bi].x > l.b.x, "B is moved");
+        check(!l.changed && !l.put(bi,l.a.x,l.a.y) && !l.changed, "nothing moved: nothing to keep");
+        check(l.put(bi,l.b.x+150,l.buttons[bi].y-60) && l.buttons[bi].x > l.b.x && l.changed, "B is moved");
         float bx=l.buttons[bi].x;
         check(!l.put(bi,l.a.x,l.a.y) && l.buttons[bi].x == bx, "not onto A: it stays where it was");
         check(!l.put(5,2400,0), "nor under Settings");

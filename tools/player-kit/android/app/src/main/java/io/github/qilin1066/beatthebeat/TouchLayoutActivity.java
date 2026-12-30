@@ -52,7 +52,9 @@ public final class TouchLayoutActivity extends Activity {
     }
 
     @Override protected void onPause() {
-        if (!asDesigned) chosen.edit().putString("places", controls.places()).apply();
+        // (Only looked at: nothing is kept, or the places as designed here would hold at another size of the buttons, and
+        // take the place of the player's own in a window those don't fit.)
+        if (!asDesigned && controls.changed()) chosen.edit().putString("places", controls.places()).apply();
         super.onPause();
     }
 }

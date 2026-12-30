@@ -38,6 +38,7 @@ final class TouchLayout {
     private final Map<Integer, Pointer> pointers = new HashMap<>();
     boolean menu, enabled;
     int held;
+    boolean changed;  // a button was put elsewhere (put)
     // The view's size and its safe insets (system bars, a camera's cut-out),
     // in pixels; density: pixels per dp. Designed on an 800 x 420 area and
     // scaled to the safe area, each part kept to its corner. size: the player's
@@ -128,7 +129,7 @@ final class TouchLayout {
         Button was = buttons[which];
         buttons[which] = new Button(was.label,was.code,Math.max(left+was.radius,Math.min(width-right-was.radius,x)),
             Math.max(top+was.radius,Math.min(height-bottom-was.radius,y)),was.radius);
-        if (fits(buttons)) return true;
+        if (fits(buttons)) return changed = true;
         buttons[which] = was;
         return false;
     }

@@ -16,6 +16,7 @@
 #include "host_gap.hpp"
 #include "linux_pads.hpp"
 #include "pause_rest.hpp"
+#include "rumble_knock.hpp"
 #include "sealed_file.hpp"
 #include "short_memory.hpp"
 #include "window_place.hpp"
@@ -183,6 +184,22 @@ void screen_rests() {
     check(!rest.may(722 * kSecond, 661 * kSecond, false) && !rest.may(723 * kSecond, 661 * kSecond, true), "a new pause begins a new minute");
 }
 
+void rumble_knocks() {
+    qilin::rt::RumbleKnock knock;
+    knock.begun = true;
+    knock.next(false, 1000);
+    check(knock.playing(false, 1000) && knock.playing(false, 1039) && !knock.playing(false, 1040), "a knock over before it was seen: 40 ms");
+    knock.next(false, 1050);
+    check(!knock.playing(false, 1050), "once");
+    knock.begun = true;
+    knock.next(true, 2000);
+    knock.next(false, 2010);
+    check(!knock.playing(true, 2000) && !knock.playing(false, 2010), "one seen while on isn't played again");
+    knock.begun = true;
+    knock.next(false, 3000);  // (looked at with no controller there)
+    check(!knock.playing(false, 60'000), "nor kept for a controller that comes later");
+}
+
 }  // namespace
 
 int main() {
@@ -193,6 +210,7 @@ int main() {
     windows_and_names();
     pads_and_addresses();
     screen_rests();
+    rumble_knocks();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

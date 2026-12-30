@@ -56,6 +56,7 @@ final class TouchControls extends View {
     void release() { if (layout != null) layout.clear(); if (!moving) GameActivity.nativeTouch(0); invalidate(); }
     // Where the buttons are now (TouchLayoutActivity keeps it).
     String places() { return layout == null ? places : layout.places(); }
+    boolean changed() { return layout != null && layout.changed; }
     // A finger puts a button elsewhere: it follows where there is room, and stays at the last such place.
     private boolean move(MotionEvent event) {
         float x=event.getX(), y=event.getY();

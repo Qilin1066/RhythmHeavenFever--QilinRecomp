@@ -2515,6 +2515,23 @@ void configure_texture_packs() {
                       s.dump_textures ? dir / "textures" / "dump" : std::filesystem::path{});
 }
 
+// A texture read from memory where the GPU has a copy of the picture (at another place in it, or of another size or
+// format): memory doesn't hold the copy, so an old picture may show there. Said a few times, for reports.
+void say_copy_behind(const TexMap& t, uint32_t bytes) {
+    static unsigned said = 0;
+    if (said >= 8) return;
+    const uint32_t from = norm_addr(t.image);
+    for (auto& [at, c] : g_copies) {
+        if (at >= from + bytes || from >= at + c.guest_bytes || copy_backing_changed(at, c)) continue;
+        ++said;
+        std::fprintf(stderr, "qilin_run: texture at 0x%08X (format %u, %ux%u) read from memory where a copy of the picture lies: "
+                             "0x%08X, %ux%u, %u bytes, frame %llu (now %llu)\n",
+                     t.image, unsigned(t.format), unsigned(t.width), unsigned(t.height), at, c.width, c.height, c.guest_bytes,
+                     static_cast<unsigned long long>(c.made_frame), static_cast<unsigned long long>(g.frame_number + 1));
+        return;
+    }
+}
+
 // The texture a map holds, decoded and uploaded when it's new or its bytes
 // (or its TLUT's) changed since it was last checked; or an EFB copy there.
 const Image& texture(const State& s, const TexMap& t) {
@@ -2571,6 +2588,7 @@ const Image& texture(const State& s, const TexMap& t) {
     if (tex.image.img && !packs_again)
         tex.pack_churn = g.frame_number - tex.pack_changed <= 30 ? tex.pack_churn + 1 : 0, tex.pack_changed = g.frame_number;
     tex.hash = h;
+    say_copy_behind(t, bytes);
 
     // Texture packs: the texture by its name (its bytes, format, size and
     // levels, and its TLUT's colours: texture_packs.hpp), drawn as its

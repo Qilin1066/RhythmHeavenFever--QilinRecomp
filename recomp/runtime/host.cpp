@@ -65,6 +65,7 @@
 #include "picture_rate.hpp"
 #include "report.hpp"
 #include "restart.hpp"
+#include "rumble_knock.hpp"
 #include "start_steps.hpp"
 #include "screen_rest.hpp"
 #include "pause.hpp"
@@ -172,7 +173,7 @@ std::array<std::atomic<int>, kRemoteChannels> g_battery{-1, -1, -1, -1};
 std::array<std::atomic<bool>, kRemoteChannels> g_rumble{};
 // Switched on since the main thread last looked: a knock shorter than its pass (on and off again before it came round)
 // was never felt.
-std::array<std::atomic<bool>, kRemoteChannels> g_rumble_knock{};
+std::array<RumbleKnock, kRemoteChannels> g_rumble_knock{};
 std::atomic<bool> g_muted{false};  // the settings' muted, for the game's thread (the main thread's, each pass)
 bool g_mute_pressed = false;       // the main thread: the Mute control pressed (an odd number of times) in this pass
 std::atomic<uint16_t> g_keys{0}, g_mouse_buttons{0};
@@ -607,7 +608,6 @@ void attach_connected() {
 // game is paused, and would hold it on for as long as the menu stays).
 constexpr uint32_t kRumbleMs = 300;       // each request
 constexpr uint64_t kRumbleRenewMs = 100;  // renewed this often (the main loop passes at least that often)
-constexpr uint64_t kKnockMs = 40;         // a knock the game ended before it was played
 bool g_rumbling = false, g_menu_open = false;  // the main thread's
 uint64_t g_rumble_tried_until = 0;             // SDL ticks: try_rumble's own request runs until then
 uint64_t g_rumble_asked = 0;                   // SDL ticks of the last request
@@ -620,17 +620,15 @@ void apply_rumble() {
     const bool enabled = settings().rumble && !g_menu_open && !g_background.load(std::memory_order_relaxed);
     // The motor's speed: 0xA000 at full strength (settings: rumble_strength).
     const auto strength = uint16_t(0xA000u * std::min<uint32_t>(settings().rumble_strength, 100) / 100);
-    static std::array<uint64_t, kRemoteChannels> knock_until{};  // SDL ticks: a missed knock plays until then
     const uint64_t now = SDL_GetTicks();
     g_rumbling = false;
     for (unsigned ch = 0; ch < g_pads.size(); ++ch) {
+        const bool held = g_rumble[ch];
+        g_rumble_knock[ch].next(held, now);
         if (SDL_Gamepad* pad = g_pads[ch]) {
-            // (One the motor played already, on when this looked, isn't played again.)
-            const bool missed = g_rumble_knock[ch].exchange(false), held = g_rumble[ch];
-            if (missed && !held) knock_until[ch] = now + kKnockMs;
-            const bool knock = !held && now < knock_until[ch], on = enabled && (held || knock);
+            const bool on = enabled && (held || g_rumble_knock[ch].playing(held, now));
             const uint16_t level = on ? strength : 0;
-            SDL_RumbleGamepad(pad, level, level, !on ? 0 : held ? kRumbleMs : uint32_t(knock_until[ch] - now));
+            SDL_RumbleGamepad(pad, level, level, !on ? 0 : held ? kRumbleMs : uint32_t(g_rumble_knock[ch].until - now));
             g_rumbling |= on;
         }
     }
@@ -658,7 +656,8 @@ void renew_rumble() {
     if (g_rumbling && SDL_GetTicks() - g_rumble_asked >= kRumbleRenewMs) apply_rumble();
 #if defined(QILIN_ANDROID)
     // Touch play: the phone's own motor, if asked for, while no controller plays the first remote.
-    phone::rumble(settings().phone_rumble && settings().rumble && !g_menu_open && !was_background && !g_pads[0] && g_rumble[0].load(),
+    phone::rumble(settings().phone_rumble && settings().rumble && !g_menu_open && !was_background && !g_pads[0] &&
+                      (g_rumble[0].load() || g_rumble_knock[0].playing(false, SDL_GetTicks())),
                   std::min<uint32_t>(settings().rumble_strength, 100));
 #endif
 }
@@ -1794,7 +1793,7 @@ void stop_rumble() {
 
 void rumble(unsigned channel, bool on) {
     if (g_rumble[channel].exchange(on) == on || !g_wake_event) return;
-    if (on) g_rumble_knock[channel] = true;
+    if (on) g_rumble_knock[channel].begun = true;
     SDL_Event e{};
     e.type = g_wake_event;  // the main thread applies it (SDL_PushEvent is thread-safe)
     SDL_PushEvent(&e);
