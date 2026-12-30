@@ -12,38 +12,30 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 ## [Unreleased]
 
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
-- A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
-- The log says more about sound that falls short while the charger or the sound device changes (#13).
-- The button or key that closes the settings menu is no longer a press in the game.
-- "Test the controllers" shows every button by its own name: the menu no longer takes A, Start and the shoulder buttons meanwhile. B held for a second ends the test.
-- "Original" keeps the aid for colour-blind players.
+- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
-- The log says when a texture is read where a copy of the picture lies (#16).
-- A short rumble no longer waits for a controller connected later, and the phone's own motor plays it too.
-- Android: changing the phone's language or text size while the game is in the background no longer ends the game.
-- Android: "Move the buttons" keeps places only when you moved something. Opening it was enough to fix them for every size.
-- Load PNG images with short repeating patterns faster.
-- PNG texture packs and dumps work in long Windows paths.
-- An interrupted save restoration can finish after its staged file has been moved.
-- The option to ease off can respond to Low Power Mode on iPad.
-
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
+- A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
+- The log says more, for your reports: about sound that falls short while the charger or the sound device changes (#13), and when a texture is read where a copy of the picture lies (#16).
+- At a volume under 100 % quiet sound is rounded to the nearest step. It was always cut off downwards, a slight distortion.
+- A screenshot that finds no graphics memory is left out with a message. It ended the game.
+- The button or key that closes the settings menu is no longer a press in the game.
+- Very short rumbles are felt, and one from before a controller was connected no longer comes out when it is.
+- Android: changing the phone's language or text size while the game is in the background no longer ends the game.
+- PNG texture packs and dumps work in long Windows paths.
 - A key or button of your choice turns the sound off and on in the game (Controls page); the volume stays as it is.
 - Sound: one channel for both ears (mono), the balance between left and right, and a night mode for playing quietly. None of them makes the sound later.
-- At a volume under 100 % quiet sound is rounded to the nearest step. It was always cut off downwards, a slight distortion.
 - Colours (Display page): brightness, contrast, gamma, saturation, and an aid for colour-blind players. Left alone, the picture is exactly the game's.
 - "Light", "Balanced" and "Best" set the picture in one press, "Least delay" the shortest sound delay.
-- "Test the controllers" (Controls page) shows what each controller sends, and its battery.
+- "Test the controllers" (Controls page) shows what each controller sends, and its battery. Every button can be tried: the controllers leave the menu alone meanwhile, and B held for a second ends the test.
 - The frame times (F3) show the graphics card's time for a frame, and what holds the frame rate back when it is low.
-- A very short rumble, over before the game's window looked again, is felt too.
+- Android: the buttons on the screen can be moved ("Move the buttons" on the start screen), "Feel each press" ticks at each press, and the phone itself can rumble while no controller plays (Controls page).
+- Android, iPad: SMAA and FSR can rest while the device is hot or saves its battery (Display page, off until you turn it on).
 - The window closes at once when you quit; what is left to save is saved behind it.
 - The settings menu no longer draws all the time while nothing in it changes: less work for the graphics card, less heat.
 - The graphics driver's large cache is no longer written to the disk while you play, only in the menu and when you quit, and has the menu's and the anti-aliasing's work in it too.
 - SMAA and FSR give their graphics memory back when you turn them off.
 - PNG textures load faster, and screenshots and saved textures are smaller files.
-- A screenshot that finds no graphics memory is left out with a message. It ended the game.
-- Android: the buttons on the screen can be moved ("Move the buttons" on the start screen), "Feel each press" ticks at each press, and the phone itself can rumble while no controller plays (Controls page).
-- Android, iPad: SMAA and FSR can rest while the device is hot; on Android while it saves its battery too (Display page, off until you turn it on).
 - docs/troubleshooting.md: what the launcher and the game say when something is wrong, and what helps.
 
 ## [0.24.0] - 2026-12-27
@@ -391,7 +383,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Changed
 
-- **Faster texture decoding**, with Punch-Out!! QilinRecomp's decoders (its `texture.cpp`), adapted to this runtime and giving exactly the old decoders' bytes (a test compares them on random texels in every format, at sizes of whole and part tiles): RGB565 and RGB5A3 eight texels at a time (SSE2; elsewhere a whole tile at a time), C4 and C8 through the TLUT's colours made once, and CMPR a row of four texels at a time from each block's four colours. Measured by themselves on the development PC (MSVC, medians of 31 alternated runs, old against new), 256x256: RGB565 290 to 30 µs, RGB5A3 600-1,000 to 50 µs, C4 750 to 63 µs, C8 710 to 86 µs, CMPR 182 to 73 µs; 64x64: 8-11 times faster, CMPR 2.5 times. The other formats decode as before. Not measured in the game: its disc wasn't to hand.
+- **Faster texture decoding**, with Punch-Out!! QilinRecomp's decoders (its `texture.cpp`), adapted to this runtime and giving exactly the old decoders' bytes (a test compares them on random texels in every format, at sizes of whole and part tiles): RGB565 and RGB5A3 eight texels at a time (SSE2; elsewhere a whole tile at a time), C4 and C8 through the TLUT's colours made once, and CMPR a row of four texels at a time from each block's four colours. Measured by themselves on the development PC (MSVC, medians of 31 alternated runs, old against new), 256x256: RGB565 290 to 30 µs, RGB5A3 600-1,000 to 50 µs, C4 750 to 63 µs, C8 710 to 86 µs, CMPR 182 to 73 µs; 64x64: 8-11 times faster, CMPR 2.5 times. The other formats decode as before.
 
 ## [0.20.0] - 2026-12-10
 
@@ -582,7 +574,7 @@ Played by the owner through the first four rhythm games into the first remix. Le
 - **The run report counts disc requests still pending**, to tell a stuck read from a game waiting on something else.
 
 ### Fixed
-- **Controllers: every gamepad plays, focused or not.** Only the first gamepad SDL listed was opened, so on a computer with another game device listed first (a virtual pad, a wheel) the real controller was never read; and SDL drops controller input while the window isn't focused unless told otherwise. Now every gamepad is opened and their buttons add up (as Zelda64Recomp reads all pads and UnleashedRecomp the one last touched), `SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS` is set (as UnleashedRecomp sets it), each device is named in the log with its type and USB ids, and a device with no gamepad layout says so. `qilin_run --controllers` lists what SDL sees and shows the Wii Remote buttons as they're pressed, without the game. Still to be confirmed on a real controller.
+- **Controllers: every gamepad plays, focused or not.** Only the first gamepad SDL listed was opened, so on a computer with another game device listed first (a virtual pad, a wheel) the real controller was never read; and SDL drops controller input while the window isn't focused unless told otherwise. Now every gamepad is opened and their buttons add up (as Zelda64Recomp reads all pads and UnleashedRecomp the one last touched), `SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS` is set (as UnleashedRecomp sets it), each device is named in the log with its type and USB ids, and a device with no gamepad layout says so. `qilin_run --controllers` lists what SDL sees and shows the Wii Remote buttons as they're pressed, without the game.
 - **Frame statistics and dumps no longer slow the game.** A sampled frame's picture was read straight after it was submitted (a stall), from uncached memory the CPU reads very slowly; sampled densely, the game ran at half speed. The readback now uses cached memory where the GPU has it and is looked at when the renderer waits on that frame anyway, so a run sampling every sixth frame keeps the full 60 frames a second. `QILIN_FRAME_DUMP_FROM=<frame>` dumps one stretch densely.
 - **Sound timing: the DSP mixed only about half of AX's frames.** A handler posted with no latency (the DSP's "frame done" after AX's mail) waited behind a catch-up of several periodic interrupts, so AX found its DSP still busy at the next audio DMA and skipped that frame. The mix fell to about half the DMA rate, the sound skipped, and the game's beat, which follows the sound clock, wavered by up to 100 ms, so the timing calibration couldn't be passed. Such handlers now run straight after the interrupt that caused them, as the console's DSP answers within the period: DSP frames equal audio frames (the run report shows both), and the calibration's signal is steady. With presses on its beat, the calibration passes and the game moves on to the next test.
 - **The game gets past the title.** It had been "waiting" because its title asks for A and B together. With both pressed it stopped in the mixer: AXFX's reverb sends to the surround channel even in stereo, which the mixer took for an unknown. AX's own command list shows stereo has no main surround channel (the DSP set-up for stereo, surround and Pro Logic II is budgeted 733, 829 and 925 cycles, one 96-sample channel more each), so stereo now leaves it out, as the console does. The game now plays through creating a save into its opening scene, its sound clean (no clipping, both channels).
