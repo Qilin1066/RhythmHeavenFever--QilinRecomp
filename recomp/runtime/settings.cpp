@@ -275,8 +275,10 @@ void set_original_display(Settings& s, bool original) {
     s.texture_packs = enhanced->texture_packs;
     s.copy_filter = enhanced->copy_filter;
     s.look = enhanced->look;
-    enhanced->colour_aid = s.colour_aid, enhanced->colour_aid_strength = s.colour_aid_strength;  // (it stayed on, and may have been changed)
+    const auto aid = s.colour_aid;  // (it stayed on, and may have been changed)
+    const auto strength = s.colour_aid_strength;
     set_own_colours(s, *enhanced);
+    s.colour_aid = aid, s.colour_aid_strength = strength;
 }
 
 // Expand preset keys from older settings files.
