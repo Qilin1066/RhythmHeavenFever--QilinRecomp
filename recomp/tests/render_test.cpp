@@ -772,6 +772,39 @@ void own_colours() {
     check(same && frame().p.rgba == plainly, "the player's colours change the window's picture alone");
 }
 
+// Micro Row (#16): its practice draws into a texture as large as the picture (CDynTex: cleared to zeros and flushed
+// when it is made, flushed and copied to in every frame). The game itself makes that texture anew, at the same place
+// and with the same zeros, never copies to it, and draws it over everything: see-through on the console. The copy
+// stayed in its place, and the practice's last picture hid the whole game.
+void texture_made_anew() {
+    constexpr uint32_t kAt = kCopies + 0x100000, kBytes = 640 * 456 * 4;
+    const auto made = [] { std::memset(rt::g_mem + kAt, 0, kBytes), rt::note_guest_write(kAt, kBytes); };
+    const auto over = [] {
+        gx::State s = plain();
+        with_texture(s, kAt, 640, 456, gx::kTexRgba8);
+        blend(s, 1, 4, 5);  // (over what is there, by its alpha)
+        quad(s, 0, 0, 640, 456, 0, {255, 255, 255});
+    };
+    for (unsigned scene = 0; scene < 2; ++scene) {  // (and a second time, as after a retry)
+        made();
+        for (const C c : {C{200, 0, 0}, C{0, 0, 200}}) {
+            quad(plain(), 0, 0, 640, 528, 0, c);
+            rt::note_guest_write(kAt, kBytes);
+            copy_texture(plain(), kAt, 0, 0, 640, 456, gx::kTexRgba8, true);
+            over();
+            const Shown p = finish();
+            check(is(p.at(320, 228), c.r, c.g, c.b), "a picture drawn through a texture in every frame: " + rgb(p.at(320, 228)));
+        }
+        made();
+        for (unsigned frame = 0; frame < 2; ++frame) {
+            quad(plain(), 0, 0, 640, 528, 0, {0, 200, 0});
+            over();
+            const Shown p = finish();
+            check(is(p.at(320, 228), 0, 200, 0) && is(p.at(4, 4), 0, 200, 0), "that texture made anew is empty (#16): " + rgb(p.at(320, 228)));
+        }
+    }
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -813,7 +846,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
     }
@@ -846,6 +879,8 @@ int main(int argc, char** argv) {
             code = 1;
         }
     }
+    // (CI's machine with a software Vulkan driver: a skip there would be the renderer's tests not run, unnoticed.)
+    if (code == 77 && std::getenv("QILIN_REQUIRE_GRAPHICS")) code = 1;
     std::fflush(stdout), std::fflush(stderr);
     fs::remove_all(folder, ec);
     // The render thread waits for work for ever, as when the game ends.
