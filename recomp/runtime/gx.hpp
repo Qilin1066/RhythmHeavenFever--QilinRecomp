@@ -193,6 +193,9 @@ struct State {
     uint16_t tex_src[4] = {}, tex_dst_width = 0, tex_dst_height = 0;
     uint32_t tex_dst_format = 0;
     bool tex_dst_mipmap = false;
+    // A copy in a display list: the bytes from one row of tiles to the next, by its register (kCopyStrideUnset: 0,
+    // never set). 0, a copy by GXCopyTex: tex_dst_width's.
+    uint32_t tex_dst_stride = 0;
     uint8_t copy_clamp = 0, gamma = 0;
     bool frame2field = false;
     bool aa = false;
@@ -458,10 +461,16 @@ inline uint32_t tile_row_bytes(uint32_t format, uint32_t w) {
 // much as the source (halved: half of it), its rows of tiles as far apart as that texture's. Whole tiles: a
 // source and a texture that end in the same tile are taken as of one size (the texture's, where the EFB has it).
 // Wider than the texture, each row runs into the next one's place, and that one is written over it.
+// `stride_bytes`: State::tex_dst_stride. Without one its rows are taken as back to back, though the console would
+// write them all to one place: only the first is surely the copy's (`sure`). Nothing copied: w and h 0.
 struct CopyShape {
     uint32_t w, h, row, stride, bytes;  // bytes: from the first to past the last
+    uint32_t sure;                      // of them, those the console writes too
 };
-inline CopyShape copy_shape(uint32_t format, const uint16_t (&src)[4], uint32_t dst_w, uint32_t dst_h, bool halved, uint32_t efb_w, uint32_t efb_h) {
+constexpr uint32_t kCopyStrideUnset = ~0u;
+inline CopyShape copy_shape(uint32_t format, const uint16_t (&src)[4], uint32_t dst_w, uint32_t dst_h, bool halved, uint32_t efb_w, uint32_t efb_h,
+                            uint32_t stride_bytes = 0) {
+    if (!(src[2] >> (halved ? 1 : 0)) || !(src[3] >> (halved ? 1 : 0)) || !dst_w || uint32_t(src[0]) + src[2] > efb_w || uint32_t(src[1]) + src[3] > efb_h) return {};
     const TileShape tile = tile_shape(format);
     const unsigned half = halved ? 1 : 0;
     const auto extent = [half](uint32_t from, uint32_t size, uint32_t dst, uint32_t tile_size, uint32_t efb) {
@@ -470,13 +479,28 @@ inline CopyShape copy_shape(uint32_t format, const uint16_t (&src)[4], uint32_t 
         return same && (dst <= size || from + (dst << half) <= efb) ? dst : size;
     };
     CopyShape c{};
-    c.stride = tile_row_bytes(format, dst_w);
-    c.w = (std::min)(extent(src[0], src[2], dst_w, tile.w, efb_w), c.stride / tile.bytes * tile.w);
+    c.stride = stride_bytes && stride_bytes != kCopyStrideUnset ? stride_bytes : tile_row_bytes(format, dst_w);
+    c.w = (std::min)(extent(src[0], src[2], dst_w, tile.w, efb_w), (std::max)(1u, c.stride / tile.bytes) * tile.w);
     c.h = extent(src[1], src[3], dst_h, tile.h, efb_h);
     c.row = tile_row_bytes(format, c.w);
     const uint32_t rows = (c.h + tile.h - 1) / tile.h;
-    c.bytes = rows ? (rows - 1) * c.stride + c.row : 0;
+    c.bytes = (rows - 1) * c.stride + c.row;
+    c.sure = stride_bytes == kCopyStrideUnset ? c.row : c.bytes;
     return c;
+}
+// Whether a copy of shape `c` at `at` writes over all of an older one: at `old_at`, `old_bytes` in all, its rows of
+// `old_row` bytes `old_stride` apart.
+inline bool copy_covers(uint32_t at, const CopyShape& c, uint32_t old_at, uint32_t old_row, uint32_t old_stride, uint32_t old_bytes) {
+    if (old_at < at || uint64_t(old_at) + old_bytes > uint64_t(at) + c.bytes) return false;
+    if (c.stride <= c.row) return true;  // (all of the bytes between are its own)
+    return (old_at - at) % c.stride + old_row <= c.row && (old_stride == c.stride || old_bytes == old_row);
+}
+// The internal resolution a texture put together with copies is made at: the picture's, or the largest below it that
+// the card takes and that stays within 128 MB (1024x1024 at 8x were 256).
+inline uint32_t composite_scale(uint32_t w, uint32_t h, uint32_t scale, uint32_t max_side) {
+    constexpr uint64_t kMost = uint64_t{128} << 20;
+    while (scale > 1 && ((std::max)(w, h) * scale > max_side || uint64_t{w} * h * scale * scale * 4 > kMost)) --scale;
+    return scale;
 }
 // Where a copy of the texture's format lies in a texture: rectangles in texels, at `at` and of `levels` levels; the
 // copy at `copy_at`, `copy_w` by `copy_h`, its rows of tiles `stride` bytes apart. Returns the level they are in, the

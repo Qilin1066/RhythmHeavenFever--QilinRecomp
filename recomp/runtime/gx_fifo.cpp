@@ -338,10 +338,9 @@ bool efb_copy(const State& s, uint32_t cntrl) {
     std::copy(rect, rect + 4, t.tex_src);
     t.tex_dst_width = static_cast<uint16_t>(rect[2] >> (half ? 1 : 0)), t.tex_dst_height = static_cast<uint16_t>(rect[3] >> (half ? 1 : 0));
     t.tex_dst_format = format, t.tex_dst_mipmap = half;
-    // The texture's width, where the rows lie further apart than the copy is wide (one into a part of a texture).
-    const TileShape tile = tile_shape(copy_format_of(format).mem_format);
-    if (const uint32_t across = (g_copy.stride & 0x3FF) * 32 / tile.bytes * tile.w; across >= t.tex_dst_width + tile.w)
-        t.tex_dst_width = static_cast<uint16_t>(across);
+    // How far apart its rows lie: a texture it is copied into a part of is wider than the copy.
+    const uint32_t stride = (g_copy.stride & 0x3FF) * 32;
+    t.tex_dst_stride = stride ? stride : kCopyStrideUnset;
     sink().copy_texture(t, addr, clear);
     return true;
 }

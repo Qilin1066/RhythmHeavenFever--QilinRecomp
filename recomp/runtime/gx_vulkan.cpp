@@ -444,6 +444,9 @@ struct Texture {
     bool pack_replaced = false;
     uint32_t pack_churn = 0;
 };
+bool g_composites = false;           // a texture was put together with copies (compose)
+bool g_composites_fail = false;      // (a test's: composites_fail)
+uint64_t g_no_composites_until = 0;  // the frame until which none is tried again (no memory for the last)
 constexpr uint64_t kTextureIdleFrames = 600;  // 10 s at 60 Hz: a texture unused this long is freed
 
 struct Vk {
@@ -2025,8 +2028,9 @@ void begin_frame() {
         retire_idle_copies();
     }
     // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
-    // 64, even of GX's largest with every level, are within the size.)
-    if (g.textures.size() > 64) {
+    // 64, even of GX's largest with every level, are within the size.
+    // One put together with copies is as large as the picture's resolution makes it: looked at from the first on.)
+    if (g.textures.size() > 64 || g_composites) {
         std::vector<CachedTexture> cached;
         std::vector<decltype(g.textures)::iterator> where;
         cached.reserve(g.textures.size()), where.reserve(g.textures.size());
@@ -2383,6 +2387,8 @@ struct EfbCopy {
     uint32_t scale = 1;        // the internal resolution it was made at
     uint32_t row = 0, stride = 0;  // the bytes of a row of its tiles, and from one row's start to the next's
     uint32_t guest_bytes = 0;  // from its first byte in guest memory to past its last
+    uint32_t sure = 0;         // of them, those marked (CopyShape)
+    uint64_t looked = 0;       // the frame (number + 1) its bytes were last compared in, whatever was noted
     // The write generation its guest bytes were last known unchanged at (made, or checked since),
     // and their hash then. A flush or DMA over its pages after that replaces it only if it changed
     // those bytes: DCFlushRange writes back only lines the CPU wrote, so a flush of clean lines,
@@ -2419,9 +2425,9 @@ uint64_t copy_bytes_hash(uint32_t address, const EfbCopy& c) {
 void mark_copy(uint32_t address, EfbCopy& c) {
     c.hash = 0;
     if (guest_range_ok(address, c.guest_bytes)) {
-        for (uint32_t at = 0; at < c.guest_bytes; at += c.stride)
+        for (uint32_t at = 0; at < c.sure; at += c.stride)
             for (uint32_t b = 0; b < c.row; b += 32) std::memset(g_mem + address + at + b, 0, 32), g_mem[address + at + b] = 1;
-        note_guest_write(address, c.guest_bytes);  // (textures of these bytes are looked at again)
+        note_guest_write(address, c.sure);  // (textures of these bytes are looked at again)
         c.hash = copy_bytes_hash(address, c);
     }
     c.made = write_generation();
@@ -2450,6 +2456,20 @@ void retire_idle_copies() {
         if (copy.image.img) g.garbage.emplace_back(g.frame_number, copy.image);
         it = g_copies.erase(it);
     }
+    // And of those whose place holds them still, the longest unused, once all take more than this.
+    constexpr uint64_t kMost = uint64_t{512} << 20;
+    const auto size = [](const EfbCopy& c) { return uint64_t{c.image.w} * c.image.h * 4; };
+    uint64_t bytes = 0;
+    for (const auto& [at, c] : g_copies) bytes += size(c);
+    while (bytes > kMost) {
+        const auto oldest = std::ranges::min_element(g_copies, {}, [](const auto& e) { return e.second.last_used; });
+        if (oldest->second.last_used + kTextureIdleFrames > g.frame_number) break;
+        bytes -= size(oldest->second);
+        if (oldest->second.image.img) g.garbage.emplace_back(g.frame_number, oldest->second.image);
+        g_copies.erase(oldest);
+    }
+    g_copy_span_most = 0;
+    for (const auto& [at, c] : g_copies) g_copy_span_most = std::max(g_copy_span_most, c.guest_bytes);
 }
 
 // A copy half a second old and not made since is read back, one at a time, in the background: the card
@@ -2585,18 +2605,29 @@ struct CopyPart {
     CopyPatch at;
     uint32_t level;
 };
-const Image& compose(Texture& tex, const TexMap& t, uint32_t levels, const std::vector<CopyPart>& parts) {
+// nullptr: there is no memory for it.
+const Image* compose(Texture& tex, const TexMap& t, uint32_t levels, const std::vector<CopyPart>& parts) {
     uint64_t made_of = hash_bytes(nullptr, 0, 0x51C0FFEEull);
     const auto mix = [&made_of](uint64_t v) { made_of = hash_bytes(reinterpret_cast<const uint8_t*>(&v), sizeof v, made_of); };
     mix(tex.uploads), mix(g.scale);
     for (const CopyPart& p : parts) mix(p.copy->serial);
-    uint32_t scale = g.scale;
-    while (scale > 1 && std::max(t.width, t.height) * scale > g.max_image_2d) --scale;
+    const uint32_t scale = composite_scale(t.width, t.height, g.scale, g.max_image_2d);
     const uint32_t w = t.width * scale, h = t.height * scale;
     Image& im = tex.composite;
-    if (im.img && tex.composed == made_of) return im;
+    if (im.img && tex.composed == made_of) return &im;
     if (im.img && (im.w != w || im.h != h)) g.garbage.emplace_back(g.frame_number, im), im = Image{};
-    if (!im.img) im = make_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, kTextureUse, VK_IMAGE_ASPECT_COLOR_BIT, levels, ImageUse::Texture);
+    if (!im.img) {
+        if (g.frame_number < g_no_composites_until) return nullptr;
+        if (!g_composites_fail) im = try_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, kTextureUse, VK_IMAGE_ASPECT_COLOR_BIT, levels, ImageUse::Texture);
+        if (!im.img) {
+            g_no_composites_until = g.frame_number + 60;
+            static bool said = false;
+            if (!std::exchange(said, true))
+                std::fprintf(stderr, "qilin_run: Vulkan: no memory for a texture with copies of the picture in it (%ux%u): drawn without them (said once)\n", w, h);
+            return nullptr;
+        }
+        g_composites = true;
+    }
     tex.composed = made_of;
     const auto size = [](uint32_t n, uint32_t level) { return std::max(1u, n >> level); };
     struct Blit {
@@ -2638,7 +2669,7 @@ const Image& compose(Texture& tex, const TexMap& t, uint32_t levels, const std::
         }
         transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, levels);
     });
-    return im;
+    return &im;
 }
 
 // The texture a map holds: what is in memory (memory_texture), an EFB copy there, or memory with the
@@ -2652,49 +2683,68 @@ const Image& texture(const State& s, const TexMap& t) {
     // The copies over its memory that nothing has been written over since, oldest first.
     const uint32_t at = norm_addr(t.image);
     static std::vector<std::pair<uint32_t, EfbCopy*>> over;  // (the game's thread's, as the vertex buffers)
-    over.clear();
-    for (auto it = g_copies.lower_bound(at - std::min(at, g_copy_span_most)); it != g_copies.end() && it->first < at + bytes;) {
-        EfbCopy& c = it->second;
-        if (it->first + c.guest_bytes <= at) {
-            ++it;
-        } else if (copy_backing_changed(it->first, c)) {  // the CPU rewrote it: those bytes are a texture again
-            g.garbage.emplace_back(g.frame_number, c.image);
-            it = g_copies.erase(it);
-        } else {
-            over.emplace_back(it->first, &c), ++it;
+    const auto find = [at, bytes] {
+        over.clear();
+        for (auto it = g_copies.lower_bound(at - std::min(at, g_copy_span_most)); it != g_copies.end() && it->first < at + bytes;) {
+            EfbCopy& c = it->second;
+            if (it->first + c.guest_bytes <= at) {
+                ++it;
+            } else if (copy_backing_changed(it->first, c)) {  // the CPU rewrote it: those bytes are a texture again
+                if (c.image.img) g.garbage.emplace_back(g.frame_number, c.image);
+                it = g_copies.erase(it);
+            } else {
+                over.emplace_back(it->first, &c), ++it;
+            }
         }
-    }
-    if (over.empty()) return memory_texture(s, t, levels, bytes, false).image;
-    std::ranges::sort(over, {}, [](const auto& c) { return c.second->serial; });
+        std::ranges::sort(over, {}, [](const auto& c) { return c.second->serial; });
+        return !over.empty();
+    };
+    if (!find()) return memory_texture(s, t, levels, bytes, false).image;
     const auto whole = [&](const std::pair<uint32_t, EfbCopy*>& c) {
         return c.first == at && c.second->stride == tile_row_bytes(t.format, t.width) &&
                copy_serves(texture_bytes(c.second->format, c.second->width, c.second->height), c.second->width, c.second->height, t.format, t.width, t.height);
     };
-    // The texture is the newest copy itself (in any format of its texels' size: they are the copy's).
-    const auto& [newest_at, newest] = over.back();
-    if (whole(over.back()) && (levels == 1 || newest->format != t.format)) {
-        newest->last_used = g.frame_number;
-        if (t.format == kTexC4 || t.format == kTexC8 || t.format == kTexC14X2) say_copy_not_followed(t, newest_at, *newest);
-        return newest->image;
+    const bool palette = t.format == kTexC4 || t.format == kTexC8 || t.format == kTexC14X2;
+    // (In any format with tiles as the copy's: its texels are the copy's then.)
+    const auto alike = [&](const EfbCopy& c) {
+        const TileShape a = tile_shape(c.format), b = tile_shape(t.format);
+        return a.w == b.w && a.h == b.h && a.bytes == b.bytes;
+    };
+    const auto itself = [&](const std::pair<uint32_t, EfbCopy*>& c) -> const Image& {
+        c.second->last_used = g.frame_number;
+        if (palette) say_copy_not_followed(t, c.first, *c.second);
+        return c.second->image;
+    };
+    // The texture is the newest copy itself.
+    if (whole(over.back()) && (levels == 1 || !alike(*over.back().second))) return itself(over.back());
+    // Else it is put together. Bytes the CPU wrote over a copy count here though the game didn't flush them: compared
+    // once a frame.
+    bool written = false;
+    for (const auto& [from, c] : over) {
+        if (std::exchange(c->looked, g.frame_number + 1) == g.frame_number + 1) continue;
+        if (!guest_range_ok(from, c->guest_bytes) || copy_bytes_hash(from, *c) == c->hash) continue;
+        note_guest_write(from, c->guest_bytes), written = true;
     }
-    // Else each copy of its format where it lies, from the newest one that is all of the texture on.
+    if (written && !find()) return memory_texture(s, t, levels, bytes, false).image;
+    // Each copy where it lies, from the newest one that is all of the texture on.
     static std::vector<CopyPart> parts;
     static std::vector<CopyPatch> patches;
     parts.clear();
     size_t first = over.size() - 1;
-    while (first > 0 && !(whole(over[first]) && over[first].second->format == t.format)) --first;
+    while (first > 0 && !(whole(over[first]) && alike(*over[first].second))) --first;
     for (size_t i = first; i < over.size(); ++i) {
         EfbCopy& c = *over[i].second;
-        if (c.format != t.format) {  // (as before the copy: what is in memory)
-            say_copy_not_followed(t, over[i].first, c);
-            continue;
-        }
+        if (palette || !alike(c)) say_copy_not_followed(t, over[i].first, c);
+        if (!alike(c)) continue;  // (what is in memory)
         const uint32_t level = copy_patches(t.format, at, t.width, t.height, levels, over[i].first, c.width, c.height, c.stride, patches);
         for (const CopyPatch& p : patches) parts.push_back({&c, p, level});
         if (!patches.empty()) c.last_used = g.frame_number;
     }
-    if (parts.empty()) return memory_texture(s, t, levels, bytes, false).image;
-    return compose(memory_texture(s, t, levels, bytes, true), t, levels, parts);
+    const auto newest_whole = std::find_if(over.rbegin(), over.rend(), whole);
+    if (parts.empty()) return newest_whole != over.rend() ? itself(*newest_whole) : memory_texture(s, t, levels, bytes, false).image;
+    Texture& under = memory_texture(s, t, levels, bytes, true);
+    if (const Image* const made = compose(under, t, levels, parts)) return *made;
+    return newest_whole != over.rend() ? itself(*newest_whole) : under.image;
 }
 
 // The texture in memory, decoded and uploaded when it's new or its bytes (or its TLUT's) changed since
@@ -3606,17 +3656,19 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     const CopyFormat cf = copy_format(s.tex_dst_format);
     const bool depth = cf.depth();
     if (depth && !g.depth_sampled) unsupported("a depth copy (this GPU can't read its depth images in shaders)", s.tex_dst_format);
-    if (s.tex_dst_width == 0 || s.tex_dst_height == 0 || s.tex_dst_width > 1024 || s.tex_dst_height > 1024)
-        unsupported("a texture copy's size", s.tex_dst_width);
-    // The source inside the EFB.
-    if (uint32_t(s.tex_src[0]) + s.tex_src[2] > kEfbWidth || uint32_t(s.tex_src[1]) + s.tex_src[3] > kEfbHeight)
-        unsupported("a texture copy from outside the EFB", s.tex_src[0]);
     // The copy is as large as its source (halved, half as large); the texture's width only says how far apart
     // the rows lie. (It was stretched to the texture's size: a copy into a part of one filled it all.)
-    const CopyShape shape = copy_shape(cf.mem_format, s.tex_src, s.tex_dst_width, s.tex_dst_height, s.tex_dst_mipmap, kEfbWidth, kEfbHeight);
+    const CopyShape shape = copy_shape(cf.mem_format, s.tex_src, s.tex_dst_width, s.tex_dst_height, s.tex_dst_mipmap, kEfbWidth, kEfbHeight, s.tex_dst_stride);
     const uint32_t w = shape.w, h = shape.h;
-    if (w == 0 || h == 0) unsupported("a texture copy of nothing", s.tex_src[2]);
     begin_frame();
+    if (w == 0 || h == 0) {  // nothing, or from outside the EFB (these ended the game)
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: a texture copy of %ux%u at %u, %u to a texture %u wide%s: not made (said once)\n", unsigned(s.tex_src[2]),
+                         unsigned(s.tex_src[3]), unsigned(s.tex_src[0]), unsigned(s.tex_src[1]), unsigned(s.tex_dst_width), s.tex_dst_mipmap ? ", halved" : "");
+        if (clear) clear_efb(s, s.tex_src);
+        return;
+    }
     // (RGBA8 and RGB5A3, IA, RA and A8: the copy formats that keep alpha)
     if (!depth && efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
     flush_batch();
@@ -3633,22 +3685,28 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     if (fresh)
         c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, kCopyUse, VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
     // Its memory is marked again only if it isn't already (a copy every frame costs nothing).
-    const bool marked = c.made && c.guest_bytes == shape.bytes && !copy_backing_changed(at, c);
+    const bool marked = c.made && c.guest_bytes == shape.bytes && c.sure == shape.sure && !copy_backing_changed(at, c);
     c.width = w, c.height = h, c.format = cf.mem_format;
-    c.row = shape.row, c.stride = shape.stride, c.guest_bytes = shape.bytes;
+    c.row = shape.row, c.stride = shape.stride, c.guest_bytes = shape.bytes, c.sure = shape.sure;
     if (!marked) mark_copy(at, c);
     g_copy_span_most = std::max(g_copy_span_most, shape.bytes);
-    // Copies made before into bytes that are all this one's now are gone, as on the console.
-    if (c.stride == c.row)
-        for (auto it = g_copies.lower_bound(at); it != g_copies.end() && it->first < at + c.guest_bytes;) {
-            if (&it->second == &c || it->first + it->second.guest_bytes > at + c.guest_bytes) {
-                ++it;
-                continue;
-            }
-            if (it->second.image.img) g.garbage.emplace_back(g.frame_number, it->second.image);
-            it = g_copies.erase(it);
-        }
     c.serial = ++g_copy_serial, c.last_used = g.frame_number;
+    const auto gone = [](auto it) {
+        if (it->second.image.img) g.garbage.emplace_back(g.frame_number, it->second.image);
+        return g_copies.erase(it);
+    };
+    // Copies made before into bytes that are all this one's now are gone, as on the console.
+    for (auto it = g_copies.lower_bound(at); it != g_copies.end() && it->first < at + c.guest_bytes;) {
+        const EfbCopy& o = it->second;
+        if (&o != &c && copy_covers(at, shape, it->first, o.row, o.stride, o.guest_bytes)) it = gone(it);
+        else ++it;
+    }
+    // (At most eight at one address, the oldest going first: made smaller and smaller, none covers the one before.)
+    constexpr size_t kMostAtOnePlace = 8;
+    while (g_copies.count(at) > kMostAtOnePlace) {
+        const auto [from, end] = g_copies.equal_range(at);
+        gone(std::min_element(from, end, [](const auto& a, const auto& b) { return a.second.serial < b.second.serial; }));
+    }
     c.made_frame = g.frame_number + 1;
     if (!c.kept.empty()) std::vector<uint8_t>().swap(c.kept);  // (the picture before)
 
@@ -5678,6 +5736,8 @@ bool init_vulkan(SDL_Window* window) {
 
 bool device_lost() { return g_lost.load(std::memory_order_acquire); }
 void lose_device() { g_lose = true; }
+size_t copies_held() { return g_copies.size(); }
+void composites_fail(bool on) { g_composites_fail = on, g_no_composites_until = 0; }
 size_t copies_kept() {
     return size_t(std::count_if(g_copies.begin(), g_copies.end(), [](const auto& e) { return e.second.kept_frame && e.second.kept_frame == e.second.made_frame; }));
 }

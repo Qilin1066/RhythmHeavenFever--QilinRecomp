@@ -2833,6 +2833,29 @@ void test_copy_reads() {
     CHECK(shape(gx::kTexI8, 60, 30, 64, 32)[0] == 64 && shape(gx::kTexI8, 60, 30, 64, 32)[1] == 32);  // (whole tiles)
     CHECK(shape(gx::kTexI8, 60, 30, 64, 32, false, 580)[0] == 60);                                     // (the EFB ends there)
     CHECK(shape(gx::kTexI8, 0, 30, 64, 32)[0] == 0);
+    // By a list's stride: never more bytes than the console writes.
+    const auto listed = [](uint16_t w, uint16_t h, uint32_t stride) {
+        const uint16_t src[4] = {0, 0, w, h};
+        const gx::CopyShape c = gx::copy_shape(gx::kTexRgba8, src, w, h, false, 640, 528, stride);
+        return std::array<uint32_t, 6>{c.w, c.h, c.row, c.stride, c.bytes, c.sure};
+    };
+    using Listed = std::array<uint32_t, 6>;
+    CHECK(listed(16, 16, 512) == Listed({16, 16, 256, 512, 3 * 512 + 256, 3 * 512 + 256}));
+    CHECK(listed(16, 16, 128) == Listed({8, 16, 128, 128, 512, 512}));                         // (narrower: each row's end written over)
+    CHECK(listed(16, 16, 32) == Listed({4, 16, 64, 32, 3 * 32 + 64, 3 * 32 + 64}));
+    CHECK(listed(16, 16, gx::kCopyStrideUnset) == Listed({16, 16, 256, 256, 1024, 256}));
+    CHECK(listed(16, 16, 32736)[4] == 3 * 32736 + 256);
+    // Nothing: no size, outside the EFB, half of one texel, no texture.
+    CHECK(shape(gx::kTexI8, 30, 0, 64, 32)[0] == 0 && shape(gx::kTexI8, 30, 30, 64, 32, false, 620)[0] == 0 && shape(gx::kTexI8, 1, 30, 8, 16, true)[0] == 0 &&
+          shape(gx::kTexI8, 30, 30, 0, 32)[0] == 0);
+    // A copy over all of another: within its rows where others lie between them, anywhere where none do.
+    const gx::CopyShape apart{16, 16, 256, 512, 3 * 512 + 256, 3 * 512 + 256}, close{16, 16, 256, 256, 1024, 1024};
+    CHECK(gx::copy_covers(0x1000, apart, 0x1000, 128, 512, 2 * 512 + 128) && gx::copy_covers(0x1000, apart, 0x1000 + 512 + 64, 128, 512, 512 + 128));
+    CHECK(!gx::copy_covers(0x1000, apart, 0x1000 + 192, 128, 512, 512 + 128) && !gx::copy_covers(0x1000, apart, 0x1000, 256, 512, 4 * 512 + 256));
+    CHECK(!gx::copy_covers(0x1000, apart, 0x1000, 128, 128, 1024) && gx::copy_covers(0x1000, close, 0x1000, 128, 128, 1024));
+    CHECK(!gx::copy_covers(0x1000, close, 0xF80, 128, 128, 256));
+    CHECK(gx::composite_scale(1024, 1024, 8, 16384) == 5 && gx::composite_scale(640, 528, 8, 16384) == 8 && gx::composite_scale(1024, 8, 8, 4096) == 4 &&
+          gx::composite_scale(1024, 1024, 1, 512) == 1);
     // Where a copy lies in a texture.
     std::vector<gx::CopyPatch> at;
     const auto one = [&](uint32_t fx, uint32_t fy, uint32_t tx, uint32_t ty, uint32_t w, uint32_t h) {

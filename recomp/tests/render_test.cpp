@@ -877,6 +877,96 @@ void copied_parts() {
           "a texture loaded again where a copy was: " + rgb(p.at(208, 408)) + " | " + rgb(p.at(308, 408)));
 }
 
+// Copies that change their size at one place, read in another format under a newer one, over whose memory the game
+// writes without a flush, with no memory for what they are put together in, and of nothing.
+void copied_oddly() {
+    constexpr uint32_t kAt = kCopies + 0x340000;
+    std::array<C, 16> yellow{}, plain_grey{};
+    yellow.fill({200, 200, 0}), plain_grey.fill({90, 90, 90});
+    const auto fill = [](uint32_t at, uint32_t tiles, const std::array<C, 16>& t) {
+        for (uint32_t i = 0; i < tiles; ++i) rgba8_tile(at + 64 * i, t);
+    };
+    const auto copy = [](uint32_t dest, uint16_t x, uint16_t w, uint16_t h, uint16_t across, uint32_t stride = 0, bool half = false, bool clear = false) {
+        gx::State s = plain();
+        s.tex_src[0] = x, s.tex_src[1] = 0, s.tex_src[2] = w, s.tex_src[3] = h;
+        s.tex_dst_width = across, s.tex_dst_height = h, s.tex_dst_format = gx::kTexRgba8, s.tex_dst_stride = stride, s.tex_dst_mipmap = half;
+        gx::sink().copy_texture(s, dest, clear);
+    };
+    const auto colours = [] { quad(plain(), 0, 0, 32, 32, 0, {255, 0, 0}), quad(plain(), 32, 0, 64, 32, 0, {0, 0, 255}); };
+    // In a wider texture: growing, each covers the one before; shrinking, none does.
+    fill(kAt, 64, yellow);
+    finish();
+    colours();
+    const size_t before = gx::copies_held();
+    for (uint16_t n = 4; n <= 28; n = uint16_t(n + 4)) copy(kAt, 0, n, n, 32);
+    const size_t grown = gx::copies_held() - before;
+    paste(kAt, 32, 32, gx::kTexRgba8, 100, 100);
+    for (uint16_t round = 0; round < 2; ++round)
+        for (uint16_t h = 28; h >= 4; h = uint16_t(h - 4))
+            for (uint16_t w = 28; w >= 4; w = uint16_t(w - 4)) copy(kAt, 32, w, h, 32);
+    const size_t shrunk = gx::copies_held() - before;
+    paste(kAt, 32, 32, gx::kTexRgba8, 200, 100);
+    Shown p = finish();
+    check(grown == 1 && is(p.at(102, 102), 255, 0, 0) && is(p.at(126, 126), 255, 0, 0) && is(p.at(130, 110), 200, 200, 0), "copies that grow at one place: " + std::to_string(grown) + ", " + rgb(p.at(126, 126)));
+    check(shrunk <= 8 && is(p.at(202, 102), 0, 0, 255) && is(p.at(230, 110), 200, 200, 0), "copies that shrink at one place: " + std::to_string(shrunk) + ", " + rgb(p.at(202, 102)));
+    // A copy in another format of as many bytes, a newer one over its first tile.
+    quad(plain(), 0, 0, 32, 32, 0, {220, 220, 220});
+    copy_texture(plain(), kAt + 0x4000, 0, 0, 16, 16, gx::kTexIA8);
+    copy_texture(plain(), kAt + 0x4000, 0, 0, 4, 4, gx::kTexIA8);
+    paste(kAt + 0x4000, 16, 16, gx::kTexRgb5A3, 100, 200);
+    p = finish();
+    check(p.at(102, 202)[0] > 150 && p.at(112, 212)[0] > 150, "a copy read in another format under a newer one: " + rgb(p.at(102, 202)) + " | " + rgb(p.at(112, 212)));
+    // The game writes a texture where a copy was, and doesn't flush it.
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 16);
+    paste(kAt, 16, 32, gx::kTexRgba8, 100, 300);
+    p = finish();
+    check(is(p.at(108, 308), 255, 0, 0) && is(p.at(108, 324), 200, 200, 0), "a texture taller than its copy, again: " + rgb(p.at(108, 308)));
+    fill(kAt + 0x8000, 16, plain_grey);
+    std::memcpy(rt::g_mem + kAt, rt::g_mem + kAt + 0x8000, 64 * 16);
+    paste(kAt, 16, 32, gx::kTexRgba8, 100, 300);
+    p = finish();
+    check(is(p.at(108, 308), 90, 90, 90) && is(p.at(108, 324), 200, 200, 0), "a texture written over a copy without a flush: " + rgb(p.at(108, 308)));
+    // No memory to put it together in: what is there, and the game goes on. Then there is some again.
+    fill(kAt + 0xC000, 64, yellow);
+    colours();
+    copy(kAt + 0xC000, 0, 16, 16, 32);
+    gx::composites_fail(true);
+    paste(kAt + 0xC000, 32, 32, gx::kTexRgba8, 100, 400);
+    gx::composites_fail(false);
+    paste(kAt + 0xC000, 32, 32, gx::kTexRgba8, 200, 400);
+    p = finish();
+    check(is(p.at(124, 424), 200, 200, 0) && is(p.at(208, 408), 255, 0, 0) && is(p.at(224, 424), 200, 200, 0), "no memory for a texture with a copy in it: " + rgb(p.at(124, 424)) + " | " + rgb(p.at(208, 408)));
+    // Rows closer than the copy is wide, and no stride at all: what the console doesn't write stays.
+    const auto untouched = [](uint32_t from, uint32_t to) {
+        for (uint32_t a = from; a < to; a += 64)
+            if (std::memcmp(rt::g_mem + a, rt::g_mem + kAt + 64 * 63, 64) != 0) return false;
+        return true;
+    };
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 16, 128);
+    check(untouched(kAt + 3 * 128 + 256, kAt + 64 * 64), "a copy with a narrow stride writes no more than the console's");
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 16, 16, 16, gx::kCopyStrideUnset);
+    check(untouched(kAt + 256, kAt + 64 * 64), "a copy with no stride writes no more than the console's");
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 400);
+    // Over 1024 texels from row to row.
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 16, 8, 16, 2048 / 4 * 64);
+    check(untouched(kAt + 256, kAt + 64 * 64), "a copy with a wide stride writes its rows alone");
+    paste(kAt, 16, 4, gx::kTexRgba8, 400, 400);
+    p = finish();
+    check(is(p.at(308, 408), 255, 0, 0) && is(p.at(408, 402), 255, 0, 0), "and both are drawn: " + rgb(p.at(308, 408)) + " | " + rgb(p.at(408, 402)));
+    // Nothing to copy: nothing happens (but the clear, inside the EFB).
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 0, 16, 16), copy(kAt, 0, 16, 0, 16), copy(kAt, 0, 16, 16, 0), copy(kAt, 0, 1, 16, 16, 0, true), copy(kAt, 632, 16, 16, 16, 0, false, true);
+    paste(kAt, 16, 16, gx::kTexRgba8, 500, 400);
+    p = finish();
+    check(is(p.at(508, 408), 200, 200, 0), "copies of nothing: " + rgb(p.at(508, 408)));
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -918,7 +1008,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
     }

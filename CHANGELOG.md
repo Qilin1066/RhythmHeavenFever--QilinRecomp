@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Micro Row's game shows. The last picture of its practice stayed in front of it (#16).
 - Copies of the picture that the game draws with again land where the console puts them: into a part of a texture (they were stretched over all of it), as a part or a smaller level of one (an old picture showed there).
 - A texture loaded again to a place where a copy of the picture was made shows. The copy stayed in its place.
+- A copy of nothing, or from outside the picture, no longer ends the game.
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
 - The log says more, for your reports: about sound that falls short while the charger or the sound device changes (#13), and when a texture is read where a copy of the picture lies (#16).

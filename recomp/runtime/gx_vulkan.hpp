@@ -36,6 +36,8 @@ bool start_again();
 // their pictures.
 void lose_device();
 size_t copies_kept();
+size_t copies_held();                  // copies to textures there are
+void composites_fail(bool on);         // no memory for textures put together with copies
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
 // The pipelines made since the last periodic save (every 5 s) written to pipelines.keys and
