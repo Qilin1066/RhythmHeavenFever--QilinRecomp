@@ -115,6 +115,9 @@ private:
     IdleCursor idle_cursor_;
     MenuRest rest_;
     bool testing_ = false;  // the controllers' test is on show: drawn at the screen's rate
+    // Then no controller works the menu, or its own buttons couldn't be tested; nor after it until its buttons are let go.
+    bool pads_tested_ = false, end_test_ = false;
+    uint64_t test_end_since_ = 0, test_over_ = 0;  // SDL ticks: B held since, the test closed at (0: neither)
     bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false, shot_asked_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;

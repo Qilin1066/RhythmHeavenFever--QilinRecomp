@@ -257,7 +257,11 @@ void set_original_display(Settings& s, bool original) {
         s.internal_scale = 1;
         s.texture_packs = false;
         s.copy_filter = true;  // (the console's picture has it)
+        // (Not the aid for colour-blind eyes: who needs it can't compare the pictures without.)
+        const auto aid = s.colour_aid;
+        const auto strength = s.colour_aid_strength;
         set_own_colours(s, Settings{});
+        s.colour_aid = aid, s.colour_aid_strength = strength;
         s.look = Settings{}.look;
         return;
     }
@@ -271,6 +275,7 @@ void set_original_display(Settings& s, bool original) {
     s.texture_packs = enhanced->texture_packs;
     s.copy_filter = enhanced->copy_filter;
     s.look = enhanced->look;
+    enhanced->colour_aid = s.colour_aid, enhanced->colour_aid_strength = s.colour_aid_strength;  // (it stayed on, and may have been changed)
     set_own_colours(s, *enhanced);
 }
 

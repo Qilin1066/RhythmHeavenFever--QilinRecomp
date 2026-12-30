@@ -251,13 +251,16 @@ void rebuild_controls() {
 // then. Before, Enter (the remote's + by default) was read as held at the next key event (Alt
 // let go first, or the key's own repeats while Alt+Enter was held), and the game paused.
 SDL_Scancode g_fullscreen_key = SDL_SCANCODE_UNKNOWN;
+// The controls' keys down as the menu closed: no controls until let go.
+std::vector<SDL_Scancode> g_menu_keys;
 
 void update_keys() {
     const bool* state = SDL_GetKeyboardState(nullptr);
     if (g_fullscreen_key != SDL_SCANCODE_UNKNOWN && !state[g_fullscreen_key]) g_fullscreen_key = SDL_SCANCODE_UNKNOWN;
+    std::erase_if(g_menu_keys, [state](SDL_Scancode code) { return !state[code]; });
     uint16_t held = 0;
     for (const auto& [code, button] : g_controls.keys)
-        if (state[code] && code != g_fullscreen_key) held |= button;
+        if (state[code] && code != g_fullscreen_key && std::ranges::find(g_menu_keys, code) == g_menu_keys.end()) held |= button;
     g_keys.store(held, std::memory_order_relaxed);
 }
 
@@ -1639,6 +1642,14 @@ void report_sound_whole() {
 }
 }  // namespace
 
+uint32_t pad_bits_of(uint32_t joystick) {
+    for (const OpenPad& open : g_open)
+        if (SDL_GetGamepadID(open.pad) == joystick) {
+            uint32_t axes = open.axes;
+            return pad_bits(open.pad, open.faces, axes);
+        }
+    return 0;
+}
 uint32_t pad_bits_held() { return g_pad_bits.load(std::memory_order_relaxed); }
 // Every controller connected, one that plays no Wii Remote yet too: the menu is open, so the game's own
 // rumble is off, and SDL ends this request by itself.
@@ -2347,7 +2358,16 @@ bool run(const std::function<void()>& game) {
             else open_audio_aside(next_try);
 #endif
         }
-        if (was_shown != menu.is_open()) {  // opened or closed: what's held now is the game's again
+        if (was_shown != menu.is_open()) {  // opened or closed: what is pressed from now on is the game's again
+            // (Not what is down as it closes: "Close" chosen with A gave the game an A, a press in the middle of a song.
+            // It counts again once let go, as what a controller holds when it is connected.)
+            if (!menu.is_open()) {
+                for (OpenPad& open : g_open) open.idle |= pad_bits(open.pad, open.faces, open.axes);
+                const bool* const state = SDL_GetKeyboardState(nullptr);
+                g_menu_keys.clear();
+                for (const auto& [code, button] : g_controls.keys)
+                    if (state[code]) g_menu_keys.push_back(code);
+            }
             g_key_taps.store(0, std::memory_order_relaxed);  // (a press for the menu isn't the game's)
             for (auto& taps : g_pad_taps) taps.store(0, std::memory_order_relaxed);
             // The mouse's button is followed by its events, which the menu

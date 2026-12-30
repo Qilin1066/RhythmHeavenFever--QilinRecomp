@@ -426,7 +426,7 @@ bool Menu::handle(const SDL_Event& e) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_);
+                                             !peek_ && !preview_input_.waiting() && capture_ < 0 && !wait_release_ && !pads_tested_);
     }
     if (capture_ >= 0 && lost_focus) {
         capture_ = -1;
@@ -540,7 +540,7 @@ void Menu::close() {
         host::audio_settings_changed();  // and the sound: its device, buffer or exclusive mode, now
     }
     if (open_) ImGui::SetWindowFocus(nullptr);
-    open_ = opening_ = peek_ = false;
+    open_ = opening_ = peek_ = testing_ = pads_tested_ = end_test_ = false;
     preview_input_.clear();
     capture_ = -1;
     wait_release_ = false;
@@ -583,7 +583,7 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
 
 // Something in the open menu goes on without an event to say so: it is drawn at the screen's rate (menu_rest.hpp).
 bool Menu::in_use() const {
-    if (testing_ || capture_ >= 0 || wait_release_ || peek_ || preview_input_.waiting() || frames_wanted_ || shot_since_ || shot_asked_ ||
+    if (testing_ || pads_tested_ || capture_ >= 0 || wait_release_ || peek_ || preview_input_.waiting() || frames_wanted_ || shot_since_ || shot_asked_ ||
         close_asked_ || quit_ || focus_next_ || host::pad_bits_held() != 0 || ImGui::IsAnyItemActive() || ImGui::IsAnyMouseDown())
         return true;
     // (A stick held over moves on through the page, and sends no more events.)
@@ -657,6 +657,10 @@ void Menu::tick() {
     if (shot_since_) screenshot_tick();
     if (open_ && !rest_.draw(SDL_GetTicks(), in_use())) return;  // (nothing changes: the picture on the screen stays)
     if (open_) {
+        // The test over: the controllers work the menu again once its buttons are let go (one stuck: after a second).
+        if (testing_) pads_tested_ = true, test_over_ = 0;
+        else if (pads_tested_ && test_over_ == 0) test_over_ = SDL_GetTicks();
+        if (pads_tested_ && test_over_ && (host::pad_bits_held() == 0 || SDL_GetTicks() - test_over_ >= 1000)) pads_tested_ = false, test_over_ = 0;
         testing_ = false;  // (its page says so again)
         {
             std::lock_guard l(g_draw_lock);
@@ -664,7 +668,7 @@ void Menu::tick() {
             qilin::text::name_buttons();
             ImGui_ImplVulkan_NewFrame();
             ImGui_ImplSDL3_NewFrame();
-            if (!((SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting())
+            if (!((SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting() || pads_tested_)
                 ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
             ImGui::NewFrame();
             keep_to_safe_area(window_);
@@ -1033,6 +1037,8 @@ void Menu::draw_menu() {
 // What each controller sends, as it is read: for a stick that drifts, a button that doesn't work, a low battery.
 void Menu::test_controllers(const uint32_t* ids, int count) {
     testing_ = true;
+    bool ending = false;
+    ImGui::TextDisabled("Hold B (or Circle) for a second to end the test.");
     for (int i = 0; i < count; ++i) {
         SDL_Gamepad* const pad = SDL_GetGamepadFromID(ids[i]);
         if (!pad) continue;
@@ -1055,12 +1061,16 @@ void Menu::test_controllers(const uint32_t* ids, int count) {
         ImGui::Text("Right stick: %.2f, %.2f", axis(SDL_GAMEPAD_AXIS_RIGHTX), axis(SDL_GAMEPAD_AXIS_RIGHTY));
         ImGui::Text("Triggers: %.2f, %.2f", axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
         std::string held;
-        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b)
-            if (const char* const button = SDL_GetGamepadStringForButton(SDL_GamepadButton(b)); button && SDL_GetGamepadButton(pad, SDL_GamepadButton(b)))
-                held += (held.empty() ? "" : ", ") + std::string(button);
+        const uint32_t pressed = host::pad_bits_of(ids[i]);
+        for (uint32_t bits = pressed; bits; bits &= bits - 1)
+            held += (held.empty() ? "" : ", ") + qilin::text::say(binding_label({Binding::kPad, lowest_bit(bits), {}}));
+        ending |= (pressed & kPadB) != 0;
         ImGui::Text("Buttons held: %s", held.empty() ? "-" : held.c_str());
         ImGui::PopID();
     }
+    if (!ending) test_end_since_ = 0;
+    else if (test_end_since_ == 0) test_end_since_ = SDL_GetTicks();
+    else if (SDL_GetTicks() - test_end_since_ >= 1000) end_test_ = true, test_end_since_ = 0;
 }
 
 void Menu::controls_page() {
@@ -1084,6 +1094,7 @@ void Menu::controls_page() {
         else
             ImGui::BulletText("%s: no Wii Remote yet (its first button press takes a free one)", name ? name : "A controller");
     }
+    if (std::exchange(end_test_, false)) ImGui::SetNextItemOpen(false);
     if (n > 0 && ImGui::TreeNode("Test the controllers")) {
         test_controllers(ids, n);
         ImGui::TreePop();
@@ -1396,6 +1407,11 @@ void Menu::display_page() {
         if (!s.lock_to_display) s.lock_to_display = true, host::display_settings_changed();
 #endif
     }
+#if defined(QILIN_MENU_HANDHELD)
+    ImGui::TextDisabled("Least delay sets the shortest sound latency.");
+#else
+    ImGui::TextDisabled("Least delay sets the shortest sound latency and turns the lock to the display on.");
+#endif
     ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
     const host::AudioOutput output = host::audio_output();
     // The lag used, where the device can't be held as low as the setting (the slider said 5 ms
@@ -1465,7 +1481,7 @@ void Menu::display_page() {
     if (ImGui::Button("Balanced")) all_at_once(2, 4, false);
     ImGui::SameLine();
     if (ImGui::Button("Best")) all_at_once(0, 16, true);
-    ImGui::TextDisabled("Light: the console's resolution, for a weak graphics card or a battery. Best: the screen's own, with fine textures and smooth edges.");
+    ImGui::TextDisabled("Light: the console's resolution, for a weak graphics card or a battery. Best: the screen's own, with fine textures and smooth edges. All three turn FSR off.");
     int scale = int(s.internal_scale);
     char label[96];
     if (scale == 0) std::snprintf(label, sizeof label, "Auto (the screen's height: %ux now)", gx::internal_scale());

@@ -595,6 +595,8 @@ public final class LauncherActivity extends Activity {
             break;
         case IMPORT_SAVES:
             start("Importing saves…", false, "Could not import the saves", null, app -> {
+                // A game just left still writes its last save, which then took the place of the one put back here.
+                if (!DeviceBuild.endGameProcess(app)) throw new IOException("The game is still closing. Try again in a moment.");
                 try (InputStream in = app.getContentResolver().openInputStream(uri)) {
                     if (in == null) throw new IOException("Cannot read the saves' file.");
                     int restored = SaveArchive.restore(in, GameActivity.dataFolder(app).getParentFile().toPath().getParent());

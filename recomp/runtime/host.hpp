@@ -85,6 +85,8 @@ void play_audio(const int16_t* lr, uint32_t frames);
 // (settings.hpp's PadButton bits, the mouse's left button as kPadClick), and
 // the bindings changed (the tables are made again).
 uint32_t pad_bits_held();
+// The same of one controller (0: not open), by the names the settings give its buttons.
+uint32_t pad_bits_of(uint32_t joystick);
 void controls_changed();
 // The controllers' motors for a moment at the strength set (the menu's "Try the rumble"; the main thread).
 void try_rumble();

@@ -3123,6 +3123,13 @@ void test_settings() {
         display.anisotropy = 8;
         display.scaling = rt::Scaling::stretch;
         const std::string saved = rt::settings_text(display);
+        rt::Settings aided;
+        aided.colour_aid = rt::ColourAid::deutan, aided.brightness = 120;
+        rt::set_original_display(aided, true);
+        CHECK(aided.colour_aid == rt::ColourAid::deutan && aided.brightness == 100);
+        aided.colour_aid = rt::ColourAid::tritan;
+        rt::set_original_display(aided, false);
+        CHECK(aided.colour_aid == rt::ColourAid::tritan && aided.brightness == 120);
         rt::set_original_display(display, true);
         CHECK(display.scaling == rt::Scaling::fit);
         CHECK(display.internal_scale == 1 && display.anisotropy == 1);

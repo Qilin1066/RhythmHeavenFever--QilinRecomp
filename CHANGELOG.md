@@ -14,6 +14,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
 - The log says more about sound that falls short while the charger or the sound device changes (#13).
+- The button or key that closes the settings menu is no longer a press in the game.
+- "Test the controllers" shows every button by its own name: the menu no longer takes A, Start and the shoulder buttons meanwhile. B held for a second ends the test.
+- "Original" keeps the aid for colour-blind players.
+- Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
 - The log says when a texture is read where a copy of the picture lies (#16).
 - A short rumble no longer waits for a controller connected later, and the phone's own motor plays it too.
 - Android: changing the phone's language or text size while the game is in the background no longer ends the game.
