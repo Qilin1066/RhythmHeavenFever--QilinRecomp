@@ -11,8 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates build it again only when its code has changed.
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
-- Putting an earlier save back that was cut off (a power cut, say) is finished at the next start.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
