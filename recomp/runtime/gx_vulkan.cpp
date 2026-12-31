@@ -3742,7 +3742,9 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     // (RGBA8 and RGB5A3, IA, RA and A8: the copy formats that keep alpha)
     if (!depth && efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
     flush_batch();
-    const uint32_t at = norm_addr(dest);  // (as texture() reads it: the cached mirror)
+    // As texture() reads it: the cached mirror, and a whole 32 bytes, all GX's address register holds (the mark went
+    // into the bytes past the copy's end, and no texture found the copy).
+    const uint32_t at = norm_addr(dest) & ~31u;
     auto place = g_copies.end();  // the copy made there before in the same shape: made again
     for (auto [it, end] = g_copies.equal_range(at); it != end && place == g_copies.end(); ++it)
         if (const EfbCopy& o = it->second; o.width == w && o.height == h && o.row == shape.row && o.stride == shape.stride) place = it;
@@ -4838,10 +4840,16 @@ void steer_to_vblank() {
 void Renderer::copy_display_now(const State& s, uint32_t xfb, bool clear) {
     const Timed timed(Section::Present);
     ++stats().display_copies;
-    if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
-        uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight)
-        unsupported("a display copy from outside the EFB", s.disp_src[0]);
     begin_frame();
+    if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
+        uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight) {  // (as a texture copy of these: it ended the game)
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: a display copy of %ux%u at %u, %u: not made (said once)\n", unsigned(s.disp_src[2]), unsigned(s.disp_src[3]),
+                         unsigned(s.disp_src[0]), unsigned(s.disp_src[1]));
+        if (clear) clear_efb(s, s.disp_src);
+        return;
+    }
     flush_batch();
     // The XFB's lines: GXSetDispCopyYScale's scale stretches the source's lines (a PAL game's
     // shorter EFB to VI's 574 or 528 lines), as the copy writes them. They were the source's:

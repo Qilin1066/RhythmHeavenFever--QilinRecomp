@@ -1052,6 +1052,32 @@ void copied_oddly() {
     paste(kAt, 16, 16, gx::kTexRgba8, 500, 400);
     p = finish();
     check(is(p.at(508, 408), 200, 200, 0), "copies of nothing: " + rgb(p.at(508, 408)));
+    // To the frame buffer too: the picture before it stays (it ended the game).
+    quad(plain(), 0, 0, 640, 528, 0, {0, 200, 0});
+    gx::sink().copy_display(plain(), kXfb, false);
+    quad(plain(), 0, 0, 640, 528, 0, {200, 0, 0});
+    gx::State outside = plain();
+    outside.disp_src[0] = 16;
+    gx::sink().copy_display(outside, kXfb, true);
+    p = shown();
+    check(is(p.at(320, 228), 0, 200, 0), "a display copy from outside the picture: " + rgb(p.at(320, 228)));
+    // To an address between two of GX's: the 32 bytes it lies in, and none past the copy's last.
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt + 20, 0, 16, 16, 16);
+    check(untouched(kAt + 64 * 16, kAt + 64 * 64), "a copy to an address between two of GX's writes no more than the console's");
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 100);
+    p = finish();
+    check(is(p.at(108, 108), 255, 0, 0), "and is drawn: " + rgb(p.at(108, 108)));
+    // Mirrored: made through the uncached address, read through the cached one; and written over there by the game.
+    fill(kAt, 64, yellow);
+    colours();
+    copy((kAt & 0x1FFFFFFFu) | 0xC0000000u, 0, 16, 16, 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 100);
+    fill(kAt, 64, yellow);
+    paste(kAt, 16, 16, gx::kTexRgba8, 200, 100);
+    p = finish();
+    check(is(p.at(108, 108), 255, 0, 0) && is(p.at(208, 108), 200, 200, 0), "a copy through the uncached mirror: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(208, 108)));
 }
 
 void idle_copy() {
