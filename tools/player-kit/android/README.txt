@@ -7,24 +7,26 @@ of free storage, and your own copy of the game, revision 0: Rhythm Heaven
 Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise
 (the Europe/Australia disc SOMP01), extracted into a folder with
 Dolphin (right-click the game, Properties, Filesystem, right-click the disc,
-Extract Entire Disc). A .wbfs, .iso or .rvz isn't read as it is.
+Extract Entire Disc), or its .rvz or .wia image as it is. Dolphin makes an
+.rvz from a .wbfs, .iso, .gcz or .ciso, which isn't read here.
 Your phone needs Android 13+, ARM64 and a Vulkan 1.3 GPU driver.
 This is an experimental Android build; physical-device testing is needed.
 
 1. Download the release's android-setup-windows-x64.zip and extract the
    WHOLE ZIP. Open Set up Beat the Beat for Android.exe on your Windows PC.
 2. Choose your extracted disc's folder: the one holding sys and files (or
-   the folder above it holding DATA).
+   the folder above it holding DATA), or your .rvz or .wia image.
 3. Click Create Android app. Missing tools are installed automatically:
    this first setup downloads Python, Java and the Android build tools from
    their official sources; allow time for it to finish.
 4. When the app is ready, click Save Android app. Save
    BeatTheBeat-Android.apk somewhere easy to find, then copy it AND your
-   extracted disc's folder to your phone.
+   extracted disc's folder (or its image) to your phone.
 5. On the phone, tap BeatTheBeat-Android.apk to install it. Allow
    installation from your file manager if Android asks.
 6. Open Beat the Beat on the phone, tap Choose game folder and select the
-   same folder used on your PC. Wait for the copy to finish, then tap Play.
+   same folder used on your PC (Choose a disc image, for an image). Wait for
+   the copy to finish, then tap Play.
 
 The PC creates the Android app; the phone installs and plays it.
 Your game and the finished app stay local. No game data is uploaded.
