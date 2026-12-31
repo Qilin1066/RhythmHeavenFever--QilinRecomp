@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <string_view>
-#include <thread>
+#include <utility>
 
 namespace {
 using namespace qilin::rt;
@@ -26,7 +26,8 @@ constexpr uint32_t kDisable = 0x80200000u, kEnable = 0x80200010u, kReschedule = 
 uint64_t g_now = kTimeBaseHz;
 
 // The sound thread, above the game's in priority and asleep on its message queue; its interrupts are its
-// own host thread's, as threads.cpp has it.
+// own, as threads.cpp has it with a host thread for each: here on one, a thread made for each of its turns
+// took minutes on a busy machine.
 constexpr unsigned kQueue = 4;
 unsigned g_messages = 0, g_most_messages = 0, g_lost_messages = 0, g_sound_frames = 0;
 bool g_idle = false, g_sound_runs = false;
@@ -37,19 +38,19 @@ unsigned g_position = 0;
 void run_sound_thread() {
     g_sound_runs = true;
     ++stats().switches;  // (as threads.cpp's switch_to)
-    std::thread([] {
-        Context c{};
-        while (g_messages) {
-            set_interrupts_enabled(true);  // (OSReceiveMessage's end, a safe point)
-            deliver_due(c);
-            --g_messages;
-            if (g_asked) g_started = true;
-            ++g_sound_frames;
-            g_now += 100 * kUs;
-            deliver_due(c);
-            set_interrupts_enabled(false);
-        }
-    }).join();
+    const bool mid = std::exchange(t_delivering, false);  // (the other host thread's own)
+    Context c{};
+    while (g_messages) {
+        set_interrupts_enabled(true);  // (OSReceiveMessage's end, a safe point)
+        deliver_due(c);
+        --g_messages;
+        if (g_asked) g_started = true;
+        ++g_sound_frames;
+        g_now += 100 * kUs;
+        deliver_due(c);
+        set_interrupts_enabled(false);
+    }
+    t_delivering = mid;
     g_sound_runs = false;
 }
 
