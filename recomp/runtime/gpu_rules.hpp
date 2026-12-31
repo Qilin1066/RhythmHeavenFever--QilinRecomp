@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -97,6 +98,21 @@ public:
 private:
     bool waiting_ = false;
     uint64_t last_ = 0, tried_ = 0, waited_ = 0;
+};
+
+// Whether the window's surface is to be made again. Said by the thread that draws, and by Android's
+// for the window at every new surface: one said while another is being made is not forgotten.
+class SurfaceLost {
+public:
+    void set() { lost_.store(true); }
+    void clear() { lost_.store(false); }
+    bool is() const { return lost_.load(); }
+    template <class Make> void renew(Make&& make) {  // `make`: whether there is a new one
+        if (lost_.exchange(false) && !make()) set();
+    }
+
+private:
+    std::atomic<bool> lost_{false};
 };
 
 // How long something has gone on failing, in ms, counting only while it is tried: a break of more

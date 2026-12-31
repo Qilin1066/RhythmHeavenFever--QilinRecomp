@@ -380,11 +380,10 @@ void Menu::save() {
         // Said in the window too: a player in a read-only or full folder otherwise changes the
         // settings every time and never learns they weren't kept. (No data folder at all: the
         // banner named an empty file.)
-        banner_ = settings_path().empty()
+        banner_.say(settings_path().empty()
                       ? std::string("The settings can't be kept: there is no data folder (BEATTHEBEAT_SAVE_DIR names one). They last until the game closes.")
-                      : "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
-        banner_until_ = SDL_GetTicks() + kBannerMs;
-        std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+                      : "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.", SDL_GetTicks(), kBannerMs);
+        std::fprintf(stderr, "qilin_run: %s\n", banner_.last().c_str());
     }
 }
 
@@ -603,23 +602,20 @@ void Menu::tick() {
     if (idle_cursor_.hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
     else ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
     if (settings_save_failed()) {  // an F3 or F11 written in the background (save_settings_later)
-        banner_ = "The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.";
-        banner_until_ = SDL_GetTicks() + kBannerMs;
+        banner_.say("The settings couldn't be saved to " + qilin::utf8_path(settings_path()) + ": they last until the game closes.", SDL_GetTicks(), kBannerMs);
     }
     if (std::string note = qilin::saves::unread_saves().take_note(); !note.empty()) show_banner(std::move(note));  // a save another program holds
     for (std::string& note : qilin::host::file_writes().take_notes()) {  // an F9 capture written (or not) on the file thread
-        banner_ = std::move(note);
-        banner_until_ = SDL_GetTicks() + kBannerMs;
+        banner_.say(std::move(note), SDL_GetTicks(), kBannerMs);
     }
     // The game parks at the end of a frame: in a long load that can take a while, and nothing
     // showed that F1 or Esc was taken (a second press, to try again, cancelled it). Said after a
     // moment, on the picture the game still shows.
     if (opening_ && !game_parked() && SDL_GetTicks() - opening_since_ >= kOpeningNoteMs) {
-        banner_ = kOpeningNote;
-        banner_until_ = SDL_GetTicks() + 250;
+        banner_.say(kOpeningNote, SDL_GetTicks(), 250);
     }
     if (opening_ && game_parked()) {
-        if (banner_ == kOpeningNote) banner_until_ = 0;  // (the note above, done with)
+        banner_.unsay(kOpeningNote);  // (the note above, done with)
         opening_ = false, open_ = true, hint_ = false;
         rest_.stir(SDL_GetTicks());
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
@@ -685,7 +681,7 @@ void Menu::tick() {
         return;
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
-    const bool banner = SDL_GetTicks() < banner_until_;
+    const bool banner = banner_.any(SDL_GetTicks());
     std::lock_guard l(g_draw_lock);
     if (!hint_ && !banner && !settings().performance_overlay) {
         g_has_draw = false;
@@ -706,7 +702,7 @@ void Menu::tick() {
 }
 
 bool Menu::busy() const {
-    return (open_ && !rest_.resting(SDL_GetTicks())) || opening_ || (!open_ && (hint_ || settings().performance_overlay || SDL_GetTicks() < banner_until_)) || frames_wanted_ || shot_since_;
+    return (open_ && !rest_.resting(SDL_GetTicks())) || opening_ || (!open_ && (hint_ || settings().performance_overlay || banner_.any(SDL_GetTicks()))) || frames_wanted_ || shot_since_;
 }
 
 // F9's pictures kept as read back: the PNG is made on the file thread with the archive (capture.hpp's
@@ -729,8 +725,8 @@ void Menu::request_capture() {
 
 void Menu::show_banner(std::string text) {
     std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
-    banner_until_ = SDL_GetTicks() + std::max<uint64_t>(kBannerMs, text.size() * 60);  // (a long one: the time to read it)
-    banner_ = std::move(text);
+    const uint64_t ms = std::max<uint64_t>(kBannerMs, text.size() * 60);  // (a long one: the time to read it)
+    banner_.say(std::move(text), SDL_GetTicks(), ms);
 }
 
 // F12: the next picture the game shows (with the menu open, the one it is paused on), at the size it
@@ -838,9 +834,8 @@ void Menu::finish_capture(bool exiting) {
         // No data folder (no LOCALAPPDATA or HOME): not "captures" in whatever folder the game
         // was started from, which may not be writable or the player's.
         frames_.clear();
-        banner_ = "The capture can't be written: this game has no data folder (BEATTHEBEAT_SAVE_DIR names one).";
-        banner_until_ = SDL_GetTicks() + kBannerMs;
-        std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+        banner_.say("The capture can't be written: this game has no data folder (BEATTHEBEAT_SAVE_DIR names one).", SDL_GetTicks(), kBannerMs);
+        std::fprintf(stderr, "qilin_run: %s\n", banner_.last().c_str());
         return;
     }
     // What only this thread knows is gathered here; the archive (megabytes, flushed to the disc) is
@@ -894,7 +889,10 @@ void Menu::build_hint() {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::PushTextWrapPos(std::max(ImGui::GetFontSize() * 8, vp->WorkSize.x - 48));  // (a long banner, in a small window)
-    ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
+    const char* const note = banner_.note(SDL_GetTicks());
+    if (*note) ImGui::TextUnformatted(note);
+    if (*banner_.paused()) ImGui::TextUnformatted(banner_.paused());
+    else if (!*note) ImGui::TextUnformatted(kHint);
     // The settings file's problems for the hint's time only: under every later banner (an F9
     // capture's name, a failed save) they came back, the whole list again each time.
     if (hint_)
@@ -1027,7 +1025,7 @@ void Menu::draw_menu() {
         }
         ImGui::EndTabBar();
     }
-    if (!banner_.empty() && SDL_GetTicks() < banner_until_) ImGui::TextWrapped("%s", banner_.c_str());
+    if (const char* const note = banner_.note(SDL_GetTicks()); *note) ImGui::TextWrapped("%s", note);
     ImGui::End();
 }
 
@@ -1242,9 +1240,8 @@ void Menu::display_page() {
         if (SDL_SetWindowFullscreen(window_, full)) {
             s.fullscreen = full;
         } else {
-            banner_ = std::string("Full screen couldn't be switched: ") + SDL_GetError();
-            banner_until_ = SDL_GetTicks() + kBannerMs;
-            std::fprintf(stderr, "qilin_run: %s\n", banner_.c_str());
+            banner_.say(std::string("Full screen couldn't be switched: ") + SDL_GetError(), SDL_GetTicks(), kBannerMs);
+            std::fprintf(stderr, "qilin_run: %s\n", banner_.last().c_str());
         }
     }
     {

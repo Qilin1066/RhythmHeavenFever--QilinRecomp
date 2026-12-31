@@ -47,6 +47,7 @@ with zipfile.ZipFile(a.kit) as z:
     assert game.get(ns + 'process') != restart.get(ns + 'process')
     activity = z.read(top + 'app/src/main/java/io/github/qilin1066/beatthebeat/GameActivity.java').decode()
     assert re.search(r'\bint restartGame\(\)', activity), 'GameActivity.restartGame() is missing'
+    assert re.search(r'void surfaceCreated\([^)]*\) \{[^}]*?\bnativeSurfaceCreated\(\);', activity), 'a new surface is not told to the renderer'
     # A copy or a build goes on while the player is in another app: Android refuses the service without these.
     asked = {x.get(ns + 'name').rsplit('.', 1)[-1] for x in manifest.findall('uses-permission')}
     assert {'FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_DATA_SYNC', 'POST_NOTIFICATIONS', 'WAKE_LOCK'} <= asked, asked
@@ -57,7 +58,7 @@ with zipfile.ZipFile(a.kit) as z:
     assert "applicationId 'io.github.qilin1066.beatthebeat'" in gradle
 symbols = subprocess.check_output([a.readelf, '--dyn-syms', '--wide', a.library], text=True)
 for name in ('JNI_OnLoad', 'SDL_main', jni + 'nativeTouch', jni + 'nativeConfigure', jni + 'nativeResumed',
-             jni + 'nativeUiState', jni + 'nativeSettings'):
+             jni + 'nativeUiState', jni + 'nativeSettings', jni + 'nativeSurfaceCreated'):
     assert re.search(r'\bGLOBAL\s+DEFAULT\s+(?!UND)\S+\s+' + name + r'\b', symbols), name
 headers = subprocess.check_output([a.readelf, '--program-headers', '--wide', a.library], text=True)
 for line in headers.splitlines():

@@ -1355,7 +1355,7 @@ void leave_background() {
     if (!g_background.exchange(false)) return;
     gx::window_resized();  // the window's images again: they may be out of date
 #if defined(QILIN_ANDROID)
-    gx::window_replaced();
+    gx::window_replaced();  // (GameActivity says it too, also where SDL tells of no time away)
 #endif
     if (g_audio_paused_here)
         if (SDL_AudioStream* a = g_audio.load(std::memory_order_acquire)) SDL_ResumeAudioStreamDevice(a);
@@ -2256,7 +2256,6 @@ bool run(const std::function<void()>& game) {
         g_muted.store(settings().muted, std::memory_order_relaxed);
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         {
-            if (g_memory_low.exchange(false, std::memory_order_relaxed)) gx::low_memory(game_parked());
             static uint64_t next_heat = 0;
             if (const uint64_t now = SDL_GetTicks(); now >= next_heat) {
                 next_heat = now + 1000;
@@ -2285,7 +2284,7 @@ bool run(const std::function<void()>& game) {
             if (const bool now = settings().pause_unfocused && had_focus && away && (asked || gx::frames_shown() > 0); now != asked) {
                 asked = now;
                 request_focus_pause(now);
-                if (!now) menu.hush();  // (the note below)
+                if (!now) menu.pause_note("");
                 note_due = 0;
                 std::fprintf(stderr, "qilin_run: %s\n", now ? "the window lost the focus: the game is paused (pause_unfocused)"
                                                             : "the window has the focus: the game goes on");
@@ -2299,9 +2298,9 @@ bool run(const std::function<void()>& game) {
             ) {
                 note_due = SDL_GetTicks() + 1000;
 #if defined(QILIN_ANDROID)
-                menu.note("Paused: another app is in front. Touch the picture to go on.");
+                menu.pause_note("Paused: another app is in front. Touch the picture to go on.");
 #else
-                menu.note("Paused: another window is in front.");
+                menu.pause_note("Paused: another window is in front.");
 #endif
                 say_why = true;
             }
@@ -2334,8 +2333,11 @@ bool run(const std::function<void()>& game) {
             if (!g_background.load(std::memory_order_relaxed))  // no GPU work in the background
 #endif
             menu.tick();
+#if defined(QILIN_IOS) || defined(QILIN_ANDROID)
+            if (g_memory_low.exchange(false, std::memory_order_relaxed)) gx::low_memory(game_parked());
+#endif
             if (say_why && !menu.is_active()) gx::present_paused();
-            if (say_why) menu.hush();
+            if (say_why) menu.pause_note("");
 #if defined(QILIN_ANDROID)
             android_touch::set_menu(menu.is_active());
 #endif

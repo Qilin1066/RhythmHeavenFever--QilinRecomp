@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "banner.hpp"
 #include "folder_url.hpp"
 #include "gpu_rules.hpp"
 #include "host_gap.hpp"
@@ -94,6 +95,30 @@ void renderer_rules() {
     check(next == Next::GiveUp && now > 9'027'000 && now < 9'031'000 && tries > 50, "given up after half a minute of tries");
     wait.shown();
     check(wait.lost(9'200'000) == Next::Try, "a picture shown: the next loss starts afresh");
+
+    qilin::rt::Banner banner;
+    check(!banner.any(0), "nothing said, nothing shown");
+    banner.say("the save wasn't written", 1000, 20'000), banner.pause("paused");
+    check(std::string(banner.note(5000)) == "the save wasn't written" && std::string(banner.paused()) == "paused",
+          "why the game stands still is said beside another word");
+    banner.pause("");
+    check(*banner.note(5000) && !*banner.paused() && !banner.any(21'000), "the game goes on: the other word stays for its time");
+    banner.pause("paused"), banner.say("sound off", 30'000, 1000), banner.unsay("another");
+    check(*banner.note(30'500) && banner.any(uint64_t{1} << 50), "a pause is said for as long as it lasts, whatever is said meanwhile");
+    banner.unsay("sound off");
+    check(!*banner.note(30'500), "a word done with goes");
+
+    gx::SurfaceLost lost;
+    int made = 0;
+    lost.renew([&] { return ++made > 0; });
+    check(made == 0, "a surface that is there isn't made again");
+    lost.set();
+    lost.renew([&] { return ++made > 5; });
+    check(made == 1 && lost.is(), "one that couldn't be made is still lost");
+    lost.renew([&] { lost.set(); return true; });
+    check(lost.is(), "another one said while the last is made is made too");
+    lost.renew([] { return true; });
+    check(!lost.is(), "and then it is there");
 
     gx::FailingFor refused;
     check(refused.failed(1000) == 0 && refused.failed(1250) == 250 && refused.failed(3000) == 2000, "refusals in a row add up");

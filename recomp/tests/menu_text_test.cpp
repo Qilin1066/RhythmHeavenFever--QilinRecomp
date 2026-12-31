@@ -249,6 +249,15 @@ void test_code(const std::filesystem::path& folder, const std::vector<std::files
     if (std::filesystem::exists(folder / "main.cpp"))
         for (const Literal& each : literals(source(folder / "main.cpp")))
             if (each.before.ends_with("notify(") && !covered(each.text)) fail("no phrase for main.cpp line " + std::to_string(each.line) + ": " + each.text);
+    if (std::filesystem::exists(folder / "host.cpp")) {
+        std::size_t notes = 0;
+        for (const Literal& each : literals(source(folder / "host.cpp")))
+            if (each.before.ends_with("menu.pause_note(") && !each.text.empty()) {
+                ++notes;
+                if (!covered(each.text)) fail("no phrase for host.cpp line " + std::to_string(each.line) + ": " + each.text);
+            }
+        check(notes == 2, "why the game stands still is found in host.cpp");
+    }
     // A phrase of this project's own that the code no longer says: the longest piece between its places.
     // (A message made from pieces has them apart in the source: 14 letters in a row are enough.)
     for (const text::Phrase& phrase : kOwn) {

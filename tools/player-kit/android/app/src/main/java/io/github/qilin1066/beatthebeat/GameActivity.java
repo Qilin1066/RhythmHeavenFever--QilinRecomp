@@ -39,6 +39,8 @@ public final class GameActivity extends SDLActivity {
     static native void nativeSettings();
     // Whether the phone saves its battery: the picture's extra passes rest then (phone.hpp).
     static native void nativeSaving(boolean saving);
+    // The window has a surface, the first or another one: the renderer draws to it from then on.
+    static native void nativeSurfaceCreated();
     private final android.content.BroadcastReceiver saver = new android.content.BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, android.content.Intent intent) { tellSaving(); }
     };
@@ -208,7 +210,16 @@ public final class GameActivity extends SDLActivity {
     private void followPictureRate() {
         if (mSurface == null) return;
         mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askPictureRate(); }  // (a new one after each time away)
+            // A new one after each time away, SDL's window on it already (its callback was there first). SDL's own events
+            // don't always say so: a pause and its end within one of the game's frames cancel each other out.
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                askPictureRate();
+                try {
+                    nativeSurfaceCreated();
+                } catch (UnsatisfiedLinkError e) {
+                    android.util.Log.w("BeatTheBeat", "The game isn't told of a new surface: it was built by an older app");
+                }
+            }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });

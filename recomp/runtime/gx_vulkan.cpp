@@ -508,7 +508,7 @@ struct Vk {
     std::atomic<unsigned> suboptimal_rebuilds{0};
     // The window's surface is gone (VK_ERROR_SURFACE_LOST_KHR): a new one is
     // made before the next frame's picture (recreate_surface).
-    std::atomic<bool> surface_lost{false};
+    SurfaceLost surface_lost;
     SurfaceWait surface_wait;    // how long it has been gone (the render thread's)
     FailingFor refused;          // how long no new swapchain has been had (make_swapchain)
     bool acquire_stuck = false;  // the last acquire got no image in time (finish_frame)
@@ -801,7 +801,7 @@ bool make_swapchain() {
     VkSurfaceCapabilitiesKHR caps;
     const VkResult got = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.gpu, g.surface, &caps);
     if (got == VK_ERROR_SURFACE_LOST_KHR) {  // made again before the next picture (finish_frame)
-        g.surface_lost = true;
+        g.surface_lost.set();
         return false;
     }
     vk_check(got, "surface capabilities");
@@ -918,7 +918,7 @@ bool make_swapchain() {
     VkSwapchainKHR sc;
     const VkResult made = vkCreateSwapchainKHR(g.device, &si, nullptr, &sc);
     if (made == VK_ERROR_SURFACE_LOST_KHR) {  // as above (the old swapchain is retired: recreate_surface destroys it)
-        g.surface_lost = true;
+        g.surface_lost.set();
         return false;
     }
     // Refused for the moment: the window still held by another swapchain (an overlay's, or the driver
@@ -937,7 +937,7 @@ bool make_swapchain() {
 #if defined(QILIN_ANDROID)
         // (Some makers' loaders answer so, and not SURFACE_LOST, for a surface whose window the system took
         // away: asked for on the same one it was refused until the ten seconds were over.)
-        if (made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) g.surface_lost = true;
+        if (made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) g.surface_lost.set();
 #endif
         if (ms < 10'000) return false;
     }
@@ -4317,8 +4317,8 @@ bool lose_now() {
 void finish_frame(Frame& f) {
     VkCommandBuffer cb = f.cb;
     const char* missed = "it has no swapchain";  // why this picture doesn't reach the window, if it doesn't
-    if (g.surface_lost.load()) g.surface_lost = !recreate_surface();
-    if (!g.surface_lost.load() && (g.resized.exchange(false) || !g.swapchain)) {
+    g.surface_lost.renew(recreate_surface);
+    if (!g.surface_lost.is() && (g.resized.exchange(false) || !g.swapchain)) {
         // Minimised (no size: make_swapchain fails), tried again every quarter second, not
         // every frame: each try waited for the GPU to go idle, a stall in every frame for as
         // long as the window stayed minimised.
@@ -4332,7 +4332,7 @@ void finish_frame(Frame& f) {
         }
     }
     uint32_t image = UINT32_MAX;
-    if (g.swapchain && !g.surface_lost.load()) {
+    if (g.swapchain && !g.surface_lost.is()) {
         // Bounded (it waited for ever): a compositor that stops releasing
         // images (a covered window on some Wayland ones, a display asleep)
         // drops this picture instead of stopping the renderer, and the game
@@ -4348,7 +4348,7 @@ void finish_frame(Frame& f) {
             vkAcquireNextImageKHR(g.device, g.swapchain, g.acquire_stuck ? 0 : kAcquireNs, f.acquired, VK_NULL_HANDLE, &image);
         g.acquire_stuck = r == VK_TIMEOUT || r == VK_NOT_READY;
         if (r == VK_ERROR_OUT_OF_DATE_KHR) g.resized = true, image = UINT32_MAX, missed = "its swapchain is out of date each time";
-        else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost = true, image = UINT32_MAX, missed = "its surface was lost";
+        else if (r == VK_ERROR_SURFACE_LOST_KHR) g.surface_lost.set(), image = UINT32_MAX, missed = "its surface was lost";
         else if (g.acquire_stuck) image = UINT32_MAX, missed = "the display gives no image back";
         else if (r != VK_SUBOPTIMAL_KHR) vk_check(r, "vkAcquireNextImageKHR");
         // This image's last present done with its semaphore before it is
@@ -4444,7 +4444,7 @@ void finish_frame(Frame& f) {
         else if (r == VK_SUBOPTIMAL_KHR) {
             if (g.suboptimal_rebuilds.fetch_add(1) < 3) g.resized = true;  // (else used as it is: see suboptimal_rebuilds)
         } else if (r == VK_ERROR_SURFACE_LOST_KHR) {
-            g.surface_lost = true;
+            g.surface_lost.set();
         } else {
             vk_check(r, "vkQueuePresentKHR");
         }
@@ -4473,7 +4473,7 @@ void finish_frame(Frame& f) {
         if ([[maybe_unused]] const unsigned times = g.watch.remake(now)) {
             g.resized = true;
 #if !defined(__APPLE__)  // (a view's layer there: recreate_surface can't make it)
-            if (times >= 2 && (flags & SDL_WINDOW_INPUT_FOCUS)) g.surface_lost = true;
+            if (times >= 2 && (flags & SDL_WINDOW_INPUT_FOCUS)) g.surface_lost.set();
 #endif
         }
     }
@@ -5124,7 +5124,7 @@ void save_pipelines_at_exit() {
 }
 
 void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
-void window_replaced() { g.surface_lost = true; }
+void window_replaced() { g.surface_lost.set(); }
 
 void low_memory(bool parked) {
     g_low_memory.store(true, std::memory_order_relaxed);
@@ -5557,6 +5557,7 @@ static bool start_on_card(SDL_Window* window) {
         if (create(g.instance, &mi, nullptr, &g.surface) != VK_SUCCESS) return fail("vkCreateMetalSurfaceEXT failed");
     }
 #else
+    g.surface_lost.clear();  // (Android has said the first one too)
     if (!SDL_Vulkan_CreateSurface(window, g.instance, nullptr, &g.surface)) {
         std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
         return false;

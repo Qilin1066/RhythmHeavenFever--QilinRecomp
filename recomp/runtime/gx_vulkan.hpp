@@ -38,7 +38,7 @@ void lose_device();
 size_t copies_kept();
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
-// Android's window came back from the background: its surface is another one, whatever the driver says of the old.
+// Android's window has another surface (each time it comes back), whatever the driver says of the old. From any thread.
 void window_replaced();
 // The system is short of memory: textures not in use go. `parked`: the game is (pause.hpp), so at once; else at its
 // next frame. The main thread.

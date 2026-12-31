@@ -31,6 +31,7 @@
 #include <string>
 #include <vector>
 
+#include "banner.hpp"
 #include "capture.hpp"
 #include "save_history.hpp"
 
@@ -84,9 +85,8 @@ public:
     void finish_pending_capture();
     // A line over the picture for a few seconds (Mute, pressed in the game).
     void say(std::string text) { show_banner(std::move(text)); }
-    // The same without the log, until hush().
-    void note(const char* text) { banner_ = text, banner_until_ = UINT64_MAX; }
-    void hush() { banner_until_ = 0; }
+    // Why the game stands still, beside that and without the log, until the next call; "": no more.
+    void pause_note(const char* why) { banner_.pause(why); }
 
 private:
     friend struct MenuLayoutTest;
@@ -144,12 +144,11 @@ private:
     int page_ = 0;               // the settings page shown (0 Controls, 1 Display, 2 Game)
     std::string restore_note_;
     // F9: the frames still wanted, those taken (PNG), and where the capture
-    // went (shown in the hint's place until banner_until_).
+    // went (shown in the hint's place for a while).
     unsigned frames_wanted_ = 0;
     uint64_t shot_since_ = 0;  // F12: when the picture was asked for (SDL ticks; 0: none is)
     qilin::host::CaptureFrames frames_;  // (raw, made into PNGs on the file thread)
-    std::string banner_;
-    uint64_t banner_until_ = 0;
+    Banner banner_;
     // The game's frames shown at the last look, and when that count last
     // moved: with no new frame for a second (the game stuck), the picture as
     // it is, once.

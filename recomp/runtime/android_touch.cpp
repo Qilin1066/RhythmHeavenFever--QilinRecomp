@@ -12,6 +12,8 @@
 
 #if defined(QILIN_ANDROID)
 #include <jni.h>
+
+#include "gx_vulkan.hpp"
 #endif
 
 namespace qilin::rt::android_touch {
@@ -107,6 +109,9 @@ JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeS
 }
 JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeSaving(JNIEnv*, jclass, jboolean saving) {
     qilin::rt::phone::set_saving(saving != JNI_FALSE);
+}
+JNIEXPORT void JNICALL Java_io_github_qilin1066_beatthebeat_GameActivity_nativeSurfaceCreated(JNIEnv*, jclass) {
+    qilin::rt::gx::window_replaced();
 }
 }
 #endif
