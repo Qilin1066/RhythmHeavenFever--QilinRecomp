@@ -15,7 +15,7 @@ for file in (root/'tools/player-kit/android/app/src/main/java').rglob('*.java'):
     if 'Path.of(' in file.read_text(encoding='utf-8'): raise SystemExit(f"{file}: Path.of isn't there on Android 13, File.toPath is")
 with tempfile.TemporaryDirectory() as tmp:
     app = root / 'tools/player-kit/android/app/src/main/java/io/github/qilin1066/beatthebeat'
-    for name in ('TouchLayout', 'SaveArchive', 'VulkanSupport', 'DiscImage', 'LostSource', 'ObjectCache', 'ObjectKeys', 'CompileRoom'):
+    for name in ('TouchLayout', 'SaveArchive', 'VulkanSupport', 'DiscImage', 'LostSource', 'ObjectCache', 'ObjectKeys', 'CompileRoom', 'PlayFocus'):
         also = [str(app / (more + '.java')) for more in {'SaveArchive': ('WholeZip',), 'ObjectKeys': ('ObjectCache',)}.get(name, ())]
         subprocess.run([a.javac, '-encoding', 'UTF-8', '-d', tmp, str(app / (name + '.java')), *also,
                         str(root / 'tools/tests/android' / (name + 'Test.java'))], check=True)

@@ -116,6 +116,7 @@ public final class GameActivity extends SDLActivity {
     // took it as a key the game doesn't use, so Back did nothing at all. A controller's own Back (its
     // Select) is still the controller's, and a mouse's back button SDL's.
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) playedHere();
         if (controls != null && event.getAction() == KeyEvent.ACTION_DOWN && fromController(event.getSource())) controls.controllerUsed();
         if (controls != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK
                 && !org.libsdl.app.SDLControllerManager.isDeviceSDLJoystick(event.getDeviceId())
@@ -131,8 +132,22 @@ public final class GameActivity extends SDLActivity {
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
         if (controls != null && event.getActionMasked() == MotionEvent.ACTION_MOVE && fromController(event.getSource()))
             for (int axis : CONTROLLER_AXES)
-                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { controls.controllerUsed(); break; }
+                if (Math.abs(event.getAxisValue(axis)) > 0.5f) { playedHere(); controls.controllerUsed(); break; }
         return super.dispatchGenericMotionEvent(event);
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) playedHere();
+        return super.dispatchTouchEvent(event);
+    }
+    private final PlayFocus focus = new PlayFocus();
+    private boolean resumed;
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        focus.system(hasFocus);
+    }
+    private void playedHere() {
+        if (controls != null && resumed && focus.input()) nativeFocusChanged(true);
     }
     // A gamepad or a joystick (not a keyboard: a phone's own volume keys are one).
     private static boolean fromController(int source) {
@@ -141,6 +156,7 @@ public final class GameActivity extends SDLActivity {
     }
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         if (controls != null) {
             nativeResumed(true); handler.post(refresh);
             tellSaving();
@@ -148,6 +164,7 @@ public final class GameActivity extends SDLActivity {
         }
     }
     @Override protected void onPause() {
+        resumed = false;
         handler.removeCallbacks(refresh);
         if (controls != null) { controls.release(); nativeResumed(false); unregisterReceiver(saver); }
         super.onPause();

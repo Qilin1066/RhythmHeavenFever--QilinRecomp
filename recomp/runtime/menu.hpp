@@ -84,6 +84,9 @@ public:
     void finish_pending_capture();
     // A line over the picture for a few seconds (Mute, pressed in the game).
     void say(std::string text) { show_banner(std::move(text)); }
+    // The same without the log, until hush().
+    void note(const char* text) { banner_ = text, banner_until_ = UINT64_MAX; }
+    void hush() { banner_until_ = 0; }
 
 private:
     friend struct MenuLayoutTest;

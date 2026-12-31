@@ -283,7 +283,7 @@ set(QILIN_RUN_SOURCES
     recomp/runtime/restart.cpp
     recomp/runtime/short_memory.cpp
 )
-set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp host/src/thread_priority_desktop.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/gx_texture.cpp
+set(QILIN_RUN_HOST_SOURCES recomp/runtime/host.cpp host/src/thread_priority_desktop.cpp recomp/runtime/host_end.cpp recomp/runtime/gx_vulkan.cpp recomp/runtime/fine_condition.cpp recomp/runtime/sent_messages.cpp recomp/runtime/gx_texture.cpp
                            recomp/runtime/menu.cpp recomp/runtime/pause.cpp recomp/runtime/texture_packs.cpp recomp/runtime/texture_png.cpp
                            recomp/runtime/capture.cpp recomp/runtime/png_read.cpp recomp/runtime/png_write.cpp recomp/runtime/phone.cpp
                            recomp/runtime/fsr_constants.cpp)
@@ -974,7 +974,7 @@ target_link_libraries(qilin_pipeline_saves_test PRIVATE qilin_warnings Threads::
 add_test(NAME qilin_pipeline_saves_test COMMAND qilin_pipeline_saves_test)
 set_tests_properties(qilin_pipeline_saves_test PROPERTIES TIMEOUT 60)
 # Timed waits that sleep (fine_condition.hpp).
-add_executable(qilin_fine_condition_test recomp/tests/fine_condition_test.cpp recomp/runtime/fine_condition.cpp)
+add_executable(qilin_fine_condition_test recomp/tests/fine_condition_test.cpp recomp/runtime/fine_condition.cpp recomp/runtime/sent_messages.cpp)
 target_include_directories(qilin_fine_condition_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_fine_condition_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)

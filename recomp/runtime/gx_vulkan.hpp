@@ -38,6 +38,11 @@ void lose_device();
 size_t copies_kept();
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
+// Android's window came back from the background: its surface is another one, whatever the driver says of the old.
+void window_replaced();
+// The system is short of memory: textures not in use go. `parked`: the game is (pause.hpp), so at once; else at its
+// next frame. The main thread.
+void low_memory(bool parked);
 // The pipelines made since the last periodic save (every 5 s) written to pipelines.keys and
 // pipelines.bin now, as the program ends (any thread; nothing if the renderer never started).
 void save_pipelines_at_exit();

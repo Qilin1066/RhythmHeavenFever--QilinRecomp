@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "fine_condition.hpp"
+#include "sent_messages.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -110,9 +111,36 @@ void handovers() {
 }
 }  // namespace
 
+// The window's thread waits for one that first sends its window a message, as a graphics driver may: answered, the
+// wait ends. (Without the answer both stand still, and the test is ended by its time limit.)
+static void sent_message() {
+#if defined(_WIN32)
+    HWND window = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+    expect(window != nullptr, "a window for the messages");
+    std::mutex m;
+    FineCondition done;
+    bool ended = false;
+    LRESULT length = 0;
+    std::thread driver([&] {
+        const LRESULT got = SendMessageW(window, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(L"asked"));
+        const std::lock_guard l(m);
+        length = got, ended = true;
+        done.notify_all();
+    });
+    {
+        std::unique_lock l(m);
+        qilin::wait_answering(done, l, [&] { return ended; });
+    }
+    driver.join();
+    expect(length == TRUE, "the window answered");
+    DestroyWindow(window);
+#endif
+}
+
 int main() {
     timeouts();
     handovers();
+    sent_message();
     if (!failures) std::puts("fine_condition_test: passed");
     return failures ? 1 : 0;
 }

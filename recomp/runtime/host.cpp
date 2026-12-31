@@ -1354,6 +1354,9 @@ void leave_background() {
 #endif
     if (!g_background.exchange(false)) return;
     gx::window_resized();  // the window's images again: they may be out of date
+#if defined(QILIN_ANDROID)
+    gx::window_replaced();
+#endif
     if (g_audio_paused_here)
         if (SDL_AudioStream* a = g_audio.load(std::memory_order_acquire)) SDL_ResumeAudioStreamDevice(a);
     g_audio_paused_here = false;
@@ -1361,7 +1364,20 @@ void leave_background() {
     std::fprintf(stderr, "qilin_run: the app is in front again: the game goes on\n");
 }
 
+// SDL tells only watchers of these, from inside its event pump: they never come out of SDL_PollEvent.
+std::atomic<bool> g_memory_low{false};  // acted on in the main loop
 bool SDLCALL on_app_event(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_LOW_MEMORY) g_memory_low.store(true, std::memory_order_relaxed);
+#if defined(QILIN_IOS)
+    // The system ends the app as soon as this returns: what is still on its way to the disk goes now.
+    // (Android's end comes as a quit too, which the main loop sees.)
+    if (e->type == SDL_EVENT_TERMINATING) {
+        enter_background();
+        if (g_menu_open) save_settings();
+        (void)finish_nand_commits(2500);
+        finish_settings_saves(500);
+    }
+#endif
     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_BACKGROUND) enter_background();
     else if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) leave_background();
     return true;
@@ -1838,7 +1854,7 @@ bool test_controllers(unsigned seconds) {
         if (!SDL_WaitEventTimeout(&e, 50)) continue;
         // Ctrl+C in the console (SDL turns it into a quit) or the system ending the program:
         // it went on looking for the rest of its 20 s.
-        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING) {
+        if (e.type == SDL_EVENT_QUIT) {
             std::fprintf(stderr, "qilin_run: stopped looking (asked to quit)\n");
             break;
         }
@@ -2044,7 +2060,7 @@ bool run(const std::function<void()>& game) {
             for (const uint32_t moved : {SDL_EVENT_MOUSE_MOTION, SDL_EVENT_FINGER_MOTION, SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_AXIS_MOTION,
                                          SDL_EVENT_GAMEPAD_SENSOR_UPDATE})
                 SDL_FlushEvent(moved);
-            if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED) || SDL_HasEvent(SDL_EVENT_TERMINATING) || host_quits() > 0) {
+            if (SDL_HasEvent(SDL_EVENT_QUIT) || SDL_HasEvent(SDL_EVENT_WINDOW_CLOSE_REQUESTED) || host_quits() > 0) {
                 std::fprintf(stderr, "qilin_run: closed, or asked to end, while waiting for the graphics driver\n");
                 if (menu.is_open()) save_settings();
                 quit();
@@ -2097,10 +2113,7 @@ bool run(const std::function<void()>& game) {
             switch (e.type) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-            // Android and iPadOS ending the app (its activity destroyed, the system's terminate):
-            // as a quit, the game parked first so a save in hand isn't cut in half, and the
-            // settings written. It went unhandled, and the process was simply ended.
-            case SDL_EVENT_TERMINATING:
+            // (Android ending the app, its activity destroyed, comes as a quit; iPadOS's end: on_app_event.)
                 if (menu.is_open()) save_settings();
                 menu.finish_pending_capture();
                 quit();
@@ -2243,6 +2256,7 @@ bool run(const std::function<void()>& game) {
         g_muted.store(settings().muted, std::memory_order_relaxed);
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
         {
+            if (g_memory_low.exchange(false, std::memory_order_relaxed)) gx::low_memory(game_parked());
             static uint64_t next_heat = 0;
             if (const uint64_t now = SDL_GetTicks(); now >= next_heat) {
                 next_heat = now + 1000;
@@ -2258,18 +2272,38 @@ bool run(const std::function<void()>& game) {
             quit();
         }
         if (gx::frames_shown() > 0) started();
+        bool say_why = false;  // the still picture is to be drawn anew, with why it stands
 #if !defined(QILIN_IOS)  // (iPadOS: out of the front is the background)
         // The settings' pause while another window (Android: another app) is in front. Only once this one has been: started
         // behind another, the game stood still before its first picture.
         if (!hidden() && !bot::active()) {
+            // Nor before a picture: it would stand on a black screen.
             static bool had_focus = false, asked = false;
+            static uint64_t note_due = 0;
             const bool away = g_unfocused.load(std::memory_order_relaxed);
             had_focus |= !away;
-            if (const bool now = settings().pause_unfocused && had_focus && away; now != asked) {
+            if (const bool now = settings().pause_unfocused && had_focus && away && (asked || gx::frames_shown() > 0); now != asked) {
                 asked = now;
                 request_focus_pause(now);
+                if (!now) menu.hush();  // (the note below)
+                note_due = 0;
                 std::fprintf(stderr, "qilin_run: %s\n", now ? "the window lost the focus: the game is paused (pause_unfocused)"
                                                             : "the window has the focus: the game goes on");
+            }
+            // The picture stands still with nothing to say why, as long as the other window keeps the focus (a handheld's
+            // floating panel): said over it. Drawn anew once a second, for a window that changes its size meanwhile.
+            if (asked && game_parked() && !menu.is_active() && !gx::device_lost() && SDL_GetTicks() >= note_due
+#if defined(QILIN_ANDROID)
+                && !g_background.load(std::memory_order_relaxed)
+#endif
+            ) {
+                note_due = SDL_GetTicks() + 1000;
+#if defined(QILIN_ANDROID)
+                menu.note("Paused: another app is in front. Touch the picture to go on.");
+#else
+                menu.note("Paused: another window is in front.");
+#endif
+                say_why = true;
             }
 #if !defined(QILIN_ANDROID)
             static uint64_t next_look = 0;
@@ -2300,6 +2334,8 @@ bool run(const std::function<void()>& game) {
             if (!g_background.load(std::memory_order_relaxed))  // no GPU work in the background
 #endif
             menu.tick();
+            if (say_why && !menu.is_active()) gx::present_paused();
+            if (say_why) menu.hush();
 #if defined(QILIN_ANDROID)
             android_touch::set_menu(menu.is_active());
 #endif

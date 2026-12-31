@@ -126,6 +126,8 @@
 
 // Sound off, the sound's shape, colours, the controllers' test, one-press pictures, what holds the frame rate back.
 {"Sound off and on", {"Ton aus und an", "Couper et remettre le son", "Quitar y poner el sonido", "Audio spento e acceso"}},
+{"Paused: another app is in front. Touch the picture to go on.", {"Pause: Eine andere App ist vorn. Zum Weiterspielen das Bild berühren.", "En pause : une autre application est au premier plan. Touchez l'image pour continuer.", "En pausa: hay otra aplicación delante. Toca la imagen para seguir.", "In pausa: c'è un'altra app davanti. Tocca l'immagine per continuare."}},
+{"Paused: another window is in front.", {"Pause: Ein anderes Fenster ist vorn.", "En pause : une autre fenêtre est au premier plan.", "En pausa: hay otra ventana delante.", "In pausa: c'è un'altra finestra davanti."}},
 {"Sound off", {"Ton aus", "Son coupé", "Sin sonido", "Audio spento"}},
 {"Sound on", {"Ton an", "Son activé", "Con sonido", "Audio acceso"}},
 {"(the volume is kept; a key or button of your choice does it in the game: Controls)", {"(die Lautstärke bleibt; im Spiel geht es mit einer Taste deiner Wahl: Steuerung)", "(le volume est conservé ; en jeu, une touche de votre choix le fait : Commandes)", "(el volumen se conserva; en el juego lo hace una tecla a tu gusto: Controles)", "(il volume resta; nel gioco lo fa un tasto a tua scelta: Comandi)"}},

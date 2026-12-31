@@ -69,6 +69,7 @@
 #include "texture_packs.hpp"
 #include "file_worker.hpp"
 #include "fine_condition.hpp"
+#include "sent_messages.hpp"
 #include "gpu_rules.hpp"
 #include "host_wait.hpp"
 #include "pipeline_saves.hpp"
@@ -152,6 +153,7 @@ namespace {
     X(vkDestroyPipelineCache) X(vkDestroyQueryPool)
 
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
+PFN_vkGetDeviceFaultInfoEXT vkGetDeviceFaultInfoEXT = nullptr;  // (null: the driver doesn't offer it)
 #define QILIN_VK_DECLARE(f) PFN_##f f = nullptr;
 QILIN_VK_GLOBAL(QILIN_VK_DECLARE)
 QILIN_VK_INSTANCE(QILIN_VK_DECLARE)
@@ -218,6 +220,7 @@ void on_card(F&& use) {
     }
 }
 
+void say_device_fault();  // (below, with the device)
 // A Vulkan failure while the game runs: nothing to fall back to, except for a lost device. Said by
 // name, with what a player can do about the commonest.
 void vk_check(VkResult r, const char* what) {
@@ -225,6 +228,7 @@ void vk_check(VkResult r, const char* what) {
     if (r == VK_ERROR_DEVICE_LOST) {
         std::fprintf(stderr, "qilin_run: Vulkan: %s: VK_ERROR_DEVICE_LOST: the graphics driver stopped or reset the GPU (a driver crash, "
                              "timeout or update, the GPU removed, or the PC woken from sleep)\n", what);
+        say_device_fault();
         throw DeviceLost();
     }
     const char* hint = r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY
@@ -930,6 +934,11 @@ bool make_swapchain() {
         const uint64_t ms = g.refused.failed(steady_ms());
         if (ms == 0)
             std::fprintf(stderr, "qilin_run: Vulkan: the window has no swapchain just now (%s): asked for again for up to 10 s\n", result_name(made));
+#if defined(QILIN_ANDROID)
+        // (Some makers' loaders answer so, and not SURFACE_LOST, for a surface whose window the system took
+        // away: asked for on the same one it was refused until the ten seconds were over.)
+        if (made == VK_ERROR_INITIALIZATION_FAILED || made == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) g.surface_lost = true;
+#endif
         if (ms < 10'000) return false;
     }
     vk_check(made, "vkCreateSwapchainKHR");
@@ -1712,14 +1721,15 @@ void record(Command c) {
 void drain() {
     publish();
     std::unique_lock l(g_rq.m);
-    g_rq.done.wait(l, [] { return g_rq.error || (g_rq.queued.empty() && !g_rq.busy); });
+    // (The window's thread too, under the open menu: the driver may ask its window something meanwhile.)
+    qilin::wait_answering(g_rq.done, l, [] { return g_rq.error || (g_rq.queued.empty() && !g_rq.busy); });
     if (g_rq.error) std::rethrow_exception(g_rq.error);
 }
 // The render thread has run the end of `frames` frames.
 void wait_submitted(uint64_t frames) {
     publish();
     std::unique_lock l(g_rq.m);
-    g_rq.done.wait(l, [frames] { return g_rq.error || g_rq.frames_submitted >= frames; });
+    qilin::wait_answering(g_rq.done, l, [frames] { return g_rq.error || g_rq.frames_submitted >= frames; });
     if (g_rq.error) std::rethrow_exception(g_rq.error);
 }
 void note_frame_submitted() {
@@ -1947,6 +1957,19 @@ void r_clear(Owed& owed, const VkRect2D& rect, const VkClearValue& value) {
 
 // ---- the game's side of a frame ----
 void retire_idle_copies();
+// The system is short of memory (SDL_EVENT_LOW_MEMORY: a phone's, which ends the app next): the textures the last
+// two frames didn't draw with go now, not after ten seconds. They are made again from the game's memory if drawn.
+std::atomic<bool> g_low_memory{false};
+void give_back_textures() {
+    if (!g_low_memory.exchange(false, std::memory_order_relaxed)) return;
+    const size_t had = g.textures.size();
+    std::erase_if(g.textures, [](auto& e) {
+        if (e.second.last_used + kFrames > g.frame_number) return false;
+        if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
+        return true;
+    });
+    std::fprintf(stderr, "qilin_run: the system is short of memory: %zu of %zu textures given back\n", had - g.textures.size(), had);
+}
 // The wait for the slot the next frame takes, with the interrupts taken where they can be: at GXBegin
 // (Renderer::before_draw), and in begin_frame for what begins a frame without one (a display list, a
 // copy). A frame is nearly always begun by a draw, and that by its last vertex's store, where none can
@@ -2024,6 +2047,7 @@ void begin_frame() {
         });
         retire_idle_copies();
     }
+    if (g_low_memory.load(std::memory_order_relaxed)) give_back_textures();
     // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
     // 64, even of GX's largest with every level, are within the size.)
     if (g.textures.size() > 64) {
@@ -4822,6 +4846,27 @@ bool create_device() {
     return false;
 }
 
+// What the driver says of a lost device (VK_EXT_device_fault), for the log: the address the GPU couldn't
+// reach, or the maker's own words. As Grabbed by the Ghoulies QilinRecomp's.
+void say_device_fault() {
+    if (!vkGetDeviceFaultInfoEXT || !g.device) return;
+    VkDeviceFaultCountsEXT counts = vk_struct<VkDeviceFaultCountsEXT>(VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT);
+    if (vkGetDeviceFaultInfoEXT(g.device, &counts, nullptr) != VK_SUCCESS) return;
+    VkDeviceFaultAddressInfoEXT addresses[4] = {};
+    VkDeviceFaultVendorInfoEXT vendor[4] = {};
+    counts.addressInfoCount = std::min(counts.addressInfoCount, 4u), counts.vendorInfoCount = std::min(counts.vendorInfoCount, 4u);
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT info = vk_struct<VkDeviceFaultInfoEXT>(VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT);
+    info.pAddressInfos = addresses, info.pVendorInfos = vendor;
+    if (const VkResult r = vkGetDeviceFaultInfoEXT(g.device, &counts, &info); r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+    std::fprintf(stderr, "qilin_run: Vulkan: the driver's fault report: %s\n", info.description[0] ? info.description : "(nothing)");
+    for (uint32_t i = 0; i < std::min(counts.addressInfoCount, 4u); ++i)
+        std::fprintf(stderr, "qilin_run: Vulkan:   address %#llx, kind %d\n", static_cast<unsigned long long>(addresses[i].reportedAddress),
+                     static_cast<int>(addresses[i].addressType));
+    for (uint32_t i = 0; i < std::min(counts.vendorInfoCount, 4u); ++i)
+        std::fprintf(stderr, "qilin_run: Vulkan:   %s (%llu)\n", vendor[i].description, static_cast<unsigned long long>(vendor[i].vendorFaultCode));
+}
+
 bool use_device(const Candidate& c) {
     uint32_t n = 0;
     g.gpu = c.gpu, g.family = c.family;
@@ -4883,6 +4928,20 @@ bool use_device(const Candidate& c) {
             want13.pNext = &fsm1;
         }
     }
+    // The driver's reason for a lost device, where it can give one (say_device_fault).
+    vkGetDeviceFaultInfoEXT = nullptr;  // (another device's)
+    VkPhysicalDeviceFaultFeaturesEXT fault = vk_struct<VkPhysicalDeviceFaultFeaturesEXT>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT);
+    if (std::any_of(avail.begin(), avail.end(), [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME) == 0; })) {
+        VkPhysicalDeviceFeatures2 q = vk_struct<VkPhysicalDeviceFeatures2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2);
+        q.pNext = &fault;
+        vkGetPhysicalDeviceFeatures2(g.gpu, &q);
+        if (fault.deviceFault) {
+            exts.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+            fault.deviceFaultVendorBinary = VK_FALSE;  // (not read)
+            fault.pNext = want13.pNext;
+            want13.pNext = &fault;
+        }
+    }
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qi = vk_struct<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qi.queueFamilyIndex = g.family, qi.queueCount = 1, qi.pQueuePriorities = &priority;
@@ -4898,6 +4957,7 @@ bool use_device(const Candidate& c) {
     if (!f) return fail("device function " #f " is missing");
     QILIN_VK_DEVICE(QILIN_VK_LOAD_DEVICE)
 #undef QILIN_VK_LOAD_DEVICE
+    if (fault.deviceFault) vkGetDeviceFaultInfoEXT = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(g.device, "vkGetDeviceFaultInfoEXT"));
     vkGetDeviceQueue(g.device, g.family, 0, &g.queue);
     vkGetPhysicalDeviceMemoryProperties(g.gpu, &g.memory);
     {
@@ -5064,6 +5124,19 @@ void save_pipelines_at_exit() {
 }
 
 void window_resized() { g.suboptimal_rebuilds = 0, g.resized = true; }
+void window_replaced() { g.surface_lost = true; }
+
+void low_memory(bool parked) {
+    g_low_memory.store(true, std::memory_order_relaxed);
+    if (!parked) return;  // (the game's next frame)
+    on_card([] {
+        drain();
+        vk_check(vkDeviceWaitIdle(g.device), "vkDeviceWaitIdle");
+        give_back_textures();
+        for (auto& [frame, image] : g.garbage) free_image(image);
+        g.garbage.clear();
+    });
+}
 
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
 void wait_gpu_idle() {
@@ -5596,7 +5669,7 @@ void let_go_device(const std::function<void()>& first) {
         std::unique_lock l(g_rq.m);  // the render thread done with what it has in hand, and no more given to it
         if (!g_rq.error) g_rq.error = std::make_exception_ptr(DeviceLost());
         g_rq.queued.clear();
-        g_rq.done.wait(l, [] { return !g_rq.busy; });
+        qilin::wait_answering(g_rq.done, l, [] { return !g_rq.busy; });
     }
     stop_precompiling();
     if (first) first();

@@ -405,8 +405,7 @@ bool Menu::handle(const SDL_Event& e) {
     case SDL_EVENT_JOYSTICK_BATTERY_UPDATED: break;
     default: rest_.stir(SDL_GetTicks()); break;
     }
-    const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WILL_ENTER_BACKGROUND ||
-                            e.type == SDL_EVENT_DID_ENTER_BACKGROUND;
+    const bool lost_focus = e.type == SDL_EVENT_WINDOW_FOCUS_LOST;  // (the way to the background too: SDL queues only this of it)
     if (lost_focus) {
         menu_shortcut_.clear();
         preview_input_.clear();
@@ -415,8 +414,6 @@ bool Menu::handle(const SDL_Event& e) {
                               e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE || e.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
                               e.type == SDL_EVENT_WINDOW_FOCUS_LOST;
     if (sync_backend) ImGui_ImplSDL3_ProcessEvent(&e);
-    if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
-        ImGui::GetIO().AddFocusEvent(false);
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
         menu_shortcut_.remove(e.gdevice.which);
 
