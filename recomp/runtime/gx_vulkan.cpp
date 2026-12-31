@@ -3320,7 +3320,7 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     if (t.ind_wrap_s > 7 || t.ind_wrap_t > 7) stop("an indirect wrap", t.ind_wrap_s > 7 ? t.ind_wrap_s : t.ind_wrap_t);
     k.v[kSpecFlags] |= kFlagIndirect;
     uint32_t w = uint32_t(t.ind_stage) | uint32_t(t.ind_format) << 2 | uint32_t(t.ind_bias) << 4 | uint32_t(t.ind_mtx) << 9 |
-                 uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | uint32_t(t.ind_add_prev) << 19 |
+                 uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | (t.ind_add_prev ? kIndAddPrev : 0u) |
                  uint32_t(t.ind_utc_lod) << 20 | uint32_t(t.ind_alpha) << kIndAlphaShift | kIndActive;
     if (t.ind_mtx != 0 || t.ind_alpha != 0) {  // the indirect stage's texel: an offset through the matrix, or bump alpha
         // One that is off, or whose map or coordinate isn't set, has no texel: no offset, and a bump alpha of 0.
