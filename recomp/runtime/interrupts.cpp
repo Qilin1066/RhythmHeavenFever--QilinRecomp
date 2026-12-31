@@ -40,6 +40,7 @@ thread_local bool t_delivering = false;      // inside a delivery: no nested one
 thread_local bool t_in_decrementer = false;  // inside the decrementer's handler: OSLoadContext unwinds
 
 constexpr unsigned kMaxCatchUp = 32;  // periods of a source caught up with at most (about 100 ms of audio)
+constexpr unsigned kPacedLate = 8;    // of a paced source, the last ones wait their turn by the clock (held_until)
 
 // A period of `period` + `rem` / `den` ticks: the field at 59.94 Hz is
 // 1013512.5 ticks, and a whole number of them drifted from the console's
@@ -70,20 +71,27 @@ bool periodic_due(uint64_t now) {
 // at once they left no thread its turn: AX went through ten frames while the game's sound thread, which
 // starts and moves the voices, had seen none, and the game, which stops its music when a frame finds
 // the play position where the last one did (calcTickPassWave: "Invalid Loop"), stopped it (#13).
-// So a late one waits for a turn since the last: a third of its period, less the further behind (a stall
-// of 30 ms is caught up with in about 15 ms of a busy game), or until every thread sleeps, when the next comes at
-// once. What is due after it waits with it: the game sees everything in the console's order, and the
-// thread a late retrace woke has the sound frames of its field after it, not before.
+// So a late one waits for a turn since the last: a third of its period, less the further behind, or until
+// every thread sleeps, when the next comes at once. More than kPacedLate behind, it waits only until the
+// threads the last one woke have run and sleep again: the game's beat follows these frames, and a game
+// that takes interrupts seldom would fall behind for good. The last ones keep to the clock: music the
+// game starts just after a stall has frames to move it before the game looks. What is due after a late
+// one waits with it: the game sees everything in the console's order, and the thread a late retrace woke
+// has the sound frames of its field after it, not before.
 uint64_t g_ran = 0;         // when the last interrupt's handler was done
 uint64_t g_paced_ran = 0;   // and the last period's of a paced source
 uint64_t g_held_until = 0;  // a late period waits until then (0: none does)
+uint64_t g_held_due = 0, g_held_end = 0;  // the period last held, by its due time, and its wait's end: it waits once
 uint64_t held_until(const Periodic& p, uint64_t now) {
     if (!p.paced || now < p.due) return 0;
     const uint64_t behind = (now - p.due) / p.period + 1;  // the periods due
     const uint64_t turn = behind <= 6 ? p.period / 3 : p.period * 2 / behind;
     // One on time waits for no other interrupt: only for the one of its own before it.
     const uint64_t since = behind > 1 ? std::max(g_ran, g_paced_ran) : g_paced_ran;
-    return since && now < since + turn ? since + turn : 0;
+    uint64_t until = since && now < since + turn ? since + turn : 0;
+    // Interrupts that are answered during the wait (drain_immediate) don't make it longer.
+    if (until && g_held_due == p.due) until = now < g_held_end ? g_held_end : 0;
+    return until;
 }
 
 // The queue: any host thread may post. Each handler has the time it may run
@@ -252,12 +260,13 @@ void deliver(Context& c, bool idle) {
         // its disc completions last, after every period, later ones included: a game timing a load
         // against the retrace count saw it finish frames late. Only a stall longer than
         // kMaxCatchUp periods of one source drops that source's oldest, and counts them; the
-        // others stay on their beat. The late periods of the sound come one a delivery, with a turn
+        // others stay on their beat. The late periods of the sound come with a turn
         // for the game's threads between them (held_until). The periods and the decrementer are
         // taken up to the time the delivery began (a handler slower than its period can't keep it
         // going); queued handlers up to the moment each is looked for, as they were.
         const uint64_t now = time_base();
         g_held_until = 0;
+        bool had_turn = false;  // the threads the last paced period woke have run, and this one goes on
         unsigned decrementers = 0;  // the alarm code re-arms at once for an alarm already late
         for (;;) {
             size_t next = g_periodic.size();
@@ -271,6 +280,12 @@ void deliver(Context& c, bool idle) {
                 if (const uint64_t behind = (now - p.due) / p.period + 1; behind > kMaxCatchUp) {
                     stats().periods_dropped += behind - kMaxCatchUp;
                     p.advance(behind - kMaxCatchUp);
+                    // The sound's time that is lost is lost to the picture too: a retrace from before the
+                    // first sound frame kept would show the game a frame in which its music stood still
+                    // (it stops it then: above), and run the picture ahead of the music.
+                    if (p.paced)
+                        for (Periodic& other : g_periodic)
+                            for (; !other.paced && other.due < p.due; other.advance(1)) ++stats().periods_dropped;
                     continue;  // (another source's may be the earliest now)
                 }
             }
@@ -293,9 +308,10 @@ void deliver(Context& c, bool idle) {
             }
             if (next == g_periodic.size()) break;
             Periodic& p = g_periodic[next];
-            if (const uint64_t until = held_until(p, time_base()); until && !idle) {
+            const bool goes_on = idle || (had_turn && now - p.due >= kPacedLate * p.period);
+            if (const uint64_t until = held_until(p, time_base()); until && !goes_on) {
                 drain_immediate(c);  // (the DSP's answer to the frame before is part of that frame)
-                g_held_until = until;
+                g_held_until = g_held_end = until, g_held_due = p.due;
                 break;
             }
             idle = false;
@@ -303,7 +319,9 @@ void deliver(Context& c, bool idle) {
             ++stats().interrupts;
             // Copies: the handler may add a source (p may move).
             const auto handler = p.handler;
-            if (p.paced) {
+            const bool paced = p.paced;
+            const uint64_t switches = stats().switches;
+            if (paced) {
                 g_paced_ran = time_base();  // (a handler that switches threads: the next one's safe points go by it)
                 run_posted(c, [&handler](Context& ctx) {
                     handler(ctx);
@@ -313,6 +331,8 @@ void deliver(Context& c, bool idle) {
                 run_posted(c, handler);
             }
             drain_immediate(c);
+            // (Back here after a switch: every thread above this one sleeps again.)
+            if (paced) had_turn = stats().switches != switches;
         }
     } catch (...) {
         t_delivering = false;
