@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "coherence.hpp"
 #include "gx.hpp"
@@ -1231,44 +1233,52 @@ QILIN_NATIVE(GXCallDisplayList) {
     const uint32_t end = list + bytes;
     State& s = state();
     g_bp_mask = 0xFFFFFFu;
+    // A list cut short inside a command: what is left of it is no command, and is dropped. A register that isn't
+    // decoded: nothing drawn follows it here, and the list goes on. Each is said, once, for a report; both stopped the
+    // game, which the console goes on with.
     const auto ends_inside = [&](const char* what) {
-        std::fprintf(stderr, "qilin_run: GX: display list %08X ends inside %s\n", list, what);
-        throw Stop{Stop::Unsupported, c.lr - 4, list};
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: display list %08X (%u bytes, called from %08X) ends inside %s: dropped (this is said once)\n", list, bytes,
+                         c.lr - 4, what);
     };
     const auto not_decoded = [&](const char* kind, uint32_t reg, uint32_t at) {
-        std::fprintf(stderr, "qilin_run: GX: display list %08X loads %s register %X at +%u, which isn't decoded yet\n", list,
-                     kind, reg, at - list);
-        throw Stop{Stop::Unsupported, c.lr - 4, reg};
+        static std::vector<std::pair<const char*, uint32_t>> said;
+        const std::pair<const char*, uint32_t> what{kind, reg};
+        if (said.size() >= 32 || std::find(said.begin(), said.end(), what) != said.end()) return;
+        said.push_back(what);
+        std::fprintf(stderr, "qilin_run: GX: display list %08X (called from %08X) loads %s register %X at +%u, which isn't followed (this is said once)\n",
+                     list, c.lr - 4, kind, reg, at - list);
     };
     for (uint32_t p = list; p < end;) {
         const uint32_t at = p;
         const uint8_t cmd = peek8(p++);
         if (cmd == 0x00 || cmd == 0x48) continue;  // NOP, invalidate the vertex cache
         if (cmd == 0x08) {  // a CP register: its number, then the value
-            if (p + 5 > end) ends_inside("a CP register load");
+            if (p + 5 > end) return ends_inside("a CP register load");
             const uint8_t reg = peek8(p);
             if (!load_cp(s, reg, peek32(p + 1))) not_decoded("CP", reg, at);
             p += 5;
             continue;
         }
         if (cmd == 0x10) {  // XF registers: count - 1 and the first address, then the values
-            if (p + 4 > end) ends_inside("an XF register load");
+            if (p + 4 > end) return ends_inside("an XF register load");
             const uint32_t head = peek32(p), n = (head >> 16) + 1, addr = head & 0xFFFF;
-            if (p + 4 + 4 * uint64_t(n) > end) ends_inside("an XF register load");
+            if (p + 4 + 4 * uint64_t(n) > end) return ends_inside("an XF register load");
             for (uint32_t i = 0; i < n; ++i)
                 if (!load_xf(s, addr + i, peek32(p + 4 + 4 * i))) not_decoded("XF", addr + i, at);
             p += 4 + 4 * n;
             continue;
         }
         if (cmd == 0x20 || cmd == 0x28 || cmd == 0x30 || cmd == 0x38) {  // XF loaded from arrays 12-15
-            if (p + 4 > end) ends_inside("an indexed XF load");
+            if (p + 4 > end) return ends_inside("an indexed XF load");
             const uint32_t word = peek32(p);
-            if (!load_xf_indexed(s, (cmd - 0x20) >> 3, word)) not_decoded("indexed XF", word & 0xFFF, at);
+            if (!load_xf_indexed(s, (cmd - 0x20) >> 3, word)) not_decoded("(from an array, or from outside memory) XF", word & 0xFFF, at);
             p += 4;
             continue;
         }
         if (cmd == 0x61) {  // a BP register: its number in the top byte
-            if (p + 4 > end) ends_inside("a BP register load");
+            if (p + 4 > end) return ends_inside("a BP register load");
             const uint32_t word = peek32(p);
             if (!load_bp(s, word)) not_decoded("BP", word >> 24, at);
             p += 4;
@@ -1278,14 +1288,14 @@ QILIN_NATIVE(GXCallDisplayList) {
             std::fprintf(stderr, "qilin_run: GX: display list %08X has command %02X at +%u\n", list, cmd, at - list);
             throw Stop{Stop::Unsupported, c.lr - 4, cmd};
         }
-        if (p + 2 > end) ends_inside("a draw");  // the vertex count isn't in the list: no byte past it is read
+        if (p + 2 > end) return ends_inside("a draw");  // the vertex count isn't in the list: no byte past it is read
         const uint16_t count = peek16(p);
         p += 2;
         begin(cmd & 0xF8, cmd & 7, count, c.lr - 4);
         if (!g_stream.open) continue;
         if (p + g_stream.expected > end) {
             g_stream.open = false;
-            ends_inside("a draw");
+            return ends_inside("a draw");
         }
         Draw& d = g_stream.draw;
         d.vertices.assign(g_mem + p, g_mem + p + g_stream.expected);

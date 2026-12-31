@@ -42,6 +42,14 @@ namespace {
 namespace rt = qilin::rt;
 namespace gx = qilin::rt::gx;
 
+void set_env(const char* name, const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
 int failures = 0;
 std::string when;  // the internal resolution, for the messages
 void check(bool ok, const std::string& what) {
@@ -318,17 +326,40 @@ void blending() {
     for (int i = 0; i < 5; ++i) quad(s, 100, 100, 200, 200, 0, {0, 30, 0});
     p = finish();
     check(is(p.at(120, 150), 200, 150, 0) && is(p.at(180, 150), 0, 150, 200), "draws in their order: " + rgb(p.at(120, 150)) + " | " + rgb(p.at(180, 150)));
-    try {
+    if (gx::has_logic_ops()) {
         s = plain();
         quad(s, 0, 0, 100, 100, 0, {0xF0, 0x0F, 0xFF});
         s.blend_type = 2, s.logic_op = 6;
         quad(s, 0, 0, 100, 100, 0, {0x3C, 0x3C, 0x3C});
         p = finish();
         check(is(p.at(50, 50), 0xCC, 0x33, 0xC3, 0), "a logic op (XOR): " + rgb(p.at(50, 50)));
-    } catch (const rt::Stop&) {
-        finish();
-        std::printf("     (no logic ops on this device)\n");
     }
+}
+
+// Each logic op on zeros and ones: the GPU's own, and the blending that stands in for them where it has none (they
+// stopped the game there).
+void logic_ops() {
+    const bool own = gx::has_logic_ops();
+    for (int op = 0; op < 16; ++op)
+        for (int c = 0; c < 4; ++c) {
+            const uint8_t s = c & 1 ? 255 : 0, d = c & 2 ? 255 : 0;
+            const float x = 40.0f * float(op), y = 40.0f * float(c);
+            gx::State st = plain();
+            quad(st, x, y, x + 40, y + 40, 0, {d, d, d});
+            st.blend_type = 2, st.logic_op = uint8_t(op);
+            quad(st, x, y, x + 40, y + 40, 0, {s, s, s});
+        }
+    const Shown p = finish();
+    std::string wrong;
+    for (int op = 0; op < 16; ++op)
+        for (int c = 0; c < 4; ++c) {
+            const bool s = c & 1, d = c & 2;
+            const bool out[16] = {false, s && d, s && !d, s, !s && d, d, s != d, s || d, !(s || d), s == d, !d, s || !d, !s, !s || d, !(s && d), true};
+            if (!own && ((op == 11 && !s && !d) || (op == 14 && s && !d))) continue;  // (blending can't)
+            const int to = out[op] ? 255 : 0;
+            if (!is(p.at(40 * op + 20, 40 * c + 20), to, to, to)) wrong += " " + std::to_string(op) + "/" + std::to_string(c);
+        }
+    check(wrong.empty(), std::string("the logic ops, ") + (own ? "the GPU's own" : "by blending") + (wrong.empty() ? "" : ": wrong:" + wrong));
 }
 
 void tev() {
@@ -375,6 +406,62 @@ void rgba8_tile(uint32_t at, const std::array<C, 16>& texels) {
     uint8_t* p = rt::g_mem + at;
     for (size_t i = 0; i < 16; ++i) p[2 * i] = texels[i].a, p[2 * i + 1] = texels[i].r, p[32 + 2 * i] = texels[i].g, p[33 + 2 * i] = texels[i].b;
     rt::note_guest_write(at, 64);
+}
+
+// State with something missing (each stopped the game): the draw goes on as the console's does.
+void missing_state() {
+    const C c{200, 100, 50};
+    std::array<C, 16> t{};
+    t.fill({10, 200, 90});
+    rgba8_tile(kTexels + 0x900, t);
+    float x = 0;
+    const auto next = [&](const gx::State& s) { quad(s, x, 0, x + 40, 40, 0, c), x += 40; };
+    gx::State s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexRgba8, 0, true);
+    s.tex[0].loaded = false;
+    next(s);  // 0: a map with nothing loaded
+    s.tex_scale_manual[0] = true, s.tex_scale_s[0] = s.tex_scale_t[0] = 4;
+    next(s);  // 1: and a coordinate scaled by hand
+    s = plain();
+    with_texture(s, 0x100, 4, 4, gx::kTexRgba8, 0, true);
+    next(s);  // 2: a texture outside memory
+    s.tex[0].image = 0x817FFFF0u, s.tex[0].width = s.tex[0].height = 64;
+    next(s);  // 3: one that runs out of it
+    s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexC8, 0, true);
+    s.tex[0].tlut = 3;
+    next(s);  // 4: a palette never loaded
+    s.tlut[3].loaded = true, s.tlut[3].data = 0x100, s.tlut[3].entries = 256;
+    next(s);  // 5: one outside memory
+    s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexRgba8);
+    s.tev[0].ind_mtx = 1, s.tev[0].ind_alpha = 1;
+    next(s);  // 6: an indirect stage that is off
+    s.num_ind_stages = 1, s.ind[0].coord = 0xFF, s.ind[0].map = 0xFF;
+    next(s);  // 7: on, without a map or a coordinate
+    s.ind[0].coord = 5, s.ind[0].map = 5;
+    next(s);  // 8: a map with nothing loaded, a coordinate that isn't generated
+    s.tev[0].ind_add_prev = true;
+    next(s);  // 9: adding to a stage before the first
+    // 10: colours from outside memory: zeros.
+    quad(plain(), 400, 0, 440, 40, 0, {255, 255, 255});
+    s = plain();
+    s.desc[gx::kClr0] = gx::kIndex8, s.arrays[gx::kClr0].base = 0x81800000u, s.arrays[gx::kClr0].stride = 4;
+    gx::Draw d;
+    d.primitive = gx::kQuads, d.count = 4, d.vertex_size = 13;
+    for (const auto& [px, py] : {std::pair{400.0f, 0.0f}, {440.0f, 0.0f}, {440.0f, 40.0f}, {400.0f, 40.0f}})
+        put(d.vertices, px), put(d.vertices, py), put(d.vertices, 0), d.vertices.push_back(9);
+    gx::sink().draw(s, d);
+    quad(plain(), 440, 0, 480, 40, 0, c);  // 11: and a draw like any other after them
+    const Shown p = finish();
+    static const char* const kCases[12] = {"a map with nothing loaded", "one with its coordinate scaled by hand", "a texture outside memory", "a texture past memory's end",
+                                           "a palette never loaded", "a palette outside memory", "an indirect stage that is off", "an indirect stage without a map",
+                                           "an indirect stage whose map has nothing loaded", "adding to a stage before the first", "colours outside memory", "a draw after them"};
+    for (int i = 0; i < 12; ++i) {
+        const C to = i == 10 ? C{0, 0, 0} : i >= 6 && i <= 9 ? t[0] : c;
+        const uint8_t* const at = p.at(40 * i + 20, 20);
+        check(is(at, to.r, to.g, to.b), std::string("drawn all the same, ") + kCases[i] + ": " + rgb(at));
+    }
 }
 void textures() {
     std::array<C, 16> t{};
@@ -1008,9 +1095,11 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
-        if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
+        // (The device after the first loss is taken as one without logic ops, the one after the second as it is.)
+        set_env("QILIN_TEST_NO_LOGIC_OPS", scale == 1 ? "1" : "0");
+        if (scale < 3) lost_device(), logic_ops(), displays(), copies(), clears(), passes();
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
@@ -1021,11 +1110,7 @@ int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path folder = fs::temp_directory_path(ec) / ("qilin-render-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-#if defined(_WIN32)
-    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
-#else
-    setenv("BEATTHEBEAT_SAVE_DIR", folder.string().c_str(), 1);
-#endif
+    set_env("BEATTHEBEAT_SAVE_DIR", folder.string());
     int code = 77;
     if (!rt::map_guest_memory()) {
         std::printf("no room for the guest's memory: skipped\n");
