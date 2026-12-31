@@ -8,6 +8,8 @@
 #include "host.hpp"
 #include "qilin/host/thread_priority.hpp"
 #include "audio_band_limit.hpp"
+#include "game_mode.hpp"
+#include "playing_device.hpp"
 #include "audio_clock.hpp"
 #include "audio_health.hpp"
 #include "audio_queue_recovery.hpp"
@@ -117,9 +119,13 @@ SoundWatch g_watch;
 std::atomic<int> g_held_ms{0};    // the sound queued ahead as play_audio holds it now (the setting, the floor, the cushion)
 std::atomic<int> g_cushion_ms{0};  // of it, what crackling added (AudioCushion)
 std::atomic<PowerSource> g_power{PowerSource::unknown};  // read by run()'s watching thread
+qilin::PlayingDevice g_playing_on;  // the shared output's device as its reads last had it (playing_device.hpp)
 // The device's thread, before each read of the output's stream (SDL's, or wasapi.cpp's): `missing`,
 // the bytes it wants beyond what is queued.
-void SDLCALL on_device_read(void*, SDL_AudioStream*, int missing, int) {
+void SDLCALL on_device_read(void*, SDL_AudioStream* stream, int missing, int) {
+    SDL_AudioSpec on{};
+    int frames = 0;
+    if (SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &on, &frames)) g_playing_on.set({on.freq, frames, on.channels});
     if (pause_requested()) g_watch.restart();  // (parked, the game makes none)
     else g_watch.device_read(SDL_GetTicksNS(), missing > 0);
 }
@@ -882,6 +888,7 @@ bool take_audio(const SoundAsk& ask, const SoundGot& got) {
 #endif
     if (!got.stream) return false;
     g_watch.restart();
+    g_playing_on.set({got.hz, got.frames, 2});
     SDL_SetAudioStreamGetCallback(got.stream, on_device_read, nullptr);
 #if defined(QILIN_IOS)
     g_ios_device_ms = got.period_ms;
@@ -1020,18 +1027,19 @@ void follow_audio_period(bool format_changed = false) {
     if (g_exclusive.load(std::memory_order_relaxed)) return;  // (its own device, never moved)
 #endif
     SDL_AudioStream* const audio = g_audio.load(std::memory_order_acquire);
-    SDL_AudioSpec out{};
-    int frames = 0;
-    if (!audio || !SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(audio), &out, &frames) || out.freq <= 0 || frames <= 0) return;
-    const double period = 1000.0 * frames / out.freq;
+    // (As its own reads last had it: asked here, SDL waited for the device, held for as long as a new default one is
+    // opened, and the window and the controls with it.)
+    const qilin::PlayingDevice::Format out = g_playing_on.get();
+    if (!audio || !out.known()) return;
+    const double period = 1000.0 * out.frames / out.rate;
     // (Its rate and name too, for the log: a dock or a screen that came with the charger, a driver
     // that changes its format with the power source.)
     const char* const name = SDL_GetAudioDeviceName(SDL_GetAudioStreamDevice(audio));
     const bool longer = std::ceil(period) != std::ceil(g_device_period_ms);
-    if (!longer && out.freq == g_device_hz && (!name || g_device_name == name)) return;
+    if (!longer && out.rate == g_device_hz && (!name || g_device_name == name)) return;
     std::fprintf(stderr, "qilin_run: audio: %.0f s in: the device is now \"%s\", %d Hz, a %d-sample buffer (%.1f ms; was \"%s\", %d Hz, %.1f ms)\n",
-                 seconds_in(), name ? name : "", out.freq, frames, period, g_device_name.c_str(), g_device_hz, g_device_period_ms);
-    g_device_period_ms = period, g_device_hz = out.freq;
+                 seconds_in(), name ? name : "", out.rate, out.frames, period, g_device_name.c_str(), g_device_hz, g_device_period_ms);
+    g_device_period_ms = period, g_device_hz = out.rate;
     if (name) g_device_name = name;
     if (longer) set_audio_floor(period);
     follow_sound(g_after_audio);
@@ -1088,7 +1096,8 @@ void choose_fullscreen_mode() {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     return;  // iPadOS and Android: the whole screen at the display's own refresh, no modes to choose
 #endif
-    const bool wanted = !hidden() && settings().vsync && settings().match_refresh && !settings().variable_refresh;
+    const bool wanted = !hidden() && settings().vsync && settings().match_refresh && !settings().variable_refresh &&
+                        !qilin::host::steam_game_mode();  // (that has the screen itself, and only pretends to change its mode)
     if (!wanted) {
         set_fullscreen_mode(nullptr);  // the desktop's mode
         return;
@@ -1249,9 +1258,7 @@ SDL_Window* open_window() {
 #if defined(__linux__) && !defined(__ANDROID__)
         // Steam's game mode (gamescope) shows every window over the whole screen: a smaller one was drawn
         // small and enlarged, blurred.
-        const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-        const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
-        full = full || (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
+        full = full || qilin::host::steam_game_mode();
 #endif
         if (!hidden() && full && !SDL_SetWindowFullscreen(w, true))  // borderless, at the desktop's mode
             std::fprintf(stderr, "qilin_run: can't start full screen: %s\n", SDL_GetError());
@@ -1749,7 +1756,7 @@ void place_window(uint32_t display) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     (void)display;  // (the whole screen, always)
 #else
-    if (!g_window) return;
+    if (!g_window || qilin::host::steam_game_mode()) return;  // (one screen, all of it the game's)
     const bool full = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
     // SDL changes a window's state as the system gets to it: left full screen without waiting,
     // the move below was dropped by some systems, and the window went back to full screen on
@@ -2126,7 +2133,7 @@ bool run(const std::function<void()>& game) {
                     ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) {
                     if (e.key.key != SDLK_F11) g_fullscreen_key = e.key.scancode;  // no control until let go
                     update_keys();
-                    if (e.key.repeat) break;  // (held: once)
+                    if (e.key.repeat || qilin::host::steam_game_mode()) break;  // (held: once; there a smaller window would be blurred up to the screen)
                     const bool full = !(SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN);
                     // Kept for the next start only if it happened (a display that refuses it
                     // left the setting saying full screen while the window stayed as it was).
@@ -2222,7 +2229,7 @@ bool run(const std::function<void()>& game) {
                 // start as F11's is. Only F11 and the menu were, so the next start undid it. The
                 // open menu saves it as it closes (its own Display choice passes through here).
                 if (const bool now = e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN;
-                    !hidden() && !menu.is_active() && settings().fullscreen != now) {
+                    !hidden() && !qilin::host::steam_game_mode() && !menu.is_active() && settings().fullscreen != now) {
                     settings().fullscreen = now;
                     save_settings_later();
                 }

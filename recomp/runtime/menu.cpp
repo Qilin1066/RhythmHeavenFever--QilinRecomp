@@ -1,5 +1,6 @@
 // The settings menu (menu.hpp). Runtime code: no std::format.
 #include "menu.hpp"
+#include "game_mode.hpp"
 
 #include <utility>
 #include <SDL3/SDL.h>
@@ -372,7 +373,7 @@ void Menu::save() {
     // As the window is, where it is shown: a hidden one (QILIN_HIDDEN's scripted runs, which the
     // menu's toggles open and close) never goes full screen, and saved the player's full screen
     // setting as off.
-    if (const SDL_WindowFlags flags = SDL_GetWindowFlags(window_); !(flags & SDL_WINDOW_HIDDEN))
+    if (const SDL_WindowFlags flags = SDL_GetWindowFlags(window_); !(flags & SDL_WINDOW_HIDDEN) && !qilin::host::steam_game_mode())
         settings().fullscreen = (flags & SDL_WINDOW_FULLSCREEN) != 0;
     // On the settings' writer thread, as F3 and F11 are (a failure there is said by tick()): closing
     // the menu waited here for the write's flush before the game went on.
@@ -1233,11 +1234,12 @@ void Menu::display_page() {
     if (original) ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
 #if !defined(QILIN_MENU_HANDHELD)  // iPadOS and Android: the whole screen, always, on the one display
     ImGui::SeparatorText("Window");
-    bool full = (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
+    const bool game_mode = qilin::host::steam_game_mode();  // (the box is the desktop's there: a window would be blurred)
+    bool full = game_mode ? settings().fullscreen : (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0;
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
         // As F11's: kept only if it happened, and a refusal said (the box ticked and the setting
         // saved full screen while the window stayed as it was, with no word of why).
-        if (SDL_SetWindowFullscreen(window_, full)) {
+        if (game_mode || SDL_SetWindowFullscreen(window_, full)) {
             s.fullscreen = full;
         } else {
             banner_.say(std::string("Full screen couldn't be switched: ") + SDL_GetError(), SDL_GetTicks(), kBannerMs);

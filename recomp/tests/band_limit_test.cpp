@@ -3,6 +3,7 @@
 // lies below stays, and a device that can play all of the game's sound gets its samples unchanged.
 #include <SDL3/SDL.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +67,29 @@ int main() {
         same &= limit.idle() && sound == before;
     }
     check(same, "a device that can play it all gets the samples unchanged");
+    // SDL opens a new default device with the old one held, for as long as that takes (a Bluetooth headset): the thread that
+    // makes the sound mustn't wait for it to learn the device's rate. (Here the mix takes 1.8 s: SDL holds the device.)
+    SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+    const SDL_AudioSpec made{SDL_AUDIO_S16, 2, kRate}, device{SDL_AUDIO_S16, 2, 16000};
+    static std::atomic<bool> held{false};
+    SDL_AudioStream* const stream = SDL_Init(SDL_INIT_AUDIO) ? SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &made, nullptr, nullptr) : nullptr;
+    check(stream && SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(stream), [](void*, const SDL_AudioSpec*, float*, int) {
+        if (!held.exchange(true)) SDL_Delay(1800);
+    }, nullptr) && SDL_ResumeAudioStreamDevice(stream), "a device to play on");
+    for (int i = 0; stream && !held && i < 500; ++i) SDL_Delay(10);
+    qilin::AudioBandLimit limit;
+    const Uint64 from = SDL_GetTicks();
+    if (stream) limit.follow(stream, kRate);
+    const Uint64 took = SDL_GetTicks() - from;
+    std::printf("     a device held for 1.8 s: its rate known after %d ms\n", static_cast<int>(took));
+    check(held && took <= 700, "the rate of a device that SDL holds is known without waiting for it");
+    if (stream) SDL_DestroyAudioStream(stream);
+    // The rate itself: a stream turned into 16 kHz is limited for it.
+    SDL_AudioStream* const low = SDL_CreateAudioStream(&made, &device);
+    limit.follow(low, kRate);
+    check(low && !limit.idle(), "the rate a stream is turned into is the device's");
+    SDL_DestroyAudioStream(low);
+    SDL_Quit();
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }
