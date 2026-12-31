@@ -43,7 +43,7 @@ Saves and settings are in the data folder, which no update touches.
 ## Sound and timing
 
 - **A beat is heard late:** wireless headphones add a tenth of a second or more, which the game can't take away. Use a cable or the speakers, then press **Least delay** on the Display page.
-- **Crackling:** raise **Sound latency** on the same page a little.
+- **Crackling:** turn **Exclusive sound** off on the Display page if it is on, then raise **Sound latency** a little (55 ms is a good value on Windows).
 - **Too loud and too quiet by turns:** **Night mode**. With a single earbud, **One channel for both ears**.
 - **No sound at all:** **Sound off** on the same page, or the wrong **Sound device**.
 

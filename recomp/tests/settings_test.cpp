@@ -230,6 +230,33 @@ void damaged_file() {
     fs::remove_all(folder, ec);
 }
 
+// v0.22.6's sound defaults, written into every player's file at the first start, give way to today's once (#13).
+void old_sound_defaults() {
+    namespace fs = std::filesystem;
+    using qilin::rt::Settings;
+    const fs::path folder = fs::temp_directory_path() / ("qilin_settings_sound-" + std::to_string(std::random_device{}()));
+    const fs::path file = folder / "game.ini";
+    fs::create_directories(folder);
+    const auto load = [&](const std::string& text) {
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+        return qilin::rt::load_settings_file(file);
+    };
+    const Settings usual;
+    Settings s = load("[audio]\nvolume = 70\nlatency_ms = 10\nexclusive = true\n");
+    check(s.audio_latency_ms == usual.audio_latency_ms && s.exclusive_audio == usual.exclusive_audio && s.audio_volume == 70,
+          "the sound defaults of v0.22.6 and before become today's, the rest stays");
+    s.exclusive_audio = true, s.audio_latency_ms = 10;
+    check(qilin::rt::save_settings_file(file, s), "the player chooses them again");
+    s = qilin::rt::load_settings_file(file);
+    check(s.audio_latency_ms == 10 && s.exclusive_audio, "chosen since, they stay");
+    s = load("[audio]\nlatency_ms = 25\nexclusive = true\n");
+    check(s.audio_latency_ms == 25 && s.exclusive_audio, "a latency the player set stays");
+    s = load("[audio]\nlatency_ms = 10\nexclusive = false\n");
+    check(s.audio_latency_ms == 10 && !s.exclusive_audio, "shared sound at a latency the player set stays");
+    std::error_code ec;
+    fs::remove_all(folder, ec);
+}
+
 void profile_counters() {
     // The render thread notes while another reads; the peaks are the largest, the sums whole.
     constexpr uint64_t kEach = 20000;
@@ -258,6 +285,7 @@ int main() {
     new_settings();
     saved_file();
     damaged_file();
+    old_sound_defaults();
     profile_counters();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;

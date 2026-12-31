@@ -3232,7 +3232,7 @@ void test_settings() {
     w.language = 4, w.sixty_hz = false, w.widescreen = false, w.progressive = false, w.sound_mode = 2;
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = true, w.variable_refresh = true;
-    w.audio_volume = 35;
+    w.audio_volume = 35, w.sound_defaults = 1;
     w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40, w.menu_scale = 150, w.menu_language = 3;

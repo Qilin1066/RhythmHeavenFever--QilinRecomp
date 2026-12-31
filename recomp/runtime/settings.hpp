@@ -168,6 +168,10 @@ struct Settings {
     bool exclusive_audio = false;     // Windows: opt in to WASAPI exclusive mode for the shortest periods
     bool mute_unfocused = false;      // silent while another window has the focus
     std::string sound_device;         // the playback device by its name; empty: the system's default (read at start)
+    // Which version's defaults the file's sound settings began from (load_settings_file): every setting
+    // is written into the file, so a new default alone never reached who already had one.
+    static constexpr uint32_t kSoundDefaults = 2;
+    uint32_t sound_defaults = kSoundDefaults;
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
     uint32_t rumble_strength = 100;  // 0-100

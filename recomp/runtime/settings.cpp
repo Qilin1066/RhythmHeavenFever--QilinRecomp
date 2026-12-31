@@ -425,6 +425,8 @@ std::string settings_text(const Settings& s) {
     line("# The playback device, by name (empty: the system's default, followed when it changes). Read at start;");
     line("# a device that isn't there or won't open gives the default. Exclusive mode is the default device's.");
     line("device = " + q(s.sound_device));
+    line("# (Kept by the game: which version's defaults the sound settings began from.)");
+    line("sound_defaults = " + std::to_string(s.sound_defaults));
     line("");
     line("[controls]");
     line("# The Wii Remote's rumble on the controller.");
@@ -740,6 +742,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.mute_unfocused);
         } else if (section == "audio" && key == "device") {
             s.sound_device = value;
+        } else if (section == "audio" && key == "sound_defaults") {
+            number(s.sound_defaults, 0, 1'000'000);
         } else if (section == "audio" && key == "volume") {
             number(s.audio_volume, 0, 100);
         } else if (section == "audio" && key == "muted") {
@@ -951,6 +955,18 @@ void note_seen(const std::filesystem::path& path, const std::string& text) {
 // <file>.good: the settings file as it last read without a mistake. A power cut or a full disk can leave the file
 // empty, filled with zeros or cut short: every setting then read as its default, and the next save made that last.
 namespace {
+// Up to v0.22.6 the defaults were 10 ms of sound queued in Windows' exclusive mode, written into the
+// file at the first start: v0.22.7's (55 ms, shared) reached new players only, and who had the game
+// kept the crackling they were for (#13). Exactly that pair, in a file from before `sound_defaults`,
+// is the old default, not a choice: it becomes today's, once. Any other value is the player's.
+bool renew_sound_defaults(Settings& s) {
+    if (s.sound_defaults >= Settings::kSoundDefaults) return false;
+    s.sound_defaults = Settings::kSoundDefaults;
+    const Settings usual;
+    if (!s.exclusive_audio || s.audio_latency_ms != 10) return false;
+    s.exclusive_audio = usual.exclusive_audio, s.audio_latency_ms = usual.audio_latency_ms;
+    return true;
+}
 std::filesystem::path good_copy(const std::filesystem::path& path) {
     std::filesystem::path copy = path;
     copy += ".good";
@@ -974,7 +990,9 @@ std::optional<Settings> from_good_copy(const std::filesystem::path& path, const 
     std::string error;
     unsigned line = 0;
     std::istringstream in(qilin::settings_io::plain_text(good));
+    s.sound_defaults = 0;
     if (!parse_settings(in, s, error, line)) return std::nullopt;
+    (void)renew_sound_defaults(s);
     return s;
 }
 // (Written only when it differs: once after each change of the settings.)
@@ -1067,11 +1085,17 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
         return *std::move(good);
     }
     Settings s;
+    s.sound_defaults = 0;  // (a file from before the line says nothing)
     std::vector<std::string> errors;
     std::istringstream in(qilin::settings_io::plain_text(text));
     parse_settings_keeping_going(in, s, errors);
+    const bool renewed = renew_sound_defaults(s);
+    if (renewed)
+        std::fprintf(stderr, "qilin_run: settings: the sound was at the defaults of v0.22.6 and before (exclusive, 10 ms): it is at today's (%s, %u ms)\n",
+                     s.exclusive_audio ? "exclusive" : "shared", s.audio_latency_ms);
     if (errors.empty()) {
-        keep_good_copy(path, text);  // (written only after an edit by hand: a save keeps its own)
+        if (renewed) (void)save_settings_file(path, s);
+        else keep_good_copy(path, text);  // (written only after an edit by hand: a save keeps its own)
         return s;
     }
     // A mistake in the file (an edit, a setting from another version) doesn't
