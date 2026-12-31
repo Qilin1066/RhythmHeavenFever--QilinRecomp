@@ -31,8 +31,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # graphics: the renderer, the menu and their tests too (QILIN_LAUNCHER), drawn by Mesa's software Vulkan driver.
           - { name: linux-x64-gcc14,   os: ubuntu-24.04,     cc: gcc-14,   cxx: g++-14, sweep: true }
-          - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19 }
+          - { name: linux-x64-clang19, os: ubuntu-24.04,     cc: clang-19, cxx: clang++-19, graphics: true }
           - { name: linux-arm64-gcc14, os: ubuntu-24.04-arm, cc: gcc-14,   cxx: g++-14 }
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: macos-15 }
@@ -62,6 +63,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ccache g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }} ${{ matrix.sweep && 'binutils-powerpc-linux-gnu' || '' }}
+      # What SDL3 (fetched by CMake) builds against, a desktop without a screen and the software Vulkan driver.
+      - name: Install graphics
+        if: matrix.graphics
+        run: |
+          sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxfixes-dev libxkbcommon-dev libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+            xvfb xauth libvulkan1 mesa-vulkan-drivers
       # Compiled files kept between runs: a push compiles only what it changed.
       - name: Cache compiled files
         if: runner.os == 'Linux'
@@ -85,12 +93,20 @@ jobs:
           if [ "${{ runner.os }}" = Windows ]; then
             args+=(-DQILIN_REQUIRE_LAUNCHER_TESTS=ON)   # the downloads' launcher's build test, natively
           fi
+          if [ "${{ matrix.graphics }}" = true ]; then args+=(-DQILIN_LAUNCHER=ON); fi
           bash tools/player-kit/try-again.sh cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel "${NUMBER_OF_PROCESSORS:-$(getconf _NPROCESSORS_ONLN)}"
       - name: Test
-        run: ctest --test-dir build -C Release --output-on-failure --timeout 600
+        shell: bash
+        run: |
+          if [ "${{ matrix.graphics }}" = true ]; then
+            # The software driver must be there: the tests that draw fail then instead of being skipped.
+            xvfb-run -a env QILIN_REQUIRE_GRAPHICS=1 SDL_AUDIO_DRIVER=dummy ctest --test-dir build -C Release --output-on-failure --timeout 600
+          else
+            ctest --test-dir build -C Release --output-on-failure --timeout 600
+          fi
       # The names of the failed tests and their first errors on the run's page, without opening the log.
       - name: What failed
         if: failure()

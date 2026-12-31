@@ -42,6 +42,14 @@ namespace {
 namespace rt = qilin::rt;
 namespace gx = qilin::rt::gx;
 
+void set_env(const char* name, const std::string& value) {
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
 int failures = 0;
 std::string when;  // the internal resolution, for the messages
 void check(bool ok, const std::string& what) {
@@ -318,17 +326,40 @@ void blending() {
     for (int i = 0; i < 5; ++i) quad(s, 100, 100, 200, 200, 0, {0, 30, 0});
     p = finish();
     check(is(p.at(120, 150), 200, 150, 0) && is(p.at(180, 150), 0, 150, 200), "draws in their order: " + rgb(p.at(120, 150)) + " | " + rgb(p.at(180, 150)));
-    try {
+    if (gx::has_logic_ops()) {
         s = plain();
         quad(s, 0, 0, 100, 100, 0, {0xF0, 0x0F, 0xFF});
         s.blend_type = 2, s.logic_op = 6;
         quad(s, 0, 0, 100, 100, 0, {0x3C, 0x3C, 0x3C});
         p = finish();
         check(is(p.at(50, 50), 0xCC, 0x33, 0xC3, 0), "a logic op (XOR): " + rgb(p.at(50, 50)));
-    } catch (const rt::Stop&) {
-        finish();
-        std::printf("     (no logic ops on this device)\n");
     }
+}
+
+// Each logic op on zeros and ones: the GPU's own, and the blending that stands in for them where it has none (they
+// stopped the game there).
+void logic_ops() {
+    const bool own = gx::has_logic_ops();
+    for (int op = 0; op < 16; ++op)
+        for (int c = 0; c < 4; ++c) {
+            const uint8_t s = c & 1 ? 255 : 0, d = c & 2 ? 255 : 0;
+            const float x = 40.0f * float(op), y = 40.0f * float(c);
+            gx::State st = plain();
+            quad(st, x, y, x + 40, y + 40, 0, {d, d, d});
+            st.blend_type = 2, st.logic_op = uint8_t(op);
+            quad(st, x, y, x + 40, y + 40, 0, {s, s, s});
+        }
+    const Shown p = finish();
+    std::string wrong;
+    for (int op = 0; op < 16; ++op)
+        for (int c = 0; c < 4; ++c) {
+            const bool s = c & 1, d = c & 2;
+            const bool out[16] = {false, s && d, s && !d, s, !s && d, d, s != d, s || d, !(s || d), s == d, !d, s || !d, !s, !s || d, !(s && d), true};
+            if (!own && ((op == 11 && !s && !d) || (op == 14 && s && !d))) continue;  // (blending can't)
+            const int to = out[op] ? 255 : 0;
+            if (!is(p.at(40 * op + 20, 40 * c + 20), to, to, to)) wrong += " " + std::to_string(op) + "/" + std::to_string(c);
+        }
+    check(wrong.empty(), std::string("the logic ops, ") + (own ? "the GPU's own" : "by blending") + (wrong.empty() ? "" : ": wrong:" + wrong));
 }
 
 void tev() {
@@ -375,6 +406,62 @@ void rgba8_tile(uint32_t at, const std::array<C, 16>& texels) {
     uint8_t* p = rt::g_mem + at;
     for (size_t i = 0; i < 16; ++i) p[2 * i] = texels[i].a, p[2 * i + 1] = texels[i].r, p[32 + 2 * i] = texels[i].g, p[33 + 2 * i] = texels[i].b;
     rt::note_guest_write(at, 64);
+}
+
+// State with something missing (each stopped the game): the draw goes on as the console's does.
+void missing_state() {
+    const C c{200, 100, 50};
+    std::array<C, 16> t{};
+    t.fill({10, 200, 90});
+    rgba8_tile(kTexels + 0x900, t);
+    float x = 0;
+    const auto next = [&](const gx::State& s) { quad(s, x, 0, x + 40, 40, 0, c), x += 40; };
+    gx::State s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexRgba8, 0, true);
+    s.tex[0].loaded = false;
+    next(s);  // 0: a map with nothing loaded
+    s.tex_scale_manual[0] = true, s.tex_scale_s[0] = s.tex_scale_t[0] = 4;
+    next(s);  // 1: and a coordinate scaled by hand
+    s = plain();
+    with_texture(s, 0x100, 4, 4, gx::kTexRgba8, 0, true);
+    next(s);  // 2: a texture outside memory
+    s.tex[0].image = 0x817FFFF0u, s.tex[0].width = s.tex[0].height = 64;
+    next(s);  // 3: one that runs out of it
+    s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexC8, 0, true);
+    s.tex[0].tlut = 3;
+    next(s);  // 4: a palette never loaded
+    s.tlut[3].loaded = true, s.tlut[3].data = 0x100, s.tlut[3].entries = 256;
+    next(s);  // 5: one outside memory
+    s = plain();
+    with_texture(s, kTexels + 0x900, 4, 4, gx::kTexRgba8);
+    s.tev[0].ind_mtx = 1, s.tev[0].ind_alpha = 1;
+    next(s);  // 6: an indirect stage that is off
+    s.num_ind_stages = 1, s.ind[0].coord = 0xFF, s.ind[0].map = 0xFF;
+    next(s);  // 7: on, without a map or a coordinate
+    s.ind[0].coord = 5, s.ind[0].map = 5;
+    next(s);  // 8: a map with nothing loaded, a coordinate that isn't generated
+    s.tev[0].ind_add_prev = true;
+    next(s);  // 9: adding to a stage before the first
+    // 10: colours from outside memory: zeros.
+    quad(plain(), 400, 0, 440, 40, 0, {255, 255, 255});
+    s = plain();
+    s.desc[gx::kClr0] = gx::kIndex8, s.arrays[gx::kClr0].base = 0x81800000u, s.arrays[gx::kClr0].stride = 4;
+    gx::Draw d;
+    d.primitive = gx::kQuads, d.count = 4, d.vertex_size = 13;
+    for (const auto& [px, py] : {std::pair{400.0f, 0.0f}, {440.0f, 0.0f}, {440.0f, 40.0f}, {400.0f, 40.0f}})
+        put(d.vertices, px), put(d.vertices, py), put(d.vertices, 0), d.vertices.push_back(9);
+    gx::sink().draw(s, d);
+    quad(plain(), 440, 0, 480, 40, 0, c);  // 11: and a draw like any other after them
+    const Shown p = finish();
+    static const char* const kCases[12] = {"a map with nothing loaded", "one with its coordinate scaled by hand", "a texture outside memory", "a texture past memory's end",
+                                           "a palette never loaded", "a palette outside memory", "an indirect stage that is off", "an indirect stage without a map",
+                                           "an indirect stage whose map has nothing loaded", "adding to a stage before the first", "colours outside memory", "a draw after them"};
+    for (int i = 0; i < 12; ++i) {
+        const C to = i == 10 ? C{0, 0, 0} : i >= 6 && i <= 9 ? t[0] : c;
+        const uint8_t* const at = p.at(40 * i + 20, 20);
+        check(is(at, to.r, to.g, to.b), std::string("drawn all the same, ") + kCases[i] + ": " + rgb(at));
+    }
 }
 void textures() {
     std::array<C, 16> t{};
@@ -772,6 +859,227 @@ void own_colours() {
     check(same && frame().p.rgba == plainly, "the player's colours change the window's picture alone");
 }
 
+// Micro Row (#16): its practice draws into a texture as large as the picture (CDynTex: cleared to zeros and flushed
+// when it is made, flushed and copied to in every frame). The game itself makes that texture anew, at the same place
+// and with the same zeros, never copies to it, and draws it over everything: see-through on the console. The copy
+// stayed in its place, and the practice's last picture hid the whole game.
+void texture_made_anew() {
+    constexpr uint32_t kAt = kCopies + 0x100000, kBytes = 640 * 456 * 4;
+    const auto made = [] { std::memset(rt::g_mem + kAt, 0, kBytes), rt::note_guest_write(kAt, kBytes); };
+    const auto over = [] {
+        gx::State s = plain();
+        with_texture(s, kAt, 640, 456, gx::kTexRgba8);
+        blend(s, 1, 4, 5);  // (over what is there, by its alpha)
+        quad(s, 0, 0, 640, 456, 0, {255, 255, 255});
+    };
+    for (unsigned scene = 0; scene < 2; ++scene) {  // (and a second time, as after a retry)
+        made();
+        for (const C c : {C{200, 0, 0}, C{0, 0, 200}}) {
+            quad(plain(), 0, 0, 640, 528, 0, c);
+            rt::note_guest_write(kAt, kBytes);
+            copy_texture(plain(), kAt, 0, 0, 640, 456, gx::kTexRgba8, true);
+            over();
+            const Shown p = finish();
+            check(is(p.at(320, 228), c.r, c.g, c.b), "a picture drawn through a texture in every frame: " + rgb(p.at(320, 228)));
+        }
+        made();
+        for (unsigned frame = 0; frame < 2; ++frame) {
+            quad(plain(), 0, 0, 640, 528, 0, {0, 200, 0});
+            over();
+            const Shown p = finish();
+            check(is(p.at(320, 228), 0, 200, 0) && is(p.at(4, 4), 0, 200, 0), "that texture made anew is empty (#16): " + rgb(p.at(320, 228)));
+        }
+    }
+}
+
+// A copy into a part of a texture, copies read as a part of a larger texture or at another place, a texture's
+// smaller level made by a copy, one copy over another, and a texture loaded again where a copy was.
+void copied_parts() {
+    constexpr uint32_t kAt = kCopies + 0x300000;
+    std::array<C, 16> yellow{}, plain_grey{};
+    yellow.fill({200, 200, 0}), plain_grey.fill({90, 90, 90});
+    const auto fill = [](uint32_t at, uint32_t tiles, const std::array<C, 16>& t) {
+        for (uint32_t i = 0; i < tiles; ++i) rgba8_tile(at + 64 * i, t);
+        rt::note_guest_write(at, 64 * tiles);
+    };
+    const auto colours = [] {
+        quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0}), quad(plain(), 16, 0, 32, 16, 0, {0, 255, 0}), quad(plain(), 32, 0, 48, 16, 0, {0, 0, 255});
+    };
+    const auto copy = [](uint32_t dest, uint16_t x, uint16_t w, uint16_t h, uint16_t across) {
+        gx::State s = plain();
+        s.tex_src[0] = x, s.tex_src[1] = 0, s.tex_src[2] = w, s.tex_src[3] = h;
+        s.tex_dst_width = across, s.tex_dst_height = across == w ? h : uint16_t{32}, s.tex_dst_format = gx::kTexRgba8;
+        gx::sink().copy_texture(s, dest, false);
+    };
+    // 16x16 into the corner of a 32x32 texture, and another beside it, one row of tiles down (4 tiles on, 8 across).
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 100, 100);
+    copy(kAt + 64 * 12, 16, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 200, 100);
+    // The same again with another colour: the picture follows (not stuck on the first).
+    copy(kAt, 32, 16, 16, 32);
+    paste(kAt, 32, 32, gx::kTexRgba8, 300, 100);
+    Shown p = finish();
+    check(is(p.at(108, 108), 255, 0, 0) && is(p.at(124, 108), 200, 200, 0) && is(p.at(108, 124), 200, 200, 0) && is(p.at(115, 115), 255, 0, 0) && is(p.at(116, 115), 200, 200, 0),
+          "a copy into the corner of a texture leaves the rest: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(124, 108)));
+    check(is(p.at(208, 108), 255, 0, 0) && is(p.at(224, 102), 200, 200, 0) && is(p.at(217, 105), 0, 255, 0) && is(p.at(231, 119), 0, 255, 0) && is(p.at(224, 121), 200, 200, 0),
+          "a second copy beside it: " + rgb(p.at(217, 105)) + " | " + rgb(p.at(224, 121)));
+    check(is(p.at(308, 108), 0, 0, 255) && is(p.at(317, 105), 0, 255, 0), "made again, it shows the new picture: " + rgb(p.at(308, 108)));
+    // A copy read as its lower half alone; a texture taller than the copy; a smaller copy over the last.
+    fill(kAt, 64, yellow);
+    quad(plain(), 0, 0, 16, 8, 0, {255, 0, 0}), quad(plain(), 0, 8, 16, 16, 0, {0, 255, 0});
+    copy(kAt, 0, 16, 16, 16);
+    paste(kAt + 64 * 8, 16, 8, gx::kTexRgba8, 100, 200);
+    paste(kAt, 16, 32, gx::kTexRgba8, 200, 200);
+    copy(kAt, 0, 16, 4, 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 200);
+    paste(kAt, 16, 4, gx::kTexRgba8, 400, 200);
+    p = finish();
+    check(is(p.at(108, 204), 0, 255, 0), "the lower half of a copy: " + rgb(p.at(108, 204)));
+    check(is(p.at(208, 204), 255, 0, 0) && is(p.at(208, 212), 0, 255, 0) && is(p.at(208, 224), 200, 200, 0), "a texture taller than its copy: " + rgb(p.at(208, 204)) + " | " + rgb(p.at(208, 224)));
+    check(is(p.at(308, 202), 255, 0, 0) && is(p.at(308, 212), 0, 255, 0) && is(p.at(408, 202), 255, 0, 0), "a smaller copy leaves the rest of the one before: " + rgb(p.at(308, 212)));
+    // The smaller level of a texture, drawn at half its size.
+    fill(kAt, 64, yellow);
+    quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0}), quad(plain(), 16, 0, 24, 8, 0, {0, 0, 255});
+    copy(kAt, 0, 16, 16, 16), copy(kAt + 64 * 16, 16, 8, 8, 8);
+    gx::State s = plain();
+    with_texture(s, kAt, 16, 16, gx::kTexRgba8, 1u << 5);  // (the nearest level)
+    s.tex[0].mipmap = true, s.tex[0].mode1 = 16u << 8;      // (up to the second)
+    quad(s, 100, 300, 116, 316, 0, {255, 255, 255}), quad(s, 200, 300, 200 + 8.0f / float(gx::internal_scale()), 300 + 8.0f / float(gx::internal_scale()), 0, {255, 255, 255});
+    p = finish();
+    check(is(p.at(108, 308), 255, 0, 0) && is(p.raw(200 * int(p.scale) + 4, 300 * int(p.scale) + 4), 0, 0, 255), "a smaller level made by a copy: " + rgb(p.raw(200 * int(p.scale) + 4, 300 * int(p.scale) + 4)));
+    // The same texture loaded again, byte for byte, where a copy was made meanwhile; and a flush of nothing new.
+    fill(kAt, 16, plain_grey);
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 400);
+    colours();
+    copy(kAt, 0, 16, 16, 16);
+    rt::note_guest_write(kAt, 64 * 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 200, 400);
+    fill(kAt, 16, plain_grey);
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 400);
+    p = finish();
+    check(is(p.at(108, 408), 90, 90, 90) && is(p.at(208, 408), 255, 0, 0) && is(p.at(308, 408), 90, 90, 90),
+          "a texture loaded again where a copy was: " + rgb(p.at(208, 408)) + " | " + rgb(p.at(308, 408)));
+}
+
+// Copies that change their size at one place, read in another format under a newer one, over whose memory the game
+// writes without a flush, with no memory for what they are put together in, and of nothing.
+void copied_oddly() {
+    constexpr uint32_t kAt = kCopies + 0x340000;
+    std::array<C, 16> yellow{}, plain_grey{};
+    yellow.fill({200, 200, 0}), plain_grey.fill({90, 90, 90});
+    const auto fill = [](uint32_t at, uint32_t tiles, const std::array<C, 16>& t) {
+        for (uint32_t i = 0; i < tiles; ++i) rgba8_tile(at + 64 * i, t);
+    };
+    const auto copy = [](uint32_t dest, uint16_t x, uint16_t w, uint16_t h, uint16_t across, uint32_t stride = 0, bool half = false, bool clear = false) {
+        gx::State s = plain();
+        s.tex_src[0] = x, s.tex_src[1] = 0, s.tex_src[2] = w, s.tex_src[3] = h;
+        s.tex_dst_width = across, s.tex_dst_height = h, s.tex_dst_format = gx::kTexRgba8, s.tex_dst_stride = stride, s.tex_dst_mipmap = half;
+        gx::sink().copy_texture(s, dest, clear);
+    };
+    const auto colours = [] { quad(plain(), 0, 0, 32, 32, 0, {255, 0, 0}), quad(plain(), 32, 0, 64, 32, 0, {0, 0, 255}); };
+    // In a wider texture: growing, each covers the one before; shrinking, none does.
+    fill(kAt, 64, yellow);
+    finish();
+    colours();
+    const size_t before = gx::copies_held();
+    for (uint16_t n = 4; n <= 28; n = uint16_t(n + 4)) copy(kAt, 0, n, n, 32);
+    const size_t grown = gx::copies_held() - before;
+    paste(kAt, 32, 32, gx::kTexRgba8, 100, 100);
+    for (uint16_t round = 0; round < 2; ++round)
+        for (uint16_t h = 28; h >= 4; h = uint16_t(h - 4))
+            for (uint16_t w = 28; w >= 4; w = uint16_t(w - 4)) copy(kAt, 32, w, h, 32);
+    const size_t shrunk = gx::copies_held() - before;
+    paste(kAt, 32, 32, gx::kTexRgba8, 200, 100);
+    Shown p = finish();
+    check(grown == 1 && is(p.at(102, 102), 255, 0, 0) && is(p.at(126, 126), 255, 0, 0) && is(p.at(130, 110), 200, 200, 0), "copies that grow at one place: " + std::to_string(grown) + ", " + rgb(p.at(126, 126)));
+    check(shrunk <= 8 && is(p.at(202, 102), 0, 0, 255) && is(p.at(230, 110), 200, 200, 0), "copies that shrink at one place: " + std::to_string(shrunk) + ", " + rgb(p.at(202, 102)));
+    // A copy in another format of as many bytes, a newer one over its first tile.
+    quad(plain(), 0, 0, 32, 32, 0, {220, 220, 220});
+    copy_texture(plain(), kAt + 0x4000, 0, 0, 16, 16, gx::kTexIA8);
+    copy_texture(plain(), kAt + 0x4000, 0, 0, 4, 4, gx::kTexIA8);
+    paste(kAt + 0x4000, 16, 16, gx::kTexRgb5A3, 100, 200);
+    p = finish();
+    check(p.at(102, 202)[0] > 150 && p.at(112, 212)[0] > 150, "a copy read in another format under a newer one: " + rgb(p.at(102, 202)) + " | " + rgb(p.at(112, 212)));
+    // The game writes a texture where a copy was, and doesn't flush it.
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 16);
+    paste(kAt, 16, 32, gx::kTexRgba8, 100, 300);
+    p = finish();
+    check(is(p.at(108, 308), 255, 0, 0) && is(p.at(108, 324), 200, 200, 0), "a texture taller than its copy, again: " + rgb(p.at(108, 308)));
+    fill(kAt + 0x8000, 16, plain_grey);
+    std::memcpy(rt::g_mem + kAt, rt::g_mem + kAt + 0x8000, 64 * 16);
+    paste(kAt, 16, 32, gx::kTexRgba8, 100, 300);
+    p = finish();
+    check(is(p.at(108, 308), 90, 90, 90) && is(p.at(108, 324), 200, 200, 0), "a texture written over a copy without a flush: " + rgb(p.at(108, 308)));
+    // No memory to put it together in: what is there, and the game goes on. Then there is some again.
+    fill(kAt + 0xC000, 64, yellow);
+    colours();
+    copy(kAt + 0xC000, 0, 16, 16, 32);
+    gx::composites_fail(true);
+    paste(kAt + 0xC000, 32, 32, gx::kTexRgba8, 100, 400);
+    gx::composites_fail(false);
+    paste(kAt + 0xC000, 32, 32, gx::kTexRgba8, 200, 400);
+    p = finish();
+    check(is(p.at(124, 424), 200, 200, 0) && is(p.at(208, 408), 255, 0, 0) && is(p.at(224, 424), 200, 200, 0), "no memory for a texture with a copy in it: " + rgb(p.at(124, 424)) + " | " + rgb(p.at(208, 408)));
+    // Rows closer than the copy is wide, and no stride at all: what the console doesn't write stays.
+    const auto untouched = [](uint32_t from, uint32_t to) {
+        for (uint32_t a = from; a < to; a += 64)
+            if (std::memcmp(rt::g_mem + a, rt::g_mem + kAt + 64 * 63, 64) != 0) return false;
+        return true;
+    };
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt, 0, 16, 16, 16, 128);
+    check(untouched(kAt + 3 * 128 + 256, kAt + 64 * 64), "a copy with a narrow stride writes no more than the console's");
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 16, 16, 16, gx::kCopyStrideUnset);
+    check(untouched(kAt + 256, kAt + 64 * 64), "a copy with no stride writes no more than the console's");
+    paste(kAt, 16, 16, gx::kTexRgba8, 300, 400);
+    // Over 1024 texels from row to row.
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 16, 8, 16, 2048 / 4 * 64);
+    check(untouched(kAt + 256, kAt + 64 * 64), "a copy with a wide stride writes its rows alone");
+    paste(kAt, 16, 4, gx::kTexRgba8, 400, 400);
+    p = finish();
+    check(is(p.at(308, 408), 255, 0, 0) && is(p.at(408, 402), 255, 0, 0), "and both are drawn: " + rgb(p.at(308, 408)) + " | " + rgb(p.at(408, 402)));
+    // Nothing to copy: nothing happens (but the clear, inside the EFB).
+    fill(kAt, 64, yellow);
+    copy(kAt, 0, 0, 16, 16), copy(kAt, 0, 16, 0, 16), copy(kAt, 0, 16, 16, 0), copy(kAt, 0, 1, 16, 16, 0, true), copy(kAt, 632, 16, 16, 16, 0, false, true);
+    paste(kAt, 16, 16, gx::kTexRgba8, 500, 400);
+    p = finish();
+    check(is(p.at(508, 408), 200, 200, 0), "copies of nothing: " + rgb(p.at(508, 408)));
+    // To the frame buffer too: the picture before it stays (it ended the game).
+    quad(plain(), 0, 0, 640, 528, 0, {0, 200, 0});
+    gx::sink().copy_display(plain(), kXfb, false);
+    quad(plain(), 0, 0, 640, 528, 0, {200, 0, 0});
+    gx::State outside = plain();
+    outside.disp_src[0] = 16;
+    gx::sink().copy_display(outside, kXfb, true);
+    p = shown();
+    check(is(p.at(320, 228), 0, 200, 0), "a display copy from outside the picture: " + rgb(p.at(320, 228)));
+    // To an address between two of GX's: the 32 bytes it lies in, and none past the copy's last.
+    fill(kAt, 64, yellow);
+    colours();
+    copy(kAt + 20, 0, 16, 16, 16);
+    check(untouched(kAt + 64 * 16, kAt + 64 * 64), "a copy to an address between two of GX's writes no more than the console's");
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 100);
+    p = finish();
+    check(is(p.at(108, 108), 255, 0, 0), "and is drawn: " + rgb(p.at(108, 108)));
+    // Mirrored: made through the uncached address, read through the cached one; and written over there by the game.
+    fill(kAt, 64, yellow);
+    colours();
+    copy((kAt & 0x1FFFFFFFu) | 0xC0000000u, 0, 16, 16, 16);
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 100);
+    fill(kAt, 64, yellow);
+    paste(kAt, 16, 16, gx::kTexRgba8, 200, 100);
+    p = finish();
+    check(is(p.at(108, 108), 255, 0, 0) && is(p.at(208, 108), 200, 200, 0), "a copy through the uncached mirror: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(208, 108)));
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -813,9 +1121,11 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), tev(), textures(), copies(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
-        if (scale < 3) lost_device(), displays(), copies(), clears(), passes();
+        // (The device after the first loss is taken as one without logic ops, the one after the second as it is.)
+        set_env("QILIN_TEST_NO_LOGIC_OPS", scale == 1 ? "1" : "0");
+        if (scale < 3) lost_device(), logic_ops(), displays(), copies(), clears(), passes();
     }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
@@ -826,11 +1136,7 @@ int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     std::error_code ec;
     const fs::path folder = fs::temp_directory_path(ec) / ("qilin-render-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-#if defined(_WIN32)
-    _putenv_s("BEATTHEBEAT_SAVE_DIR", folder.string().c_str());
-#else
-    setenv("BEATTHEBEAT_SAVE_DIR", folder.string().c_str(), 1);
-#endif
+    set_env("BEATTHEBEAT_SAVE_DIR", folder.string());
     int code = 77;
     if (!rt::map_guest_memory()) {
         std::printf("no room for the guest's memory: skipped\n");
@@ -846,6 +1152,8 @@ int main(int argc, char** argv) {
             code = 1;
         }
     }
+    // (CI's machine with a software Vulkan driver: a skip there would be the renderer's tests not run, unnoticed.)
+    if (code == 77 && std::getenv("QILIN_REQUIRE_GRAPHICS")) code = 1;
     std::fflush(stdout), std::fflush(stderr);
     fs::remove_all(folder, ec);
     // The render thread waits for work for ever, as when the game ends.

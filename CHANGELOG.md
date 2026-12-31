@@ -14,6 +14,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates build it again only when its code has changed.
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
+- Micro Row's game shows. The last picture of its practice stayed in front of it (#16).
+- Copies of the picture that the game draws with again land where the console puts them: into a part of a texture (they were stretched over all of it), as a part or a smaller level of one (an old picture showed there).
+- A texture loaded again to a place where a copy of the picture was made shows. The copy stayed in its place.
+- A copy of nothing, or from outside the picture, to a texture or to the screen, no longer ends the game.
+- Drawing with something missing no longer ends the game: a texture or a palette that isn't loaded or lies outside memory, an indirect stage that is off, vertices from outside memory, a display list cut short or with a register of no use here. The draw goes on, and the log says it once.
+- Phones, Macs and other graphics devices without logic operations draw them by blending. They ended the game.
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
 - Windows: if your sound is still at the settings that versions up to 0.22.6 began with (exclusive, 10 ms), it moves to today's once: shared, 55 ms, which crackles far less. Only new players had them until now. The game says so at that start, and you can choose the old ones again in the settings menu. A settings file you made read-only is left alone (#13).
 - The sound goes on while a frame waits for the graphics card or the display. It stood still for each such wait, and a short sound delay crackled (#13).

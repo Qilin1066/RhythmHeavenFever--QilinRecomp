@@ -36,6 +36,9 @@ bool start_again();
 // their pictures.
 void lose_device();
 size_t copies_kept();
+bool has_logic_ops();  // the GPU in use has them (else they are blended)
+size_t copies_held();                  // copies to textures there are
+void composites_fail(bool on);         // no memory for textures put together with copies
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
 // Android's window has another surface (each time it comes back), whatever the driver says of the old. From any thread.

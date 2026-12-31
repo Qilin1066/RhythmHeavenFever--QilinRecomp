@@ -193,6 +193,9 @@ struct State {
     uint16_t tex_src[4] = {}, tex_dst_width = 0, tex_dst_height = 0;
     uint32_t tex_dst_format = 0;
     bool tex_dst_mipmap = false;
+    // A copy in a display list: the bytes from one row of tiles to the next, by its register (kCopyStrideUnset: 0,
+    // never set). 0, a copy by GXCopyTex: tex_dst_width's.
+    uint32_t tex_dst_stride = 0;
     uint8_t copy_clamp = 0, gamma = 0;
     bool frame2field = false;
     bool aa = false;
@@ -441,6 +444,112 @@ uint32_t texture_bytes(uint32_t format, uint32_t w, uint32_t h);
 // One of another texel size covers other bytes in another layout: not the copy's picture.
 inline bool copy_serves(uint32_t copy_bytes, uint32_t copy_w, uint32_t copy_h, uint32_t format, uint32_t w, uint32_t h) {
     return copy_w == w && copy_h == h && texture_bytes(format, w, h) == copy_bytes;
+}
+// GX's tiles, which a texture lies in memory in, a row of them after the other: texels wide and high, and bytes.
+struct TileShape {
+    uint32_t w, h, bytes;
+};
+inline TileShape tile_shape(uint32_t format) {
+    switch (format) {
+    case kTexI4: case kTexC4: case kTexCmpr: return {8, 8, 32};
+    case kTexI8: case kTexIA4: case kTexC8: return {8, 4, 32};
+    case kTexRgba8: return {4, 4, 64};
+    default: return {4, 4, 32};
+    }
+}
+inline uint32_t tile_row_bytes(uint32_t format, uint32_t w) {
+    const TileShape tile = tile_shape(format);
+    return (w + tile.w - 1) / tile.w * tile.bytes;
+}
+// What GXCopyTex writes of `src` (x, y, width, height) to a texture `dst_w` wide in memory format `format`: as
+// much as the source (halved: half of it), its rows of tiles as far apart as that texture's. Whole tiles: a
+// source and a texture that end in the same tile are taken as of one size (the texture's, where the EFB has it).
+// Wider than the texture, each row runs into the next one's place, and that one is written over it.
+// `stride_bytes`: State::tex_dst_stride. Without one its rows are taken as back to back, though the console would
+// write them all to one place: only the first is surely the copy's (`sure`). Nothing copied: w and h 0.
+struct CopyShape {
+    uint32_t w, h, row, stride, bytes;  // bytes: from the first to past the last
+    uint32_t sure;                      // of them, those the console writes too
+};
+constexpr uint32_t kCopyStrideUnset = ~0u;
+inline CopyShape copy_shape(uint32_t format, const uint16_t (&src)[4], uint32_t dst_w, uint32_t dst_h, bool halved, uint32_t efb_w, uint32_t efb_h,
+                            uint32_t stride_bytes = 0) {
+    if (!(src[2] >> (halved ? 1 : 0)) || !(src[3] >> (halved ? 1 : 0)) || !dst_w || uint32_t(src[0]) + src[2] > efb_w || uint32_t(src[1]) + src[3] > efb_h) return {};
+    const TileShape tile = tile_shape(format);
+    const unsigned half = halved ? 1 : 0;
+    const auto extent = [half](uint32_t from, uint32_t size, uint32_t dst, uint32_t tile_size, uint32_t efb) {
+        size >>= half;
+        const bool same = size && (size + tile_size - 1) / tile_size == (dst + tile_size - 1) / tile_size;
+        return same && (dst <= size || from + (dst << half) <= efb) ? dst : size;
+    };
+    CopyShape c{};
+    c.stride = stride_bytes && stride_bytes != kCopyStrideUnset ? stride_bytes : tile_row_bytes(format, dst_w);
+    c.w = (std::min)(extent(src[0], src[2], dst_w, tile.w, efb_w), (std::max)(1u, c.stride / tile.bytes) * tile.w);
+    c.h = extent(src[1], src[3], dst_h, tile.h, efb_h);
+    c.row = tile_row_bytes(format, c.w);
+    const uint32_t rows = (c.h + tile.h - 1) / tile.h;
+    c.bytes = (rows - 1) * c.stride + c.row;
+    c.sure = stride_bytes == kCopyStrideUnset ? c.row : c.bytes;
+    return c;
+}
+// Whether a copy of shape `c` at `at` writes over all of an older one: at `old_at`, `old_bytes` in all, its rows of
+// `old_row` bytes `old_stride` apart.
+inline bool copy_covers(uint32_t at, const CopyShape& c, uint32_t old_at, uint32_t old_row, uint32_t old_stride, uint32_t old_bytes) {
+    if (old_at < at || uint64_t(old_at) + old_bytes > uint64_t(at) + c.bytes) return false;
+    if (c.stride <= c.row) return true;  // (all of the bytes between are its own)
+    return (old_at - at) % c.stride + old_row <= c.row && (old_stride == c.stride || old_bytes == old_row);
+}
+// The internal resolution a texture put together with copies is made at: the picture's, or the largest below it that
+// the card takes and that stays within 128 MB (1024x1024 at 8x were 256).
+inline uint32_t composite_scale(uint32_t w, uint32_t h, uint32_t scale, uint32_t max_side) {
+    constexpr uint64_t kMost = uint64_t{128} << 20;
+    while (scale > 1 && ((std::max)(w, h) * scale > max_side || uint64_t{w} * h * scale * scale * 4 > kMost)) --scale;
+    return scale;
+}
+// Where a copy of the texture's format lies in a texture: rectangles in texels, at `at` and of `levels` levels; the
+// copy at `copy_at`, `copy_w` by `copy_h`, its rows of tiles `stride` bytes apart. Returns the level they are in, the
+// one the copy begins in (GX halves the picture into the next level by a copy of its own).
+struct CopyPatch {
+    uint32_t from_x, from_y, to_x, to_y, w, h;
+};
+inline uint32_t copy_patches(uint32_t format, uint32_t at, uint32_t w, uint32_t h, uint32_t levels, uint32_t copy_at, uint32_t copy_w, uint32_t copy_h,
+                             uint32_t stride, std::vector<CopyPatch>& out) {
+    constexpr size_t kMost = 1024;  // (rectangles: rows of another width than the texture's each make their own)
+    out.clear();
+    const TileShape tile = tile_shape(format);
+    int64_t from = int64_t(copy_at) - int64_t(at);
+    uint32_t level = 0;
+    for (; level + 1 < levels; ++level) {
+        const int64_t bytes = texture_bytes(format, (std::max)(1u, w >> level), (std::max)(1u, h >> level));
+        if (from < bytes) break;
+        from -= bytes;
+    }
+    if (from % tile.bytes || stride % tile.bytes) return level;
+    w = (std::max)(1u, w >> level), h = (std::max)(1u, h >> level);
+    const int64_t across = (w + tile.w - 1) / tile.w, down = (h + tile.h - 1) / tile.h;
+    const int64_t copy_across = (copy_w + tile.w - 1) / tile.w, copy_down = (copy_h + tile.h - 1) / tile.h;
+    for (int64_t y = 0; y < copy_down; ++y) {
+        const int64_t start = from / tile.bytes + y * (stride / tile.bytes);  // the texture's tile this row begins at
+        for (int64_t x = (std::max)(int64_t{0}, -start); x < copy_across;) {
+            const int64_t to = start + x;
+            if (to >= across * down || out.size() == kMost) return level;
+            const int64_t n = (std::min)(copy_across - x, across - to % across);
+            CopyPatch p{uint32_t(x) * tile.w, uint32_t(y) * tile.h, uint32_t(to % across) * tile.w, uint32_t(to / across) * tile.h, 0, 0};
+            p.w = (std::min)({uint32_t(n) * tile.w, copy_w - p.from_x, w - p.to_x});
+            p.h = (std::min)({tile.h, copy_h - p.from_y, h - p.to_y});
+            x += n;
+            // (Under the row before, in both: one rectangle.)
+            if (!out.empty()) {
+                CopyPatch& last = out.back();
+                if (last.from_x == p.from_x && last.to_x == p.to_x && last.w == p.w && last.from_y + last.h == p.from_y && last.to_y + last.h == p.to_y) {
+                    last.h += p.h;
+                    continue;
+                }
+            }
+            out.push_back(p);
+        }
+    }
+    return level;
 }
 // The first level as RGBA8 (r, g, b, a bytes, w * h * 4); colour-indexed
 // formats through `tlut`. An unknown format stops.

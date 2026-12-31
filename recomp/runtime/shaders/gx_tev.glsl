@@ -68,7 +68,7 @@ layout(constant_id = 63) const uint S15O = 0u; layout(constant_id = 64) const ui
 layout(constant_id = 65) const uint SWAPS = 0u;     // table t, channel c: 2 bits at t * 8 + c * 2
 layout(constant_id = 66) const uint ACOMPARE = 0u;  // comp0 | comp1 << 3 | op << 6
 layout(constant_id = 67) const uint FOG_TYPE = 0u;  // GXFogType (0 none)
-layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 2 fog range adjustment; bits 3-4 the Z texture's op (GX_ZT_ADD 1, GX_ZT_REPLACE 2), bits 5-6 its format (8, 16, 24 bits: 0-2); bit 8 + n coordinate n scaled by hand or by another map
+layout(constant_id = 68) const uint FLAGS = 0u;     // bit 0 destination alpha; bit 1 indirect stages; bit 2 fog range adjustment; bits 3-4 the Z texture's op (GX_ZT_ADD 1, GX_ZT_REPLACE 2), bits 5-6 its format (8, 16, 24 bits: 0-2); bit 8 + n coordinate n scaled by hand or by another map; bits 16-17 a logic op's other source
 // Indirect stage n (GXSetIndTexOrder, GXSetIndTexCoordScale): 8 bits at n * 8,
 // map | coord << 3 in IND_ORDER, the s shift | t shift << 4 in IND_SCALE.
 layout(constant_id = 69) const uint IND_ORDER = 0u;
@@ -190,6 +190,8 @@ ivec2 moved_coordinate(uint word, ivec2 own) {
         offset = indirect_offset(word, stu, own);
         uint which = (word >> 26u) & 3u;
         if (which != 0u) bump = bump_alpha(stu[which - 1u], (word >> 2u) & 3u);
+    } else if (((word >> 26u) & 3u) != 0u) {
+        bump = 0;  // (of an indirect stage that is off)
     }
     ivec2 sum = ivec2(wrapped(own.x, (word >> 13u) & 7u), wrapped(own.y, (word >> 16u) & 7u)) + offset;
     if (((word >> 19u) & 1u) != 0u) sum += moved;
@@ -455,6 +457,11 @@ void main() {
         outc.rgb = mix(outc.rgb, fc, f);
     }
     if ((FLAGS & 1u) != 0u) outc.a = float(misc.y & 255u) / 255.0;  // destination alpha
+    // A logic op's other source, where the GPU has no logic ops (gx_vulkan.cpp's kLogicBlend).
+    uint help = (FLAGS >> 16) & 3u;
+    if (help == 1u) outc = vec4(0.0);
+    else if (help == 2u) outc = vec4(1.0);
+    else if (help == 3u) outc = 1.0 - outc;
     o_color = outc;
 #ifdef GX_Z_TEXTURE
     // GXSetZTexture: the last stage's texel as a depth (8 bits its alpha; 16 bits its alpha above

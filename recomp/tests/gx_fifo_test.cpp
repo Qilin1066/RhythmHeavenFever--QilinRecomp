@@ -43,7 +43,8 @@ struct Counting : gx::Sink {
     unsigned draws = 0, last_count = 0;
     void draw(const gx::State&, const gx::Draw& d) override { ++draws, last_count = d.count; }
     void copy_display(const gx::State&, uint32_t, bool) override {}
-    void copy_texture(const gx::State&, uint32_t, bool) override {}
+    uint32_t copied_w = 0, copied_across = 0, copied_stride = 0;  // the texture copy's: its source's width, the texture's, and its rows'
+    void copy_texture(const gx::State& s, uint32_t, bool) override { copied_w = s.tex_src[2], copied_across = s.tex_dst_width, copied_stride = s.tex_dst_stride; }
 };
 
 // What the renderer is asked: display copies and shows, in order.
@@ -83,14 +84,35 @@ int main() {
     check(!call_list(kList, 32) && sink.draws == 1 && sink.last_count == 3, "a whole list draws its one triangle strip");
 
     // The list's last byte is a draw command; the two bytes after the list would read as a count of 0.
-    // That draw isn't in the list: it stops, and no draw with a count from past the list is made.
+    // That draw isn't in the list: it is dropped (it stopped the game), and no draw with a count from past the list is made.
     sink.draws = 0;
     std::memset(list, 0, 64);
     list[31] = 0x98;
-    check(call_list(kList, 32) && sink.draws == 0, "a draw command in the list's last byte stops, reading nothing past it");
+    check(!call_list(kList, 32) && sink.draws == 0, "a draw command in the list's last byte is dropped, reading nothing past it");
     // The same with one byte of its count in the list.
     list[31] = 0x00, list[29] = 0x98;
-    check(call_list(kList, 31) && sink.draws == 0, "a draw command with half its count in the list stops");
+    check(!call_list(kList, 31) && sink.draws == 0, "a draw command with half its count in the list is dropped");
+    // A draw whose vertices the list's end cuts off, after a whole one: the whole one is drawn, and the next list too.
+    gx::state().desc[gx::kPos] = gx::kDirect, gx::state().fmt[0][gx::kPos] = {1, gx::kF32, 0};
+    std::memset(list, 0, 64);
+    list[0] = 0x90, list[2] = 1, list[15] = 0x90, list[17] = 9;
+    check(!call_list(kList, 32) && sink.draws == 1 && sink.last_count == 1, "a draw cut short by the list's end is dropped, the one before it drawn");
+    check(!call_list(kList, 15) && sink.draws == 2, "the next list draws");
+    gx::state() = gx::State{};
+
+    // A texture copy in a list, 32x16 as RGBA8 into textures 32 and 64 wide, over 1024, narrower than it, and with no stride.
+    for (const uint32_t across : {32u, 64u, 2044u, 16u, 0u}) {
+        std::memset(list, 0, 64);
+        const uint32_t regs[5] = {0x49000000u, 0x4A000000u | 31u | 15u << 10, 0x4B000000u | 0x00200000u >> 5, 0x4D000000u | across / 4 * 2,
+                                  0x52000000u | 6u << 4};
+        for (unsigned i = 0; i < 5; ++i) {
+            list[5 * i] = 0x61;
+            for (unsigned b = 0; b < 4; ++b) list[5 * i + 1 + b] = static_cast<uint8_t>(regs[i] >> (24 - 8 * b));
+        }
+        check(!call_list(kList, 32) && sink.copied_w == 32 && sink.copied_across == 32 &&
+                  sink.copied_stride == (across ? across / 4 * 64 : gx::kCopyStrideUnset),
+              "a copy in a list keeps its rows' stride");
+    }
 
     // Shrimp Shuffle's frame (CDynTex::update, then CGraphicManager's end of
     // frame): a display copy, the texture's copy, another display copy, the
@@ -318,18 +340,26 @@ int main() {
               "BP's texture image registers");
         check(st.kcolor[0].r == 0x11 && st.kcolor[0].a == 0x22 && st.tev_color[0].r == 0, "BP's konst colour (bit 23), not the register");
         check(st.blend_type == 1 && st.blend_src == 4 && st.blend_dst == 5, "BP's blend mode");
-        // A register that isn't decoded (BP 0x45, the draw-done token) stops, naming it.
+        // A register that isn't followed (BP 0x45, the draw-done token) is passed over (it stopped the game), what comes after
+        // it isn't.
         dl.clear();
-        bp(0x45, 2);
+        bp(0x45, 2), bp(0xF3, 0x40u | 4u << 16);
         while (dl.size() & 31) u8(0);
         std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
-        check(call_list(kList, 32), "an undecoded register load stops");
-        // A register load cut short by the list's end stops without reading past it.
+        check(!call_list(kList, 32) && st.alpha_ref0 == 0x40, "a register that isn't followed is passed over, the next one loaded");
+        // Neither is an indexed load from outside memory: the matrix stays as it is.
+        st.arrays[gx::kPosMtxArray].base = 0x80000000u + 0x02000000u, st.arrays[gx::kPosMtxArray].stride = 48, st.mtx[0] = 7;
+        dl.clear();
+        u8(0x20), u32(1u << 16 | 11u << 12 | 0x000), bp(0xF3, 0x30u | 4u << 16);
+        while (dl.size() & 31) u8(0);
+        std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
+        check(!call_list(kList, 32) && st.mtx[0] == 7 && st.alpha_ref0 == 0x30, "a matrix from outside memory isn't loaded, and the list goes on");
+        // A register load cut short by the list's end is dropped without reading past it.
         dl.clear();
         for (int i = 0; i < 29; ++i) u8(0);
         u8(0x61), u8(0x40), u8(0x00);
         std::memcpy(memory.data() + 0x1000, dl.data(), dl.size());
-        check(call_list(kList, 32), "a BP load in the list's last bytes stops");
+        check(!call_list(kList, 32), "a BP load in the list's last bytes is dropped");
         st = gx::State{};
 
         // CP loads through the command processor's address aliases write the register they alias

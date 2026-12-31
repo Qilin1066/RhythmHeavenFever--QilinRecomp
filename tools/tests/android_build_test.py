@@ -72,7 +72,11 @@ ANDROID = {
                                          " public StorageVolume getStorageVolume(java.io.File f) { return null; }"
                                          " public StorageVolume getPrimaryStorageVolume() { return new StorageVolume(); } }",
     "android/app/ActivityManager": "public class ActivityManager { public static class MemoryInfo { public long totalMem, availMem = 8L << 30, threshold; public boolean lowMemory; }"
+                                   " public static class RunningAppProcessInfo { public String processName; public int pid; }"
+                                   " public java.util.List<RunningAppProcessInfo> getRunningAppProcesses() { return null; }"
                                    " public void getMemoryInfo(MemoryInfo m) {} }",
+    "android/os/SystemClock": "public class SystemClock { public static long uptimeMillis() { return System.nanoTime() / 1000000; } }",
+    "android/os/Process": "public class Process { public static void killProcess(int pid) {} }",
     "android/content/pm/ApplicationInfo": "public class ApplicationInfo { public String nativeLibraryDir, sourceDir; }",
     "android/content/res/AssetManager": "public class AssetManager { public java.io.File in; public java.io.InputStream open(String n)"
                                         " throws java.io.IOException { return new java.io.FileInputStream(new java.io.File(in, n)); } }",

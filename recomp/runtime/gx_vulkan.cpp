@@ -56,6 +56,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -297,6 +298,18 @@ void queue_submit(VkDevice device, VkQueue queue, const VkSubmitInfo2& si, VkFen
     std::fprintf(stderr, "qilin_run: GX: %s (%u): not drawn by the renderer yet\n", what, value);
     throw Stop{Stop::Unsupported, 0, value};
 }
+// State a console draws with all the same, something missing from it (nothing loaded into a map, an address outside
+// memory): said once each, with what a report needs to find the draw. The game's thread's.
+void goes_on(const char* what, uint32_t value, const State* s = nullptr) {
+    static std::vector<const char*> said;
+    if (std::find(said.begin(), said.end(), what) != said.end()) return;
+    said.push_back(what);
+    std::fprintf(stderr, "qilin_run: GX: %s (%u, 0x%X): the draw goes on without it", what, value, value);
+    if (s)
+        std::fprintf(stderr, "; %u TEV stages, %u coordinates, %u indirect stages, frame %llu", unsigned(s->num_tev_stages), unsigned(s->num_texgens),
+                     unsigned(s->num_ind_stages), static_cast<unsigned long long>(frames_shown()));
+    std::fprintf(stderr, " (this is said once)\n");
+}
 
 constexpr uint32_t kEfbWidth = 640, kEfbHeight = 528;
 // The tallest picture a display copy writes to its XFB here: VI's PAL 50 Hz frame (574 lines, made
@@ -336,8 +349,9 @@ struct DrawBlock {
 // TEV configuration, constant ids 0-86.
 constexpr unsigned kSpecStages = 0, kSpecStage0 = 1, kSpecSwaps = 65, kSpecAlphaCompare = 66, kSpecFog = 67,
                    kSpecFlags = 68, kSpecIndOrder = 69, kSpecIndScale = 70, kSpecStageInd0 = 71, kSpecCount = 87;
-// FLAGS' bits (bit 8 + n: coordinate n scaled by hand or by another map's size).
+// FLAGS' bits (bit 8 + n: coordinate n scaled by hand or by another map's size; bits 16-17: LogicBlend::help).
 constexpr uint32_t kFlagDestAlpha = 1u, kFlagIndirect = 2u, kFlagFogRange = 4u;
+constexpr unsigned kLogicHelpShift = 16;
 // A TEV stage's indirect word (gx.frag's S0I...): bits pack_draw and indirect_draw read back.
 constexpr uint32_t kIndAddPrev = 1u << 19, kIndLookup = 1u << 21, kIndHasCoord = 1u << 25, kIndActive = 1u << 31;
 constexpr unsigned kIndAlphaShift = 26;  // GXIndTexAlphaSel, 2 bits: the component bump alpha comes from
@@ -432,6 +446,10 @@ struct Frame {
 // again only if the bytes really changed. Evicted when unused for a while.
 struct Texture {
     Image image;
+    uint64_t uploads = 0;    // times the image was written
+    // The image with the EFB copies that lie over its memory drawn over it (compose), and of what it was made.
+    Image composite;
+    uint64_t composed = 0;
     uint64_t hash = 0, validated = 0, last_used = 0;
     // Texture packs (texture_packs.hpp): the packs' generation it was last
     // decoded at, its name while its replacement is being read, whether a
@@ -443,6 +461,9 @@ struct Texture {
     bool pack_replaced = false;
     uint32_t pack_churn = 0;
 };
+bool g_composites = false;           // a texture was put together with copies (compose)
+bool g_composites_fail = false;      // (a test's: composites_fail)
+uint64_t g_no_composites_until = 0;  // the frame until which none is tried again (no memory for the last)
 constexpr uint64_t kTextureIdleFrames = 600;  // 10 s at 60 Hz: a texture unused this long is freed
 
 struct Vk {
@@ -485,7 +506,7 @@ struct Vk {
     uint32_t max_viewport[2] = {4096, 4096};  // maxViewportDimensions and viewportBoundsRange (Vulkan's least)
     float viewport_bounds[2] = {-8192, 8191};
     bool compute = false;          // its queue runs compute shaders (FSR 1's passes)
-    bool logic_ops = false;        // the GPU has Vulkan's logic ops (GX_BM_LOGIC; MoltenVK and many phones don't)
+    bool logic_ops = false;        // the GPU has Vulkan's logic ops (GX_BM_LOGIC; MoltenVK and many phones don't: kLogicBlend)
     bool depth_sampled = false;    // the EFB's depth can be read by a shader (depth copies to textures)
     std::vector<std::string> gpu_names;  // the GPUs that can draw to the window, for the menu (card_labels)
     std::string gpu_label;               // the one in use, as the menu lists it
@@ -541,6 +562,7 @@ struct Vk {
     VkQueryPool timestamps = VK_NULL_HANDLE;
     double timestamp_ns = 0;  // nanoseconds per timestamp tick
     Image blank;  // what unused texture maps sample
+    Image white;  // what a stage reads from a map with no texture to read
     std::vector<std::pair<uint64_t, Image>> garbage;  // images to free once their frame is done
 } g;
 std::atomic<bool> g_time_gpu{false};       // the frame times are on show: each frame's GPU time is taken (time_gpu)
@@ -1078,6 +1100,41 @@ bool early_depth(const State& s) {
     const bool always = (s.alpha_comp0 & 7) == 7 && (s.alpha_comp1 & 7) == 7 && (s.alpha_op & 3) != 2;  // (ALWAYS XOR ALWAYS: never)
     return s.z_comp_before_tex && s.z_enable && s.z_update && !always && s.ztex_op == 0;  // (a Z texture's depth comes from the shader)
 }
+// GX's logic ops as blending, for GPUs without logic ops (they stopped the game there). On single bits each op is a
+// polynomial in the source s and the destination d (and is s d; xor is s (1 - d) + d (1 - s)), and blending makes s
+// times one factor plus d times another. So each op's factors are its polynomial's, for alpha as for colour; where it
+// needs another source than s, the shader puts it out (help: 1 zero, 2 one, 3 the inverse of s).
+//
+// Exact for clear, copy, no-op, invert, copy-inverted and set. The others are exact where a channel is all zeros or all
+// ones, and between those in between, but for or-reverse and nand: with d = 0 both are one whatever s is, so that s
+// would have to be put out as a one and be lost where d = 1. They are drawn as the copy that is right in three of the
+// four cases. (Punch-Out QilinRecomp's.)
+struct LogicBlend {
+    bool blend;
+    VkBlendFactor src, dst;
+    uint32_t help;
+};
+constexpr LogicBlend kLogicBlend[16] = {
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 1},                                // clear: 0
+    {true, VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                           // and: s d
+    {true, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 0},                 // and reverse: s (1 - d)
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0},                                // copy: s
+    {true, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},                 // and inverted: d (1 - s)
+    {true, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, 0},                                 // no-op: d
+    {true, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},  // xor: s (1 - d) + d (1 - s)
+    {true, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 0},                  // or: s + d (1 - s)
+    {true, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 3},                 // nor: s' (1 - d), s' = 1 - s
+    {true, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 3},  // equivalent: s' xor d
+    {true, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR, VK_BLEND_FACTOR_ZERO, 2},                 // invert: 1 - d
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 0},                                // or reverse: as copy (wrong for s = d = 0)
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 3},                                // copy inverted: s'
+    {true, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR, 3},                  // or inverted: s' + d (1 - s')
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 3},                                // nand: as copy inverted (wrong for s = 1, d = 0)
+    {false, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, 2},                                // set: 1
+};
+// What the shader puts out for a draw's logic op where the GPU has none (FLAGS' bits 16-17).
+uint32_t logic_help(const State& s) { return s.blend_type == 2 && !g.logic_ops ? kLogicBlend[s.logic_op & 15].help : 0u; }
+
 uint32_t pipeline_key(const State& s) {
     uint32_t type = s.blend_type, logic = 0;
     if (type > 3) unsupported("a blend mode", type);  // (it ran into the factors' bits: another pipeline's blending)
@@ -1086,7 +1143,11 @@ uint32_t pipeline_key(const State& s) {
             type = 0;  // GX_LO_COPY: the source as it is
         } else {
             if (s.logic_op > 15) unsupported("a logic op", s.logic_op);
-            if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", s.logic_op);
+            if (!g.logic_ops) {
+                static bool said = false;
+                if (!std::exchange(said, true))
+                    std::fprintf(stderr, "qilin_run: GX: logic op %u is drawn by blending: this GPU has no logic ops (this is said once)\n", unsigned(s.logic_op));
+            }
             logic = s.logic_op;  // GXLogicOp's order is VkLogicOp's (GX_LO_REVAND is AND_REVERSE, GX_LO_INVOR OR_INVERTED ...)
         }
     }
@@ -1237,8 +1298,16 @@ VkPipeline build_pipeline(const PipelineKey& pk) {
         att.alphaBlendOp = VK_BLEND_OP_ADD;
     }
     if (type == 2) {  // GX_BM_LOGIC: on the EFB's 8-bit values (blending is off then, as on GX)
-        if (!g.logic_ops) unsupported("a logic op other than copy (this GPU has no logic ops)", (key >> 10) & 15);
-        cb.logicOpEnable = VK_TRUE, cb.logicOp = static_cast<VkLogicOp>((key >> 10) & 15);
+        const uint32_t op = (key >> 10) & 15;
+        if (g.logic_ops) {
+            cb.logicOpEnable = VK_TRUE, cb.logicOp = static_cast<VkLogicOp>(op);
+        } else {
+            const LogicBlend& l = kLogicBlend[op];
+            att.blendEnable = l.blend ? VK_TRUE : VK_FALSE;
+            att.srcColorBlendFactor = att.srcAlphaBlendFactor = l.src;
+            att.dstColorBlendFactor = att.dstAlphaBlendFactor = l.dst;
+            att.colorBlendOp = att.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
     }
     const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT,          VK_DYNAMIC_STATE_SCISSOR,
                                   VK_DYNAMIC_STATE_CULL_MODE,         VK_DYNAMIC_STATE_FRONT_FACE,
@@ -1385,7 +1454,6 @@ void start_precompiling() {
         try {
             for (const PipelineKey& k : keys) {
                 if (precompiling().stop.load(std::memory_order_relaxed)) break;  // (the start-up failed)
-                if ((k.blend & 3) == 2 && !g.logic_ops) continue;  // (a logic op met on another GPU: this one stops there)
                 if (((k.blend >> 24) & 1) && !g.frag_ztex) continue;  // (a Z texture met with other shaders)
                 {
                     std::lock_guard l(g_prebuilt_lock);
@@ -1465,9 +1533,8 @@ VkSampler sampler(uint32_t mode0, uint32_t mode1 = 0, uint32_t levels = 1, uint3
     finer = std::min(finer, 255u);
     const uint64_t key = (mode0 & 0x1FEFFu) | uint64_t(mode1 & 0xFFFFu) << 32 | uint64_t(levels & 0xFF) << 48 | uint64_t(finer) << 56;
     if (auto it = g.samplers.find(key); it != g.samplers.end()) return it->second;
-    auto wrap = [](uint32_t w) {
-        if (w > 2) unsupported("a texture wrap mode", w);
-        return w == 0 ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+    auto wrap = [](uint32_t w) {  // (3, which the SDK doesn't name, clamps, as in Punch-Out QilinRecomp)
+        return w == 0 || w > 2 ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
                : w == 1 ? VK_SAMPLER_ADDRESS_MODE_REPEAT
                         : VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
     };
@@ -2042,26 +2109,29 @@ void begin_frame() {
     if (g.frame_number % 60 == 0) {
         std::erase_if(g.textures, [](auto& e) {
             if (e.second.last_used + kTextureIdleFrames > g.frame_number) return false;
-            if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
+            for (const Image& im : {e.second.image, e.second.composite})
+                if (im.img) g.garbage.emplace_back(g.frame_number, im);
             return true;
         });
         retire_idle_copies();
     }
     if (g_low_memory.load(std::memory_order_relaxed)) give_back_textures();
     // And past a count or a size (gx.hpp's textures_past_bound), the least recently drawn. (Up to
-    // 64, even of GX's largest with every level, are within the size.)
-    if (g.textures.size() > 64) {
+    // 64, even of GX's largest with every level, are within the size.
+    // One put together with copies is as large as the picture's resolution makes it: looked at from the first on.)
+    if (g.textures.size() > 64 || g_composites) {
         std::vector<CachedTexture> cached;
         std::vector<decltype(g.textures)::iterator> where;
         cached.reserve(g.textures.size()), where.reserve(g.textures.size());
         for (auto it = g.textures.begin(); it != g.textures.end(); ++it) {
-            const Image& im = it->second.image;
             uint64_t bytes = 0;
-            for (uint32_t l = 0; im.img && l < im.levels; ++l) bytes += uint64_t(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4;
+            for (const Image& im : {it->second.image, it->second.composite})
+                for (uint32_t l = 0; im.img && l < im.levels; ++l) bytes += uint64_t(std::max(1u, im.w >> l)) * std::max(1u, im.h >> l) * 4;
             cached.push_back({it->second.last_used, bytes}), where.push_back(it);
         }
         for (const size_t i : textures_past_bound(cached, g.frame_number)) {
-            if (where[i]->second.image.img) g.garbage.emplace_back(g.frame_number, where[i]->second.image);
+            for (const Image& im : {where[i]->second.image, where[i]->second.composite})
+                if (im.img) g.garbage.emplace_back(g.frame_number, im);
             g.textures.erase(where[i]);
         }
     }
@@ -2396,21 +2466,25 @@ uint32_t texture_levels(const TexMap& t) {
 // Guest addresses as one key, whichever mirror the game used.
 uint32_t norm_addr(uint32_t a) { return (a & 0x1FFFFFFFu) | 0x80000000u; }
 
-// A copy from the EFB to a texture (GXCopyTex): the image, the texture it
-// stands for, and a hash of the guest bytes there when it was made (the
-// copy itself lives on the GPU; if the CPU writes those bytes, the texture
-// is theirs again).
+// A copy from the EFB to a texture (GXCopyTex): the image, and the guest memory the console's copy
+// would have written. The copy itself lives on the GPU; its memory holds a mark instead of it
+// (mark_copy), and once that has changed, something else was written there and is drawn again.
 struct EfbCopy {
     Image image;
-    uint32_t width = 0, height = 0, format = 0;
+    uint32_t width = 0, height = 0;  // what was copied, in texels
+    uint32_t format = 0;       // the texture format it is in memory (copy_format_of's mem_format)
     uint32_t scale = 1;        // the internal resolution it was made at
-    uint32_t guest_bytes = 0;  // the copy's size in guest memory
+    uint32_t row = 0, stride = 0;  // the bytes of a row of its tiles, and from one row's start to the next's
+    uint32_t guest_bytes = 0;  // from its first byte in guest memory to past its last
+    uint32_t sure = 0;         // of them, those marked (CopyShape)
+    uint64_t looked = 0;       // the frame (number + 1) its bytes were last compared in, whatever was noted
     // The write generation its guest bytes were last known unchanged at (made, or checked since),
     // and their hash then. A flush or DMA over its pages after that replaces it only if it changed
     // those bytes: DCFlushRange writes back only lines the CPU wrote, so a flush of clean lines,
     // or of something else in the same 4 KB page (coherence.hpp's grain), leaves the copy on the
     // console. Taken for a write, it made the texture the stale bytes in memory until the next copy.
     uint64_t made = 0, hash = 0;
+    uint64_t serial = 0;     // the order copies were made in
     uint64_t last_used = 0;  // the frame it was last made or drawn in (copies unused for 10 s go)
     // Its picture read back, for one made once and drawn from then on (a still picture, a layout drawn
     // ahead): a lost device takes the image with it, and the game wouldn't make it again
@@ -2418,15 +2492,40 @@ struct EfbCopy {
     uint64_t made_frame = 0, kept_frame = 0;  // the frame (number + 1) it was made in, and that whose picture `kept` is
     std::vector<uint8_t> kept;
 };
-std::unordered_map<uint32_t, EfbCopy> g_copies;
+// By address (norm_addr). Several may lie at one: a smaller copy leaves the rest of the one before, until a copy
+// covers all of it.
+std::multimap<uint32_t, EfbCopy> g_copies;
+uint32_t g_copy_span_most = 0;         // the most guest_bytes of any copy made (to find those over a texture)
+uint64_t g_copy_serial = 0;
 constexpr VkImageUsageFlags kCopyUse =
     VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+constexpr VkImageUsageFlags kTextureUse = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+// The bytes the copy covers (between its rows, where the texture copied into is wider, lie others).
+uint64_t copy_bytes_hash(uint32_t address, const EfbCopy& c) {
+    if (c.stride == c.row) return hash_bytes(g_mem + address, c.guest_bytes, 0);
+    uint64_t h = 0;
+    for (uint32_t at = 0; at < c.guest_bytes; at += c.stride) h = hash_bytes(g_mem + address + at, c.row, h);
+    return h;
+}
+// The console's copy overwrites its memory. Here nothing was written, and what had been there stayed: a
+// texture loaded again to the place it had before the copy was no change, and the copy was drawn for it.
+// So a mark goes there: zeros, but for the first byte of each 32.
+void mark_copy(uint32_t address, EfbCopy& c) {
+    c.hash = 0;
+    if (guest_range_ok(address, c.guest_bytes)) {
+        for (uint32_t at = 0; at < c.sure; at += c.stride)
+            for (uint32_t b = 0; b < c.row; b += 32) std::memset(g_mem + address + at + b, 0, 32), g_mem[address + at + b] = 1;
+        note_guest_write(address, c.sure);  // (textures of these bytes are looked at again)
+        c.hash = copy_bytes_hash(address, c);
+    }
+    c.made = write_generation();
+}
 
 bool copy_backing_changed(uint32_t address, EfbCopy& copy) {
     if (newest_write(address, copy.guest_bytes) <= copy.made) return false;
     const uint64_t checked = write_generation();
-    if (!guest_range_ok(address, copy.guest_bytes) ||
-        hash_bytes(g_mem + address, copy.guest_bytes, 0) != copy.hash) return true;
+    if (!guest_range_ok(address, copy.guest_bytes) || copy_bytes_hash(address, copy) != copy.hash) return true;
     copy.made = checked;
     return false;
 }
@@ -2446,6 +2545,20 @@ void retire_idle_copies() {
         if (copy.image.img) g.garbage.emplace_back(g.frame_number, copy.image);
         it = g_copies.erase(it);
     }
+    // And of those whose place holds them still, the longest unused, once all take more than this.
+    constexpr uint64_t kMost = uint64_t{512} << 20;
+    const auto size = [](const EfbCopy& c) { return uint64_t{c.image.w} * c.image.h * 4; };
+    uint64_t bytes = 0;
+    for (const auto& [at, c] : g_copies) bytes += size(c);
+    while (bytes > kMost) {
+        const auto oldest = std::ranges::min_element(g_copies, {}, [](const auto& e) { return e.second.last_used; });
+        if (oldest->second.last_used + kTextureIdleFrames > g.frame_number) break;
+        bytes -= size(oldest->second);
+        if (oldest->second.image.img) g.garbage.emplace_back(g.frame_number, oldest->second.image);
+        g_copies.erase(oldest);
+    }
+    g_copy_span_most = 0;
+    for (const auto& [at, c] : g_copies) g_copy_span_most = std::max(g_copy_span_most, c.guest_bytes);
 }
 
 // A copy half a second old and not made since is read back, one at a time, in the background: the card
@@ -2455,7 +2568,7 @@ constexpr uint64_t kStillFrames = 30;
 constexpr size_t kStillMost = size_t{96} << 20, kStillPart = size_t{2} << 20;  // all of them together; a frame's part
 struct StillCopy {
     uint32_t at = 0;                    // its place in g_copies
-    uint64_t made_frame = 0, frame = 0;  // which picture, and the frame that reads it back
+    uint64_t serial = 0, made_frame = 0, frame = 0;  // which picture, and the frame that reads it back
     Buffer buffer;
     size_t bytes = 0;
     std::vector<uint8_t> taken;
@@ -2467,8 +2580,11 @@ void keep_still_copy() {  // with a frame begun, outside its passes
         const size_t from = g_still.taken.size(), n = std::min(kStillPart, g_still.bytes - from);
         g_still.taken.insert(g_still.taken.end(), g_still.buffer.map + from, g_still.buffer.map + from + n);
         if (g_still.taken.size() < g_still.bytes) return;
-        if (const auto it = g_copies.find(g_still.at); it != g_copies.end() && it->second.made_frame == g_still.made_frame)
-            it->second.kept = std::move(g_still.taken), it->second.kept_frame = g_still.made_frame;
+        for (auto [it, end] = g_copies.equal_range(g_still.at); it != end; ++it)
+            if (it->second.serial == g_still.serial && it->second.image.img) {
+                it->second.kept = std::move(g_still.taken), it->second.kept_frame = g_still.made_frame;
+                break;
+            }
         free_buffer(g_still.buffer);
         g_still = {};
         return;
@@ -2476,15 +2592,22 @@ void keep_still_copy() {  // with a frame begun, outside its passes
     if (g_no_stills || g.frame_number % 8) return;
     size_t held = 0;
     for (const auto& [at, c] : g_copies) held += c.kept.size();
-    for (const auto& [at, c] : g_copies) {
+    // (The one drawn last first: what the picture shows now, before those of a scene that is over.)
+    const std::pair<const uint32_t, EfbCopy>* next = nullptr;
+    for (const auto& e : g_copies) {
+        const EfbCopy& c = e.second;
+        if (!c.image.img || c.kept_frame == c.made_frame || c.made_frame + kStillFrames > g.frame_number || held + size_t{c.image.w} * c.image.h * 4 > kStillMost) continue;
+        if (!next || c.last_used > next->second.last_used) next = &e;
+    }
+    if (next) {
+        const auto& [at, c] = *next;
         const size_t bytes = size_t{c.image.w} * c.image.h * 4;
-        if (!c.image.img || c.kept_frame == c.made_frame || c.made_frame + kStillFrames > g.frame_number || held + bytes > kStillMost) continue;
         g_still.buffer = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
         if (!g_still.buffer.buf) {
             g_no_stills = true;
             return;
         }
-        g_still.at = at, g_still.made_frame = c.made_frame, g_still.frame = g.frame_number, g_still.bytes = bytes;
+        g_still.at = at, g_still.serial = c.serial, g_still.made_frame = c.made_frame, g_still.frame = g.frame_number, g_still.bytes = bytes;
         g_still.taken.reserve(bytes);
         record([img = c.image.img, w = c.image.w, h = c.image.h, to = g_still.buffer.buf] {
             VkCommandBuffer cb = rcur().cb;
@@ -2533,8 +2656,14 @@ void bring_back_copies() {
     }
 }
 
-void require_texture_memory(uint32_t addr, uint32_t bytes, const char* what) {
-    if (!guest_range_ok(addr, bytes)) unsupported(what, addr);
+// Why a texture can't be read from memory (nullptr: it can), and the value that says so. Each stopped the game.
+const char* unreadable(const State& s, const TexMap& t, uint32_t bytes, uint32_t& value) {
+    if (!guest_range_ok(t.image, bytes)) return value = t.image, "a texture outside MEM1 and MEM2";
+    if (t.format != kTexC4 && t.format != kTexC8 && t.format != kTexC14X2) return nullptr;
+    if (t.tlut >= s.tlut.size() || !s.tlut[t.tlut].loaded) return value = t.tlut, "a colour-indexed texture whose TLUT isn't loaded";
+    const Tlut& p = s.tlut[t.tlut];
+    if (!p.bytes && !guest_range_ok(p.data, 2u * p.entries)) return value = p.data, "a TLUT outside MEM1 and MEM2";
+    return nullptr;
 }
 
 // Replacements and dumps (texture_packs.hpp), the settings' texture_packs and
@@ -2551,51 +2680,184 @@ void configure_texture_packs() {
                       s.dump_textures ? dir / "textures" / "dump" : std::filesystem::path{});
 }
 
-// A texture read from memory where the GPU has a copy of the picture (at another place in it, or of another size or
-// format): memory doesn't hold the copy, so an old picture may show there. Said a few times, for reports.
-void say_copy_behind(const TexMap& t, uint32_t bytes) {
+// A texture over a copy of the picture that can't be drawn as the console would: as other texels than the copy's (what
+// is in memory shows), or through a palette (the copy shows without it). Said a few times, for reports.
+void say_copy_not_followed(const TexMap& t, uint32_t at, const EfbCopy& c) {
     static unsigned said = 0;
     if (said >= 8) return;
-    const uint32_t from = norm_addr(t.image);
-    for (auto& [at, c] : g_copies) {
-        if (at >= from + bytes || from >= at + c.guest_bytes || copy_backing_changed(at, c)) continue;
-        ++said;
-        std::fprintf(stderr, "qilin_run: texture at 0x%08X (format %u, %ux%u) read from memory where a copy of the picture lies: "
-                             "0x%08X, %ux%u, %u bytes, frame %llu (now %llu)\n",
-                     t.image, unsigned(t.format), unsigned(t.width), unsigned(t.height), at, c.width, c.height, c.guest_bytes,
-                     static_cast<unsigned long long>(c.made_frame), static_cast<unsigned long long>(g.frame_number + 1));
-        return;
-    }
+    ++said;
+    std::fprintf(stderr, "qilin_run: texture at 0x%08X (format %u, %ux%u) lies where a copy of the picture was made that isn't read so: "
+                         "0x%08X, format %u, %ux%u, frame %llu (now %llu)\n",
+                 t.image, unsigned(t.format), unsigned(t.width), unsigned(t.height), at, c.format, c.width, c.height,
+                 static_cast<unsigned long long>(c.made_frame), static_cast<unsigned long long>(g.frame_number + 1));
 }
 
-// The texture a map holds, decoded and uploaded when it's new or its bytes
-// (or its TLUT's) changed since it was last checked; or an EFB copy there.
+Texture& memory_texture(const State& s, const TexMap& t, uint32_t levels, uint32_t bytes, bool under_copies);
+
+// A texture in memory with the copies over parts of it: drawn on the GPU over its image, at the internal resolution.
+struct CopyPart {
+    const EfbCopy* copy;
+    CopyPatch at;
+    uint32_t level;
+};
+// nullptr: there is no memory for it.
+const Image* compose(Texture& tex, const TexMap& t, uint32_t levels, const std::vector<CopyPart>& parts) {
+    uint64_t made_of = hash_bytes(nullptr, 0, 0x51C0FFEEull);
+    const auto mix = [&made_of](uint64_t v) { made_of = hash_bytes(reinterpret_cast<const uint8_t*>(&v), sizeof v, made_of); };
+    mix(tex.uploads), mix(g.scale);
+    for (const CopyPart& p : parts) mix(p.copy->serial);
+    const uint32_t scale = composite_scale(t.width, t.height, g.scale, g.max_image_2d);
+    const uint32_t w = t.width * scale, h = t.height * scale;
+    Image& im = tex.composite;
+    if (im.img && tex.composed == made_of) return &im;
+    if (im.img && (im.w != w || im.h != h)) g.garbage.emplace_back(g.frame_number, im), im = Image{};
+    if (!im.img) {
+        if (g.frame_number < g_no_composites_until) return nullptr;
+        if (!g_composites_fail) im = try_image(w, h, VK_FORMAT_R8G8B8A8_UNORM, kTextureUse, VK_IMAGE_ASPECT_COLOR_BIT, levels, ImageUse::Texture);
+        if (!im.img) {
+            g_no_composites_until = g.frame_number + 60;
+            static bool said = false;
+            if (!std::exchange(said, true))
+                std::fprintf(stderr, "qilin_run: Vulkan: no memory for a texture with copies of the picture in it (%ux%u): drawn without them (said once)\n", w, h);
+            return nullptr;
+        }
+        g_composites = true;
+    }
+    tex.composed = made_of;
+    const auto size = [](uint32_t n, uint32_t level) { return std::max(1u, n >> level); };
+    struct Blit {
+        VkImage from;
+        VkImageBlit region;
+    };
+    std::vector<Blit> blits;
+    blits.reserve(levels + parts.size());
+    const auto offset = [](uint32_t x, uint32_t y, int32_t z) { return VkOffset3D{int32_t(x), int32_t(y), z}; };
+    for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t from = std::min(l, tex.image.levels - 1);
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, from, 0, 1}, b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1};
+        b.srcOffsets[1] = offset(size(tex.image.w, from), size(tex.image.h, from), 1), b.dstOffsets[1] = offset(size(w, l), size(h, l), 1);
+        blits.push_back({tex.image.img, b});
+    }
+    for (const CopyPart& p : parts) {
+        const uint32_t k = p.copy->scale, lw = size(t.width, p.level), lh = size(t.height, p.level), iw = size(w, p.level), ih = size(h, p.level);
+        VkImageBlit b{};
+        b.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, p.level, 0, 1};
+        b.srcOffsets[0] = offset(p.at.from_x * k, p.at.from_y * k, 0), b.srcOffsets[1] = offset((p.at.from_x + p.at.w) * k, (p.at.from_y + p.at.h) * k, 1);
+        b.dstOffsets[0] = offset(p.at.to_x * iw / lw, p.at.to_y * ih / lh, 0);
+        b.dstOffsets[1] = offset((p.at.to_x + p.at.w) * iw / lw, (p.at.to_y + p.at.h) * ih / lh, 1);
+        blits.push_back({p.copy->image.img, b});
+    }
+    flush_batch();
+    record([img = im.img, levels, base_levels = tex.image.levels, blits = std::move(blits)] {
+        r_end_rendering();
+        VkCommandBuffer cb = rcur().cb;
+        transition(cb, img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, levels);
+        for (size_t i = 0; i < blits.size();) {
+            const VkImage from = blits[i].from;
+            const uint32_t from_levels = i == 0 ? base_levels : 1;  // (the first are the texture's own)
+            transition(cb, from, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, from_levels);
+            for (; i < blits.size() && blits[i].from == from; ++i)
+                vkCmdBlitImage(cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blits[i].region, VK_FILTER_NEAREST);
+            // (And the next blits, which may lie over these, come after them.)
+            transition(cb, from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, from_levels);
+        }
+        transition(cb, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, levels);
+    });
+    return &im;
+}
+
+// The texture a map holds: what is in memory (memory_texture), an EFB copy there, or memory with the
+// copies made into parts of it, as the console's memory has them. Where there is none to read, white: what a stage
+// without a texture has (as in Punch-Out and Wii Party QilinRecomp).
 const Image& texture(const State& s, const TexMap& t) {
     const Timed timed(Section::Texture);
     const uint32_t levels = texture_levels(t);
     uint32_t bytes = 0;
     for (uint32_t l = 0; l < levels; ++l) bytes += texture_bytes(t.format, std::max(1u, uint32_t(t.width) >> l), std::max(1u, uint32_t(t.height) >> l));
-    if (!bytes) unsupported("texture format", t.format);
-    if (auto it = g_copies.find(norm_addr(t.image)); it != g_copies.end()) {
-        EfbCopy& c = it->second;
-        if (copy_backing_changed(it->first, c)) {  // the CPU rewrote it: those bytes are a texture again
-            g.garbage.emplace_back(g.frame_number, c.image);
-            g_copies.erase(it);
-        } else if (copy_serves(c.guest_bytes, c.width, c.height, t.format, t.width, t.height)) {
-            c.last_used = g.frame_number;
-            return c.image;
+    if (!t.loaded || !bytes) return goes_on(t.loaded ? "a texture of no known format" : "a texture map with nothing loaded", t.loaded ? t.format : unsigned(&t - s.tex.data()), &s), g.white;
+    uint32_t value = 0;
+    const char* const missing = unreadable(s, t, bytes, value);
+    const auto in_memory = [&]() -> const Image& {
+        if (missing) return goes_on(missing, value, &s), g.white;
+        return memory_texture(s, t, levels, bytes, false).image;
+    };
+    // The copies over its memory that nothing has been written over since, oldest first.
+    const uint32_t at = norm_addr(t.image);
+    static std::vector<std::pair<uint32_t, EfbCopy*>> over;  // (the game's thread's, as the vertex buffers)
+    const auto find = [at, bytes] {
+        over.clear();
+        for (auto it = g_copies.lower_bound(at - std::min(at, g_copy_span_most)); it != g_copies.end() && it->first < at + bytes;) {
+            EfbCopy& c = it->second;
+            if (it->first + c.guest_bytes <= at) {
+                ++it;
+            } else if (copy_backing_changed(it->first, c)) {  // the CPU rewrote it: those bytes are a texture again
+                if (c.image.img) g.garbage.emplace_back(g.frame_number, c.image);
+                it = g_copies.erase(it);
+            } else {
+                over.emplace_back(it->first, &c), ++it;
+            }
         }
-        // (else read as something else: memory as it is, and the copy stays for reads as it was made)
+        std::ranges::sort(over, {}, [](const auto& c) { return c.second->serial; });
+        return !over.empty();
+    };
+    if (!find()) return in_memory();
+    const auto whole = [&](const std::pair<uint32_t, EfbCopy*>& c) {
+        return c.first == at && c.second->stride == tile_row_bytes(t.format, t.width) &&
+               copy_serves(texture_bytes(c.second->format, c.second->width, c.second->height), c.second->width, c.second->height, t.format, t.width, t.height);
+    };
+    const bool palette = t.format == kTexC4 || t.format == kTexC8 || t.format == kTexC14X2;
+    // (In any format with tiles as the copy's: its texels are the copy's then.)
+    const auto alike = [&](const EfbCopy& c) {
+        const TileShape a = tile_shape(c.format), b = tile_shape(t.format);
+        return a.w == b.w && a.h == b.h && a.bytes == b.bytes;
+    };
+    const auto itself = [&](const std::pair<uint32_t, EfbCopy*>& c) -> const Image& {
+        c.second->last_used = g.frame_number;
+        if (palette) say_copy_not_followed(t, c.first, *c.second);
+        return c.second->image;
+    };
+    // The texture is the newest copy itself.
+    if (whole(over.back()) && (levels == 1 || !alike(*over.back().second))) return itself(over.back());
+    // Else it is put together. Bytes the CPU wrote over a copy count here though the game didn't flush them: compared
+    // once a frame.
+    bool written = false;
+    for (const auto& [from, c] : over) {
+        if (std::exchange(c->looked, g.frame_number + 1) == g.frame_number + 1) continue;
+        if (!guest_range_ok(from, c->guest_bytes) || copy_bytes_hash(from, *c) == c->hash) continue;
+        note_guest_write(from, c->guest_bytes), written = true;
     }
+    if (written && !find()) return in_memory();
+    // Each copy where it lies, from the newest one that is all of the texture on.
+    static std::vector<CopyPart> parts;
+    static std::vector<CopyPatch> patches;
+    parts.clear();
+    size_t first = over.size() - 1;
+    while (first > 0 && !(whole(over[first]) && alike(*over[first].second))) --first;
+    for (size_t i = first; i < over.size(); ++i) {
+        EfbCopy& c = *over[i].second;
+        if (palette || !alike(c)) say_copy_not_followed(t, over[i].first, c);
+        if (!alike(c)) continue;  // (what is in memory)
+        const uint32_t level = copy_patches(t.format, at, t.width, t.height, levels, over[i].first, c.width, c.height, c.stride, patches);
+        for (const CopyPatch& p : patches) parts.push_back({&c, p, level});
+        if (!patches.empty()) c.last_used = g.frame_number;
+    }
+    const auto newest_whole = std::find_if(over.rbegin(), over.rend(), whole);
+    if (parts.empty()) return newest_whole != over.rend() ? itself(*newest_whole) : in_memory();
+    if (missing) return in_memory();
+    Texture& under = memory_texture(s, t, levels, bytes, true);
+    if (const Image* const made = compose(under, t, levels, parts)) return *made;
+    return newest_whole != over.rend() ? itself(*newest_whole) : under.image;
+}
+
+// The texture in memory, decoded and uploaded when it's new or its bytes (or its TLUT's) changed since
+// it was last checked. Readable (texture() has looked: unreadable). `under_copies`: not all its bytes are the picture drawn (no texture packs then).
+Texture& memory_texture(const State& s, const TexMap& t, uint32_t levels, uint32_t bytes, bool under_copies) {
     const bool indexed = t.format == kTexC4 || t.format == kTexC8 || t.format == kTexC14X2;
     const Tlut* tlut = nullptr;
     if (indexed) {
-        if (t.tlut >= s.tlut.size()) unsupported("a TLUT name", t.tlut);
         tlut = &s.tlut[t.tlut];
-        if (!tlut->loaded) unsupported("a colour-indexed texture whose TLUT isn't loaded", t.tlut);
-        if (!tlut->bytes) require_texture_memory(tlut->data, 2u * tlut->entries, "a TLUT outside MEM1 and MEM2");
     }
-    require_texture_memory(t.image, bytes, "a texture outside MEM1 and MEM2");
     // The palette is TMEM's copy, taken at GXLoadTlut (gx.cpp's snapshot_tlut), so the key holds
     // its contents: the same texture drawn with two palettes loaded one after the other from one
     // buffer is two textures, and a palette the game rewrites in memory after loading it changes
@@ -2616,15 +2878,14 @@ const Image& texture(const State& s, const TexMap& t) {
     TexturePacks& p = packs();
     const bool packs_again = tex.image.img && ((tex.pack_generation != p.generation() && (p.active() || tex.pack_replaced)) ||
                                                (!tex.pack_waiting.empty() && p.ready(tex.pack_waiting)));
-    if (!packs_again && tex.image.img && written <= tex.validated) return tex.image;
+    if (!packs_again && tex.image.img && written <= tex.validated) return tex;
     tex.validated = write_generation();
     uint64_t h = hash_bytes(g_mem + t.image, bytes, 0);
     if (tlut) h = hash_bytes(palette, 2u * tlut->entries, h);
-    if (!packs_again && tex.image.img && tex.hash == h) return tex.image;  // written, but to the same bytes
+    if (!packs_again && tex.image.img && tex.hash == h) return tex;  // written, but to the same bytes
     if (tex.image.img && !packs_again)
         tex.pack_churn = g.frame_number - tex.pack_changed <= 30 ? tex.pack_churn + 1 : 0, tex.pack_changed = g.frame_number;
     tex.hash = h;
-    say_copy_behind(t, bytes);
 
     // Texture packs: the texture by its name (its bytes, format, size and
     // levels, and its TLUT's colours: texture_packs.hpp), drawn as its
@@ -2632,7 +2893,7 @@ const Image& texture(const State& s, const TexMap& t) {
     // Hashed only while there's something to replace or dump.
     const PackImage* replacement = nullptr;
     tex.pack_generation = p.generation(), tex.pack_waiting.clear(), tex.pack_replaced = false;
-    if (p.active()) {
+    if (p.active() && !under_copies) {
         // (The TLUT's entries the format reaches, as Billy Hatcher hashes them.)
         const uint32_t reach = t.format == kTexC4 ? 16u : t.format == kTexC8 ? 256u : 16384u;
         // (TMEM's copy of the palette, as the texture is drawn with it: the packs' names were
@@ -2680,7 +2941,7 @@ const Image& texture(const State& s, const TexMap& t) {
     if (replacement && !(tex.image.img && tex.image.w == replacement->width && tex.image.h == replacement->height &&
                          tex.image.levels == replacement->levels)) {
         replaced = try_image(replacement->width, replacement->height, VK_FORMAT_R8G8B8A8_UNORM,
-                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, replacement->levels,
+                             kTextureUse, VK_IMAGE_ASPECT_COLOR_BIT, replacement->levels,
                              ImageUse::Texture);
         if (!replaced.img) {
             static std::atomic<bool> said{false};
@@ -2700,7 +2961,7 @@ const Image& texture(const State& s, const TexMap& t) {
     if (replaced.img) tex.image = replaced;  // (the one before is of another size, so it has gone above)
     if (!tex.image.img)
         tex.image = make_image(image_w, image_h, VK_FORMAT_R8G8B8A8_UNORM,
-                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT, image_levels,
+                               kTextureUse, VK_IMAGE_ASPECT_COLOR_BIT, image_levels,
                                ImageUse::Texture);
     // Decoded here, from guest memory as it is now, into the upload ring;
     // the render thread records the copies. Every level is written, so the
@@ -2744,7 +3005,8 @@ const Image& texture(const State& s, const TexMap& t) {
                    VK_IMAGE_ASPECT_COLOR_BIT, image_levels);
     });
     ++stats().textures_uploaded;
-    return tex.image;
+    ++tex.uploads;
+    return tex;
 }
 
 // ---- GX's transform unit, on the CPU ----
@@ -2808,6 +3070,13 @@ struct InVertex {
     float tex[8][2] = {};
 };
 
+// An indexed attribute's bytes; one outside memory reads zeros (it stopped the game).
+const uint8_t* indexed_attribute(uint32_t at, uint32_t bytes, const State& s) {
+    static constexpr uint8_t kZeros[16] = {};
+    if (guest_range_ok(at, bytes)) return g_mem + at;  // (summed in 64 bits: an element at FFFFFFF8 doesn't wrap into MEM2's bounds)
+    return goes_on("an indexed vertex attribute outside MEM1 and MEM2", at, &s), kZeros;
+}
+
 void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out) {
     const auto& f = s.fmt[d.vtxfmt];
     size_t off = 0;
@@ -2841,8 +3110,7 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
                     // loader's offset is the vector's, either way): NBT3 read the binormal and the
                     // tangent from the start of their elements, the normal's place.
                     const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride + k * 3 * cs;
-                    if (!guest_range_ok(at, 3 * cs)) unsupported("an indexed vertex attribute outside MEM1 and MEM2", at);
-                    part[k] = g_mem + at;
+                    part[k] = indexed_attribute(at, 3 * cs, s);
                 }
                 off += (desc == kIndex8 ? 1u : 2u) * indices;
             }
@@ -2864,9 +3132,7 @@ void read_vertex(const State& s, const Draw& d, const uint8_t* v, InVertex& out)
             off += desc == kIndex8 ? 1u : 2u;
             const uint32_t at = s.arrays[a].base + index * s.arrays[a].stride;
             const uint32_t n = (a == kClr0 || a == kClr1) ? 4 : 3 * 4;  // at most one element's bytes
-            if (!guest_range_ok(at, n))  // (summed in 64 bits: an element at FFFFFFF8 doesn't wrap into MEM2's bounds)
-                unsupported("an indexed vertex attribute outside MEM1 and MEM2", at);
-            src = g_mem + at;
+            src = indexed_attribute(at, n, s);
         }
         const uint32_t cs = (a == kClr0 || a == kClr1) ? 0 : comp_size(f[a].type, a);
         if (a == kPos) {
@@ -3078,22 +3344,24 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     if (t.ind_stage > 3) stop("an indirect stage", t.ind_stage);
     if (t.ind_format > 3) stop("an indirect format", t.ind_format);
     if (t.ind_bias > 7) stop("an indirect bias", t.ind_bias);
-    if (t.ind_mtx > 11 || (t.ind_mtx != 0 && (t.ind_mtx & 3) == 0)) stop("an indirect matrix", t.ind_mtx);
-    if (t.ind_wrap_s > 6 || t.ind_wrap_t > 6) stop("an indirect wrap", t.ind_wrap_s > 6 ? t.ind_wrap_s : t.ind_wrap_t);
-    if (t.coord >= 8) stop("an indirect stage without a texture coordinate", t.coord);
+    // (A matrix the SDK doesn't name moves nothing, a wrap past the last is GX_ITW_0's, and a stage without a
+    // coordinate moves from 0: gx_tev.glsl. A display list can hold them.)
+    if (t.ind_mtx > 15) stop("an indirect matrix", t.ind_mtx);
+    if (t.ind_wrap_s > 7 || t.ind_wrap_t > 7) stop("an indirect wrap", t.ind_wrap_s > 7 ? t.ind_wrap_s : t.ind_wrap_t);
     k.v[kSpecFlags] |= kFlagIndirect;
     uint32_t w = uint32_t(t.ind_stage) | uint32_t(t.ind_format) << 2 | uint32_t(t.ind_bias) << 4 | uint32_t(t.ind_mtx) << 9 |
-                 uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | uint32_t(t.ind_add_prev) << 19 |
+                 uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | (t.ind_add_prev ? kIndAddPrev : 0u) |
                  uint32_t(t.ind_utc_lod) << 20 | uint32_t(t.ind_alpha) << kIndAlphaShift | kIndActive;
     if (t.ind_mtx != 0 || t.ind_alpha != 0) {  // the indirect stage's texel: an offset through the matrix, or bump alpha
-        if (t.ind_stage >= s.num_ind_stages) stop("a TEV stage reading an indirect stage that is off", t.ind_stage);
+        // One that is off, or whose map or coordinate isn't set, has no texel: no offset, and a bump alpha of 0.
+        if (t.ind_stage >= s.num_ind_stages) return goes_on("a TEV stage reading an indirect stage that is off", t.ind_stage, &s), w;
         const State::IndStage& n = s.ind[t.ind_stage];
-        if (n.coord >= 8 || n.map >= 8) stop("an indirect stage's coordinate or map", n.coord >= 8 ? n.coord : n.map);
-        if (n.scale_s > 8 || n.scale_t > 8) stop("an indirect texture coordinate scale", n.scale_s > 8 ? n.scale_s : n.scale_t);
+        if (n.coord >= 8 || n.map >= 8) return goes_on("an indirect stage without a coordinate or a map", t.ind_stage, &s), w;
+        if (n.scale_s > 15 || n.scale_t > 15) stop("an indirect texture coordinate scale", n.scale_s > 15 ? n.scale_s : n.scale_t);
         const unsigned shift = 8u * t.ind_stage;
         k.v[kSpecIndOrder] |= (uint32_t(n.map) | uint32_t(n.coord) << 3) << shift;
         k.v[kSpecIndScale] |= (uint32_t(n.scale_s) | uint32_t(n.scale_t) << 4) << shift;
-        if (t.ind_mtx != 0) {
+        if ((t.ind_mtx & 3) != 0) {
             const State::IndMtx& m = s.ind_mtx[(t.ind_mtx & 3) - 1];
             int32_t* out = b.indmtx[(t.ind_mtx & 3) - 1];
             const auto pair = [&](float lo, float hi) {
@@ -3107,31 +3375,26 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     return w;
 }
 
+// A size in texels (s | t << 16) with a side of none taken as one: nothing is divided by 0.
+uint32_t some_size(uint32_t size) { return size | uint32_t(!(size & 0xFFFFu)) | uint32_t(!(size >> 16)) << 16; }
+uint32_t map_size(const TexMap& t) { return some_size(t.loaded ? t.width | uint32_t(t.height) << 16 : 0u); }
+
 // What a configuration with indirect stages takes from the textures, which pack_draw doesn't see:
 // each coordinate's scale into texels, as GX's setup unit has it (`scale`: setup_coord_scales), and
-// each map's size; and the indirect stages' textures, bound. A coordinate that isn't generated, or
-// that no map with something loaded has scaled, stops.
+// each map's size; and the indirect stages' textures, bound. A coordinate that isn't generated is 0
+// (transform), one that no map with something loaded has scaled is one texel's (the registers hold the
+// scale less one), and a map with nothing loaded has the white texel's size.
 void indirect_draw(const State& s, const Spec& k, const std::array<uint32_t, 8>& scale, DrawBlock& b, VkImageView (&views)[8],
                    VkSampler (&samps)[8]) {
-    const auto size_of = [&](unsigned map) { return s.tex[map].loaded ? s.tex[map].width | uint32_t(s.tex[map].height) << 16 : 0u; };
-    for (unsigned c = 0; c < 8; ++c) b.tcscale[c][0] = scale[c], b.tcscale[c][3] = size_of(c);
-    const auto needs = [&](unsigned coord, unsigned stage) {
-        if (coord >= s.num_texgens) unsupported("an indirect stage's texture coordinate that isn't generated", stage);
-        if (!(scale[coord] & 0xFFFFu) || !(scale[coord] >> 16)) unsupported("an indirect stage's coordinate no loaded map has scaled", stage);
-    };
+    for (unsigned c = 0; c < 8; ++c) b.tcscale[c][0] = some_size(scale[c]), b.tcscale[c][3] = map_size(s.tex[c]);
     for (unsigned i = 0; i < s.num_tev_stages; ++i) {
         const uint32_t w = k.v[kSpecStageInd0 + i];
         if (!(w & kIndActive)) continue;
-        needs((w >> 22) & 7, i);
-        if ((w & kIndAddPrev)) needs((k.v[kSpecStageInd0 + i - 1] >> 22) & 7, i - 1);
-        const TevStage& t = s.tev[i];
-        if (t.map != 0xFF && !t.tex_disabled && !size_of(t.map & 7)) unsupported("a TEV stage reading a texture map with nothing loaded", t.map);
         if (!(w & kIndLookup)) continue;
         const uint32_t order = k.v[kSpecIndOrder] >> (8u * (w & 3u));
         const unsigned map = order & 7, coord = (order >> 3) & 7;
-        needs(coord, i);
+        if (coord >= s.num_texgens) goes_on("an indirect stage's texture coordinate, which isn't generated", coord, &s);
         const TexMap& tm = s.tex[map];
-        if (!tm.loaded) unsupported("an indirect stage reading a texture map with nothing loaded", map);
         begin_frame();
         const Image& im = texture(s, tm);
         views[map] = im.view;
@@ -3159,6 +3422,7 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     const DstAlpha dst_alpha = dst_alpha_way(s);
     if (dst_alpha != DstAlpha::None) b.misc[1] = s.dst_alpha;
     if (dst_alpha == DstAlpha::Written) k.v[kSpecFlags] |= kFlagDestAlpha;
+    k.v[kSpecFlags] |= logic_help(s) << kLogicHelpShift;
     // Fog, from its registers (State::fog_regs, as GXSetFog or a display list wrote them): with
     // the depth zs from 0 at near to 1 at far, the distance into the fog (eye distance - start) /
     // (end - start) is A / (B - zs) - C in perspective (A = far * near / ((far - near) (end -
@@ -3253,8 +3517,7 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
         for (unsigned i = 0; i < s.num_tev_stages; ++i) {
             const TevStage& t = s.tev[i];
             if (t.coord < 8) k.v[kSpecStageInd0 + i] |= uint32_t(t.coord) << 22 | kIndHasCoord;
-            if ((k.v[kSpecStageInd0 + i] & kIndAddPrev) && (i == 0 || !(k.v[kSpecStageInd0 + i - 1] & kIndHasCoord)))
-                unsupported("an indirect stage adding to a stage without a texture coordinate", i);
+            // (Adding to the first stage's, or to one without a coordinate: what was last moved, 0 at first.)
         }
 }
 // ---- the draw state, translated once for a run of draws alike ----
@@ -3496,31 +3759,59 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     const CopyFormat cf = copy_format(s.tex_dst_format);
     const bool depth = cf.depth();
     if (depth && !g.depth_sampled) unsupported("a depth copy (this GPU can't read its depth images in shaders)", s.tex_dst_format);
-    const uint32_t w = s.tex_dst_width, h = s.tex_dst_height;
-    if (w == 0 || h == 0 || w > 1024 || h > 1024) unsupported("a texture copy's size", w);
-    // The source inside the EFB, and a halving box's whole 2x2 blocks with it.
-    if (uint32_t(s.tex_src[0]) + s.tex_src[2] > kEfbWidth || uint32_t(s.tex_src[1]) + s.tex_src[3] > kEfbHeight)
-        unsupported("a texture copy from outside the EFB", s.tex_src[0]);
-    if (s.tex_dst_mipmap && (2 * w > s.tex_src[2] || 2 * h > s.tex_src[3])) unsupported("a halving copy larger than its source", w);
+    // The copy is as large as its source (halved, half as large); the texture's width only says how far apart
+    // the rows lie. (It was stretched to the texture's size: a copy into a part of one filled it all.)
+    const CopyShape shape = copy_shape(cf.mem_format, s.tex_src, s.tex_dst_width, s.tex_dst_height, s.tex_dst_mipmap, kEfbWidth, kEfbHeight, s.tex_dst_stride);
+    const uint32_t w = shape.w, h = shape.h;
     begin_frame();
+    if (w == 0 || h == 0) {  // nothing, or from outside the EFB (these ended the game)
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: a texture copy of %ux%u at %u, %u to a texture %u wide%s: not made (said once)\n", unsigned(s.tex_src[2]),
+                         unsigned(s.tex_src[3]), unsigned(s.tex_src[0]), unsigned(s.tex_src[1]), unsigned(s.tex_dst_width), s.tex_dst_mipmap ? ", halved" : "");
+        if (clear) clear_efb(s, s.tex_src);
+        return;
+    }
     // (RGBA8 and RGB5A3, IA, RA and A8: the copy formats that keep alpha)
     if (!depth && efb_without_alpha(s) && (cf.mode == 0 || cf.mode == 3 || cf.mode == 5 || cf.mode == 8)) opaque_efb_alpha(s.tex_src);
     flush_batch();
-    EfbCopy& c = g_copies[norm_addr(dest)];
+    // As texture() reads it: the cached mirror, and a whole 32 bytes, all GX's address register holds (the mark went
+    // into the bytes past the copy's end, and no texture found the copy).
+    const uint32_t at = norm_addr(dest) & ~31u;
+    auto place = g_copies.end();  // the copy made there before in the same shape: made again
+    for (auto [it, end] = g_copies.equal_range(at); it != end && place == g_copies.end(); ++it)
+        if (const EfbCopy& o = it->second; o.width == w && o.height == h && o.row == shape.row && o.stride == shape.stride) place = it;
+    if (place == g_copies.end()) place = g_copies.emplace(at, EfbCopy{});
+    EfbCopy& c = place->second;
     if (c.image.img && (c.width != w || c.height != h || c.scale != g.scale))  // (the menu can change the scale)
         g.garbage.emplace_back(g.frame_number, c.image), c.image = Image{};
     c.scale = g.scale;
     const bool fresh = !c.image.img;  // a new image: nothing in it yet; else it was left ready to sample
     if (fresh)
         c.image = make_image(w * g.scale, h * g.scale, VK_FORMAT_R8G8B8A8_UNORM, kCopyUse, VK_IMAGE_ASPECT_COLOR_BIT, 1, ImageUse::Texture);
-    c.width = w, c.height = h, c.format = s.tex_dst_format;
-    // The guest bytes' hash (texture() compares it after a write there): hashed again only if they
-    // may have changed since the copy before to the same place (a copy every frame costs none).
-    const uint32_t at = norm_addr(dest), bytes = texture_bytes(cf.mem_format, w, h);  // (as texture() reads it: the cached mirror)
-    if (!c.made || c.guest_bytes != bytes || newest_write(at, bytes) > c.made)
-        c.hash = guest_range_ok(at, bytes) ? hash_bytes(g_mem + at, bytes, 0) : 0;
-    c.guest_bytes = bytes;
-    c.made = write_generation(), c.last_used = g.frame_number;
+    // Its memory is marked again only if it isn't already (a copy every frame costs nothing).
+    const bool marked = c.made && c.guest_bytes == shape.bytes && c.sure == shape.sure && !copy_backing_changed(at, c);
+    c.width = w, c.height = h, c.format = cf.mem_format;
+    c.row = shape.row, c.stride = shape.stride, c.guest_bytes = shape.bytes, c.sure = shape.sure;
+    if (!marked) mark_copy(at, c);
+    g_copy_span_most = std::max(g_copy_span_most, shape.bytes);
+    c.serial = ++g_copy_serial, c.last_used = g.frame_number;
+    const auto gone = [](auto it) {
+        if (it->second.image.img) g.garbage.emplace_back(g.frame_number, it->second.image);
+        return g_copies.erase(it);
+    };
+    // Copies made before into bytes that are all this one's now are gone, as on the console.
+    for (auto it = g_copies.lower_bound(at); it != g_copies.end() && it->first < at + c.guest_bytes;) {
+        const EfbCopy& o = it->second;
+        if (&o != &c && copy_covers(at, shape, it->first, o.row, o.stride, o.guest_bytes)) it = gone(it);
+        else ++it;
+    }
+    // (At most eight at one address, the oldest going first: made smaller and smaller, none covers the one before.)
+    constexpr size_t kMostAtOnePlace = 8;
+    while (g_copies.count(at) > kMostAtOnePlace) {
+        const auto [from, end] = g_copies.equal_range(at);
+        gone(std::min_element(from, end, [](const auto& a, const auto& b) { return a.second.serial < b.second.serial; }));
+    }
     c.made_frame = g.frame_number + 1;
     if (!c.kept.empty()) std::vector<uint8_t>().swap(c.kept);  // (the picture before)
 
@@ -3532,7 +3823,9 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
                            : cf.mem_format == kTexRgb5A3                          ? kQuantRgb5A3
                            : cf.mem_format == kTexI4 || cf.mem_format == kTexIA4 ? kQuant4
                                                                                   : kQuantNone;
-    CopyBlock pc = copy_block(s, s.tex_src, cf.mode, s.tex_dst_mipmap, quant, false);
+    const unsigned half = s.tex_dst_mipmap ? 1 : 0;
+    const uint16_t source[4] = {s.tex_src[0], s.tex_src[1], uint16_t(w << half), uint16_t(h << half)};
+    CopyBlock pc = copy_block(s, source, cf.mode, s.tex_dst_mipmap, quant, false);
     if (depth) pc.filter[0] = 0.0f, pc.filter[1] = 1.0f, pc.filter[2] = 0.0f;
     record([img = c.image.img, view = c.image.view, fresh, w = w * g.scale, h = h * g.scale, pc, depth, cleared = depth_clear(s, s.tex_src, clear && !depth)] {
         r_end_rendering(cleared);
@@ -3666,12 +3959,11 @@ void Renderer::draw_now(const State& s, const Draw& d) {
         const TevStage& t = s.tev[i];
         if (t.map == 0xFF || t.coord == 0xFF || t.tex_disabled) continue;
         const TexMap& tm = s.tex[t.map & 7];
-        if (!tm.loaded) unsupported("a TEV stage reading a texture map with nothing loaded", t.map);
         begin_frame();
         const Image& im = texture(s, tm);
         views[t.map & 7] = im.view;
         samps[t.map & 7] = sampler(tm.mode0, tm.mode1, im.levels, finer_levels(im, tm));
-        const uint32_t own = tm.width | uint32_t(tm.height) << 16;
+        const uint32_t own = map_size(tm);
         if (t.coord < 8 && !s.tex_scale_manual[t.coord] && !(translated.key.spec.v[kSpecStageInd0 + i] & kIndActive) && su[t.coord] &&
             su[t.coord] != own)
             rescaled |= 1u << t.coord;
@@ -3684,7 +3976,7 @@ void Renderer::draw_now(const State& s, const Draw& d) {
         if (blockp != &scaled) scaled = *blockp, blockp = &scaled;
         for (unsigned c = 0; c < 8; ++c) {
             const TexMap& tm = s.tex[c];
-            scaled.tcscale[c][3] = tm.loaded ? tm.width | uint32_t(tm.height) << 16 : 0u;
+            scaled.tcscale[c][3] = map_size(tm);
             if (rescaled & (1u << c)) scaled.tcscale[c][1] = su[c] & 0xFFFFu, scaled.tcscale[c][2] = su[c] >> 16;
         }
     }
@@ -4581,10 +4873,16 @@ void steer_to_vblank() {
 void Renderer::copy_display_now(const State& s, uint32_t xfb, bool clear) {
     const Timed timed(Section::Present);
     ++stats().display_copies;
-    if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
-        uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight)
-        unsupported("a display copy from outside the EFB", s.disp_src[0]);
     begin_frame();
+    if (s.disp_src[2] == 0 || s.disp_src[3] == 0 || uint32_t(s.disp_src[0]) + s.disp_src[2] > kEfbWidth ||
+        uint32_t(s.disp_src[1]) + s.disp_src[3] > kEfbHeight) {  // (as a texture copy of these: it ended the game)
+        static bool said = false;
+        if (!std::exchange(said, true))
+            std::fprintf(stderr, "qilin_run: GX: a display copy of %ux%u at %u, %u: not made (said once)\n", unsigned(s.disp_src[2]), unsigned(s.disp_src[3]),
+                         unsigned(s.disp_src[0]), unsigned(s.disp_src[1]));
+        if (clear) clear_efb(s, s.disp_src);
+        return;
+    }
     flush_batch();
     // The XFB's lines: GXSetDispCopyYScale's scale stretches the source's lines (a PAL game's
     // shorter EFB to VI's 574 or 528 lines), as the copy writes them. They were the source's:
@@ -4903,8 +5201,9 @@ bool use_device(const Candidate& c) {
         std::fprintf(stderr, "qilin_run: this GPU has no anisotropic filtering: textures are filtered as the console does\n");
     }
     g.max_anisotropy = std::min(float(settings().anisotropy), g.anisotropy_limit);
-    // Logic ops (GX_BM_LOGIC), where the GPU has them: without, a draw with one other than copy stops.
-    if (f2.features.logicOp) want.features.logicOp = VK_TRUE, g.logic_ops = true;
+    // Logic ops (GX_BM_LOGIC), where the GPU has them: without, they are drawn by blending (kLogicBlend; the render test
+    // tries that way too, with QILIN_TEST_NO_LOGIC_OPS).
+    if (f2.features.logicOp && !env_flag("QILIN_TEST_NO_LOGIC_OPS")) want.features.logicOp = VK_TRUE, g.logic_ops = true;
 
     std::vector<const char*> exts = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     vkEnumerateDeviceExtensionProperties(g.gpu, nullptr, &n, nullptr);
@@ -5056,8 +5355,8 @@ bool create_resources() {
         g_refused_scale = wanted;
         std::fprintf(stderr, "qilin_run: no graphics memory for an internal resolution of %ux: %ux is used\n", wanted, g.scale);
     }
-    g.blank = make_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                         VK_IMAGE_ASPECT_COLOR_BIT);
+    for (Image* const one : {&g.blank, &g.white})
+        *one = make_image(1, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
 
     // The uniform block at a dynamic offset: a set names the uniform ring's
     // buffer and the textures, not where in the ring the block is, so draws
@@ -5099,15 +5398,18 @@ bool create_resources() {
     }
 
     // The first frame clears the EFB (begin_frame), and the blank texture
-    // is transparent black.
+    // is transparent black, the other opaque white.
     begin_frame();
     record([] {
         VkCommandBuffer cb = rcur().cb;
-        const VkClearColorValue black{};
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        transition(cb, g.blank, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-        vkCmdClearColorImage(cb, g.blank.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        transition(cb, g.blank, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        for (Image* const one : {&g.blank, &g.white}) {
+            const float level = one == &g.white ? 1.0f : 0.0f;
+            const VkClearColorValue colour{{level, level, level, level}};
+            transition(cb, *one, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+            vkCmdClearColorImage(cb, one->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
+            transition(cb, *one, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+        }
     });
     return true;
 }
@@ -5598,6 +5900,9 @@ bool init_vulkan(SDL_Window* window) {
 
 bool device_lost() { return g_lost.load(std::memory_order_acquire); }
 void lose_device() { g_lose = true; }
+size_t copies_held() { return g_copies.size(); }
+void composites_fail(bool on) { g_composites_fail = on, g_no_composites_until = 0; }
+bool has_logic_ops() { return g.logic_ops; }
 size_t copies_kept() {
     return size_t(std::count_if(g_copies.begin(), g_copies.end(), [](const auto& e) { return e.second.kept_frame && e.second.kept_frame == e.second.made_frame; }));
 }
@@ -5627,11 +5932,11 @@ static void destroy_device() {
         gone(g_capture.fence, vkDestroyFence);
         gone(g.cmd_pool, vkDestroyCommandPool);  // (its command buffers with it)
 
-        for (auto& [key, tex] : g.textures) free_image(tex.image);
+        for (auto& [key, tex] : g.textures) free_image(tex.image), free_image(tex.composite);
         for (auto& [at, copy] : g_copies) free_image(copy.image);
         for (auto& [frame, image] : g.garbage) free_image(image);
         for (Image& im : g.xfb) free_image(im);
-        for (Image* im : {&g.efb_color, &g.efb_depth, &g.last_frame, &g.blank, &g_post.input, &g_post.area, &g_post.search}) free_image(*im);
+        for (Image* im : {&g.efb_color, &g.efb_depth, &g.last_frame, &g.blank, &g.white, &g_post.input, &g_post.area, &g_post.search}) free_image(*im);
         for (Image& im : g_post.smaa_images) free_image(im);
         for (Image& im : g_post.fsr_images) free_image(im);
         free_buffer(g_post.tables), free_buffer(g_still.buffer);
