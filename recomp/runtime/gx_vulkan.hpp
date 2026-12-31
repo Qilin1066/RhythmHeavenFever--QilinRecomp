@@ -40,6 +40,7 @@ bool has_logic_ops();  // the GPU in use has them (else they are blended)
 size_t copies_held();                  // copies to textures there are
 size_t images_held();                  // images of the renderer's own there are, retired ones among them
 void composites_fail(bool on);         // no memory for textures put together with copies
+void hold_render_thread(bool on);      // it does nothing more until let go: a slow GPU, or a window that is hidden
 // The window's drawable size changed: the swapchain is remade at the next frame.
 void window_resized();
 // Android's window has another surface (each time it comes back), whatever the driver says of the old. From any thread.

@@ -1810,6 +1810,7 @@ void note_frame_submitted() {
     g_rq.done.notify_all();
 }
 
+std::atomic<bool> g_hold{false};  // (a test's: hold_render_thread)
 void render_loop() {
     // The game's threads' scheduling class: it presents, and the vblank
     // lock times its presents (at normal priority their spread went from
@@ -1827,6 +1828,7 @@ void render_loop() {
             work.swap(g_rq.queued);
             g_rq.busy = true;
         }
+        while (g_hold.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         try {
             for (Command& c : work) c();
         } catch (const DeviceLost&) {
@@ -2515,6 +2517,11 @@ uint64_t copy_bytes_hash(uint32_t address, const EfbCopy& c) {
 // The console's copy overwrites its memory. Here nothing was written, and what had been there stayed: a
 // texture loaded again to the place it had before the copy was no change, and the copy was drawn for it.
 // So a mark goes there: zeros, but for the first byte of each 32.
+// It is written inside the game's own GXCopyTex (or GXCallDisplayList), before that returns: GX is taken at
+// its calls here, and no thread decodes a FIFO behind the game. So what the game puts there afterwards stays,
+// however late the render thread and the GPU make the copy, and nothing is wiped the console's copy wouldn't
+// overwrite. Never from the render thread, nor where a FIFO is decoded on a thread of its own: by then the
+// memory may hold something else (render_test's copied_late).
 void mark_copy(uint32_t address, EfbCopy& c) {
     c.hash = 0;
     if (guest_range_ok(address, c.guest_bytes)) {
@@ -5907,6 +5914,7 @@ void lose_device() { g_lose = true; }
 size_t copies_held() { return g_copies.size(); }
 size_t images_held() { return g_images.load(std::memory_order_relaxed); }
 void composites_fail(bool on) { g_composites_fail = on, g_no_composites_until = 0; }
+void hold_render_thread(bool on) { g_hold.store(on, std::memory_order_release); }
 bool has_logic_ops() { return g.logic_ops; }
 size_t copies_kept() {
     return size_t(std::count_if(g_copies.begin(), g_copies.end(), [](const auto& e) { return e.second.kept_frame && e.second.kept_frame == e.second.made_frame; }));

@@ -1103,6 +1103,59 @@ void given_back() {
     check(held[1] == held[2], "textures given back leave no image behind: " + std::to_string(held[1]) + ", then " + std::to_string(held[2]));
 }
 
+// Copies the render thread and the GPU come to late (a slow GPU, a hidden window): the game goes on at once and puts
+// something else in their memory. Those bytes stay, and are drawn. (A mark written as the copy is made wiped them.)
+void copied_late() {
+    constexpr uint32_t kAt = kCopies + 0x380000, kBytes = 64 * 16;  // 16x16 RGBA8
+    std::array<C, 16> yellow{}, plain_grey{};
+    yellow.fill({200, 200, 0}), plain_grey.fill({90, 90, 90});
+    const auto fill = [](const std::array<C, 16>& t) {
+        for (uint32_t i = 0; i < 16; ++i) rgba8_tile(kAt + 64 * i, t);
+    };
+    const auto holds = [](uint8_t v) { return std::all_of(rt::g_mem + kAt, rt::g_mem + kAt + kBytes, [v](uint8_t b) { return b == v; }); };
+    // Data of the CPU's own, not flushed.
+    fill(yellow);
+    finish();
+    quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0});
+    gx::hold_render_thread(true);
+    copy_texture(plain(), kAt, 0, 0, 16, 16, gx::kTexRgba8);
+    std::memset(rt::g_mem + kAt, 0x5A, kBytes);
+    gx::hold_render_thread(false);
+    finish(), finish(), finish();
+    check(holds(0x5A), "what the game wrote after a copy made late stays");
+    // A texture, after the copy was drawn with.
+    fill(yellow);
+    quad(plain(), 0, 0, 16, 16, 0, {255, 0, 0});
+    gx::hold_render_thread(true);
+    copy_texture(plain(), kAt, 0, 0, 16, 16, gx::kTexRgba8);
+    paste(kAt, 16, 16, gx::kTexRgba8, 100, 100);
+    fill(plain_grey);
+    const std::vector<uint8_t> written(rt::g_mem + kAt, rt::g_mem + kAt + kBytes);
+    paste(kAt, 16, 16, gx::kTexRgba8, 200, 100);
+    gx::hold_render_thread(false);
+    const Shown p = finish();
+    check(is(p.at(108, 108), 255, 0, 0) && is(p.at(208, 108), 90, 90, 90) && std::equal(written.begin(), written.end(), rt::g_mem + kAt),
+          "a texture written after a copy made late: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(208, 108)));
+    // Every frame slot still waiting: the copy begins a frame, so the game waits in it, and goes on only after.
+    gx::hold_render_thread(true);
+    for (unsigned i = 0; i < 2; ++i) {
+        gx::sink().copy_display(plain(), kXfb, true);
+        gx::sink().show_display(kXfb, false);
+    }
+    std::atomic<bool> let_go{false};
+    std::thread later([&let_go] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        let_go = true;
+        gx::hold_render_thread(false);
+    });
+    copy_texture(plain(), kAt, 0, 0, 16, 16, gx::kTexRgba8);
+    const bool waited = let_go;
+    std::memset(rt::g_mem + kAt, 0xA5, kBytes);
+    later.join();
+    finish(), finish();
+    check(waited && holds(0xA5), "what the game wrote after a copy that waited for a frame stays");
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -1144,7 +1197,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), given_back(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), copied_late(), given_back(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         // (The device after the first loss is taken as one without logic ops, the one after the second as it is.)
         set_env("QILIN_TEST_NO_LOGIC_OPS", scale == 1 ? "1" : "0");
