@@ -670,9 +670,11 @@ VkResult place_image(Image& im, const VkMemoryRequirements& req, uint32_t type, 
     return VK_SUCCESS;
 }
 
+std::atomic<size_t> g_images{0};  // those there are (images_held)
+
 void free_image(Image& im) {
     if (im.view) vkDestroyImageView(g.device, im.view, nullptr);
-    if (im.img) vkDestroyImage(g.device, im.img, nullptr);
+    if (im.img) vkDestroyImage(g.device, im.img, nullptr), g_images.fetch_sub(1, std::memory_order_relaxed);
     if (im.mem) vkFreeMemory(g.device, im.mem, nullptr);
     if (im.block) {
         const std::lock_guard hold(g_image_lock);
@@ -711,6 +713,7 @@ Image try_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage
     VkResult r = vkCreateImage(g.device, &ii, nullptr, &im.img);
     if (out_of_memory(r)) return Image{};
     vk_check(r, "vkCreateImage");
+    g_images.fetch_add(1, std::memory_order_relaxed);
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(g.device, im.img, &req);
     r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -5902,6 +5905,7 @@ bool init_vulkan(SDL_Window* window) {
 bool device_lost() { return g_lost.load(std::memory_order_acquire); }
 void lose_device() { g_lose = true; }
 size_t copies_held() { return g_copies.size(); }
+size_t images_held() { return g_images.load(std::memory_order_relaxed); }
 void composites_fail(bool on) { g_composites_fail = on, g_no_composites_until = 0; }
 bool has_logic_ops() { return g.logic_ops; }
 size_t copies_kept() {

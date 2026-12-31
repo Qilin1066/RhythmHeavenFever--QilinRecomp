@@ -1080,6 +1080,29 @@ void copied_oddly() {
     check(is(p.at(108, 108), 255, 0, 0) && is(p.at(208, 108), 200, 200, 0), "a copy through the uncached mirror: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(208, 108)));
 }
 
+// The system short of memory: a texture put together with copies goes with both its images, and is made again.
+void given_back() {
+    constexpr uint32_t kAt = kCopies + 0x350000;
+    std::array<C, 16> yellow{};
+    yellow.fill({200, 200, 0});
+    size_t held[3] = {};
+    for (size_t& n : held) {
+        for (uint32_t i = 0; i < 64; ++i) rgba8_tile(kAt + 64 * i, yellow);
+        quad(plain(), 0, 0, 32, 32, 0, {255, 0, 0});
+        gx::State s = plain();
+        s.tex_src[0] = 0, s.tex_src[1] = 0, s.tex_src[2] = 16, s.tex_src[3] = 16;
+        s.tex_dst_width = 32, s.tex_dst_height = 16, s.tex_dst_format = gx::kTexRgba8, s.tex_dst_stride = 0;
+        gx::sink().copy_texture(s, kAt, false);
+        paste(kAt, 32, 32, gx::kTexRgba8, 100, 100);
+        const Shown p = finish();
+        check(is(p.at(108, 108), 255, 0, 0) && is(p.at(124, 124), 200, 200, 0), "a texture with a copy in it, given back before: " + rgb(p.at(108, 108)) + " | " + rgb(p.at(124, 124)));
+        for (int frame = 0; frame < 4; ++frame) finish();
+        gx::low_memory(true);
+        n = gx::images_held();
+    }
+    check(held[1] == held[2], "textures given back leave no image behind: " + std::to_string(held[1]) + ", then " + std::to_string(held[2]));
+}
+
 void idle_copy() {
     constexpr uint32_t kUnchanged = kCopies + 0x10000, kChanged = kUnchanged + 0x1000;
     std::array<C, 16> initial{};
@@ -1121,7 +1144,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), given_back(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         // (The device after the first loss is taken as one without logic ops, the one after the second as it is.)
         set_env("QILIN_TEST_NO_LOGIC_OPS", scale == 1 ? "1" : "0");
