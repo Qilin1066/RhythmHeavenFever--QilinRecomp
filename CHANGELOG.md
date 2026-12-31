@@ -28,6 +28,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Android: back from another app, however short the time away, the game draws to the window's new surface at once, and gives textures it isn't using back when the phone runs short of memory.
 - Windows: the game no longer freezes for good under the open settings menu where a graphics driver has something to ask the window while the screen changes.
 - The log has the graphics driver's own reason for a lost device, where the driver gives one.
+- Music no longer stops when the computer or phone stands still for a moment (20 ms are enough) just as it starts: a file being loaded, a busy PC (#13).
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
 - The log says more, for your reports: about sound that falls short while the charger or the sound device changes (#13), and when a texture is read where a copy of the picture lies (#16).
 - At a volume under 100 % quiet sound is rounded to the nearest step. It was always cut off downwards, a slight distortion.
