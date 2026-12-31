@@ -958,10 +958,15 @@ namespace {
 // Up to v0.22.6 the defaults were 10 ms of sound queued in Windows' exclusive mode, written into the
 // file at the first start: v0.22.7's (55 ms, shared) reached new players only, and who had the game
 // kept the crackling they were for (#13). Exactly that pair, in a file from before `sound_defaults`,
-// is the old default, not a choice: it becomes today's, once. Any other value is the player's.
-bool renew_sound_defaults(Settings& s) {
+// is taken for the old default: it becomes today's, once. Any other value is the player's. (Who chose that
+// very pair looks the same in the file: so the player is told, and choosing it again holds. A file made
+// read-only is as its owner wants it: left alone.)
+bool renew_sound_defaults(const std::filesystem::path& path, Settings& s) {
     if (s.sound_defaults >= Settings::kSoundDefaults) return false;
     s.sound_defaults = Settings::kSoundDefaults;
+    std::error_code ec;
+    const auto mode = std::filesystem::status(path, ec).permissions();
+    if (!ec && mode != std::filesystem::perms::unknown && (mode & std::filesystem::perms::owner_write) == std::filesystem::perms::none) return false;
     const Settings usual;
     if (!s.exclusive_audio || s.audio_latency_ms != 10) return false;
     s.exclusive_audio = usual.exclusive_audio, s.audio_latency_ms = usual.audio_latency_ms;
@@ -992,7 +997,7 @@ std::optional<Settings> from_good_copy(const std::filesystem::path& path, const 
     std::istringstream in(qilin::settings_io::plain_text(good));
     s.sound_defaults = 0;
     if (!parse_settings(in, s, error, line)) return std::nullopt;
-    (void)renew_sound_defaults(s);
+    (void)renew_sound_defaults(path, s);
     return s;
 }
 // (Written only when it differs: once after each change of the settings.)
@@ -1089,10 +1094,14 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     std::vector<std::string> errors;
     std::istringstream in(qilin::settings_io::plain_text(text));
     parse_settings_keeping_going(in, s, errors);
-    const bool renewed = renew_sound_defaults(s);
-    if (renewed)
+    const bool renewed = renew_sound_defaults(path, s);
+    if (renewed) {
+#if defined(_WIN32)  // (elsewhere there is no exclusive mode, and 10 ms is today's too: nothing to hear)
+        if (problems) problems->push_back("The sound is now shared, 55 ms: it crackles far less than exclusive, 10 ms, the usual until now. The Display page has both.");
+#endif
         std::fprintf(stderr, "qilin_run: settings: the sound was at the defaults of v0.22.6 and before (exclusive, 10 ms): it is at today's (%s, %u ms)\n",
                      s.exclusive_audio ? "exclusive" : "shared", s.audio_latency_ms);
+    }
     if (errors.empty()) {
         if (renewed) (void)save_settings_file(path, s);
         else keep_good_copy(path, text);  // (written only after an edit by hand: a save keeps its own)

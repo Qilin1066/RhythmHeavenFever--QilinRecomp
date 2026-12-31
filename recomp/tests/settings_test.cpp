@@ -249,6 +249,27 @@ void old_sound_defaults() {
     check(qilin::rt::save_settings_file(file, s), "the player chooses them again");
     s = qilin::rt::load_settings_file(file);
     check(s.audio_latency_ms == 10 && s.exclusive_audio, "chosen since, they stay");
+    // Who had chosen that pair is told, once.
+    std::vector<std::string> told;
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << "[audio]\nlatency_ms = 10\nexclusive = true\n";
+    (void)qilin::rt::load_settings_file(file, &told);
+#if defined(_WIN32)
+    check(told.size() == 1, "the player is told of the new sound");
+#endif
+    told.clear();
+    (void)qilin::rt::load_settings_file(file, &told);
+    check(told.empty(), "and only once");
+    // A file made read-only is its owner's word.
+    const std::string locked = "[audio]\nlatency_ms = 10\nexclusive = true\n";
+    std::ofstream(file, std::ios::binary | std::ios::trunc) << locked;
+    fs::permissions(file, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+    s = qilin::rt::load_settings_file(file);
+    check(s.audio_latency_ms == 10 && s.exclusive_audio, "a read-only file's sound stays");
+    {
+        std::ifstream in(file, std::ios::binary);
+        check(std::string(std::istreambuf_iterator<char>(in), {}) == locked, "and the file as it was");
+    }
+    fs::permissions(file, fs::perms::owner_write, fs::perm_options::add);
     s = load("[audio]\nlatency_ms = 25\nexclusive = true\n");
     check(s.audio_latency_ms == 25 && s.exclusive_audio, "a latency the player set stays");
     s = load("[audio]\nlatency_ms = 10\nexclusive = false\n");
