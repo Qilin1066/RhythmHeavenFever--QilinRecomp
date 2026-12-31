@@ -1422,6 +1422,78 @@ void test_cfg_table_bounds() {
         CHECK(r.ok && r.code.contains("case 0x80003284u: goto ") && r.code.contains("default: break; }") &&
               r.code.contains("rt::call(c, ctr, 0x80003278u); return;"));
     }
+    // What looks like such a table and isn't, or not all of it. A function that calls through a table of
+    // functions, and three behind it, the last of which the table points into the middle of. 0: data
+    // elsewhere points at the second as well: it stays a function, and so does what follows it. 1: the second
+    // sets up a stack frame: none is a case. 2: the word into the middle leads to what isn't code: none is.
+    for (const int way : {0, 1, 2}) {
+        using P = Program;
+        constexpr uint32_t blr = 0x4E800020u;
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, 0x3C808000u);  // lis r4,0x8000
+        p.word(0x80003264, 0x7C031A14);   // add r0,r3,r3
+        p.word(0x80003268, 0x38845040u);  // addi r4,r4,0x5040
+        p.word(0x8000326C, 0x7C000214u);  // add r0,r0,r0
+        p.word(0x80003270, 0x7C04002Eu);  // lwzx r0,r4,r0
+        p.word(0x80003274, 0x7C0903A6);   // mtctr r0
+        p.word(0x80003278, 0x4E800420);   // bctr
+        p.word(0x8000327C, P::li(3, 0));
+        p.word(0x80003280, blr);
+        p.word(0x80003284, way == 1 ? 0x9421FFF0u : P::li(3, 1));  // stwu r1,-16(r1)
+        p.word(0x80003288, blr);
+        p.word(0x8000328C, P::li(3, 2));
+        p.word(0x80003290, P::li(4, 2));
+        p.word(0x80003294, way == 2 ? 0x00000001u : blr);
+        p.word(0x80005040, 0x8000327C);
+        p.word(0x80005044, 0x80003284);
+        p.word(0x80005048, 0x80003290);
+        if (way == 0) p.word(0x80005060, 0x80003284);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        CHECK(cfg_function(cfg, 0x80003284) != nullptr);
+        const Function* f = cfg_function(cfg, 0x80003260);
+        CHECK(f && f->bad.empty() && f->itails.size() == 1);
+        if (way != 0) CHECK(f && f->guesses.empty() && cfg_function(cfg, 0x8000327C) != nullptr);
+        if (f) CHECK(Lifter(cfg).lift(*f).ok);
+    }
+    // Two functions that only data points at, each with such a switch, and their tables one behind the other: to each its own.
+    {
+        using P = Program;
+        constexpr uint32_t blr = 0x4E800020u;
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003240);
+        p.word(0x80003240, blr);
+        for (const uint32_t at : {0x80003260u, 0x80003290u}) {
+            p.word(at, 0x3C808000u);
+            p.word(at + 0x04, 0x7C031A14);
+            p.word(at + 0x08, at == 0x80003260u ? 0x38845040u : 0x38845048u);
+            p.word(at + 0x0C, 0x7C000214u);
+            p.word(at + 0x10, 0x7C04002Eu);
+            p.word(at + 0x14, 0x7C0903A6);
+            p.word(at + 0x18, 0x4E800420);
+            p.word(at + 0x1C, P::li(5, 7));
+            p.word(at + 0x20, P::li(3, 1));
+            p.word(at + 0x24, blr);
+        }
+        p.word(0x80005040, 0x8000327C);
+        p.word(0x80005044, 0x80003280);
+        p.word(0x80005048, 0x800032AC);
+        p.word(0x8000504C, 0x800032B0);
+        p.word(0x80005060, 0x80003260);
+        p.word(0x80005068, 0x80003290);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function *a = cfg_function(cfg, 0x80003260), *b = cfg_function(cfg, 0x80003290);
+        CHECK(a && a->guesses.size() == 1 && a->guesses[0].targets == (std::vector<uint32_t>{0x8000327C, 0x80003280}));
+        CHECK(b && b->guesses.size() == 1 && b->guesses[0].targets == (std::vector<uint32_t>{0x800032AC, 0x800032B0}));
+    }
     // A loop around a switch whose table's upper half was set before it, in a register that held another address
     // until then: found, unless a path that skips the lis comes to the loop too.
     for (const bool skipped : {false, true}) {

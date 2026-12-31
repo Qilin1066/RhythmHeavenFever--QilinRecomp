@@ -783,8 +783,12 @@ void Cfg::seed_gaps() {
 // least to a place that is no function's start, are a switch's cases. (A table of functions has no such
 // word: every pointer in data to a place where a function may start has made one.) They go to the function
 // before them that has a jump through an indexed load and no table for it. Its cases are lifted into it; a
-// value that is none of them stays the indirect call it was, so nothing is lost where an entry is missed,
-// and a wrong guess adds code nothing jumps to.
+// value that is none of them stays the indirect call it was, so nothing is lost where an entry is missed.
+// A table of functions can still look like one, where a function in it was refused as a start: taken for
+// cases, its functions would be no starts any more, and a call of one from elsewhere would end the game. So
+// a word that points at a stack frame's set-up makes its whole run a table of functions; what data outside
+// the runs points at stays a function, and no case lies past it; and cases that lead their function into
+// what isn't code, or into the middle of another function, are none.
 // `entries` holds the addresses of the table's words here, `targets` what they point to.
 bool Cfg::guess_tables() {
     const auto weak = [](Origin o) { return o == Origin::DataPtr || o == Origin::Gap; };
@@ -803,16 +807,19 @@ bool Cfg::guess_tables() {
         if (!weak(o)) strong.push_back(a);
     struct Run {
         std::vector<uint32_t> entries, targets;
+        bool functions = false;
     };
     std::vector<Run> runs;
-    std::set<uint32_t> cases;
+    std::set<uint32_t> cases, entries;
+    std::vector<std::pair<uint32_t, uint32_t>> pointers;  // data's words that point at a weak start: (where, at what)
     for (const DolSection& s : dol_.sections) {
         if (s.text) continue;
         Run run;
         uint32_t stretch = 0;
         const auto finish = [&] {
-            if (run.targets.size() >= 2 && std::ranges::any_of(run.targets, [&](uint32_t v) { return !starts_.contains(v); })) {
+            if (!run.functions && run.targets.size() >= 2 && std::ranges::any_of(run.targets, [&](uint32_t v) { return !starts_.contains(v); })) {
                 cases.insert(run.targets.begin(), run.targets.end());
+                entries.insert(run.entries.begin(), run.entries.end());
                 runs.push_back(std::move(run));
             }
             run = {};
@@ -821,57 +828,84 @@ bool Cfg::guess_tables() {
             const uint32_t v = dol_.u32(a);
             const auto after = std::ranges::upper_bound(strong, v);
             const auto table = std::ranges::upper_bound(known, std::pair{a, UINT32_MAX});
-            if (!in_text(v) || !insn(v).valid() || after == strong.begin() || *std::prev(after) == v ||
-                (table != known.begin() && a < std::prev(table)->second)) {
+            const bool read = table != known.begin() && a < std::prev(table)->second;
+            if (const auto at = starts_.find(v); !read && at != starts_.end() && weak(at->second)) pointers.emplace_back(a, v);
+            if (!in_text(v) || !insn(v).valid() || after == strong.begin() || *std::prev(after) == v || read) {
                 finish();
                 continue;
             }
             if (*std::prev(after) != stretch) finish();
             stretch = *std::prev(after);
             run.entries.push_back(a), run.targets.push_back(v);
+            run.functions |= sets_up_frame(v) && clean_boundary(v);
         }
         finish();
     }
+    std::set<uint32_t> functions;  // weak starts that data outside the runs points at
+    for (const auto& [a, v] : pointers)
+        if (!entries.contains(a)) functions.insert(v);
     std::map<uint32_t, JumpTable> found;  // by function
-    for (const Run& run : runs) {
-        const uint32_t first = std::ranges::min(run.targets);
-        const uint32_t stretch = *std::prev(std::ranges::upper_bound(strong, first));
-        auto owner = owners.lower_bound(first);
-        // (A case that data made a start of isn't the function whose switch this is.)
-        while (owner != owners.begin() && (--owner)->first > stretch && cases.contains(owner->first)) {
+    for (const Run& run : runs)
+        for (size_t i = 0; i < run.targets.size(); ++i) {
+            // (Each word by itself: the tables of two functions lie one behind the other.)
+            const uint32_t target = run.targets[i];
+            const uint32_t stretch = *std::prev(std::ranges::upper_bound(strong, target));
+            auto owner = owners.lower_bound(target);
+            // (A case that data made a start of isn't the function whose switch this is.)
+            while (owner != owners.begin() && (--owner)->first > stretch && cases.contains(owner->first) && !functions.contains(owner->first)) {
+            }
+            if (owner == owners.end() || owner->first >= target || owner->first < stretch) continue;
+            if (cases.contains(owner->first) && !functions.contains(owner->first)) continue;
+            if (const auto next = functions.upper_bound(owner->first); next != functions.end() && *next <= target) continue;
+            JumpTable& t = found[owner->first];
+            if (!t.table) t.table = run.entries[i];
+            t.entries.push_back(run.entries[i]), t.targets.push_back(target);
         }
-        if (owner == owners.end() || owner->first >= first || owner->first < stretch || cases.contains(owner->first)) continue;
-        JumpTable& t = found[owner->first];
-        if (!t.table) t.table = run.entries.front();
-        t.entries.insert(t.entries.end(), run.entries.begin(), run.entries.end());
-        t.targets.insert(t.targets.end(), run.targets.begin(), run.targets.end());
-    }
     bool changed = false;
     for (const auto& [start, jumps] : owners) {
         const auto t = found.find(start);
-        if (t == found.end()) {
-            for (const uint32_t at : jumps)
-                if (!guessed_.contains(at)) unread_.push_back(at);
-            continue;
-        }
+        std::vector<std::pair<uint32_t, std::optional<JumpTable>>> before;
+        bool more = false;
         uint32_t last = 0;
-        for (const uint32_t at : jumps) {
-            JumpTable& g = guessed_[at];
-            const size_t before = g.targets.size();
-            if (!g.table) g.table = t->second.table;
-            g.at = at;
-            g.entries.insert(g.entries.end(), t->second.entries.begin(), t->second.entries.end());
-            g.targets.insert(g.targets.end(), t->second.targets.begin(), t->second.targets.end());
-            for (std::vector<uint32_t>* v : {&g.entries, &g.targets}) {
-                std::ranges::sort(*v);
-                v->erase(std::ranges::unique(*v).begin(), v->end());
+        if (t != found.end() && starts_.contains(start))  // (else a case of the one before, by now)
+            for (const uint32_t at : jumps) {
+                const auto had = guessed_.find(at);
+                before.emplace_back(at, had == guessed_.end() ? std::nullopt : std::optional(had->second));
+                JumpTable& g = guessed_[at];
+                const size_t count = g.targets.size();
+                if (!g.table) g.table = t->second.table;
+                g.at = at;
+                g.entries.insert(g.entries.end(), t->second.entries.begin(), t->second.entries.end());
+                g.targets.insert(g.targets.end(), t->second.targets.begin(), t->second.targets.end());
+                for (std::vector<uint32_t>* v : {&g.entries, &g.targets}) {
+                    std::ranges::sort(*v);
+                    v->erase(std::ranges::unique(*v).begin(), v->end());
+                }
+                more |= g.targets.size() != count;
+                last = std::max(last, g.targets.back());
             }
-            changed |= g.targets.size() != before;
-            last = g.targets.back();
+        if (more) {
+            // Functions are contiguous: what only a pointer or a gap made a start of, up to the last case, is this
+            // function's code.
+            std::vector<std::pair<uint32_t, Origin>> inside;
+            for (auto s = starts_.upper_bound(start); s != starts_.end() && s->first <= last;) {
+                if (weak(s->second)) inside.emplace_back(*s), s = starts_.erase(s);
+                else ++s;
+            }
+            const Function& was = funcs_.at(start);
+            const Function now = explore(start, bound_of(start)).f;
+            if (now.bad.size() <= was.bad.size() && now.escapes.size() <= was.escapes.size()) {
+                changed = true;
+            } else {
+                starts_.insert(inside.begin(), inside.end());
+                for (auto& [at, had] : before) {
+                    if (had) guessed_[at] = *std::move(had);
+                    else guessed_.erase(at);
+                }
+            }
         }
-        // Functions are contiguous: what only a pointer or a gap made a start of, up to the last case, is this
-        // function's code.
-        std::erase_if(starts_, [&](const auto& s) { return s.first > start && s.first <= last && weak(s.second); });
+        for (const uint32_t at : jumps)
+            if (!guessed_.contains(at)) unread_.push_back(at);
     }
     return changed;
 }
