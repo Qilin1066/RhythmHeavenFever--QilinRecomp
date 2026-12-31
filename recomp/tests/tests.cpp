@@ -1378,6 +1378,50 @@ void test_cfg_table_bounds() {
         CHECK(f && (way != 0 ? f->jtabs.empty() : f->jtabs.size() == 1 && f->jtabs[0].proven &&
             f->jtabs[0].entries == (std::vector<uint32_t>{0x80003298, 0x800032A0})));
     }
+    // The net under all of them: a switch whose shape nothing above knows is found by its table's
+    // entries, however the code comes to it: 0 the index doubled twice, 1 the base handed in by the caller, 2 the
+    // word loaded after an add. 3: a table of functions stays a tail call.
+    for (const int way : {0, 1, 2, 3}) {
+        const bool functions = way == 3;
+        using P = Program;
+        constexpr uint32_t blr = 0x4E800020u, kNopWord = 0x60000000u;
+        Program p;
+        put_be32(p.bytes, 0xE0, 0x80003260);
+        p.word(0x80003260, way == 1 ? kNopWord : 0x3C808000u);  // lis r4,0x8000
+        p.word(0x80003264, 0x7C031A14);  // add r0,r3,r3
+        p.word(0x80003268, way == 1 ? kNopWord : 0x38845040u);  // addi r4,r4,0x5040
+        p.word(0x8000326C, way == 2 ? 0x7CA40214u : 0x7C000214u);  // add r0,r0,r0 (or add r5,r4,r0)
+        p.word(0x80003270, way == 2 ? 0x80050000u : 0x7C04002Eu);  // lwzx r0,r4,r0 (or lwz r0,0(r5))
+        p.word(0x80003274, 0x7C0903A6);  // mtctr r0
+        p.word(0x80003278, 0x4E800420);  // bctr
+        p.word(0x8000327C, P::li(3, 0));
+        p.word(0x80003280, functions ? blr : P::li(5, 7));
+        p.word(0x80003284, P::li(3, 1));  // the second case, which the first runs into
+        p.word(0x80003288, blr);
+        p.word(0x8000328C, P::li(3, 2));
+        p.word(0x80003290, blr);
+        p.word(0x80005040, 0x8000327C);
+        p.word(0x80005044, 0x80003284);
+        p.word(0x80005048, 0x8000328C);
+        const auto dol = Dol::parse(p.bytes);
+        CHECK(dol.has_value());
+        if (!dol) return;
+        Cfg cfg(*dol);
+        cfg.run();
+        const Function* f = cfg_function(cfg, 0x80003260);
+        const std::vector<uint32_t> cases{0x8000327C, 0x80003284, 0x8000328C};
+        if (functions) {
+            CHECK(f && f->guesses.empty() && f->itails.size() == 1 && cfg.unread_jumps() == (std::vector<uint32_t>{0x80003278}));
+            for (const uint32_t a : cases) CHECK(cfg_function(cfg, a) != nullptr);
+            continue;
+        }
+        CHECK(f && f->guesses.size() == 1 && f->guesses[0].targets == cases && f->end == 0x80003294);
+        for (const uint32_t a : cases) CHECK(cfg_function(cfg, a) == nullptr);
+        if (!f) return;
+        const LiftResult r = Lifter(cfg).lift(*f);
+        CHECK(r.ok && r.code.contains("case 0x80003284u: goto ") && r.code.contains("default: break; }") &&
+              r.code.contains("rt::call(c, ctr, 0x80003278u); return;"));
+    }
     // A loop around a switch whose table's upper half was set before it, in a register that held another address
     // until then: found, unless a path that skips the lis comes to the loop too.
     for (const bool skipped : {false, true}) {

@@ -83,6 +83,7 @@ private:
     // go on to the next one. For the register dataflow in run().
     std::vector<uint32_t> jumps_;
     bool stops_ = false;
+    std::string then_;  // what follows the instruction's text as a step of its own, which can't go on (empty: nothing)
 };
 
 std::string Emitter::ea_d(const Insn& in) const {
@@ -523,6 +524,19 @@ void Emitter::instruction(uint32_t pc, const Insn& in) {
             break;
         }
         const std::string go = std::format("@OUT@ rt::call(c, ctr, {}); return;", hex(pc));
+        const auto guess = std::ranges::find(f_.guesses, pc, &JumpTable::at);
+        if (guess != f_.guesses.end() && cond.empty() && !guess->targets.empty()) {
+            // A switch known only by its table's entries: the cases found, or else the call.
+            std::string sw = "switch (ctr) {";
+            for (uint32_t t : guess->targets) {
+                sw += std::format(" case {}: goto {};", hex(t), label(t));
+                targets_.insert(t);
+                jumps_.push_back(t);
+            }
+            line(sw + " default: break; }");
+            then_ = "    " + go + "\n";
+            break;
+        }
         line(cond.empty() ? go : std::format("if ({}) {{ {} }}", cond, go));
         stops_ = cond.empty();
         break;
@@ -900,6 +914,7 @@ LiftResult Emitter::run(const char* native_memory) {
         body_.clear();
         jumps_.clear();
         stops_ = false;
+        then_.clear();
         try {
             if (!in.valid()) throw Unsupported{"invalid instruction"};
             instruction(pc, in);
@@ -914,6 +929,7 @@ LiftResult Emitter::run(const char* native_memory) {
             return r;
         }
         nodes.push_back({pc, std::move(body_), jumps_, stops_});
+        if (!then_.empty()) nodes.push_back({0, std::move(then_), {}, true});
     }
     // Execution that runs on into the next function.
     if (!nodes.empty() && !nodes.back().stops) {

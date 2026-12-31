@@ -70,6 +70,7 @@ struct Function {
     std::vector<uint32_t> icalls;      // bctrl/blrl: indirect calls
     std::vector<uint32_t> itails;      // bctr not resolved as a jump table: indirect tail calls
     std::vector<JumpTable> jtabs;
+    std::vector<JumpTable> guesses;    // of itails: a switch known only by its table's entries (Cfg::guess_tables); may miss some
     std::vector<uint32_t> bad;         // reached an invalid word, or left the text section
     std::vector<uint32_t> escapes;     // branch targets outside the function that aren't clean boundaries
     std::vector<uint32_t> imm_ptrs;    // lis/addi pairs pointing into text
@@ -108,6 +109,8 @@ public:
     const std::map<uint32_t, Function>& functions() const { return funcs_; }
     const std::vector<Suspect>& suspects() const { return suspects_; }
     const std::vector<uint32_t>& rejected() const { return rejected_; }
+    const std::vector<uint32_t>& unread_jumps() const { return unread_; }
+    const std::map<uint32_t, JumpTable>& guessed_switches() const { return guessed_; }
     std::vector<Coverage> coverage() const;
     std::string summary() const;
     std::string to_json() const;
@@ -135,6 +138,8 @@ private:
     void add_start(uint32_t a, Origin o);
     void seed_data_pointers();
     void seed_gaps();
+    bool guess_tables();  // returns true if a switch was found
+    bool indexed_jump(uint32_t start, uint32_t at) const;
     void validate();
     std::vector<bool> owned_words() const;
 
@@ -146,6 +151,8 @@ private:
     std::map<uint32_t, Origin> starts_;    // every known function start
     std::map<uint32_t, Function> funcs_;
     std::set<uint32_t> not_calls_;         // `bl` to the next instruction: reads the PC, isn't a call
+    std::map<uint32_t, JumpTable> guessed_;  // by the bctr's address (guess_tables)
+    std::vector<uint32_t> unread_;         // indexed jumps with no table found: a tail call through a table of functions, or a switch missed
     std::vector<Suspect> suspects_;
     std::vector<uint32_t> rejected_;
     std::set<uint32_t> dropped_;           // rejected starts, never re-seeded

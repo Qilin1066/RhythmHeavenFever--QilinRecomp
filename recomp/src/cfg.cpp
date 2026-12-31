@@ -604,6 +604,15 @@ Cfg::Explored Cfg::explore(uint32_t start, uint32_t bound) const {
                         f.jtabs.push_back(std::move(t));
                     } else {
                         f.itails.push_back(a);
+                        if (const auto g = guessed_.find(a); g != guessed_.end()) {
+                            JumpTable cases = g->second;
+                            std::erase_if(cases.targets, [&](uint32_t target) { return target <= start || target >= bound; });
+                            for (uint32_t target : cases.targets) {
+                                f.leaders.insert(target);
+                                work.push_back(target);
+                            }
+                            f.guesses.push_back(std::move(cases));
+                        }
                     }
                     next = false;
                 } else {
@@ -712,6 +721,8 @@ void Cfg::seed_data_pointers() {
     std::vector<std::pair<uint32_t, uint32_t>> tables;
     for (const auto& [start, f] : funcs_)
         for (const JumpTable& t : f.jtabs) tables.emplace_back(t.table, t.end());
+    for (const auto& [at, t] : guessed_)
+        for (const uint32_t a : t.entries) tables.emplace_back(a, a + 4);
     for (const DolSection* sec : text_)
         for (uint32_t a = sec->address; a < sec->end(); a += 4) {
             const Insn in = insn(a);
@@ -764,6 +775,128 @@ void Cfg::seed_gaps() {
     }
 }
 
+// The net under resolve_table: a switch whose code has a shape it doesn't know was lifted as a tail
+// call to a function pointer, and the game ended at the first case that isn't a function (medals on the
+// PAL disc's game selection, issue #15). Here, once every function is known, the tables are looked for in
+// the data and not in the code, so that it doesn't matter how the code comes to one: two words or more in
+// a row that point into the same stretch of code (between two starts that code vouches for), one of them at
+// least to a place that is no function's start, are a switch's cases. (A table of functions has no such
+// word: every pointer in data to a place where a function may start has made one.) They go to the function
+// before them that has a jump through an indexed load and no table for it. Its cases are lifted into it; a
+// value that is none of them stays the indirect call it was, so nothing is lost where an entry is missed,
+// and a wrong guess adds code nothing jumps to.
+// `entries` holds the addresses of the table's words here, `targets` what they point to.
+bool Cfg::guess_tables() {
+    const auto weak = [](Origin o) { return o == Origin::DataPtr || o == Origin::Gap; };
+    unread_.clear();
+    std::map<uint32_t, std::vector<uint32_t>> owners;  // a function's start: its jumps
+    std::vector<std::pair<uint32_t, uint32_t>> known;
+    for (const auto& [start, f] : funcs_) {
+        for (const JumpTable& t : f.jtabs) known.emplace_back(t.table, t.end());
+        for (const uint32_t at : f.itails)
+            if (indexed_jump(start, at)) owners[start].push_back(at);
+    }
+    if (owners.empty()) return false;
+    std::ranges::sort(known);
+    std::vector<uint32_t> strong;
+    for (const auto& [a, o] : starts_)
+        if (!weak(o)) strong.push_back(a);
+    struct Run {
+        std::vector<uint32_t> entries, targets;
+    };
+    std::vector<Run> runs;
+    std::set<uint32_t> cases;
+    for (const DolSection& s : dol_.sections) {
+        if (s.text) continue;
+        Run run;
+        uint32_t stretch = 0;
+        const auto finish = [&] {
+            if (run.targets.size() >= 2 && std::ranges::any_of(run.targets, [&](uint32_t v) { return !starts_.contains(v); })) {
+                cases.insert(run.targets.begin(), run.targets.end());
+                runs.push_back(std::move(run));
+            }
+            run = {};
+        };
+        for (uint32_t a = (s.address + 3) & ~3u; a + 4 <= s.end(); a += 4) {
+            const uint32_t v = dol_.u32(a);
+            const auto after = std::ranges::upper_bound(strong, v);
+            const auto table = std::ranges::upper_bound(known, std::pair{a, UINT32_MAX});
+            if (!in_text(v) || !insn(v).valid() || after == strong.begin() || *std::prev(after) == v ||
+                (table != known.begin() && a < std::prev(table)->second)) {
+                finish();
+                continue;
+            }
+            if (*std::prev(after) != stretch) finish();
+            stretch = *std::prev(after);
+            run.entries.push_back(a), run.targets.push_back(v);
+        }
+        finish();
+    }
+    std::map<uint32_t, JumpTable> found;  // by function
+    for (const Run& run : runs) {
+        const uint32_t first = std::ranges::min(run.targets);
+        const uint32_t stretch = *std::prev(std::ranges::upper_bound(strong, first));
+        auto owner = owners.lower_bound(first);
+        // (A case that data made a start of isn't the function whose switch this is.)
+        while (owner != owners.begin() && (--owner)->first > stretch && cases.contains(owner->first)) {
+        }
+        if (owner == owners.end() || owner->first >= first || owner->first < stretch || cases.contains(owner->first)) continue;
+        JumpTable& t = found[owner->first];
+        if (!t.table) t.table = run.entries.front();
+        t.entries.insert(t.entries.end(), run.entries.begin(), run.entries.end());
+        t.targets.insert(t.targets.end(), run.targets.begin(), run.targets.end());
+    }
+    bool changed = false;
+    for (const auto& [start, jumps] : owners) {
+        const auto t = found.find(start);
+        if (t == found.end()) {
+            for (const uint32_t at : jumps)
+                if (!guessed_.contains(at)) unread_.push_back(at);
+            continue;
+        }
+        uint32_t last = 0;
+        for (const uint32_t at : jumps) {
+            JumpTable& g = guessed_[at];
+            const size_t before = g.targets.size();
+            if (!g.table) g.table = t->second.table;
+            g.at = at;
+            g.entries.insert(g.entries.end(), t->second.entries.begin(), t->second.entries.end());
+            g.targets.insert(g.targets.end(), t->second.targets.begin(), t->second.targets.end());
+            for (std::vector<uint32_t>* v : {&g.entries, &g.targets}) {
+                std::ranges::sort(*v);
+                v->erase(std::ranges::unique(*v).begin(), v->end());
+            }
+            changed |= g.targets.size() != before;
+            last = g.targets.back();
+        }
+        // Functions are contiguous: what only a pointer or a gap made a start of, up to the last case, is this
+        // function's code.
+        std::erase_if(starts_, [&](const auto& s) { return s.first > start && s.first <= last && weak(s.second); });
+    }
+    return changed;
+}
+
+// Whether the bctr at `at` jumps to an address read by an index: a table's word (lwzx, or add and lwz).
+bool Cfg::indexed_jump(uint32_t start, uint32_t at) const {
+    if (!branch_always(insn(at).rd())) return false;
+    enum { ToCtr, Load, Sum } want = ToCtr;
+    unsigned r = 0;
+    for (uint32_t p = at; p > start && at - p < 128;) {
+        p -= 4;
+        const Insn in = insn(p);
+        if (!in.valid()) return false;
+        if (want == ToCtr) {
+            if (in.op == Op::mtspr && in.spr() == kCtr) r = in.rd(), want = Load;
+        } else if (writes_gpr(in, r, not_calls_.contains(p))) {
+            if (want == Sum) return in.op == Op::add;
+            if (in.op == Op::lwzx) return true;
+            if (in.op != Op::lwz) return false;
+            r = in.ra(), want = Sum;
+        }
+    }
+    return false;
+}
+
 void Cfg::validate() {
     for (;;) {
         std::vector<uint32_t> drop;
@@ -813,7 +946,10 @@ void Cfg::run() {
         seed_gaps();
         while (explore_all()) {
         }
-        if (starts_.size() == before) break;
+        if (starts_.size() != before) continue;
+        if (!guess_tables()) break;
+        while (explore_all()) {
+        }
     }
     validate();
 }
@@ -893,6 +1029,8 @@ std::string Cfg::summary() const {
     s += std::format("{} reachable instructions; {} jump tables ({} proven, {} heuristic); "
                      "{} indirect calls; {} indirect tail calls; {} tail calls; {} fall into the next function\n",
                      insns, proven + heuristic, proven, heuristic, icalls, itails, tails, falls);
+    if (!guessed_.empty()) s += std::format("{} switches known only by their tables' entries\n", guessed_.size());
+    if (!unread_.empty()) s += std::format("{} indexed jumps without a switch's table\n", unread_.size());
     s += std::format("{} suspects, {} rejected starts\n", suspects_.size(), rejected_.size());
     for (const Coverage& c : coverage()) {
         const uint64_t words = c.code + c.padding + c.dead + c.unknown;

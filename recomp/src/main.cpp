@@ -635,6 +635,10 @@ int cmd_lift(const Args& a) {
 
     std::string report = std::format("{} functions lifted, {} not lifted, {} outside the range\n", lifted, failed, skipped);
     if (a.runtime) report += std::format("{:6} replaced or dropped: native code, through the runtime's registry\n", native);
+    // For a report of a game that ended at "isn't the start of a function": what the switches' reader was unsure of.
+    for (const auto& [at, t] : cfg.guessed_switches())
+        report += std::format("switch at {:08X} known only by its table's {} entries (from {:08X})\n", at, t.entries.size(), t.table);
+    for (const uint32_t at : cfg.unread_jumps()) report += std::format("indexed jump at {:08X} without a switch's table: a call\n", at);
     for (const auto& [why, fns] : failures) {
         if (why.starts_with("  ")) continue;
         report += std::format("{:6} {}\n", fns.size(), why);
