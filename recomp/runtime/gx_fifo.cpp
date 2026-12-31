@@ -123,19 +123,19 @@ void begin(uint8_t primitive, uint8_t vtxfmt, uint16_t count, uint32_t pc) {
                      g_stream.draw.count);
         throw Stop{Stop::Unsupported, pc, g_stream.draw.count};
     }
+    if (g_rec.on) {  // into the list: the draw command (primitive | format), then the count
+        // The vertex bytes follow as they are stored (append). How large a vertex is, is the layout's
+        // of the time the list is called: the Mii library records its lists before it sets one.
+        record8(primitive | vtxfmt);
+        record8(count >> 8), record8(count & 0xFF);
+        return;
+    }
     Draw& d = g_stream.draw;
     d.primitive = primitive, d.vtxfmt = vtxfmt, d.count = count;
     d.vertex_size = vertex_size(state(), vtxfmt);
     d.vertices.clear();
     g_stream.expected = d.vertex_size * count;
-    if (g_rec.on) {  // the draw command: primitive | format, then the count
-        record8(primitive | vtxfmt);
-        record8(count >> 8), record8(count & 0xFF);
-    }
-    if (g_stream.expected == 0) {
-        if (!g_rec.on) finish(d);
-        return;
-    }
+    if (g_stream.expected == 0) return finish(d);
     d.vertices.resize(g_stream.expected);  // written in place as the stores arrive (append)
     g_stream.filled = 0;
     g_stream.open = true;
@@ -147,6 +147,10 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
     // a pointer through it, stmw, stswi and stfd's second word all land there. Anywhere else, a lifted
     // store the analysis put on the pipe went somewhere it can't follow.
     if ((ea & ~31u) != kWgp) throw Stop{Stop::Memory, store_pc(), ea};
+    if (g_rec.on) {  // into the list, as the bytes arrive (big-endian, as the pipe writes them)
+        for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i));
+        return;
+    }
     if (!g_stream.open) {
         std::fprintf(stderr, "qilin_run: GX: FIFO data outside a draw (%u bytes, %08X)\n", bytes, v);
         throw Stop{Stop::Unsupported, store_pc(), v};
@@ -163,16 +167,11 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
     uint8_t* out = d.vertices.data() + at;
     for (unsigned i = 0; i < bytes; ++i) out[i] = static_cast<uint8_t>(v >> (8 * (bytes - 1 - i)));
     g_stream.filled = at + bytes;
-    if (g_rec.on)  // into the list, as the bytes arrive (big-endian, as the pipe writes them)
-        for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i));
     if (g_stream.filled == g_stream.expected) {
         g_stream.open = false;
-        if (g_rec.on) d.vertices.clear();
-        else {
-            // (Inside a lifted store: its registers aren't stored, so no interrupt is taken in the draw.)
-            const UnsyncedRegisters unsynced;
-            finish(d);
-        }
+        // (Inside a lifted store: its registers aren't stored, so no interrupt is taken in the draw.)
+        const UnsyncedRegisters unsynced;
+        finish(d);
     }
 }
 

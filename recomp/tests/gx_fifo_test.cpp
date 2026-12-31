@@ -270,6 +270,34 @@ int main() {
         }
         check(!stopped && fits == 32 && overflowed == 0, "a display list past its buffer gives 0 from GXEndDisplayList, one that fits its size");
         check(!gx::g_rec.on && !qilin::rt::g_native_guard, "recording ends with GXEndDisplayList after an overflow");
+        // Recorded before the layout is set, as the Mii library does: the bytes go in as they are stored, whatever a
+        // vertex holds at that time (here a position of 12 bytes, while the list has two or three indices each).
+        const gx::State before = gx::state();
+        gx::state().desc[gx::kPos] = gx::kDirect;
+        gx::state().fmt[0][gx::kPos].cnt = 1, gx::state().fmt[0][gx::kPos].type = 4;
+        stopped = false;
+        uint32_t length = 0;
+        try {
+            qilin::rt::Context dc;
+            dc.lr = 0x80004000u;
+            dc.r[3] = kDl, dc.r[4] = 64;
+            gx::qilin_native_GXBeginDisplayList(dc);
+            for (uint32_t draw = 0; draw < 2; ++draw) {
+                dc.r[3] = gx::kTriangleStrip, dc.r[4] = 0, dc.r[5] = 3;
+                gx::qilin_native_GXBegin(dc);
+                for (uint32_t i = 0; i < 3 * (2 + draw); ++i) qilin::rt::fifo_st8(0xCC008000u, 0x10 * (draw + 1) + i);
+            }
+            gx::qilin_native_GXEndDisplayList(dc);
+            length = dc.r[3];
+        } catch (const qilin::rt::Stop&) {
+            stopped = true;
+        }
+        const uint8_t want[] = {gx::kTriangleStrip, 0, 3, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+                                gx::kTriangleStrip, 0, 3, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0, 0};
+        bool same = true;
+        for (uint32_t i = 0; i < sizeof want; ++i) same = same && qilin::rt::ld8(kDl + i) == want[i];
+        check(!stopped && length == 32 && same, "a list recorded before its vertex layout is set holds the bytes as they were stored");
+        gx::state() = before;
     }
     // Register loads in a display list (BP, CP, XF and indexed XF) set the state the SDK's setters
     // would have; before, the first of them stopped the game.

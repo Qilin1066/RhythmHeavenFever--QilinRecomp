@@ -18,6 +18,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Copies of the picture that the game draws with again land where the console puts them: into a part of a texture (they were stretched over all of it), as a part or a smaller level of one (an old picture showed there).
 - A texture loaded again to a place where a copy of the picture was made shows. The copy stayed in its place.
 - A copy of nothing, or from outside the picture, to a texture or to the screen, no longer ends the game.
+- With Miis of your own in the game's data, it no longer ends as it starts: their models are recorded as the console does it.
 - Drawing with something missing no longer ends the game: a texture or a palette that isn't loaded or lies outside memory, an indirect stage that is off, vertices from outside memory, a display list cut short or with a register of no use here. The draw goes on, and the log says it once.
 - Phones, Macs and other graphics devices without logic operations draw them by blending. They ended the game.
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
