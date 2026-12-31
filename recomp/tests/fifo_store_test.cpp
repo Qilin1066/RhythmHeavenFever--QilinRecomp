@@ -30,8 +30,10 @@ void check(bool ok, const char* what) {
 
 struct Keeping : gx::Sink {
     std::vector<uint8_t> bytes;
-    unsigned draws = 0;
-    void draw(const gx::State&, const gx::Draw& d) override { ++draws, bytes = d.vertices; }
+    unsigned draws = 0, waits = 0;
+    bool waited_first = true;  // before_draw came before each draw
+    void draw(const gx::State&, const gx::Draw& d) override { ++draws, bytes = d.vertices, waited_first &= waits >= draws; }
+    void before_draw() override { ++waits; }
     void copy_display(const gx::State&, uint32_t, bool) override {}
     void copy_texture(const gx::State&, uint32_t, bool) override {}
 };
@@ -76,6 +78,9 @@ int main() {
                                        0x07, 0x08, 0xC1, 0xC2, 0xD1, 0xD2, 0xD3, 0xD4, 0xE1, 0xE2, 0xE3, 0xE4};
     check(sink.draws == 1 && sink.bytes == want,
           "byte-reversed, double, byte and word stores reach the draw in program order, as the pipe gathers them");
+    // The renderer waits for its frame at GXBegin, a call, where the game's interrupts can be taken: at the
+    // last vertex's store they can't, and the sound stood still for the wait (#13).
+    check(sink.waits == 1 && sink.waited_first, "the renderer may wait at GXBegin, before the draw's vertices");
 
     // A store past the gather block isn't the pipe's: it stops, naming the address.
     begin(2);

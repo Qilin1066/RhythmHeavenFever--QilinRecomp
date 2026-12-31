@@ -346,6 +346,10 @@ class Sink {
 public:
     virtual ~Sink() = default;
     virtual void draw(const State& s, const Draw& d) = 0;
+    // GXBegin, before the draw's vertices: whatever a new frame has to wait for is waited for here,
+    // where the game's interrupts can be taken (native.hpp's take_due_interrupts). The draw itself is
+    // completed by its last vertex's store, where they can't (UnsyncedRegisters).
+    virtual void before_draw() {}
     // GXCopyDisp: the embedded frame buffer to the external one at `xfb`.
     virtual void copy_display(const State& s, uint32_t xfb, bool clear) = 0;
     // VIFlush: the frame buffer VI was told to scan (VISetNextFrameBuffer's `xfb`) goes on

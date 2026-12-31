@@ -1947,39 +1947,45 @@ void r_clear(Owed& owed, const VkRect2D& rect, const VkClearValue& value) {
 
 // ---- the game's side of a frame ----
 void retire_idle_copies();
-void begin_frame() {
-    if (g.recording) return;
-    // The slot below is waited for with the game's interrupts still taken, a millisecond at a time:
+// The wait for the slot the next frame takes, with the interrupts taken where they can be: at GXBegin
+// (Renderer::before_draw), and in begin_frame for what begins a frame without one (a display list, a
+// copy). A frame is nearly always begun by a draw, and that by its last vertex's store, where none can
+// be taken: waited for only there, every wait held the game's sound for as long as it lasted.
+void wait_for_frame_slot() {
+    if (g.recording || bot::active()) return;
+    // The slot is waited for with the game's interrupts still taken, a millisecond at a time:
     // the audio DMA every 3 ms, the retrace, the alarms. Held for the whole wait (the frame before
     // still behind the display's vblank, a slow GPU), they came after it at once, and the game's
     // sound with them, in bursts as long as the wait: a refresh, a graphics card or a power source
     // that lengthened it ran a short sound queue dry (#13). With nothing to wait for nothing is taken
     // here, and the lockstep bot's frames keep their order. A handler that begins the frame (or ends
     // it) is followed: the slot is looked at again.
-    if (!bot::active()) {
-        publish();
-        const auto slot_free = [] {
-            if (g.recording || g.frame_number < kFrames) return true;
-            {
-                std::lock_guard l(g_rq.m);
-                if (g_rq.error) return true;  // (said by the wait below)
-                if (g_rq.frames_submitted < g.frame_number - kFrames + 1) return false;
-            }
-            return vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 0) != VK_TIMEOUT;
-        };
-        const auto step = [] {
-            std::unique_lock l(g_rq.m);
-            if (g_rq.frames_submitted < g.frame_number - kFrames + 1) {
-                const uint64_t frames = g.frame_number - kFrames + 1;
-                g_rq.done.wait_for(l, std::chrono::milliseconds(1), [frames] { return g_rq.error || g_rq.frames_submitted >= frames; });
-                return;
-            }
-            l.unlock();
-            (void)vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 1'000'000);
-        };
-        (void)wait_taking_interrupts(slot_free, [] { take_due_interrupts(); }, step, 1000);  // (then the waits below)
-        if (g.recording) return;
-    }
+    publish();
+    const auto slot_free = [] {
+        if (g.recording || g.frame_number < kFrames) return true;
+        {
+            std::lock_guard l(g_rq.m);
+            if (g_rq.error) return true;  // (said by begin_frame's wait)
+            if (g_rq.frames_submitted < g.frame_number - kFrames + 1) return false;
+        }
+        return vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 0) != VK_TIMEOUT;
+    };
+    const auto step = [] {
+        std::unique_lock l(g_rq.m);
+        if (g_rq.frames_submitted < g.frame_number - kFrames + 1) {
+            const uint64_t frames = g.frame_number - kFrames + 1;
+            g_rq.done.wait_for(l, std::chrono::milliseconds(1), [frames] { return g_rq.error || g_rq.frames_submitted >= frames; });
+            return;
+        }
+        l.unlock();
+        (void)vkWaitForFences(g.device, 1, &cur().fence, VK_TRUE, 1'000'000);
+    };
+    (void)wait_taking_interrupts(slot_free, [] { take_due_interrupts(); }, step, 1000);  // (then begin_frame's waits)
+}
+void begin_frame() {
+    if (g.recording) return;
+    wait_for_frame_slot();
+    if (g.recording) return;
     Frame& f = cur();
     const unsigned slot = g.frame;
     // This slot's last frame (kFrames ago) has been submitted, then done.
@@ -3305,6 +3311,9 @@ class Renderer final : public Sink {
 public:
     void draw(const State& s, const Draw& d) override {
         on_card([&] { draw_now(s, d); });
+    }
+    void before_draw() override {
+        if (!g.recording) on_card([] { wait_for_frame_slot(); });
     }
     void copy_display(const State& s, uint32_t xfb, bool clear) override {
         on_card([&] { copy_display_now(s, xfb, clear); });

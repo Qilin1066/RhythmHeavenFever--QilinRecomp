@@ -214,7 +214,9 @@ QILIN_NATIVE(GXBegin) {
         std::fprintf(stderr, "qilin_run: GX: GXBegin(%u, %u)\n", prim, vf);
         throw Stop{Stop::Unsupported, c.lr - 4, prim};
     }
-    begin(static_cast<uint8_t>(prim), static_cast<uint8_t>(vf), static_cast<uint16_t>(c.r[5]), c.lr - 4);
+    const auto count = static_cast<uint16_t>(c.r[5]);
+    if (!g_rec.on && !g_stream.open) sink().before_draw();  // (it may take interrupts, which put the registers back)
+    begin(static_cast<uint8_t>(prim), static_cast<uint8_t>(vf), count, c.lr - 4);
 }
 
 // GXBeginDisplayList(list, size): commands go to the list from here.
