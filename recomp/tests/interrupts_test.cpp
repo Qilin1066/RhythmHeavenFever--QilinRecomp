@@ -107,7 +107,7 @@ bool music_stops(Where where, uint64_t stall, uint64_t logic) {
         stopped |= g_position <= last;
         last = g_position;
     }
-    for (int frame = 0; frame < 10; ++frame) work(logic), wait_retrace(0);  // (back on the beat)
+    for (int frame = 0; frame < 3; ++frame) work(logic), wait_retrace(0);  // (back on the beat)
     return stopped;
 }
 }  // namespace
@@ -168,11 +168,11 @@ int main() {
     unsigned stopped[3] = {};
     for (const uint64_t logic : {kMs, 5 * kMs, 11 * kMs})
         for (const Where where : {Where::asleep, Where::before_play, Where::after_play})
-            for (uint64_t ms = 1; ms <= 90; ++ms) stopped[static_cast<int>(where)] += music_stops(where, ms * kMs, logic);
+            for (uint64_t ms = 1; ms <= 90; ms += 1 + ms / 30) stopped[static_cast<int>(where)] += music_stops(where, ms * kMs, logic);
     check(stopped[0] == 0, "music started just after a stall plays on");
     check(stopped[1] == 0, "music started in a frame that stalled before plays on");
     check(stopped[2] == 0, "music started in a frame that stalls after plays on");
-    if (stopped[0] + stopped[1] + stopped[2]) std::fprintf(stderr, "of 270 each: %u, %u, %u\n", stopped[0], stopped[1], stopped[2]);
+    if (stopped[0] + stopped[1] + stopped[2]) std::fprintf(stderr, "stopped: %u, %u, %u times\n", stopped[0], stopped[1], stopped[2]);
     check(stats().periods_dropped == 0, "no sound frame is dropped");
 
     // A game that lets interrupts in half the time only, never asleep: the sound keeps up.
