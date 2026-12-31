@@ -43,12 +43,16 @@ void set_decrementer(uint32_t ticks);
 // `period` ticks of the time base, as a queued handler runs. When delivery
 // comes late, each period that has passed runs in turn, as the console takes
 // every one, in the order they fell due across sources; only a stall of more
-// than about 100 ms drops periods (counted), and the next stays on the beat.
+// than 32 periods drops a source's oldest (counted), and the next stays on the beat.
 // Returns the source's number, for set_periodic_rate.
 size_t add_periodic(uint64_t period, std::function<void(Context&)> handler);
 // The same with a period of `ticks` / `per` ticks, kept exactly (the 59.94 Hz
 // field is 1013512.5 ticks): no drift from rounding it.
 size_t add_periodic(uint64_t ticks, uint64_t per, std::function<void(Context&)> handler);
+// The source's late periods come one at a time, the game's threads having a turn between two of them as
+// they have a period's time on the console (the audio DMA: AX's frames and the game's sound thread keep
+// step, however long the host stood still). It comes back to the beat in a few milliseconds.
+void pace_periodic(size_t id);
 // A new period for a source (VI configured for another field rate): the next
 // comes one new period after the last.
 void set_periodic_rate(size_t id, uint64_t ticks, uint64_t per);

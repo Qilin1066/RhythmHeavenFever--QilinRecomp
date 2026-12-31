@@ -855,6 +855,11 @@ add_executable(qilin_dvd_test recomp/tests/dvd_test.cpp recomp/runtime/native.cp
 target_link_libraries(qilin_dvd_test PRIVATE qilin_core qilin_runtime qilin_warnings Threads::Threads)
 qilin_tool(qilin_dvd_test)
 add_test(NAME qilin_dvd_test COMMAND qilin_dvd_test)
+# The interrupts' delivery (interrupts.cpp) after a stall of the host, on a clock of the test's own.
+add_executable(qilin_interrupts_test recomp/tests/interrupts_test.cpp)
+target_link_libraries(qilin_interrupts_test PRIVATE qilin_runtime qilin_warnings Threads::Threads)
+qilin_tool(qilin_interrupts_test)
+add_test(NAME qilin_interrupts_test COMMAND qilin_interrupts_test)
 # WPAD's guest API with simulated host gamepads.
 add_executable(qilin_wpad_test recomp/tests/wpad_test.cpp recomp/runtime/input.cpp)
 target_link_libraries(qilin_wpad_test PRIVATE qilin_runtime qilin_warnings)

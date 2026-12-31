@@ -184,7 +184,8 @@ QILIN_NATIVE(AIStartDMA) {
     if (ai.running) return;
     ai.running = true;
     ai.started = time_base() + kTimeBaseHz * kFrameSamples / kSampleRate;  // the first interrupt's due time
-    add_periodic(kTimeBaseHz * kFrameSamples / kSampleRate, dma_interrupt);
+    // (The sound thread's turn between two frames, also after a stall: interrupts.cpp, held_until.)
+    pace_periodic(add_periodic(kTimeBaseHz * kFrameSamples / kSampleRate, dma_interrupt));
     // The dump's time 0 is this first DMA, not the runtime's start that
     // QILIN_INPUT counts from: said, so the two can be lined up (a press's
     // sound otherwise looks late by this much).

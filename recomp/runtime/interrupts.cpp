@@ -39,7 +39,7 @@ std::array<uint32_t, 32> g_handlers{};
 thread_local bool t_delivering = false;      // inside a delivery: no nested one
 thread_local bool t_in_decrementer = false;  // inside the decrementer's handler: OSLoadContext unwinds
 
-constexpr unsigned kMaxCatchUp = 32;  // periods one delivery runs at most (about 100 ms of audio)
+constexpr unsigned kMaxCatchUp = 32;  // periods of a source caught up with at most (about 100 ms of audio)
 
 // A period of `period` + `rem` / `den` ticks: the field at 59.94 Hz is
 // 1013512.5 ticks, and a whole number of them drifted from the console's
@@ -48,6 +48,7 @@ struct Periodic {
     uint64_t due, period;
     std::function<void(Context&)> handler;
     uint64_t rem = 0, den = 1, acc = 0;  // the fraction, and its part carried so far (acc < den)
+    bool paced = false;                  // pace_periodic: late periods leave the game's threads a turn between them
     // The due time `n` periods on.
     void advance(uint64_t n) {
         const uint64_t frac = acc + n * rem;
@@ -63,6 +64,28 @@ bool periodic_due(uint64_t now) {
     return false;
 }
 
+// Late periods of a paced source (the audio DMA), one by one. On the console 3 ms of the game's own
+// code lie between two of them: the thread an interrupt woke has done its work by the next. After a
+// stall of the host (a file, a pipeline being made, another program) they are all due at once, and run
+// at once they left no thread its turn: AX went through ten frames while the game's sound thread, which
+// starts and moves the voices, had seen none, and the game, which stops its music when a frame finds
+// the play position where the last one did (calcTickPassWave: "Invalid Loop"), stopped it (#13).
+// So a late one waits for a turn since the last: a third of its period, less the further behind (a stall
+// of 30 ms is caught up with in about 15 ms of a busy game), or until every thread sleeps, when the next comes at
+// once. What is due after it waits with it: the game sees everything in the console's order, and the
+// thread a late retrace woke has the sound frames of its field after it, not before.
+uint64_t g_ran = 0;         // when the last interrupt's handler was done
+uint64_t g_paced_ran = 0;   // and the last period's of a paced source
+uint64_t g_held_until = 0;  // a late period waits until then (0: none does)
+uint64_t held_until(const Periodic& p, uint64_t now) {
+    if (!p.paced || now < p.due) return 0;
+    const uint64_t behind = (now - p.due) / p.period + 1;  // the periods due
+    const uint64_t turn = behind <= 6 ? p.period / 3 : p.period * 2 / behind;
+    // One on time waits for no other interrupt: only for the one of its own before it.
+    const uint64_t since = behind > 1 ? std::max(g_ran, g_paced_ran) : g_paced_ran;
+    return since && now < since + turn ? since + turn : 0;
+}
+
 // The queue: any host thread may post. Each handler has the time it may run
 // from; g_next_due is the earliest (kNever when the queue is empty), so safe
 // points check it without the lock.
@@ -76,6 +99,7 @@ std::mutex g_mutex;
 std::condition_variable g_wake;
 std::deque<Queued> g_queue;
 std::atomic<uint64_t> g_next_due{kNever};
+std::atomic<unsigned> g_immediate{0};  // immediate ones in the queue
 std::atomic<int> g_host_expected{0};  // host work that will post an interrupt (expect_host_interrupt)
 
 #if defined(_WIN32)
@@ -145,6 +169,7 @@ void run_posted(Context& c, const std::function<void(Context&)>& handler) {
     static uint32_t disable = 0, enable = 0, reschedule = 0;
     call_guest(c, function("OSDisableScheduler", disable));
     handler(c);
+    g_ran = time_base();
     call_guest(c, function("OSEnableScheduler", enable));
     call_guest(c, function("__OSReschedule", reschedule));
 }
@@ -167,6 +192,7 @@ void run_decrementer(Context& c) {
         throw;
     }
     t_in_decrementer = false;
+    g_ran = time_base();
 }
 
 // The queued handlers posted with no latency, in posted order. They run
@@ -185,6 +211,7 @@ void drain_immediate(Context& c) {
             if (it == g_queue.end()) return;
             handler = std::move(it->handler);
             g_queue.erase(it);
+            g_immediate.fetch_sub(1, std::memory_order_relaxed);
             update_next_due();
         }
         ++stats().interrupts;
@@ -204,12 +231,14 @@ bool take_queued(uint64_t t, uint64_t before, std::function<void(Context&)>& han
         return false;
     }
     handler = std::move(first->handler);
+    if (first->immediate) g_immediate.fetch_sub(1, std::memory_order_relaxed);
     g_queue.erase(first);
     update_next_due();
     return true;
 }
 
-void deliver(Context& c) {
+// `idle`: every thread sleeps, so whatever the last interrupt woke has had its turn (held_until).
+void deliver(Context& c, bool idle) {
     const Context saved = c;
     const bool level = g_enabled;
     g_enabled = false;
@@ -222,13 +251,13 @@ void deliver(Context& c) {
         // alarm always ran first, ahead of retraces and audio frames that fell due before it, and
         // its disc completions last, after every period, later ones included: a game timing a load
         // against the retrace count saw it finish frames late. Only a stall longer than
-        // kMaxCatchUp periods of one source drops the rest of that source's, and counts them; the
-        // next stays on its beat (a whole number of periods on), not a period from whenever the
-        // delivery came. The periods and the decrementer are taken up to the time the delivery
-        // began (a handler slower than its period can't keep it going); queued handlers up to the
-        // moment each is looked for, as they were.
+        // kMaxCatchUp periods of one source drops that source's oldest, and counts them; the
+        // others stay on their beat. The late periods of the sound come one a delivery, with a turn
+        // for the game's threads between them (held_until). The periods and the decrementer are
+        // taken up to the time the delivery began (a handler slower than its period can't keep it
+        // going); queued handlers up to the moment each is looked for, as they were.
         const uint64_t now = time_base();
-        std::vector<unsigned> ran;  // periods run here, by source (a handler may add a source)
+        g_held_until = 0;
         unsigned decrementers = 0;  // the alarm code re-arms at once for an alarm already late
         for (;;) {
             size_t next = g_periodic.size();
@@ -237,11 +266,20 @@ void deliver(Context& c) {
             const bool dec = g_dec_armed && g_dec_deadline <= now && decrementers < kMaxCatchUp;
             // The earliest of the decrementer and the periods (the decrementer first at a tie).
             const bool dec_first = dec && (next == g_periodic.size() || g_dec_deadline <= g_periodic[next].due);
+            if (!dec_first && next != g_periodic.size()) {
+                Periodic& p = g_periodic[next];
+                if (const uint64_t behind = (now - p.due) / p.period + 1; behind > kMaxCatchUp) {
+                    stats().periods_dropped += behind - kMaxCatchUp;
+                    p.advance(behind - kMaxCatchUp);
+                    continue;  // (another source's may be the earliest now)
+                }
+            }
             const uint64_t first_due = dec_first ? g_dec_deadline : next != g_periodic.size() ? g_periodic[next].due : kNever;
             // A queued handler due before that runs first.
             if (std::function<void(Context&)> handler; take_queued(time_base(), first_due, handler)) {
                 ++stats().interrupts;
                 run_posted(c, handler);
+                idle = false;
                 continue;
             }
             if (dec_first) {
@@ -250,23 +288,30 @@ void deliver(Context& c) {
                 ++stats().interrupts, ++stats().decrementer;
                 run_decrementer(c);
                 drain_immediate(c);
+                idle = false;
                 continue;
             }
             if (next == g_periodic.size()) break;
-            if (ran.size() < g_periodic.size()) ran.resize(g_periodic.size(), 0);
             Periodic& p = g_periodic[next];
-            if (ran[next] == kMaxCatchUp) {
-                const uint64_t late = (now - p.due) / std::max<uint64_t>(p.period, 1) + 1;
-                stats().periods_dropped += late;
-                p.advance(late);
-                if (p.due <= now) p.advance(1);  // (the fraction's carry can leave one short)
-                continue;
+            if (const uint64_t until = held_until(p, time_base()); until && !idle) {
+                drain_immediate(c);  // (the DSP's answer to the frame before is part of that frame)
+                g_held_until = until;
+                break;
             }
-            ++ran[next];
+            idle = false;
             p.advance(1);
             ++stats().interrupts;
-            const auto handler = p.handler;  // a copy: the handler may add a source (p may move)
-            run_posted(c, handler);
+            // Copies: the handler may add a source (p may move).
+            const auto handler = p.handler;
+            if (p.paced) {
+                g_paced_ran = time_base();  // (a handler that switches threads: the next one's safe points go by it)
+                run_posted(c, [&handler](Context& ctx) {
+                    handler(ctx);
+                    g_paced_ran = time_base();
+                });
+            } else {
+                run_posted(c, handler);
+            }
             drain_immediate(c);
         }
     } catch (...) {
@@ -296,6 +341,7 @@ void post_interrupt(std::function<void(Context&)> handler, uint64_t delay) {
     {
         std::lock_guard l(g_mutex);
         g_queue.push_back(Queued{time_base() + delay, std::move(handler), delay == 0});
+        if (delay == 0) g_immediate.fetch_add(1, std::memory_order_relaxed);
         update_next_due();  // lifted loops start looking
     }
     g_wake.notify_all();
@@ -330,6 +376,11 @@ size_t add_periodic(uint64_t ticks, uint64_t per, std::function<void(Context&)> 
     return g_periodic.size() - 1;
 }
 
+void pace_periodic(size_t id) {
+    if (id >= g_periodic.size()) throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(id)};
+    g_periodic[id].paced = true;
+}
+
 void set_periodic_rate(size_t id, uint64_t ticks, uint64_t per) {
     if (id >= g_periodic.size() || per == 0 || ticks / per == 0) throw Stop{Stop::Unsupported, 0, static_cast<uint32_t>(id)};
     Periodic& p = g_periodic[id];
@@ -345,10 +396,11 @@ void set_periodic_rate(size_t id, uint64_t ticks, uint64_t per) {
 void deliver_due(Context& c) {
     if (t_delivering || !g_enabled) return;
     const uint64_t now = time_base();
+    if (now < g_held_until && g_immediate.load(std::memory_order_relaxed) == 0) return;  // (a turn for the threads: held_until)
     const bool dec = g_dec_armed && now >= g_dec_deadline;
     if (dec || now >= g_next_due.load(std::memory_order_acquire) || (!g_periodic.empty() && periodic_due(now))) {
         ++stats().running_deliveries;
-        deliver(c);
+        deliver(c, false);
     }
 }
 
@@ -376,7 +428,7 @@ bool wait_and_deliver(Context& c) {
         }
     }
     ++stats().idle_deliveries;
-    deliver(c);
+    deliver(c, true);
     return true;
 }
 
