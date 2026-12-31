@@ -2032,7 +2032,8 @@ void give_back_textures() {
     const size_t had = g.textures.size();
     std::erase_if(g.textures, [](auto& e) {
         if (e.second.last_used + kFrames > g.frame_number) return false;
-        if (e.second.image.img) g.garbage.emplace_back(g.frame_number, e.second.image);
+        for (const Image& im : {e.second.image, e.second.composite})
+            if (im.img) g.garbage.emplace_back(g.frame_number, im);
         return true;
     });
     std::fprintf(stderr, "qilin_run: the system is short of memory: %zu of %zu textures given back\n", had - g.textures.size(), had);
