@@ -11,7 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates build it again only when its code has changed.
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates compile again only what has changed.
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
 - Micro Row's game shows. The last picture of its practice stayed in front of it (#16).
