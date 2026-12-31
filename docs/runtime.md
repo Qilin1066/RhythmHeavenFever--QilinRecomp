@@ -130,7 +130,7 @@ GX is replaced at its API, as the roadmap says: its own code drives the GPU's re
 
 ## VI (`recomp/runtime/vi.cpp`)
 
-`VIConfigure` records the render mode; `VISetNextFrameBuffer`, `VIFlush`, `VISetBlack` and the pre- and post-retrace callbacks are kept. **The retrace** is a periodic interrupt at the console's field rate (59.94 Hz in the 60 Hz setting, 50 Hz otherwise), run as the SDK's retrace interrupt runs: the pre-retrace callback, the flushed frame buffer goes on screen, the post-retrace callback, then the threads in `VIWaitForRetrace` wake. `VIWaitForRetrace` sleeps on a thread queue in guest memory through the lifted `OSSleepThread`, so other threads run meanwhile. A late retrace runs once, and the next is a period after it: the game never sees a burst of retraces after a stall.
+`VIConfigure` records the render mode; `VISetNextFrameBuffer`, `VIFlush`, `VISetBlack` and the pre- and post-retrace callbacks are kept. **The retrace** is a periodic interrupt at the console's field rate (59.94 Hz in the 60 Hz setting, 50 Hz otherwise), run as the SDK's retrace interrupt runs: the pre-retrace callback, the flushed frame buffer goes on screen, the post-retrace callback, then the threads in `VIWaitForRetrace` wake. `VIWaitForRetrace` sleeps on a thread queue in guest memory through the lifted `OSSleepThread`, so other threads run meanwhile. A late retrace runs as soon as it can, each one that fell due (Interrupts, above); a game waiting for it goes on, and the sound frames of that field come after it.
 
 ## The host side: window, renderer, audio, keyboard (after v0.15.0)
 
