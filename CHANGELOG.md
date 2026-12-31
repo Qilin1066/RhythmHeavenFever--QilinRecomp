@@ -15,11 +15,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.
 - Settings that a power cut or a full disk left empty or cut short come back from their last good copy. They all went back to the defaults.
-- Windows: if your sound is still at the settings that versions up to 0.22.6 began with (exclusive, 10 ms), it moves to today's once: shared, 55 ms, which crackles far less. Only new players had them until now. You can choose the old ones again in the settings menu (#13).
+- Windows: if your sound is still at the settings that versions up to 0.22.6 began with (exclusive, 10 ms), it moves to today's once: shared, 55 ms, which crackles far less. Only new players had them until now. The game says so at that start, and you can choose the old ones again in the settings menu. A settings file you made read-only is left alone (#13).
 - The sound goes on while a frame waits for the graphics card or the display. It stood still for each such wait, and a short sound delay crackled (#13).
 - When the game is built, a part of its code that chooses between cases in a way the builder doesn't know is found by its table instead of ending the game later, as the medals did (#15).
-- Android: a touch or a press puts the game in front again while another window keeps the focus (a handheld's floating panel, a chat bubble, a split screen). It stood still for as long as that window was up. The paused picture now says why, on computers too.
-- Android: after a time in the background the game draws to the window's new surface at once, and gives textures it isn't using back when the phone runs short of memory.
+- Android: a touch puts the game in front again while another window keeps the focus (a handheld's floating panel, a chat bubble, a split screen). It stood still for as long as that window was up. The paused picture now says why, on computers too, and takes no other message away.
+- Android: back from another app, however short the time away, the game draws to the window's new surface at once, and gives textures it isn't using back when the phone runs short of memory.
 - Windows: the game no longer freezes for good under the open settings menu where a graphics driver has something to ask the window while the screen changes.
 - The log has the graphics driver's own reason for a lost device, where the driver gives one.
 - A block of sound the system refused, or took only in part, is offered again. It was lost, a gap in the sound (#13).
