@@ -30,6 +30,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - A controller's B leaves the settings menu.
 - One control can be put back to its default, without the others, and a screenshot can have a key or button of its own (Controls page).
 - "Start the game again" (Game page), for the settings that need a new start; restoring a previous save can do the same.
+- Phones: a quick tap is no longer lost now and then. A thumb that lands just beside a button, or rolls a little off it, still counts for it, without pressing twice at its edge, and a second thumb on a button the first still holds is a press of its own.
+- Phones: "Tap anywhere" (start screen) makes the whole screen play: B on the left half, A on the right. Off until you choose it.
 - Displays of 540 Hz and more keep the game's frames even, as those up to 500 Hz do.
 - The display's line in the menu is in your language.
 

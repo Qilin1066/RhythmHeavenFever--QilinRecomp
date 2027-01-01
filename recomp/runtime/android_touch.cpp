@@ -51,7 +51,9 @@ void set_menu(bool active) {
     // The menu took the fingers: what they held before goes, so nothing is
     // held when it closes (the overlay sends again as fingers land).
     if (active) g_held.store(0, std::memory_order_release);
-    g_taps.store(0, std::memory_order_release);
+    // Only as the menu is up or closes: the main loop says so at every pass, and with the menu
+    // closed each pass dropped a quick tap the game's next report hadn't taken yet.
+    if (active || g_menu.load(std::memory_order_acquire)) g_taps.store(0, std::memory_order_release);
     g_menu.store(active, std::memory_order_release);
 }
 

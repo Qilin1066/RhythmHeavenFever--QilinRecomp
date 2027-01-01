@@ -95,7 +95,7 @@ public final class GameActivity extends SDLActivity {
         boolean enabled = chosen.getBoolean("touch", true);
         nativeConfigure(enabled);
         controls = new TouchControls(this, enabled, chosen.getInt("size", 100), chosen.getInt("opacity", 100),
-            chosen.getString("places", ""), chosen.getBoolean("feel", false), false);
+            chosen.getString("places", ""), chosen.getBoolean("feel", false), false, chosen.getBoolean("anywhere", false));
         mLayout.addView(controls, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         float density=getResources().getDisplayMetrics().density;
         settings=new Button(this); settings.setText(Say.it(this, "Settings")); settings.setAllCaps(false); settings.setTextSize(12);

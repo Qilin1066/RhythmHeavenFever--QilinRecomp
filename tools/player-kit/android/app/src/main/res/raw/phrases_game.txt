@@ -79,3 +79,4 @@ Feel each press	Jeden Druck spüren	Sentir chaque pression	Sentir cada pulsació
 Drag the buttons to where your thumbs are.	Zieh die Tasten dorthin, wo deine Daumen sind.	Faites glisser les boutons là où sont vos pouces.	Arrastra los botones a donde están tus pulgares.	Trascina i pulsanti dove sono i tuoi pollici.
 Done	Fertig	Terminé	Listo	Fatto
 Back to their places	Zurück an ihre Plätze	Les remettre en place	Devolverlos a su sitio	Rimettili al loro posto
+Tap anywhere: B on the left half of the screen, A on the right	Überall tippen: B auf der linken Hälfte des Bildschirms, A auf der rechten	Toucher n'importe où : B sur la moitié gauche de l'écran, A sur la droite	Tocar en cualquier parte: B en la mitad izquierda de la pantalla, A en la derecha	Tocca ovunque: B sulla metà sinistra dello schermo, A sulla destra

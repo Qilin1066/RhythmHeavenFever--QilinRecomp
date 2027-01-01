@@ -25,19 +25,28 @@ final class TouchLayout {
         Button(String label, int code, float x, float y, float radius) {
             this.label = label; this.code = code; this.x = x; this.y = y; this.radius = radius;
         }
-        boolean contains(float px, float py) { return (px-x)*(px-x)+(py-y)*(py-y) <= radius*radius; }
+        boolean contains(float px, float py) { return away(px,py) <= 0; }
+        // How far outside the button a point is (under 0: on it).
+        float away(float px, float py) { return (float)Math.hypot(px-x,py-y)-radius; }
     }
     private static final class Pointer {
         final Button button;
+        final boolean free;  // landed on no button (anywhere): the side's button for as long as it is down
         float x, y;
-        Pointer(Button button, float x, float y) { this.button = button; this.x = x; this.y = y; }
+        boolean on = true;
+        Pointer(Button button, boolean free, float x, float y) { this.button = button; this.free = free; this.x = x; this.y = y; }
     }
+    // dp: a thumb that lands this far beside a button still means it, and one that rolls this far off it still holds
+    // it. At the very edge a thumb's own tremble let go and pressed again, each a press in the song.
+    private static final float NEAR = 10, ROLL = 16;
     final float scale;
     final Button a, b, both;
     final Button[] buttons;
     private final Map<Integer, Pointer> pointers = new HashMap<>();
     boolean menu, enabled;
     int held;
+    int again;  // what the last finger to land pressed that another was holding already: a press of its own
+    boolean anywhere;  // a finger on no button presses B on the left half of the screen, A on the right
     boolean changed;  // a button was put elsewhere (put)
     // The view's size and its safe insets (system bars, a camera's cut-out),
     // in pixels; density: pixels per dp. Designed on an 800 x 420 area and
@@ -156,10 +165,15 @@ final class TouchLayout {
     // what is under the overlay (the settings menu's surface).
     boolean down(int id, float x, float y) {
         Button found = null;
-        if (enabled && !menu)
-            for (Button button : buttons) if (button.contains(x,y)) found = button;
+        again = 0;
+        if (!enabled || menu) return false;
+        float nearest = NEAR*density;
+        for (Button button : buttons) if (button.away(x,y) <= nearest) { found = button; nearest = button.away(x,y); }
+        boolean free = found == null && anywhere;
+        if (free) found = x < width/2 ? b : a;
         if (found == null) return false;
-        pointers.put(id,new Pointer(found,x,y)); sample(); return true;
+        again = held & found.code;
+        pointers.put(id,new Pointer(found,free,x,y)); sample(); return true;
     }
     // A finger moving: its button is held while it stays on it, and again
     // if it comes back (a finger only ever holds the button it landed on).
@@ -171,9 +185,12 @@ final class TouchLayout {
         pointers.remove(id);
         sample();
     }
-    void clear() { pointers.clear(); held=0; }
+    void clear() { pointers.clear(); held=again=0; }
     private void sample() {
         held=0;
-        for (Pointer p : pointers.values()) if (p.button.contains(p.x,p.y)) held |= p.button.code;
+        for (Pointer p : pointers.values()) {
+            p.on = p.free || p.button.away(p.x,p.y) <= (p.on ? ROLL*density : 0);
+            if (p.on) held |= p.button.code;
+        }
     }
 }

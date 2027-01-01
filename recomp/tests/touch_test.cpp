@@ -88,6 +88,10 @@ int main() {
     touch::set_menu(true);
     touch::set_menu(false);
     check(touch::take_taps() == 0, "a tap while the menu has the fingers doesn't reach the game after it");
+    touch::set_buttons(kButtonA);
+    touch::set_buttons(0);
+    touch::set_menu(false);  // (the main loop, at every pass)
+    check(touch::take_taps() == kButtonA, "the main loop's word that the menu is closed drops no tap");
 
     check(touch_buttons(kButtonA, true, true, false) == kButtonA && touch_buttons(kButtonA, false, true, false) == 0 &&
               touch_buttons(kButtonA, true, false, false) == 0 && touch_buttons(kButtonA, true, true, true) == 0,

@@ -159,6 +159,9 @@ public final class LauncherActivity extends Activity {
         CheckBox feel = new CheckBox(this); feel.setText(Say.it(this, "Feel each press"));
         feel.setChecked(preferences.getBoolean("feel", false)); view.addView(feel);
         feel.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("feel", checked).apply());
+        CheckBox anywhere = new CheckBox(this); anywhere.setText(Say.it(this, "Tap anywhere: B on the left half of the screen, A on the right"));
+        anywhere.setChecked(preferences.getBoolean("anywhere", false)); view.addView(anywhere);
+        anywhere.setOnCheckedChangeListener((button, checked) -> preferences.edit().putBoolean("anywhere", checked).apply());
         Button help = new Button(this); help.setText(Say.it(this, "Controls & setup help")); help.setAllCaps(false); view.addView(help);
         help.setOnClickListener(v -> message("Playing Beat the Beat",
             "Game: your own Rhythm Heaven Fever (the North American disc SOME01) or Beat the Beat: Rhythm Paradise (the "

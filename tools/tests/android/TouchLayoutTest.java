@@ -41,6 +41,22 @@ public final class TouchLayoutTest {
         l.up(13);
         check(l.down(20,up.x,up.y) && l.down(21,a.x,a.y) && l.held == (0x0008|0x0800), "a menu's arrow and A together");
         l.clear(); check(l.held == 0, "cancel/background cannot leave a button held");
+        // (3 pixels a dp here.)
+        check(l.down(30,a.x-a.radius-20,a.y) && l.held == 0x0800, "a thumb just beside A means A");
+        l.move(30,a.x-a.radius-40,a.y); check(l.held == 0x0800, "and holds it while it only rolls off a little");
+        l.move(30,a.x-a.radius-60,a.y); check(l.held == 0, "further off it lets go");
+        l.move(30,a.x-a.radius-20,a.y); check(l.held == 0, "and its edge alone doesn't press again");
+        l.move(30,a.x,a.y); check(l.held == 0x0800 && l.again == 0, "back on A does");
+        check(l.down(31,a.x,a.y) && l.held == 0x0800 && l.again == 0x0800, "a second thumb on a held A is a press of its own");
+        check(l.down(32,b.x,b.y) && l.again == 0, "B's first is not one again");
+        l.clear();
+        l.anywhere=true;
+        check(l.down(33,500,540) && l.held == 0x0400, "anywhere: the left half is B");
+        l.move(33,1500,540); check(l.held == 0x0400, "and stays it until the finger lifts");
+        check(l.down(34,1200,540) && l.held == (0x0400|0x0800), "the right half is A");
+        l.up(33); l.up(34);
+        check(l.held == 0 && l.down(35,up.x,up.y) && l.held == 0x0008, "the buttons keep their own places");
+        l.clear(); l.anywhere=false;
 
         l.mode(true,true); check(l.held == 0, "opening the settings menu lets go of everything");
         check(!l.down(1,a.x,a.y), "the overlay doesn't take taps meant for the settings menu, at A's place");

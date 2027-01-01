@@ -28,7 +28,7 @@ public final class TouchLayoutActivity extends Activity {
         chosen = getSharedPreferences("controls", MODE_PRIVATE);
         FrameLayout view = new FrameLayout(this);
         view.setBackgroundColor(Color.rgb(40, 44, 52));
-        controls = new TouchControls(this, true, chosen.getInt("size", 100), 100, chosen.getString("places", ""), false, true);
+        controls = new TouchControls(this, true, chosen.getInt("size", 100), 100, chosen.getString("places", ""), false, true, false);
         view.addView(controls, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         LinearLayout middle = new LinearLayout(this);
         middle.setOrientation(LinearLayout.VERTICAL);
