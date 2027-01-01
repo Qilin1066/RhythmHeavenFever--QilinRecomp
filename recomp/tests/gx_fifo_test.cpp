@@ -98,6 +98,26 @@ int main() {
     list[0] = 0x90, list[2] = 1, list[15] = 0x90, list[17] = 9;
     check(!call_list(kList, 32) && sink.draws == 1 && sink.last_count == 1, "a draw cut short by the list's end is dropped, the one before it drawn");
     check(!call_list(kList, 15) && sink.draws == 2, "the next list draws");
+    // Bytes that are no command, and a store that belongs to no draw: passed over, and what comes after is drawn.
+    std::memset(list, 0, 64);
+    list[0] = 0x90, list[2] = 1, list[15] = 0x77;
+    sink.draws = 0;
+    check(!call_list(kList, 32) && sink.draws == 1, "a list's unknown command ends the list, not the game");
+    bool ended = false;
+    try {
+        qilin::rt::fifo_st8(0xCC008000u, 1);  // outside a draw
+        qilin::rt::Context dc;
+        dc.lr = 0x80004000u, dc.r[3] = gx::kTriangles, dc.r[4] = 0, dc.r[5] = 1;
+        gx::qilin_native_GXBegin(dc);  // a vertex of 12 bytes, 4 of them stored, and the next draw begins
+        qilin::rt::fifo_st32(0xCC008000u, 0);
+        gx::qilin_native_GXBegin(dc);
+        for (int i = 0; i < 2; ++i) qilin::rt::fifo_st32(0xCC008000u, 0);
+        qilin::rt::fifo_st8(0xCC008000u, 0);
+        qilin::rt::fifo_st32(0xCC008000u, 0);  // (one byte past the draw's end)
+    } catch (const qilin::rt::Stop&) {
+        ended = true;
+    }
+    check(!ended && sink.draws == 2, "stray vertex data and a draw cut short by the next are passed over");
     gx::state() = gx::State{};
 
     // A texture copy in a list, 32x16 as RGBA8 into textures 32 and 64 wide, over 1024, narrower than it, and with no stride.

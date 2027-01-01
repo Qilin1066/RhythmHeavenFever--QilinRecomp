@@ -106,10 +106,7 @@ void palette(uint8_t* p, uint32_t index, const Tlut& t) {
     switch (t.format) {
     case 0: ia8(p, v); break;
     case 1: rgb565(p, v); break;
-    case 2: rgb5a3(p, v); break;
-    default:
-        std::fprintf(stderr, "qilin_run: GX: TLUT format %u\n", t.format);  // (a stop said, as the others are)
-        throw Stop{Stop::Unsupported, 0, t.format};
+    default: rgb5a3(p, v); break;  // (2; the register's fourth value has no name, and ended the game)
     }
 }
 

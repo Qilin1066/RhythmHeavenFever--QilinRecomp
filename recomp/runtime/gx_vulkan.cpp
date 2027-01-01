@@ -1140,12 +1140,12 @@ uint32_t logic_help(const State& s) { return s.blend_type == 2 && !g.logic_ops ?
 
 uint32_t pipeline_key(const State& s) {
     uint32_t type = s.blend_type, logic = 0;
-    if (type > 3) unsupported("a blend mode", type);  // (it ran into the factors' bits: another pipeline's blending)
+    if (type > 3) goes_on("a blend mode GX has no name for", type, &s), type = 0;  // (it ran into the factors' bits: another pipeline's blending)
     if (type == 2) {
         if (s.logic_op == 3) {
             type = 0;  // GX_LO_COPY: the source as it is
         } else {
-            if (s.logic_op > 15) unsupported("a logic op", s.logic_op);
+            if (s.logic_op > 15) return goes_on("a logic op past the sixteenth", s.logic_op, &s), 0u;
             if (!g.logic_ops) {
                 static bool said = false;
                 if (!std::exchange(said, true))
@@ -1162,7 +1162,7 @@ uint32_t pipeline_key(const State& s) {
     const DstAlpha dst_alpha = dst_alpha_way(s);
     return type | src << 2 | dst << 5 | uint32_t(s.color_update) << 8 | uint32_t(s.alpha_update && dst_alpha != DstAlpha::Apart) << 9 | logic << 10 |
            uint32_t(dst_alpha == DstAlpha::Written && (type == 1 || type == 3)) << 14 |
-           uint32_t(early_depth(s)) << 15 | uint32_t(s.ztex_op != 0) << 24;
+           uint32_t(early_depth(s)) << 15 | uint32_t(s.ztex_op != 0 && g.frag_ztex) << 24;
 }
 
 // The pipeline cache on disk (pipelines.bin in the per-user folder): what
@@ -1634,10 +1634,9 @@ void create_copy_pipeline() {
 }
 
 // GX's copy formats (gx.hpp's copy_format_of): how the copy shader converts, and the texture
-// format of the same size in memory (for the guest-bytes hash). One it doesn't copy stops.
+// format of the same size in memory (for the guest-bytes hash).
 CopyFormat copy_format(uint32_t f) {
     const CopyFormat cf = copy_format_of(f);
-    if (!cf.known) unsupported("a copy to a texture in this format (YUV)", f);
     return cf;
 }
 
@@ -3227,13 +3226,15 @@ void lit_color(const State& s, unsigned which, const InVertex& in, const float v
 void transform(const State& s, const InVertex& in, GpuVertex& out) {
     // A position matrix is three rows of matrix memory (64 rows); its normal
     // matrix three rows of normal memory (32 rows of three).
-    if (in.pn_idx > 61) unsupported("a position matrix index", in.pn_idx);
-    if (in.has_nrm && size_t(in.pn_idx) * 3 + 9 > s.nrm_mtx.size()) unsupported("a normal matrix index", in.pn_idx);
-    const float* pm = &s.mtx[size_t(in.pn_idx) * 4];
+    // (One past the last whole matrix takes that one: these ended the game.)
+    const size_t last_normal = s.nrm_mtx.size() / 3 - 3;
+    if (in.pn_idx > 61) goes_on("a position matrix past the memory's end", in.pn_idx, &s);
+    if (in.has_nrm && in.pn_idx > last_normal) goes_on("a normal matrix past the memory's end", in.pn_idx, &s);
+    const float* pm = &s.mtx[std::min<size_t>(in.pn_idx, 61) * 4];
     const float p4[4] = {in.pos[0], in.pos[1], in.pos[2], 1.0f};
     float view[3];
     mul34(pm, p4, view);
-    const float* nm = &s.nrm_mtx[size_t(in.pn_idx) * 3];
+    const float* nm = &s.nrm_mtx[std::min<size_t>(in.pn_idx, last_normal) * 3];
     float normal[3] = {0, 0, 0};
     if (in.has_nrm) {
         for (unsigned r = 0; r < 3; ++r) normal[r] = nm[r * 3] * in.nrm[0] + nm[r * 3 + 1] * in.nrm[1] + nm[r * 3 + 2] * in.nrm[2];
@@ -3269,7 +3270,7 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
             const float* b = tg.src == 2 ? in.bin : in.tan;
             src[0] = b[0], src[1] = b[1], src[2] = b[2];
         } else if (tg.src >= 4 && tg.src <= 11) src[0] = in.tex[tg.src - 4][0], src[1] = in.tex[tg.src - 4][1];
-        else if (!(bump && tg.src >= 12 && tg.src <= 18) && tg.type != 10) unsupported("a texture coordinate source", tg.src);
+        else if (!(bump && tg.src >= 12 && tg.src <= 18) && tg.type != 10) goes_on("a texture coordinate's source, which the vertex doesn't have", tg.src, &s);
         float stq[3];
         if (bump) {
             // Emboss bump mapping (it stopped the game): an earlier coordinate (GX_TG_TEXCOORD0-6)
@@ -3277,8 +3278,12 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
             // view space through the normal matrix. No post-transform. APPROX: the earlier
             // coordinate as it came out (after its own post-transform).
             const unsigned from = tg.src >= 12 ? tg.src - 12u : 8u;
-            if (from >= i) unsupported("a bump-map coordinate from a coordinate not made before it", tg.src);
-            if (!in.has_nbt) unsupported("a bump-map texture coordinate without binormals and tangents", tg.type);
+            if (from >= i || !in.has_nbt) {  // (without the offset: the earlier coordinate itself, or none)
+                goes_on(from >= i ? "a bump-map coordinate from a coordinate not made before it" : "a bump-map coordinate without binormals and tangents",
+                        from >= i ? tg.src : tg.type, &s);
+                if (from < i) std::memcpy(out.tex[i], out.tex[from], sizeof out.tex[i]);
+                continue;
+            }
             const Light& L = s.lights[tg.type - 2u];
             float d[3] = {L.pos[0] - view[0], L.pos[1] - view[1], L.pos[2] - view[2]};
             const float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -3301,13 +3306,14 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
             if (id == 60) {  // GX_IDENTITY
                 stq[0] = src[0], stq[1] = src[1], stq[2] = tg.type == 0 ? src[2] : 1.0f;
             } else {
-                if (id > 61) unsupported("a texture matrix", id);
+                if (id > 61) goes_on("a texture matrix past the memory's end", id, &s);
                 float r[3];
-                mul34(&s.mtx[size_t(id) * 4], src, r);
+                mul34(&s.mtx[std::min<size_t>(id, 61) * 4], src, r);
                 stq[0] = r[0], stq[1] = r[1], stq[2] = tg.type == 0 ? r[2] : 1.0f;
             }
         } else {
-            unsupported("a texture coordinate generation type", tg.type);
+            goes_on("a texture coordinate generation of no known type", tg.type, &s);
+            stq[0] = src[0], stq[1] = src[1], stq[2] = 1.0f;
         }
         // The post-transform (dual texture) stage serves the matrix texgens only: a colour (SRTG)
         // coordinate goes past it, as emboss does (the SDK writes normalize and the post matrix for
@@ -3318,9 +3324,9 @@ void transform(const State& s, const InVertex& in, GpuVertex& out) {
                 if (len > 0) stq[0] /= len, stq[1] /= len, stq[2] /= len;
             }
             if (tg.pt_mtx != 125) {
-                if (tg.pt_mtx < 64 || tg.pt_mtx > 125) unsupported("a post-transform matrix", tg.pt_mtx);
                 const float v4[4] = {stq[0], stq[1], stq[2], 1.0f};
-                mul34(&s.post_mtx[size_t(tg.pt_mtx - 64) * 4], v4, stq);
+                if (tg.pt_mtx < 64 || tg.pt_mtx > 125) goes_on("a post-transform matrix outside its memory", tg.pt_mtx, &s);
+                else mul34(&s.post_mtx[size_t(tg.pt_mtx - 64) * 4], v4, stq);
             }
         }
         out.tex[i][0] = stq[0], out.tex[i][1] = stq[1], out.tex[i][2] = stq[2];
@@ -3346,19 +3352,19 @@ int32_t indirect_element(float v) {
 // give the offset, the rest the bump alpha) and bump alpha are drawn (they stopped the game).
 uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
     const TevStage& t = s.tev[i];
-    const auto stop = [&](const char* what, uint32_t value) {
-        std::fprintf(stderr, "qilin_run: GX: stage %u indirect: stage %u format %u bias %u mtx %u wrap %u/%u add %u alpha %u\n", i,
-                     t.ind_stage, t.ind_format, t.ind_bias, t.ind_mtx, t.ind_wrap_s, t.ind_wrap_t, t.ind_add_prev, t.ind_alpha);
-        unsupported(what, value);
+    // (Values past what the registers hold would run into the next ones' bits: the stage is drawn as a direct one.)
+    const auto left = [&s](const char* what, uint32_t value) {
+        goes_on(what, value, &s);
+        return 0u;
     };
-    if (t.ind_alpha > 3) stop("an indirect bump alpha selection", t.ind_alpha);
-    if (t.ind_stage > 3) stop("an indirect stage", t.ind_stage);
-    if (t.ind_format > 3) stop("an indirect format", t.ind_format);
-    if (t.ind_bias > 7) stop("an indirect bias", t.ind_bias);
+    if (t.ind_alpha > 3) return left("an indirect bump alpha selection", t.ind_alpha);
+    if (t.ind_stage > 3) return left("an indirect stage", t.ind_stage);
+    if (t.ind_format > 3) return left("an indirect format", t.ind_format);
+    if (t.ind_bias > 7) return left("an indirect bias", t.ind_bias);
     // (A matrix the SDK doesn't name moves nothing, a wrap past the last is GX_ITW_0's, and a stage without a
     // coordinate moves from 0: gx_tev.glsl. A display list can hold them.)
-    if (t.ind_mtx > 15) stop("an indirect matrix", t.ind_mtx);
-    if (t.ind_wrap_s > 7 || t.ind_wrap_t > 7) stop("an indirect wrap", t.ind_wrap_s > 7 ? t.ind_wrap_s : t.ind_wrap_t);
+    if (t.ind_mtx > 15) return left("an indirect matrix", t.ind_mtx);
+    if (t.ind_wrap_s > 7 || t.ind_wrap_t > 7) return left("an indirect wrap", t.ind_wrap_s > 7 ? t.ind_wrap_s : t.ind_wrap_t);
     k.v[kSpecFlags] |= kFlagIndirect;
     uint32_t w = uint32_t(t.ind_stage) | uint32_t(t.ind_format) << 2 | uint32_t(t.ind_bias) << 4 | uint32_t(t.ind_mtx) << 9 |
                  uint32_t(t.ind_wrap_s) << 13 | uint32_t(t.ind_wrap_t) << 16 | (t.ind_add_prev ? kIndAddPrev : 0u) |
@@ -3368,7 +3374,7 @@ uint32_t pack_indirect(const State& s, unsigned i, DrawBlock& b, Spec& k) {
         if (t.ind_stage >= s.num_ind_stages) return goes_on("a TEV stage reading an indirect stage that is off", t.ind_stage, &s), w;
         const State::IndStage& n = s.ind[t.ind_stage];
         if (n.coord >= 8 || n.map >= 8) return goes_on("an indirect stage without a coordinate or a map", t.ind_stage, &s), w;
-        if (n.scale_s > 15 || n.scale_t > 15) stop("an indirect texture coordinate scale", n.scale_s > 15 ? n.scale_s : n.scale_t);
+        if (n.scale_s > 15 || n.scale_t > 15) return left("an indirect texture coordinate scale", n.scale_s > 15 ? n.scale_s : n.scale_t);
         const unsigned shift = 8u * t.ind_stage;
         k.v[kSpecIndOrder] |= (uint32_t(n.map) | uint32_t(n.coord) << 3) << shift;
         k.v[kSpecIndScale] |= (uint32_t(n.scale_s) | uint32_t(n.scale_t) << 4) << shift;
@@ -3478,11 +3484,11 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
     // GXSetZTexture (it stopped every draw): the last stage's texel, read as an 8-, 16- or 24-bit
     // depth by the format the SDK names it with, replaces the pixel's depth or is added to it,
     // with the bias (gx_ztex.frag).
-    if (s.ztex_op != 0) {
-        if (s.ztex_op > 2) unsupported("a Z texture op", s.ztex_op);
-        const uint32_t bits = s.ztex_fmt == kTexZ8 ? 0u : s.ztex_fmt == kTexZ16 ? 1u : s.ztex_fmt == kTexZ24X8 ? 2u : 3u;
-        if (bits == 3) unsupported("a Z texture format", s.ztex_fmt);
-        k.v[kSpecFlags] |= uint32_t(s.ztex_op) << 3 | bits << 5;
+    const uint32_t zbits = s.ztex_fmt == kTexZ8 ? 0u : s.ztex_fmt == kTexZ16 ? 1u : s.ztex_fmt == kTexZ24X8 ? 2u : 3u;
+    if (s.ztex_op != 0 && (s.ztex_op > 2 || zbits == 3 || !g.frag_ztex)) {
+        goes_on(!g.frag_ztex ? "a Z texture (these shaders have no Z texture variant)" : "a Z texture of no known kind", s.ztex_op, &s);
+    } else if (s.ztex_op != 0) {
+        k.v[kSpecFlags] |= uint32_t(s.ztex_op) << 3 | zbits << 5;
         b.misc[3] = s.ztex_bias & 0xFFFFFFu;
     }
     for (unsigned i = 0; i < 8; ++i)
@@ -3491,24 +3497,24 @@ void pack_draw(const State& s, DrawBlock& b, Spec& k) {
             b.tcscale[i][1] = s.tex_scale_s[i], b.tcscale[i][2] = s.tex_scale_t[i];
         }
     for (unsigned i = 0; i < s.num_tev_stages; ++i) {
-        const TevStage& t = s.tev[i];
+        TevStage t = s.tev[i];
         // Indirect texturing changes a stage's coordinate only through a matrix, a wrap or adding
         // the stage before's, and gives bump alpha; with none of them (GX_ITM_OFF, GX_ITW_OFF, no
         // add, GX_ITBA_OFF: GXSetTevDirect) the stage is direct, whatever its other settings.
         if (t.ind_mtx || t.ind_wrap_s || t.ind_wrap_t || t.ind_add_prev || t.ind_alpha)
             k.v[kSpecStageInd0 + i] = pack_indirect(s, i, b, k);
-        // Values the shader would misread are stopped here: GXTevKColorSel
+        // Values the shader would misread are replaced here (they ended the game): GXTevKColorSel
         // 0-7 and 12-31, GXTevKAlphaSel 0-7 and 16-31, ops 0-1 and 8-15, the
         // raster channels COLOR0A0, COLOR1A1, COLOR_ZERO and COLOR_NULL.
-        if (t.kcolor_sel > 31 || (t.kcolor_sel >= 8 && t.kcolor_sel < 12)) unsupported("a TEV konst colour selection", t.kcolor_sel);
-        if (t.kalpha_sel > 31 || (t.kalpha_sel >= 8 && t.kalpha_sel < 16)) unsupported("a TEV konst alpha selection", t.kalpha_sel);
-        if (t.color_op > 15 || (t.color_op >= 2 && t.color_op < 8)) unsupported("a TEV colour op", t.color_op);
-        if (t.alpha_op > 15 || (t.alpha_op >= 2 && t.alpha_op < 8)) unsupported("a TEV alpha op", t.alpha_op);
+        if (t.kcolor_sel > 31 || (t.kcolor_sel >= 8 && t.kcolor_sel < 12)) goes_on("a TEV konst colour GX has no name for", t.kcolor_sel, &s), t.kcolor_sel = 0;
+        if (t.kalpha_sel > 31 || (t.kalpha_sel >= 8 && t.kalpha_sel < 16)) goes_on("a TEV konst alpha GX has no name for", t.kalpha_sel, &s), t.kalpha_sel = 0;
+        if (t.color_op > 15 || (t.color_op >= 2 && t.color_op < 8)) goes_on("a TEV colour op GX has no name for", t.color_op, &s), t.color_op = 0;
+        if (t.alpha_op > 15 || (t.alpha_op >= 2 && t.alpha_op < 8)) goes_on("a TEV alpha op GX has no name for", t.alpha_op, &s), t.alpha_op = 0;
         // GX_ALPHA_BUMP and GX_ALPHA_BUMPN (7, 8: they stopped the game) read the bump alpha.
         if (t.channel != 4 && t.channel != 5 && t.channel != 6 && t.channel != 7 && t.channel != 8 && t.channel != 0xFF)
-            unsupported("a TEV raster channel", t.channel);
-        if ((t.coord != 0xFF && t.coord >= 8) || (t.map != 0xFF && t.map >= 8)) unsupported("a TEV coordinate or map", t.coord);
-        if (t.color_out > 3 || t.alpha_out > 3) unsupported("a TEV output register", t.color_out);
+            goes_on("a TEV raster channel GX has no name for", t.channel, &s), t.channel = 6;  // (COLOR_ZERO)
+        if ((t.coord != 0xFF && t.coord >= 8) || (t.map != 0xFF && t.map >= 8)) goes_on("a TEV stage's coordinate or map past the eighth", t.coord, &s), t.coord = t.map = 0xFF;
+        if (t.color_out > 3 || t.alpha_out > 3) goes_on("a TEV output register past the fourth", t.color_out, &s), t.color_out &= 3, t.alpha_out &= 3;
         const uint32_t color_op = uint32_t(t.color_op) | uint32_t(t.color_bias) << 4 | uint32_t(t.color_scale) << 6 |
                                   uint32_t(t.color_clamp) << 8 | uint32_t(t.color_out) << 9;
         const uint32_t alpha_op = uint32_t(t.alpha_op) | uint32_t(t.alpha_bias) << 4 | uint32_t(t.alpha_scale) << 6 |
@@ -3769,7 +3775,13 @@ void Renderer::copy_texture_now(const State& s, uint32_t dest, bool clear) {
     ++stats().texture_copies;
     const CopyFormat cf = copy_format(s.tex_dst_format);
     const bool depth = cf.depth();
-    if (depth && !g.depth_sampled) unsupported("a depth copy (this GPU can't read its depth images in shaders)", s.tex_dst_format);
+    // One that can't be made leaves the texture as it is in memory; the clear it asks for is done all the same.
+    if (!cf.known || (depth && !g.depth_sampled)) {
+        goes_on(depth ? "a depth copy (this GPU can't read its depth images in shaders)" : "a copy to a texture in this format (YUV)", s.tex_dst_format, &s);
+        begin_frame();
+        if (clear) clear_efb(s, s.tex_src);
+        return;
+    }
     // The copy is as large as its source (halved, half as large); the texture's width only says how far apart
     // the rows lie. (It was stretched to the texture's size: a copy into a part of one filled it all.)
     const CopyShape shape = copy_shape(cf.mem_format, s.tex_src, s.tex_dst_width, s.tex_dst_height, s.tex_dst_mipmap, kEfbWidth, kEfbHeight, s.tex_dst_stride);
@@ -3858,12 +3870,11 @@ void Renderer::draw_now(const State& s, const Draw& d) {
     // Indirect stages (s.num_ind_stages) change nothing drawn unless a TEV
     // stage uses their offsets (pack_indirect, indirect_draw): set up but
     // unused, they are left alone (Shrimp Shuffle's layouts stopped here, #6).
-    if (s.ztex_op != 0 && !g.frag_ztex) unsupported("a Z texture (these shaders have no Z texture variant)", s.ztex_op);
     if (d.count == 0 || (s.cull == 3 && !lines && !points)) return;  // GX_CULL_ALL draws no triangles
     // A negative height flips the picture (Vulkan takes it as GX does); an empty viewport draws
-    // nothing. Only a negative width, which Vulkan can't take, still stops.
+    // nothing, nor does a negative width, which Vulkan can't take (it ended the game).
     if (s.viewport[2] == 0 || s.viewport[3] == 0) return;
-    if (!(s.viewport[2] > 0) || !(s.viewport[3] == s.viewport[3])) unsupported("a viewport with a negative width", 0);
+    if (!(s.viewport[2] > 0) || !(s.viewport[3] == s.viewport[3])) return goes_on("a viewport with a negative width", 0, &s);
     // The scissor box offset (GXSetScissorBoxOffset, for drawing a picture larger than the EFB a
     // part at a time): screen coordinates less it are EFB pixels, the viewport's and the scissor's.
     const float box_x = float(s.scissor_offset[0]), box_y = float(s.scissor_offset[1]);
@@ -5141,9 +5152,11 @@ bool create_device() {
                                                   : "The chosen device, " + wanted + ", is here but can't be used: " + why->second + ".";
                 std::fprintf(stderr, "qilin_run: %s The best other one draws: %s\n", g.gpu_note.c_str(), g.gpu_label.c_str());
             }
-            if (found[i].rank == 0)
-                std::fprintf(stderr, "qilin_run: %s draws on the processor, not a graphics card: far too slow to play. Install the graphics card's driver\n",
-                             found[i].name.c_str());
+            if (found[i].rank == 0) {  // (in the menu too: a player with a slow game doesn't read the log)
+                const std::string slow = found[i].name + " draws on the processor, not a graphics card: far too slow to play. Install the graphics card's driver.";
+                std::fprintf(stderr, "qilin_run: %s\n", slow.c_str());
+                g.gpu_note += (g.gpu_note.empty() ? "" : " ") + slow;
+            }
             return true;
         }
         if (g.device) vkDestroyDevice(g.device, nullptr);

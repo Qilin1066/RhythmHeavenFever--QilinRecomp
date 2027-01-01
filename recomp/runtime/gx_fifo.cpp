@@ -39,7 +39,18 @@ uint32_t store_pc() {
 
 }  // namespace
 
-// The bytes one component of type `type` takes; a type GX doesn't define stops.
+// Something in the command stream that no console program should send: said once each (by its text), and passed over.
+// Each ended the game, in the middle of whatever was played, for one wrong draw.
+namespace {
+void passed_over(const char* what, uint32_t value, uint32_t at) {
+    static std::vector<const char*> said;
+    if (std::find(said.begin(), said.end(), what) != said.end()) return;
+    said.push_back(what);
+    std::fprintf(stderr, "qilin_run: GX: %s (%X, at %08X): passed over (this is said once)\n", what, value, at);
+}
+}  // namespace
+
+// The bytes one component of type `type` takes; one GX doesn't define counts as a float.
 uint32_t comp_size(uint8_t type, uint32_t attr) {
     switch (type) {
     case kU8:
@@ -47,9 +58,7 @@ uint32_t comp_size(uint8_t type, uint32_t attr) {
     case kU16:
     case kS16: return 2;
     case kF32: return 4;
-    default:
-        std::fprintf(stderr, "qilin_run: GX: attribute %u has component type %u\n", attr, type);
-        throw Stop{Stop::Unsupported, 0, type};
+    default: return passed_over("a vertex attribute's component type GX has no name for", attr << 8 | type, 0), 4;
     }
 }
 uint32_t color_size(uint8_t type, uint32_t attr) {
@@ -60,9 +69,7 @@ uint32_t color_size(uint8_t type, uint32_t attr) {
     case kRgba6: return 3;
     case kRgbx8:
     case kRgba8: return 4;
-    default:
-        std::fprintf(stderr, "qilin_run: GX: colour attribute %u has type %u\n", attr, type);
-        throw Stop{Stop::Unsupported, 0, type};
+    default: return passed_over("a vertex colour's type GX has no name for", attr << 8 | type, 0), 4;
     }
 }
 
@@ -118,10 +125,9 @@ void finish(Draw& d) {
 }
 
 void begin(uint8_t primitive, uint8_t vtxfmt, uint16_t count, uint32_t pc) {
-    if (g_stream.open) {
-        std::fprintf(stderr, "qilin_run: GX: a draw begins before the last one's %u vertices all arrived\n",
-                     g_stream.draw.count);
-        throw Stop{Stop::Unsupported, pc, g_stream.draw.count};
+    if (g_stream.open) {  // (the one cut short isn't drawn)
+        passed_over("a draw that the next one begins inside of", g_stream.draw.count, pc);
+        g_stream.open = false;
     }
     if (g_rec.on) {  // into the list: the draw command (primitive | format), then the count
         // The vertex bytes follow as they are stored (append). How large a vertex is, is the layout's
@@ -151,16 +157,12 @@ void append(uint32_t ea, uint32_t v, unsigned bytes) {
         for (unsigned i = bytes; i-- > 0;) record8(v >> (8 * i));
         return;
     }
-    if (!g_stream.open) {
-        std::fprintf(stderr, "qilin_run: GX: FIFO data outside a draw (%u bytes, %08X)\n", bytes, v);
-        throw Stop{Stop::Unsupported, store_pc(), v};
-    }
+    if (!g_stream.open) return passed_over("vertex data outside a draw", v, store_pc());
     Draw& d = g_stream.draw;
     const uint32_t at = g_stream.filled;
-    if (at + bytes > g_stream.expected) {
-        std::fprintf(stderr, "qilin_run: GX: more vertex data than the draw's %u vertices of %u bytes\n", d.count,
-                     d.vertex_size);
-        throw Stop{Stop::Unsupported, store_pc(), at + bytes};
+    if (at + bytes > g_stream.expected) {  // (a store across the draw's end: its first bytes are the draw's)
+        passed_over("more vertex data than the draw's vertices take", at + bytes, store_pc());
+        v >>= 8 * (at + bytes - g_stream.expected), bytes = g_stream.expected - at;
     }
     // The store's bytes, big-endian, written in place (the draw's bytes
     // were sized at its start), not a push_back each.
@@ -1286,8 +1288,7 @@ QILIN_NATIVE(GXCallDisplayList) {
             continue;
         }
         if (!is_draw(cmd)) {
-            std::fprintf(stderr, "qilin_run: GX: display list %08X has command %02X at +%u\n", list, cmd, at - list);
-            throw Stop{Stop::Unsupported, c.lr - 4, cmd};
+            return passed_over("a display list's command GX has no name for, and the list's rest", cmd, at);
         }
         if (p + 2 > end) return ends_inside("a draw");  // the vertex count isn't in the list: no byte past it is read
         const uint16_t count = peek16(p);
