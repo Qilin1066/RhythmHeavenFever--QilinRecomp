@@ -202,6 +202,8 @@ void damaged_file() {
     s.internal_scale = 5, s.audio_volume = 30, s.muted = true, s.audio_shape = {true, true, -40}, s.phone_rumble = true;
     s.brightness = 120, s.contrast = 90, s.gamma = 140, s.saturation = 0, s.colour_aid = qilin::rt::ColourAid::tritan, s.colour_aid_strength = 60;
     s.controls[qilin::rt::kCtlMute].push_back({qilin::rt::Binding::kKey, 0, "M"});
+    s.controls[qilin::rt::kCtlLouder].push_back({qilin::rt::Binding::kKey, 0, "PageUp"});
+    s.controls[qilin::rt::kCtlQuieter].push_back({qilin::rt::Binding::kMouse, qilin::rt::kMouseFour, {}});
     const std::string whole = qilin::rt::settings_text(s);
     check(qilin::rt::save_settings_file(file, s), "the settings are saved");
     const auto reads_whole = [&](bool told) {

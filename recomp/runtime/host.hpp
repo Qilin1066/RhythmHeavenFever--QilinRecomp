@@ -88,6 +88,8 @@ uint32_t pad_bits_held();
 // The same of one controller (0: not open), by the names the settings give its buttons.
 uint32_t pad_bits_of(uint32_t joystick);
 void controls_changed();
+// Every controller lets its Wii Remote go, and takes the lowest free one at its next press in the game (the main thread).
+void choose_controllers_again();
 // The controllers' motors for a moment at the strength set (the menu's "Try the rumble"; the main thread).
 void try_rumble();
 // The menu's frame-time readout: the live sound lag (ms queued) and the
@@ -117,8 +119,12 @@ struct AudioOutput {
     bool open = false, exclusive = false, short_buffer = false, on_chosen_device = false;
     std::string device;
     int floor_ms = 0;
+    int cushion_ms = 0;  // held ahead besides, after the sound ran short (audio_health.hpp)
+    uint64_t gaps = 0;   // how often it ran short since the game started
 };
 AudioOutput audio_output();
+// The same in a line for a report (English): the output's kind, rate and delay, and its gaps.
+std::string sound_report();
 // The playback devices connected now, by SDL's number, each named as the settings keep it (two of
 // one name listed apart: window_place.hpp).
 std::vector<std::pair<uint32_t, std::string>> sound_devices();

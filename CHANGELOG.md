@@ -11,6 +11,28 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The sound has a page of its own in the settings menu. It shows the delay as it is now, and counts the gaps since the start (F3 does too).
+- "Test your timing" (Sound page) plays a beat and says how far from it your presses are. It shows when headphones or a television make the sound late.
+- The settings menu can count down a few seconds before the game goes on ("Count down before the game goes on", Display page), so that a song paused in the middle can be picked up in time. Off until you set it.
+- A gap in the sound no longer clicks: what was playing dies away over a few thousandths of a second, and what comes after joins it without a step (#13). The same goes for the Wii Remote's own speaker.
+- The sound follows a device whose clock runs fast or slow (Bluetooth headphones, docks), so that a short sound delay stays as set and doesn't run dry (#13).
+- Two gaps close together are answered with more sound held ahead at once, not after the next few (#13).
+- Windows: "Leave out the sound driver's own effects" (Sound page) plays past a laptop's sound "enhancements", which can crackle as the charger comes or goes, and add delay (#13).
+- Sound effects that this version can't play no longer end the game: the sound goes on without them, and the log says so once.
+- The right, middle and side buttons of the mouse can be given to the Wii Remote's buttons.
+- Keys or buttons of your choice change the volume in the game ("Louder", "Quieter" on the Controls page).
+- The game says once when a wireless controller's battery runs low.
+- "Triggers press at" (Controls page) sets how far a trigger is pulled before it counts.
+- "Choose again who plays which" (Controls page) hands out the Wii Remotes anew, without unplugging a controller. A controller with player lights shows which one it has.
+- Two players on one keyboard: the number pad can play the other Wii Remote (Controls page).
+- A controller that went away and comes back (batteries changed, its cable put in again) plays the same Wii Remote as before. If the menu opened for it and you touched nothing, the game goes on by itself.
+- With more than one controller, the game says which Wii Remote each one plays as it joins. A controller that goes away while it plays is named too.
+- A controller's B leaves the settings menu.
+- One control can be put back to its default, without the others, and a screenshot can have a key or button of its own (Controls page).
+- "Start the game again" (Game page), for the settings that need a new start; restoring a previous save can do the same.
+- Displays of 540 Hz and more keep the game's frames even, as those up to 500 Hz do.
+- The display's line in the menu is in your language.
+
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates compile again only what has changed.
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.
 - Android: saves put back from a file are no longer replaced by those of a game that is still closing, and uninstalling the app offers to keep its data.

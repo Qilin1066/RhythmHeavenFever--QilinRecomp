@@ -392,6 +392,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
     if (e.type == SDL_EVENT_LOCALE_CHANGED && settings().menu_language == 0) text::choose_language(0);
     idle_cursor_.event(e);
+    if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) for_controller_ = false;
     // (A resting stick's drift, a pad's gyroscope and the like are nothing done in the menu.)
     switch (e.type) {
     case SDL_EVENT_GAMEPAD_AXIS_MOTION:
@@ -416,6 +417,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (sync_backend) ImGui_ImplSDL3_ProcessEvent(&e);
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
         menu_shortcut_.remove(e.gdevice.which);
+    if (e.type == SDL_EVENT_GAMEPAD_REMOVED && settings().pause_on_disconnect && std::exchange(going_on_at_, 0)) focus_next_ = true;  // (no count into a song without it)
 
     if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) follow_pad_layout(e.gbutton.which);
     bool pad_shortcut = false;
@@ -458,6 +460,13 @@ bool Menu::handle(const SDL_Event& e) {
             }
         }
         return true;
+    }
+    // The timing test's presses, at the moment the system has them: not at the next picture.
+    if (timing_ && open_) {
+        const bool key = (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && e.key.scancode != SDL_SCANCODE_ESCAPE &&
+                         !(e.key.scancode >= SDL_SCANCODE_F1 && e.key.scancode <= SDL_SCANCODE_F12) && !(e.key.mod & SDL_KMOD_ALT);
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || (key && e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)) beat_.judge().press(int64_t(e.common.timestamp));
+        if (key) return true;
     }
     const bool shown = open_ || opening_;
     switch (e.type) {
@@ -524,6 +533,10 @@ bool Menu::handle(const SDL_Event& e) {
 }
 
 void Menu::toggle() {
+    if (std::exchange(going_on_at_, 0)) {  // in the count down: back to the menu
+        focus_next_ = true;
+        return;
+    }
     if (open_ || opening_) {
         close();
         return;
@@ -540,7 +553,20 @@ void Menu::close() {
         host::audio_settings_changed();  // and the sound: its device, buffer or exclusive mode, now
     }
     if (open_) ImGui::SetWindowFocus(nullptr);
-    open_ = opening_ = peek_ = testing_ = pads_tested_ = end_test_ = false;
+    beat_.stop();  // (before the game goes on: from here the sound is its thread's again)
+    // In the middle of a song the music came back with the press that closed the menu, and the next beats were lost.
+    // The menu stays open for the count, without its window: what is pressed meanwhile isn't the game's.
+    if (open_ && settings().count_down) {
+        going_on_at_ = SDL_GetTicks() + 1000 * uint64_t(settings().count_down);
+        peek_ = timing_ = testing_ = pads_tested_ = end_test_ = false;
+        return;
+    }
+    closed();
+}
+
+void Menu::closed() {
+    going_on_at_ = 0;
+    open_ = opening_ = peek_ = timing_ = testing_ = pads_tested_ = end_test_ = false;
     preview_input_.clear();
     capture_ = -1;
     wait_release_ = false;
@@ -583,7 +609,7 @@ void Menu::bind(int control, unsigned kind, uint32_t pad, const std::string& key
 
 // Something in the open menu goes on without an event to say so: it is drawn at the screen's rate (menu_rest.hpp).
 bool Menu::in_use() const {
-    if (testing_ || pads_tested_ || capture_ >= 0 || wait_release_ || peek_ || preview_input_.waiting() || frames_wanted_ || shot_since_ || shot_asked_ ||
+    if (going_on_at_ || testing_ || pads_tested_ || capture_ >= 0 || wait_release_ || peek_ || preview_input_.waiting() || frames_wanted_ || shot_since_ || shot_asked_ ||
         close_asked_ || quit_ || focus_next_ || host::pad_bits_held() != 0 || ImGui::IsAnyItemActive() || ImGui::IsAnyMouseDown())
         return true;
     // (A stick held over moves on through the page, and sends no more events.)
@@ -620,7 +646,7 @@ void Menu::tick() {
     }
     if (opening_ && game_parked()) {
         banner_.unsay(kOpeningNote);  // (the note above, done with)
-        opening_ = false, open_ = true, hint_ = false;
+        opening_ = false, open_ = was_in_use_ = true, hint_ = false;
         rest_.stir(SDL_GetTicks());
         focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
         ImGui::GetIO().ClearEventsQueue();
@@ -634,7 +660,7 @@ void Menu::tick() {
         capture_held_ &= held;  // let go, a button counts again
         if (fresh) {
             const uint32_t bit = lowest_bit(fresh);
-            if (bit == kPadClick) bind(capture_, Binding::kMouse, 0, {});
+            if (bit & kMouseBits) bind(capture_, Binding::kMouse, bit == kPadClick ? 0 : bit, {});
             else bind(capture_, Binding::kPad, bit, {});
         }
     }
@@ -652,13 +678,14 @@ void Menu::tick() {
     }
     if (frames_wanted_) capture_tick();
     if (shot_since_) screenshot_tick();
+    if (open_ && going_on_at_ && SDL_GetTicks() >= going_on_at_) return closed();
     if (open_ && !rest_.draw(SDL_GetTicks(), in_use())) return;  // (nothing changes: the picture on the screen stays)
     if (open_) {
         // The test over: the controllers work the menu again once its buttons are let go (one stuck: after a second).
         if (testing_) pads_tested_ = true, test_over_ = 0;
         else if (pads_tested_ && test_over_ == 0) test_over_ = SDL_GetTicks();
         if (pads_tested_ && test_over_ && (host::pad_bits_held() == 0 || SDL_GetTicks() - test_over_ >= 1000)) pads_tested_ = false, test_over_ = 0;
-        testing_ = false;  // (its page says so again)
+        testing_ = timing_ = false;  // (its page says so again)
         {
             std::lock_guard l(g_draw_lock);
             follow_scale(window_, dpi_);
@@ -669,11 +696,13 @@ void Menu::tick() {
                 ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
             ImGui::NewFrame();
             keep_to_safe_area(window_);
-            if (!peek_) draw_menu();
+            if (going_on_at_) build_count();
+            else if (!peek_) draw_menu();
             if (peek_ && settings().performance_overlay) build_frame_times();
             ImGui::Render();
             g_has_draw = true;
         }
+        if (!timing_) beat_.stop();  // (its page left, or the test closed)
         if (std::exchange(shot_asked_, false)) request_screenshot();
         if (close_asked_ || quit_) {
             close_asked_ = false;
@@ -884,6 +913,21 @@ void Menu::finish_capture(bool exiting) {
     });
 }
 
+// The seconds left before the game goes on, large, in the middle.
+void Menu::build_count() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    ImGui::Begin("##count", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
+                     ImGuiWindowFlags_NoSavedSettings);
+    const uint64_t now = SDL_GetTicks();
+    ::ImGui::PushFont(nullptr, ::ImGui::GetStyle().FontSizeBase * 4);
+    ::ImGui::Text("%u", unsigned(going_on_at_ > now ? (going_on_at_ - now + 999) / 1000 : 0));
+    ::ImGui::PopFont();
+    ImGui::End();
+}
+
 void Menu::build_hint() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float pad = 12.0f;
@@ -957,6 +1001,7 @@ void Menu::build_frame_times() {
                     host::audio_queued_ms(), device);
     else
         ImGui::Text("sound: %.1f ms queued", host::audio_queued_ms());
+    if (const auto gaps = stats().audio_underruns; gaps > 0) ImGui::Text("gaps in the sound: %u", unsigned(gaps));
     ImGui::End();
 }
 
@@ -1004,7 +1049,7 @@ void Menu::draw_menu() {
     // tabs were reached only by moving up past everything on a long page (the Display page is
     // several screens on a small one), then across. Not while a question is asked, a control is
     // being set or an item is in use (a held shoulder button tunes a slider's speed).
-    constexpr int kPages = 3;
+    constexpr int kPages = 4;
     int turn = -1;
     if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && !ImGui::IsAnyItemActive() && capture_ < 0) {
         const bool ctrl = ImGui::GetIO().KeyCtrl;
@@ -1025,14 +1070,25 @@ void Menu::draw_menu() {
             display_page();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Game", nullptr, flags(2))) {
+        if (ImGui::BeginTabItem("Sound", nullptr, flags(2))) {
             page_ = 2;
+            sound_page();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Game", nullptr, flags(3))) {
+            page_ = 3;
             game_page();
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
     }
     if (const char* const note = banner_.note(SDL_GetTicks()); *note) ImGui::TextWrapped("%s", note);
+    // A controller's B goes back: out of the menu, from a page with nothing open (it did nothing there). ImGui has
+    // closed a list or let go of a slider on the same press by now, so what the last picture had counts.
+    const bool in_use = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) || ImGui::IsAnyItemActive() || capture_ >= 0 || wait_release_ ||
+                        testing_ || pads_tested_ || timing_;
+    if (!std::exchange(was_in_use_, in_use) && !in_use && (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) && cancel_pressed())
+        close_asked_ = true;
     ImGui::End();
 }
 
@@ -1102,6 +1158,15 @@ void Menu::controls_page() {
         ImGui::TreePop();
     }
     SDL_free(ids);
+    // (Two players who sat down the other way round, a pad lying about that took the first one: only unplugging helped.)
+    if (n > 0) {
+        if (ImGui::Button("Choose again who plays which")) host::choose_controllers_again();
+        ImGui::SameLine();
+        ImGui::TextDisabled("(back in the game, each controller's next press takes the lowest free Wii Remote)");
+        int pull = int(s.trigger_point);
+        if (ImGui::SliderInt("Triggers press at", &pull, 10, 90, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.trigger_point = uint32_t(pull);
+        ImGui::TextDisabled("Lower: a trigger counts sooner, after a shorter pull.");
+    }
     if (n == 0) {
         static std::vector<std::string> refused;  // (looked for every 3 s, not at each frame)
         static uint64_t next_look = 0;
@@ -1119,6 +1184,10 @@ void Menu::controls_page() {
     ImGui::SameLine();
     ImGui::RadioButton("Wii Remote 2 (Dual Play with one controller)", &keyboard, 2);
     s.keyboard_remote = uint32_t(keyboard);
+#if !defined(QILIN_MENU_HANDHELD)
+    ImGui::Checkbox("The number pad plays the other Wii Remote (two players on one keyboard)", &s.second_keyboard);
+    if (s.second_keyboard) ImGui::TextDisabled("5 or Enter: A. 0: B. 8, 4, 6 and 2: the D-pad. + and -: + and -. 1: 1. 3: 2. The point: Home.");
+#endif
     ImGui::Checkbox("Rumble", &s.rumble);
     if (s.rumble) {
         int strength = int(s.rumble_strength);
@@ -1175,6 +1244,14 @@ void Menu::controls_page() {
                 capture_held_ = host::pad_bits_held();
                 note_.clear();
                 menu_navigation(false);  // the mouse and the pad's navigation are the control's to take until it's set
+            }
+            // (One control put right again cost all the others, set by hand.)
+            if (const Controls usual = default_controls(); s.controls[c] != usual[c] && ImGui::SmallButton("Default")) {
+                for (const Binding& input : usual[c])
+                    for (unsigned other = 0; other < kControlCount; ++other) std::erase(s.controls[other], input);
+                s.controls[c] = usual[c];
+                host::controls_changed();
+                note_.clear();
             }
             ImGui::EndDisabled();
             ImGui::PopID();
@@ -1282,6 +1359,10 @@ void Menu::display_page() {
 #elif !defined(QILIN_IOS)  // (iPadOS holds an app out of the front by itself)
     ImGui::Checkbox("Pause when another app is in front", &s.pause_unfocused);  // (split screen, the notifications, a call's screen)
 #endif
+
+    int count = int(s.count_down);
+    if (ImGui::SliderInt("Count down before the game goes on", &count, 0, 5, "%d s", ImGuiSliderFlags_AlwaysClamp)) s.count_down = uint32_t(count);
+    ImGui::TextDisabled("As this menu closes: time to find the beat again. 0: at once.");
 
     ImGui::SeparatorText("Picture");
     ImGui::BeginDisabled(original);
@@ -1391,85 +1472,6 @@ void Menu::display_page() {
     if (!host::mode_note().empty()) ImGui::TextWrapped("%s", host::mode_note().c_str());
 #endif
 
-    ImGui::SeparatorText("Sound");
-    int volume = int(s.audio_volume);
-    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume), s.muted = false;
-    ImGui::Checkbox("Sound off", &s.muted);
-    ImGui::SameLine();
-    ImGui::TextDisabled("(the volume is kept; a key or button of your choice does it in the game: Controls)");
-    ImGui::Checkbox("One channel for both ears (mono)", &s.audio_shape.mono);
-    ImGui::Checkbox("Night mode (loud moments quieter, quiet ones louder)", &s.audio_shape.night);
-    ImGui::SliderInt("Balance (left, right)", &s.audio_shape.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
-    int latency = int(s.audio_latency_ms);
-    if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
-        s.audio_latency_ms = uint32_t(latency);
-    if (ImGui::Button("Least delay")) {
-        s.audio_latency_ms = 5;
-#if !defined(QILIN_MENU_HANDHELD)
-        if (!s.lock_to_display) s.lock_to_display = true, host::display_settings_changed();
-#endif
-    }
-#if defined(QILIN_MENU_HANDHELD)
-    ImGui::TextDisabled("Least delay sets the shortest sound latency.");
-#else
-    ImGui::TextDisabled("Least delay sets the shortest sound latency and turns the lock to the display on.");
-#endif
-    ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
-    const host::AudioOutput output = host::audio_output();
-    // The lag used, where the device can't be held as low as the setting (the slider said 5 ms
-    // while the sound was 14 behind).
-    if (output.open && output.floor_ms > int(s.audio_latency_ms))
-        ImGui::TextDisabled("This sound device can't be held under %d ms: %d ms is used.", output.floor_ms, output.floor_ms);
-#if !defined(QILIN_IOS)
-    // (SDL takes the device's buffer size only as it opens the output: the output opens again as
-    // the menu closes, with the short buffer under 30 ms and the device's own above.)
-    if (output.open && !output.exclusive && (s.audio_latency_ms < 30) != output.short_buffer)
-        ImGui::TextDisabled(s.audio_latency_ms < 30 ? "The device's short buffer is asked for as this menu closes."
-                                                    : "The device's own buffer is used again as this menu closes.");
-#endif
-#if defined(_WIN32)
-    ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag", &s.exclusive_audio);
-    if (output.exclusive && (!s.exclusive_audio || !s.sound_device.empty()))
-        ImGui::TextDisabled("The device is let go of as this menu closes.");
-    else if (s.exclusive_audio && !s.sound_device.empty())
-        ImGui::TextDisabled("Exclusive sound is the system's default device's: the device chosen below is shared.");
-    else if (s.exclusive_audio && !output.exclusive)
-        ImGui::TextDisabled("Taken as this menu closes, unless another program has the device to itself.");
-#endif
-#if !defined(QILIN_MENU_HANDHELD)
-    ImGui::Checkbox("Mute when another window has the keyboard", &s.mute_unfocused);
-#endif
-#if !defined(QILIN_IOS)  // iPadOS: the system's own output, chosen in Control Centre
-    {
-        const std::string chosen = s.sound_device.empty() ? "The system's default" : s.sound_device;
-        if (ImGui::BeginCombo("Sound device", chosen.c_str())) {
-            if (ImGui::Selectable("The system's default", s.sound_device.empty())) s.sound_device.clear();
-            for (const auto& [id, name] : host::sound_devices()) {
-                ImGui::PushID(int(id));
-                if (::ImGui::Selectable(name.c_str(), s.sound_device == name)) s.sound_device = name;
-                ImGui::PopID();
-            }
-            ImGui::EndCombo();
-        }
-        // It took effect only at the next start, as the line here said: the output moves as the
-        // menu closes now (host.cpp's audio_settings_changed).
-        if (!s.sound_device.empty() && !sound_device_connected(s.sound_device))
-            ImGui::TextDisabled("Not connected: the system's default plays, and the sound moves to it when it is plugged in.");
-        else if (s.sound_device != output.device && !output.exclusive)
-            ImGui::TextDisabled("The sound moves to it as this menu closes.");
-        else if (s.sound_device != output.device)
-            ImGui::TextDisabled("The sound moves to it as this menu closes (the exclusive device is let go of first).");
-        ImGui::TextDisabled("The default follows the system's when it changes; exclusive sound is the default device's.");
-    }
-#endif
-#if defined(QILIN_IOS)
-    // Said plainly, since this is a rhythm game (host.cpp, the sound's path after the queue).
-    if (const int path = host::sound_path_ms(); path > 0)
-        ImGui::TextWrapped("On this device the system adds about %d ms after that (its sound buffers and the output in use). "
-                           "Wired headphones or the speaker keep it lowest; wireless headphones add a tenth of a second or more.",
-                           path);
-#endif
-
     ImGui::SeparatorText("Enhancements");
     ImGui::BeginDisabled(original);
     // One press for those who don't want to weigh each: what costs the graphics card something, together.
@@ -1534,6 +1536,139 @@ void Menu::display_page() {
     ImGui::TextDisabled("The internal resolution and filtering take effect when this menu closes.");
 }
 
+// How late a press to the beat comes, all told. The queue and the device's buffer are known (the line above it); a
+// wireless link, a television's picture and sound processing and the like tell nobody, and were only to be guessed.
+void Menu::test_timing() {
+    timing_ = testing_ = true;  // (the controllers leave the menu alone)
+    beat_.start(host::play_audio, SDL_GetTicksNS);
+    ImGui::TextWrapped("Press any key or controller button to the beat you hear, a dozen times or more. Hold B (or Circle) for a second to end the test.");
+    const BeatJudge::Result r = beat_.judge().result();
+    if (r.presses < 4) {
+        ImGui::Text("Presses: %u", r.presses);
+    } else {
+        ImGui::Text("Presses: %u, the last %+.0f ms from the beat", r.presses, r.last_ms);
+        ImGui::Text("You press %+.0f ms from the beat (half of your presses within %.0f ms of that)", r.middle_ms, r.spread_ms);
+        const double known = host::audio_queued_ms() + host::audio_device_ms(), rest = r.middle_ms - known;
+        ImGui::Text("The sound's delay that is known: %.0f ms", known);
+        if (rest > 80)
+            ImGui::TextWrapped("The sound takes about %.0f ms more on its way to you than the system says: wireless headphones, a television's or a receiver's sound "
+                               "processing. A cable or the computer's own speakers take it away.", rest);
+        else if (known > 40)
+            ImGui::TextWrapped("Most of it is the sound held ahead: a lower sound latency above brings it down, as long as nothing crackles.");
+        else
+            ImGui::TextWrapped("That is as it should be: most people press a little before or after the beat.");
+    }
+    uint32_t held = host::pad_bits_held();
+    if (!(held & kPadB)) test_end_since_ = 0;
+    else if (test_end_since_ == 0) test_end_since_ = SDL_GetTicks();
+    else if (SDL_GetTicks() - test_end_since_ >= 1000) end_test_ = true, test_end_since_ = 0;
+}
+
+void Menu::sound_page() {
+    Settings& s = settings();
+    const host::AudioOutput output = host::audio_output();
+    ImGui::SeparatorText("Sound");
+    int volume = int(s.audio_volume);
+    if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s.audio_volume = uint32_t(volume), s.muted = false;
+    ImGui::Checkbox("Sound off", &s.muted);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(the volume is kept; a key or button of your choice does it in the game: Controls)");
+    ImGui::Checkbox("One channel for both ears (mono)", &s.audio_shape.mono);
+    ImGui::Checkbox("Night mode (loud moments quieter, quiet ones louder)", &s.audio_shape.night);
+    ImGui::SliderInt("Balance (left, right)", &s.audio_shape.balance, -100, 100, "%d", ImGuiSliderFlags_AlwaysClamp);
+    int latency = int(s.audio_latency_ms);
+    if (ImGui::SliderInt("Sound latency", &latency, 5, 200, "%d ms", ImGuiSliderFlags_AlwaysClamp))
+        s.audio_latency_ms = uint32_t(latency);
+    if (ImGui::Button("Least delay")) {
+        s.audio_latency_ms = 5;
+#if !defined(QILIN_MENU_HANDHELD)
+        if (!s.lock_to_display) s.lock_to_display = true, host::display_settings_changed();
+#endif
+    }
+#if defined(QILIN_MENU_HANDHELD)
+    ImGui::TextDisabled("Least delay sets the shortest sound latency.");
+#else
+    ImGui::TextDisabled("Least delay sets the shortest sound latency and turns the lock to the display on.");
+#endif
+    ImGui::TextDisabled("Lower: less lag between a press and its sound (held no lower than the device can keep up). Raise it if the sound crackles.");
+    // The lag used, where the device can't be held as low as the setting (the slider said 5 ms
+    // while the sound was 14 behind).
+    if (output.open && output.floor_ms > int(s.audio_latency_ms))
+        ImGui::TextDisabled("This sound device can't be held under %d ms: %d ms is used.", output.floor_ms, output.floor_ms);
+    // What the crackling a player hears comes from, and what was done about it: only the log said so.
+    if (output.cushion_ms > 0)
+        ImGui::TextDisabled("The sound ran short: %d ms more are held ahead for now.", output.cushion_ms);
+    if (output.gaps > 0) ImGui::TextDisabled("Gaps in the sound since the game started: %u", unsigned(output.gaps));
+    if (output.open)
+        ImGui::TextDisabled("sound: %.1f ms (%.1f queued + %.1f device buffer)", host::audio_queued_ms() + host::audio_device_ms(), host::audio_queued_ms(),
+                            host::audio_device_ms());
+    if (std::exchange(end_test_, false)) ImGui::SetNextItemOpen(false);
+    if (output.open && ImGui::TreeNode("Test your timing")) {
+        test_timing();
+        ImGui::TreePop();
+    }
+#if !defined(QILIN_IOS)
+    // (SDL takes the device's buffer size only as it opens the output: the output opens again as
+    // the menu closes, with the short buffer under 30 ms and the device's own above.)
+    if (output.open && !output.exclusive && (s.audio_latency_ms < 30) != output.short_buffer)
+        ImGui::TextDisabled(s.audio_latency_ms < 30 ? "The device's short buffer is asked for as this menu closes."
+                                                    : "The device's own buffer is used again as this menu closes.");
+#endif
+#if defined(_WIN32)
+    ImGui::Checkbox("Exclusive sound: the device for the game alone, less lag", &s.exclusive_audio);
+    if (output.exclusive && (!s.exclusive_audio || !s.sound_device.empty()))
+        ImGui::TextDisabled("The device is let go of as this menu closes.");
+    else if (s.exclusive_audio && !s.sound_device.empty())
+        ImGui::TextDisabled("Exclusive sound is the system's default device's: the device chosen below is shared.");
+    else if (s.exclusive_audio && !output.exclusive)
+        ImGui::TextDisabled("Taken as this menu closes, unless another program has the device to itself.");
+#endif
+#if defined(_WIN32)
+    ImGui::Checkbox("Leave out the sound driver's own effects", &s.raw_sound);
+    ImGui::TextDisabled("(a laptop's \"enhancements\" can crackle as its charger comes or goes, and add delay; taken as this menu closes)");
+#endif
+#if !defined(QILIN_MENU_HANDHELD)
+    ImGui::Checkbox("Mute when another window has the keyboard", &s.mute_unfocused);
+#endif
+#if !defined(QILIN_IOS)  // iPadOS: the system's own output, chosen in Control Centre
+    {
+        const std::string chosen = s.sound_device.empty() ? "The system's default" : s.sound_device;
+        if (ImGui::BeginCombo("Sound device", chosen.c_str())) {
+            if (ImGui::Selectable("The system's default", s.sound_device.empty())) s.sound_device.clear();
+            for (const auto& [id, name] : host::sound_devices()) {
+                ImGui::PushID(int(id));
+                if (::ImGui::Selectable(name.c_str(), s.sound_device == name)) s.sound_device = name;
+                ImGui::PopID();
+            }
+            ImGui::EndCombo();
+        }
+        // It took effect only at the next start, as the line here said: the output moves as the
+        // menu closes now (host.cpp's audio_settings_changed).
+        if (!s.sound_device.empty() && !sound_device_connected(s.sound_device))
+            ImGui::TextDisabled("Not connected: the system's default plays, and the sound moves to it when it is plugged in.");
+        else if (s.sound_device != output.device && !output.exclusive)
+            ImGui::TextDisabled("The sound moves to it as this menu closes.");
+        else if (s.sound_device != output.device)
+            ImGui::TextDisabled("The sound moves to it as this menu closes (the exclusive device is let go of first).");
+        ImGui::TextDisabled("The default follows the system's when it changes; exclusive sound is the default device's.");
+    }
+#endif
+#if defined(QILIN_IOS)
+    // Said plainly, since this is a rhythm game (host.cpp, the sound's path after the queue).
+    if (const int path = host::sound_path_ms(); path > 0)
+        ImGui::TextWrapped("On this device the system adds about %d ms after that (its sound buffers and the output in use). "
+                           "Wired headphones or the speaker keep it lowest; wireless headphones add a tenth of a second or more.",
+                           path);
+#endif
+    if (ImGui::Button("Sound back to the defaults")) {
+        const Settings d;
+        s.audio_volume = d.audio_volume, s.muted = d.muted, s.audio_shape = d.audio_shape, s.audio_latency_ms = d.audio_latency_ms;
+        s.exclusive_audio = d.exclusive_audio, s.raw_sound = d.raw_sound, s.mute_unfocused = d.mute_unfocused;
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("(the sound device stays as it is)");
+}
+
 void Menu::game_page() {
     Settings& s = settings();
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
@@ -1574,6 +1709,24 @@ void Menu::game_page() {
     if (ImGui::SliderInt("Wii Remote speaker volume", &speaker, 0, 127, "%d", ImGuiSliderFlags_AlwaysClamp)) s.speaker_volume = uint8_t(speaker);
     ImGui::TextDisabled("The remote's speaker plays through the game's sound output (QILIN_REMOTE_SPEAKER=0 turns it off).");
 
+#if !defined(QILIN_IOS)  // (iPadOS lets no app start itself again)
+    // (These are read as the game starts: closing it and finding it again was the only way to see them.)
+    if (ImGui::Button("Start the game again")) ImGui::OpenPopup("Start the game again?");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(for the settings above and the graphics device)");
+    if (begin_question("Start the game again?")) {
+        ImGui::TextUnformatted("The game closes and starts from the beginning. Progress it hasn't saved yet is lost.");
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();  // Keep playing is the one chosen
+        if (ImGui::Button("Keep playing") || cancel_pressed()) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        if (ImGui::Button("Start again")) {
+            quit_ = again_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::end_question();
+    }
+#endif
+
     ImGui::SeparatorText("Save recovery");
     // The save as it was before each of the last changes (save_history.hpp).
     ImGui::TextWrapped("The five latest previous copies of each save are kept, and one a day for the week before them. A restore takes effect when the game starts "
@@ -1607,10 +1760,17 @@ void Menu::game_page() {
             if (ImGui::Button("Keep playing") || cancel_pressed()) ImGui::CloseCurrentPopup();
             ImGui::SameLine();
             ImGui::BeginDisabled(!listed);
-            if (ImGui::Button("Restore and quit")) {
+            bool restore = ImGui::Button("Restore and quit");
+#if !defined(QILIN_IOS)
+            ImGui::SameLine();
+            if (ImGui::Button("Restore and start again")) restore = again_ = true;
+#endif
+            if (restore) {
                 if (listed && request_save_restore(nand_root(), save_history_[restore_choice_].file, restore_note_)) {
                     restore_pending_ = true;
                     quit_ = true;
+                } else {
+                    again_ = false;
                 }
                 ImGui::CloseCurrentPopup();
             }
@@ -1678,7 +1838,7 @@ void Menu::game_page() {
                                  SDL_GetPlatform() + ", " + std::to_string(SDL_GetNumLogicalCPUCores()) + " processor threads, " +
                                  std::to_string(SDL_GetSystemRAM()) + " MB of memory\nGraphics: " + gx::gpu_in_use() + "\nWindow: " + std::to_string(w) +
                                  "x" + std::to_string(h) + ((SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) ? ", full screen, " : ", ") +
-                                 std::to_string(int(host::display_hz() + 0.5)) + " Hz\nSettings not at their defaults: " + changed_settings(s) + "\n";
+                                 std::to_string(int(host::display_hz() + 0.5)) + " Hz\nSound: " + host::sound_report() + "\nSettings not at their defaults: " + changed_settings(s) + "\n";
         details_note_ = SDL_SetClipboardText(text.c_str()) ? "Copied: paste it into your report." : "The system refused the copy.";
     }
     if (!details_note_.empty()) ImGui::TextWrapped("%s", details_note_.c_str());

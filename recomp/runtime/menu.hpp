@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "banner.hpp"
+#include "beat_test.hpp"
 #include "capture.hpp"
 #include "save_history.hpp"
 
@@ -73,6 +74,7 @@ public:
     // the open menu, the hint and the frame times.
     void tick();
     bool quit_requested() const { return quit_; }
+    bool again_requested() const { return again_; }  // (with it: the game starts again)
     // Opening, open, or showing the hint or the frame times: the main loop
     // should tick often.
     bool busy() const;
@@ -85,6 +87,14 @@ public:
     void finish_pending_capture();
     // A line over the picture for a few seconds (Mute, pressed in the game).
     void say(std::string text) { show_banner(std::move(text)); }
+    void request_screenshot();  // F12
+    // The menu opened because a playing controller went (pause_on_disconnect); it is back: the game goes on by itself,
+    // unless something was pressed here meanwhile.
+    void controller_lost() { for_controller_ = true; }
+    void controller_back() {
+        if (for_controller_ && is_active()) close();
+        for_controller_ = false;
+    }
     // Why the game stands still, beside that and without the log, until the next call; "": no more.
     void pause_note(const char* why) { banner_.pause(why); }
 
@@ -94,20 +104,23 @@ private:
     qilin::MenuPreviewInput preview_input_;
     bool start_drawing(const gx::OverlayTarget& target);
     void close();
+    void closed();  // the game goes on
     void draw_menu();
     void controls_page();
     void display_page();
+    void sound_page();
     void game_page();
     void test_controllers(const uint32_t* ids, int count);
+    void test_timing();
     void colours();
     bool in_use() const;
+    void build_count();
     void build_hint();
     void build_frame_times();
     bool capture_ready();
     void bind(int control, unsigned kind, uint32_t pad, const std::string& key);
     void save();
     void request_capture();
-    void request_screenshot();  // F12
     void screenshot_tick();
     void save_screenshot(std::vector<uint8_t> rgba, uint32_t width, uint32_t height);
     void show_banner(std::string text);
@@ -117,15 +130,20 @@ private:
     SDL_Window* window_;
     IdleCursor idle_cursor_;
     MenuRest rest_;
+    BeatTest beat_;         // the Sound page's "Test your timing"
+    bool for_controller_ = false;  // opened for a lost controller, and not touched since
+    bool was_in_use_ = true;       // build: at the last picture a question, a list or an item was in use (B is theirs)
+    bool timing_ = false;   // it is on show: a key, a button or a tap is a press to the beat, and works nothing in the menu
     bool testing_ = false;  // the controllers' test is on show: drawn at the screen's rate
     // Then no controller works the menu, or its own buttons couldn't be tested; nor after it until its buttons are let go.
     bool pads_tested_ = false, end_test_ = false;
     uint64_t test_end_since_ = 0, test_over_ = 0;  // SDL ticks: B held since, the test closed at (0: neither)
-    bool ok_ = false, opening_ = false, open_ = false, quit_ = false, close_asked_ = false, shot_asked_ = false;
+    bool ok_ = false, opening_ = false, open_ = false, quit_ = false, again_ = false, close_asked_ = false, shot_asked_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool sdl_backend_ = false, vulkan_backend_ = false;
     float dpi_ = 1.0f;  // the display's scale the menu is drawn at
     bool hint_ = false, peek_ = false;
+    uint64_t going_on_at_ = 0;  // SDL ticks: closed but for the count down (settings: count_down); 0: no count
     uint64_t hint_until_ = 0;  // SDL ticks (ms)
     uint64_t opening_since_ = 0;  // SDL ticks when the menu was asked for (opening_)
     // Setting a control by pressing it.
@@ -141,7 +159,7 @@ private:
     bool history_loaded_ = false;
     bool restore_pending_ = false;
     size_t restore_choice_ = 0;  // the backup "Restore and quit" asks about
-    int page_ = 0;               // the settings page shown (0 Controls, 1 Display, 2 Game)
+    int page_ = 0;               // the settings page shown (0 Controls, 1 Display, 2 Sound, 3 Game)
     std::string restore_note_;
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place for a while).

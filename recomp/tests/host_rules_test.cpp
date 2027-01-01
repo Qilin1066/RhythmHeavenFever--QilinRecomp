@@ -19,6 +19,7 @@
 #include "pause_rest.hpp"
 #include "rumble_knock.hpp"
 #include "sealed_file.hpp"
+#include "seats.hpp"
 #include "short_memory.hpp"
 #include "window_place.hpp"
 
@@ -225,6 +226,29 @@ void rumble_knocks() {
     check(!knock.playing(false, 60'000), "nor kept for a controller that comes later");
 }
 
+void seats() {
+    using namespace qilin::rt;
+    LostSeats lost;
+    check(lost.back("a") == -1, "a controller never seen has no Wii Remote of before");
+    lost.left("a", 0), lost.left("b", 1);
+    check(lost.back("b") == 1 && lost.back("a") == 0, "two that went come back to their own, in whatever order");
+    check(lost.back("a") == -1, "and once");
+    lost.left("a", 0), lost.left("a", 2);
+    check(lost.back("a") == 0 && lost.back("a") == 2, "of two alike the first to leave is the first back");
+    lost.left("a", 1), lost.taken(1);
+    check(lost.back("a") == -1, "a Wii Remote another one took is no longer kept");
+    uint16_t all = 0;
+    bool twice = false;
+    for (unsigned code = 0; code < 512; ++code) {
+        const uint16_t b = number_pad_button(code);
+        if (b && b != kButtonA) twice |= (all & b) != 0;
+        all |= b;
+    }
+    check(!twice && number_pad_button(98) == kButtonB && number_pad_button(40) == 0, "the number pad's keys, and no others");
+    check(all == (kButtonA | kButtonB | kButton1 | kButton2 | kButtonPlus | kButtonMinus | kButtonHome | kButtonUp | kButtonDown | kButtonLeft |
+                  kButtonRight), "reach every button of a Wii Remote");
+}
+
 }  // namespace
 
 int main() {
@@ -236,6 +260,7 @@ int main() {
     pads_and_addresses();
     screen_rests();
     rumble_knocks();
+    seats();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

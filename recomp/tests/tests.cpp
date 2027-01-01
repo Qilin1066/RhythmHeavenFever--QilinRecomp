@@ -3379,7 +3379,7 @@ void test_settings() {
                          BadFile{"[controls]\none = key:1,, key:2\n", 2}, BadFile{"[display]\nlook = vhs\n", 2},
                          BadFile{"[display]\nscanlines = 101\n", 2}, BadFile{"[display]\ninternal_scale = 9\n", 2},
                          BadFile{"[display]\nsharpness = 101\n", 2}, BadFile{"[display]\nmenu_scale = 50\n", 2}, BadFile{"[display]\nmenu_language = klingon\n", 2}, BadFile{"[display]\nfsr = on\n", 2},
-                         BadFile{"[controls]\nrumble_strength = 101\n", 2}, BadFile{"[controls]\nkeyboard_remote = 0\n", 2},
+                         BadFile{"[controls]\nrumble_strength = 101\n", 2}, BadFile{"[controls]\nkeyboard_remote = 0\n", 2}, BadFile{"[controls]\ntrigger_point = 95\n", 2}, BadFile{"[controls]\na = mouse:seven\n", 2},
                          BadFile{"[controls]\nkeyboard_remote = 3\n", 2}, BadFile{"[audio]\nmute_unfocused = 1\n", 2}}) {
         CHECK(!parse(b.text, s, error, line) && line == b.line && !error.empty());
     }
@@ -3403,11 +3403,11 @@ void test_settings() {
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40, w.menu_scale = 150, w.menu_language = 3;
     w.window_width = 1281, w.window_height = 721, w.window_x = -1500, w.window_y = 40, w.window_maximized = true;
     w.pause_unfocused = true, w.pause_asleep = false, w.pause_on_disconnect = true;
-    w.keyboard_remote = 2, w.copy_filter = false, w.speaker_volume = 30;
+    w.trigger_point = 20, w.count_down = 3, w.raw_sound = true, w.keyboard_remote = 2, w.second_keyboard = true, w.copy_filter = false, w.speaker_volume = 30;
     w.brightness = 110, w.contrast = 90, w.gamma = 120, w.saturation = 80, w.colour_aid = rt::ColourAid::deutan, w.colour_aid_strength = 60;
     w.muted = true, w.audio_shape = {.mono = true, .night = true, .balance = -20}, w.phone_rumble = w.ease_off = true;
     for (unsigned c = 0; c < rt::kControlCount; ++c) w.controls[c] = {{rt::Binding::kKey, 0, "Keypad " + std::to_string(c)}};
-    w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
+    w.controls[rt::kCtlA] = {{rt::Binding::kMouse, 0, {}}, {rt::Binding::kMouse, rt::kMouseRight, {}}, {rt::Binding::kPad, rt::kPadR3, {}}};
     w.controls[rt::kCtlHome].clear();  // nothing presses it
     w.controls[rt::kCtlB].push_back({rt::Binding::kKey, 0, "Keypad 5"});
     const std::string text = rt::settings_text(w);
@@ -3437,9 +3437,11 @@ void test_settings() {
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
     CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
+    CHECK(s.trigger_point == 20 && s.raw_sound && s.count_down == 3);
     CHECK(s.smaa && s.fsr && s.sharpness == 35 && s.mute_unfocused && s.sound_device == "Speakers #2 (USB)" && s.rumble_strength == 40);
     CHECK(s.menu_scale == 150 && rt::Settings{}.menu_scale == 100);
     CHECK(s.menu_language == 3 && rt::Settings{}.menu_language == 0);
+    CHECK(s.second_keyboard && !rt::Settings{}.second_keyboard);
     CHECK(s.keyboard_remote == 2 && rt::Settings{}.keyboard_remote == 1);
     CHECK(s.controls == w.controls && s.controls[rt::kCtlHome].empty() && s.controls[rt::kCtlB].back().key == "Keypad 5");
     CHECK(s.monitor == "Second Display" && s.scaling == rt::Scaling::integer && !s.smooth && s.internal_scale == 5 &&
@@ -3920,11 +3922,12 @@ void test_audio_health() {
     CHECK(cushion.ms(0) == 0);
     CHECK(!cushion.dry(1'000, 60) && !cushion.dry(5'000, 60) && cushion.ms(5'000) == 0);
     CHECK(cushion.dry(9'000, 60) && cushion.ms(9'000) == 10);
-    CHECK(!cushion.dry(9'100, 60) && !cushion.dry(9'200, 60) && cushion.dry(9'300, 60));  // (counted afresh after each)
-    for (int i = 0; i < 20; ++i) cushion.dry(9'400 + i, 60);
-    CHECK(cushion.ms(9'500) == rt::host::AudioCushion::kMostMs);
+    CHECK(!cushion.dry(13'000, 60) && !cushion.dry(14'000, 60) && cushion.dry(15'000, 60));  // (counted afresh after each)
+    CHECK(cushion.dry(15'300, 60) && cushion.ms(15'300) == 30);  // (right after a step: it wasn't enough)
+    for (int i = 0; i < 20; ++i) cushion.dry(15'400 + i, 60);
+    CHECK(cushion.ms(15'500) == rt::host::AudioCushion::kMostMs);
     // A minute with none takes 10 ms back; one that proves too soon makes the next wait longer.
-    CHECK(cushion.ms(69'000) == 40 && cushion.ms(69'500) == 30 && cushion.ms(100'000) == 30);
+    CHECK(cushion.ms(75'000) == 40 && cushion.ms(75'500) == 30 && cushion.ms(100'000) == 30);
     cushion.dry(100'000, 60), cushion.dry(100'100, 60);
     CHECK(cushion.dry(100'200, 60) && cushion.ms(100'200) == 40);
     CHECK(cushion.ms(161'000) == 40 && cushion.ms(220'200) == 30);

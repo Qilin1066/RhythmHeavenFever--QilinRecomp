@@ -72,9 +72,9 @@ std::filesystem::path user_data_base() {
 // ---- controls ----
 namespace {
 
-constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right", "mute"};
+constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right", "mute", "louder", "quieter", "screenshot"};
 constexpr const char* kControlLabels[kControlCount] = {"A", "B (the trigger)", "1", "2", "+", "-", "Home",
-                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Sound off and on"};
+                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Sound off and on", "Louder", "Quieter", "Screenshot"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -95,6 +95,13 @@ std::string lower(std::string s) {
     for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     return s;
 }
+struct MouseName {
+    const char* name;   // in the file, after "mouse:"
+    const char* label;  // in the menu
+    uint32_t bit;
+};
+constexpr MouseName kMouseNames[] = {{"right", "Mouse, right button", kMouseRight}, {"middle", "Mouse, middle button", kMouseMiddle},
+                                     {"4", "Mouse, button 4", kMouseFour}, {"5", "Mouse, button 5", kMouseFive}};
 Binding pad(uint32_t bit) { return {Binding::kPad, bit, {}}; }
 Binding key(const char* name) { return {Binding::kKey, 0, name}; }
 
@@ -105,7 +112,7 @@ const char* control_label(Control c) { return kControlLabels[c]; }
 uint16_t control_button(Control c) {
     static constexpr uint16_t kButtons[kControlCount] = {kButtonA,    kButtonB,     kButton1,  kButton2,
                                                          kButtonPlus, kButtonMinus, kButtonHome, kButtonUp,
-                                                         kButtonDown, kButtonLeft,  kButtonRight, 0};
+                                                         kButtonDown, kButtonLeft,  kButtonRight, 0, 0, 0, 0};
     return kButtons[c];
 }
 
@@ -145,7 +152,10 @@ bool key_reserved(const std::string& name) {
 
 std::string binding_text(const Binding& b) {
     switch (b.kind) {
-    case Binding::kMouse: return "mouse";
+    case Binding::kMouse:
+        for (const MouseName& m : kMouseNames)
+            if (m.bit == b.pad) return std::string("mouse:") + m.name;
+        return "mouse";
     case Binding::kKey: return "key:" + b.key;
     case Binding::kPad:
         if (const char* n = pad_button_name(b.pad)) return std::string("pad:") + n;
@@ -155,6 +165,9 @@ std::string binding_text(const Binding& b) {
 }
 
 std::string binding_label(const Binding& b) {
+    if (b.kind == Binding::kMouse)
+        for (const MouseName& m : kMouseNames)
+            if (m.bit == b.pad) return m.label;
     switch (b.kind) {
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     case Binding::kMouse: return "Tap";  // a touch is SDL's mouse there
@@ -214,6 +227,19 @@ bool parse_binding(const std::string& text, Binding& b, std::string& why) {
         return first == std::string::npos ? std::string() : t.substr(first, last - first + 1);
     };
     const std::string kind = lower(strip(text.substr(0, colon))), name = strip(text.substr(colon + 1));
+    if (kind == "mouse") {
+        if (lower(name) == "left") {
+            b = {Binding::kMouse, 0, {}};
+            return true;
+        }
+        for (const MouseName& m : kMouseNames)
+            if (lower(name) == m.name) {
+                b = {Binding::kMouse, m.bit, {}};
+                return true;
+            }
+        why = "'" + name + "' isn't a button of the mouse (left right middle 4 5)";
+        return false;
+    }
     if (kind == "pad") {
         for (const PadName& p : kPadNames)
             if (lower(name) == lower(p.name)) {
@@ -402,6 +428,8 @@ std::string settings_text(const Settings& s) {
     line(std::string("pause_unfocused = ") + b(s.pause_unfocused));
     line("# Open the settings menu, the game paused, when the computer has slept.");
     line(std::string("pause_asleep = ") + b(s.pause_asleep));
+    line("# Seconds counted down before the game goes on as the settings menu closes (0-5; 0: at once).");
+    line("count_down = " + std::to_string(s.count_down));
     line("");
     line("[audio]");
     line("# The game's volume, 0 to 100.");
@@ -420,6 +448,8 @@ std::string settings_text(const Settings& s) {
     line("# (3 ms on a USB interface, where sharing gives 10): about 10 ms less lag. Other programs' sound");
     line("# waits while the game runs. Windows' volume and mute still apply. false: share the device.");
     line(std::string("exclusive = ") + b(s.exclusive_audio));
+    line("# Windows: true leaves out the sound driver's own effects (a laptop's \"enhancements\"), which can crackle and add delay.");
+    line(std::string("raw = ") + b(s.raw_sound));
     line("# Silent while another window has the focus.");
     line(std::string("mute_unfocused = ") + b(s.mute_unfocused));
     line("# The playback device, by name (empty: the system's default, followed when it changes). Read at start;");
@@ -433,6 +463,8 @@ std::string settings_text(const Settings& s) {
     line(std::string("rumble = ") + b(s.rumble));
     line("# How strongly, 0 to 100.");
     line("rumble_strength = " + std::to_string(s.rumble_strength));
+    line("# How far a controller's trigger is pulled before it counts as pressed, percent (10-90).");
+    line("trigger_point = " + std::to_string(s.trigger_point));
     line("# Android: the phone's own motor plays the rumble while no controller does.");
     line(std::string("phone_rumble = ") + b(s.phone_rumble));
     line("# Open the settings menu, the game paused, when a controller that plays is disconnected.");
@@ -440,14 +472,17 @@ std::string settings_text(const Settings& s) {
     line("# The Wii Remote the keyboard and mouse play: 1 (shared with the first controller pressed), or 2");
     line("# (Dual Play with one controller: the controllers take Wii Remote 1, then 3 and 4).");
     line("keyboard_remote = " + std::to_string(s.keyboard_remote));
+    line("# The number pad plays the other Wii Remote (1 or 2): two players on one keyboard.");
+    line(std::string("second_keyboard = ") + b(s.second_keyboard));
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
     line("# names; A B X Y are the buttons so labelled on a Nintendo pad, a PlayStation pad's by position,");
     line("# and, where the controller has them, Misc (Share, Capture), the paddles P1 P2 P3 P4 and Touchpad),");
-    line("# key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button).");
+    line("# key:<key> (as SDL names keys: Space, Right Shift, Return, A) or mouse (its left button; mouse:right, mouse:middle,");
+    line("# mouse:4 and mouse:5 are its others).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program (F12 is a screenshot unless it's bound here).");
     line("# The settings menu sets these by pressing them.");
-    line("# mute is no button of the remote's: it turns the sound off and on (nothing presses it at first).");
+    line("# mute is no button of the remote's: it turns the sound off and on; louder and quieter change the volume, screenshot takes one (nothing presses them at first).");
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string list;
         for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
@@ -627,6 +662,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.pause_unfocused);
         } else if (section == "display" && key == "pause_asleep") {
             boolean(s.pause_asleep);
+        } else if (section == "display" && key == "count_down") {
+            number(s.count_down, 0, 5);
         } else if (section == "controls" && key == "pause_on_disconnect") {
             boolean(s.pause_on_disconnect);
         } else if (section == "display" && key == "internal_scale") {
@@ -698,10 +735,14 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.rumble);
         } else if (section == "controls" && key == "rumble_strength") {
             number(s.rumble_strength, 0, 100);
+        } else if (section == "controls" && key == "trigger_point") {
+            number(s.trigger_point, 10, 90);
         } else if (section == "controls" && key == "phone_rumble") {
             boolean(s.phone_rumble);
         } else if (section == "controls" && key == "keyboard_remote") {
             number(s.keyboard_remote, 1, 2);
+        } else if (section == "controls" && key == "second_keyboard") {
+            boolean(s.second_keyboard);
         } else if (section == "controls" && control_of(key) < kControlCount) {
             // A comma-separated list; empty: nothing presses it. Built
             // aside: a list with a mistake in it leaves the control as it was.
@@ -738,6 +779,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.variable_refresh);
         } else if (section == "audio" && key == "exclusive") {
             boolean(s.exclusive_audio);
+        } else if (section == "audio" && key == "raw") {
+            boolean(s.raw_sound);
         } else if (section == "audio" && key == "mute_unfocused") {
             boolean(s.mute_unfocused);
         } else if (section == "audio" && key == "device") {
@@ -1097,7 +1140,7 @@ Settings load_settings_file(const std::filesystem::path& path, std::vector<std::
     const bool renewed = renew_sound_defaults(path, s);
     if (renewed) {
 #if defined(_WIN32)  // (elsewhere there is no exclusive mode, and 10 ms is today's too: nothing to hear)
-        if (problems) problems->push_back("The sound is now shared, 55 ms: it crackles far less than exclusive, 10 ms, the usual until now. The Display page has both.");
+        if (problems) problems->push_back("The sound is now shared, 55 ms: it crackles far less than exclusive, 10 ms, the usual until now. The Sound page has both.");
 #endif
         std::fprintf(stderr, "qilin_run: settings: the sound was at the defaults of v0.22.6 and before (exclusive, 10 ms): it is at today's (%s, %u ms)\n",
                      s.exclusive_audio ? "exclusive" : "shared", s.audio_latency_ms);

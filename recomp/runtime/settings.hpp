@@ -35,12 +35,12 @@ enum class Look : uint8_t { plain, crt };
 // them; each is pressed by any of its bindings.
 enum Control : unsigned {
     kCtlA, kCtlB, kCtlOne, kCtlTwo, kCtlPlus, kCtlMinus, kCtlHome, kCtlUp, kCtlDown, kCtlLeft, kCtlRight,
-    kCtlMute,  // no button of the remote's: the sound off and on
+    kCtlMute, kCtlLouder, kCtlQuieter, kCtlScreenshot,  // no buttons of the remote's: the sound off and on, the volume up and down, a screenshot
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "a"
 const char* control_label(Control c);  // as the menu shows it: "A"
-uint16_t control_button(Control c);    // the Wii Remote's button bit (input.hpp); 0 for kCtlMute
+uint16_t control_button(Control c);    // the Wii Remote's button bit (input.hpp); 0 for kCtlMute and after
 
 // A controller's buttons, by an Xbox pad's names (any SDL gamepad maps onto
 // them; the face buttons by label where they have letters: face_buttons).
@@ -57,6 +57,9 @@ enum PadButton : uint32_t {
     // Where the controller has them: Share (a Switch pad's Capture), the paddles at the back (P1 and
     // P3 on the right, P2 and P4 on the left) and a PlayStation pad's touchpad, pressed.
     kPadMisc = 1u << 18, kPadP1 = 1u << 19, kPadP2 = 1u << 20, kPadP3 = 1u << 21, kPadP4 = 1u << 22, kPadTouchpad = 1u << 23,
+    // The mouse's other buttons, as its left one.
+    kMouseRight = 1u << 24, kMouseMiddle = 1u << 25, kMouseFour = 1u << 26, kMouseFive = 1u << 27,
+    kMouseBits = kPadClick | kMouseRight | kMouseMiddle | kMouseFour | kMouseFive,
 };
 
 // The letter printed on a face button, as SDL reads it off the controller
@@ -79,10 +82,10 @@ bool confirm_on_east(const std::array<FaceLabel, 4>& labels);
 
 // One input that presses a control: a controller's button, a key (by SDL's
 // scancode name, so the same place on any layout: "Space", "Right Shift"),
-// or the mouse's left button.
+// or a button of the mouse's.
 struct Binding {
     enum Kind : uint8_t { kPad, kKey, kMouse } kind = kPad;
-    uint32_t pad = 0;  // kPad: a PadButton bit
+    uint32_t pad = 0;  // kPad: a PadButton bit; kMouse: the button's, 0 for the left one
     std::string key;   // kKey: the key's name
     // Key names in any case ("space" is SDL's "Space": it looks them up so), so a key bound
     // again by the menu leaves its old control however the file wrote it.
@@ -95,7 +98,7 @@ struct Binding {
         return true;
     }
 };
-// As the file writes it ("pad:RB", "key:Space", "mouse") and as the menu
+// As the file writes it ("pad:RB", "key:Space", "mouse", "mouse:right") and as the menu
 // shows it ("Pad RB", "Space", "Mouse").
 std::string binding_text(const Binding& b);
 std::string binding_label(const Binding& b);
@@ -154,6 +157,7 @@ struct Settings {
 #else
     bool pause_unfocused = false;     // the game stands still while another window has the focus
 #endif
+    uint32_t count_down = 0;          // seconds counted before the game goes on as the menu closes (0-5)
     bool pause_asleep = true;         // the settings menu opens when the computer has slept
     // [audio]
     uint32_t audio_volume = 100;      // the game's sound, 0-100 (percent of full)
@@ -166,6 +170,7 @@ struct Settings {
     uint32_t audio_latency_ms = 10;
 #endif
     bool exclusive_audio = false;     // Windows: opt in to WASAPI exclusive mode for the shortest periods
+    bool raw_sound = false;           // Windows: without the sound driver's own effects (its "enhancements")
     bool mute_unfocused = false;      // silent while another window has the focus
     std::string sound_device;         // the playback device by its name; empty: the system's default (read at start)
     // Which version's defaults the file's sound settings began from (load_settings_file): every setting
@@ -175,11 +180,13 @@ struct Settings {
     // [controls]
     bool rumble = true;  // the Wii Remote's rumble on the controller
     uint32_t rumble_strength = 100;  // 0-100
+    uint32_t trigger_point = 50;     // how far a trigger is pulled before it counts as pressed, percent (10-90)
     bool phone_rumble = false;       // Android: the phone's own motor plays it while no controller does
     bool pause_on_disconnect = false;  // the settings menu opens when a controller that plays is disconnected
     // The Wii Remote the keyboard and mouse play: 1 (with the first controller pressed, merged), or 2
     // (Dual Play with one controller: the controllers then take Wii Remote 1, 3 and 4).
     uint32_t keyboard_remote = 1;
+    bool second_keyboard = false;  // the number pad plays the other of Wii Remotes 1 and 2 (seats.hpp)
     Controls controls = default_controls();  // each control's inputs
     // [console]: what the game reads as the Wii's own settings
     // SC's codes: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch: a PAL Wii's choices (the
