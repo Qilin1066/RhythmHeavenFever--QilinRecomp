@@ -13,13 +13,14 @@ namespace qilin::rt::host {
 // More sound queued ahead while the set latency proves too short. A queue held at 10 ms (or 55) that
 // keeps running dry, because the system wakes the threads later than it did (a power plan's change, a
 // laptop put on its charger), crackled for as long as that lasted; the player had to find the
-// latency setting. Three dry moments within ten seconds add 10 ms, at most 40; a minute without one
+// latency setting. Three dry moments within ten seconds add 10 ms, at most 40, and one within three
+// seconds of that 10 ms more at once (the step wasn't enough: each was three more cracks heard); a minute without one
 // takes 10 ms off again, and longer each time that proves too soon. The queue follows by its
 // resampling, or at the dry moment by the silence that is put there anyway.
 class AudioCushion {
 public:
     static constexpr int kStepMs = 10, kMostMs = 40;
-    static constexpr uint64_t kWindowMs = 10'000, kCalmMs = 60'000, kLongestCalmMs = 16 * kCalmMs;
+    static constexpr uint64_t kWindowMs = 10'000, kCalmMs = 60'000, kLongestCalmMs = 16 * kCalmMs, kTooLittleMs = 3'000;
     // The game's sound this late is a stall (a load, a window being moved): no cushion covers it.
     static constexpr double kStallMs = 150;
 
@@ -30,8 +31,10 @@ public:
         calm_since_ = now;
         const uint64_t third = at_[1];  // (the dry moment two before this one; +1 as kept)
         at_ = {now + 1, at_[0]};
-        if (ms_ >= kMostMs || third == 0 || now + 1 - third > kWindowMs) return false;
+        const bool too_little = grew_at_ != 0 && now + 1 - grew_at_ <= kTooLittleMs;
+        if (ms_ >= kMostMs || (!too_little && (third == 0 || now + 1 - third > kWindowMs))) return false;
         ms_ += kStepMs;
+        grew_at_ = now + 1;
         at_ = {};
         if (shrunk_) calm_ = std::min(2 * calm_, kLongestCalmMs), shrunk_ = false;
         return true;
@@ -45,6 +48,7 @@ private:
     int ms_ = 0;
     bool shrunk_ = false;
     uint64_t calm_ = kCalmMs, calm_since_ = 0;
+    uint64_t grew_at_ = 0;  // plus 1 (0: never)
     std::array<uint64_t, 2> at_{};  // the last two dry moments, plus 1 (0: none)
 };
 

@@ -84,7 +84,7 @@ public:
     void restart() {
         decoder_.reset();
         head_ = count_ = 0;
-        primed_ = false;
+        primed_ = dying_ = false;
         phase_ = 0, prev_ = cur_ = 0;
     }
     void mute(bool muted) { muted_ = muted; }
@@ -116,15 +116,18 @@ public:
         const uint32_t start = std::max<uint32_t>(rate / 50, 1);  // 20 ms
         if (!primed_) {
             if (count_ < start) return;
-            primed_ = true, phase_ = 0, prev_ = cur_ = pop();
+            primed_ = true, dying_ = false, phase_ = 0, prev_ = 0, cur_ = pop();  // (from silence)
         }
         const uint64_t step = (uint64_t(rate) << 32) / out_rate;
         for (uint32_t i = 0; i < frames; ++i) {
             phase_ += step;
             while (phase_ >= (uint64_t(1) << 32)) {
                 phase_ -= uint64_t(1) << 32;
-                if (count_ == 0) {  // dry: silent until the queue has built up again
-                    primed_ = false, prev_ = cur_ = 0;
+                if (count_ == 0) dying_ = true;
+                if (dying_) {  // dry: the last sample dies away (cut to 0 it clicked), then silent until the queue has built up again
+                    prev_ = cur_, cur_ = int16_t(cur_ / 2);
+                    if (prev_ != 0) continue;
+                    primed_ = false;
                     return;
                 }
                 prev_ = cur_, cur_ = pop();
@@ -147,7 +150,7 @@ private:
         return s;
     }
 
-    bool on_ = false, muted_ = false, primed_ = false;
+    bool on_ = false, muted_ = false, primed_ = false, dying_ = false;
     Config config_;
     YamahaAdpcm decoder_;
     std::array<int16_t, kCapacity> ring_{};

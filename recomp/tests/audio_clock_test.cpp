@@ -4,14 +4,18 @@
 // lock's steering), with the device's clock off the computer's, and with the game's blocks
 // coming in bursts (the game's thread held up between frames). #13.
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <random>
 #include <thread>
 
 #include "audio_clock.hpp"
+#include "audio_gap.hpp"
+#include "beat_test.hpp"
 #include "audio_health.hpp"
 #include "host_wait.hpp"
 
@@ -139,6 +143,63 @@ int main() {
         };
         const Seen s = run(40, 10, 3, 200, speed, never);
         check(s.underruns == 0 && s.dropped == 0, "a refresh change at a 10 ms queue: no gap, no drop");
+    }
+    // A device whose clock is far off the computer's (a Bluetooth headset, a dock): learnt, and the queue held at its
+    // target all the same. By the error alone a 0.35% faster one kept a 14 ms queue at two thirds, and ran it dry.
+    for (const double ppm : {-3500.0, 3500.0}) {
+        const Seen s = run(120, 14, 10, ppm, [](double) { return 1.0; }, never, 60);
+        check(std::abs(s.depth_ms - 14) < 0.7, "a device clock 0.35% off: the queue is at its 14 ms");
+        check(s.low_ms > 1, "a device clock 0.35% off: nothing runs dry once it is learnt");
+        check(s.dropped == 0, "a device clock 0.35% off: no block dropped");
+    }
+    // "Test your timing": presses 90 ms after the beat, one missed beat and one stray press among them, and early ones.
+    {
+        qilin::rt::BeatJudge j;
+        check(!j.press(5), "no press counts before the first beat");
+        constexpr int64_t kBeat = qilin::rt::BeatJudge::kBeatNs;
+        for (int i = 1; i <= 12; ++i) {
+            j.beat(i * kBeat);
+            if (i != 5) j.press(i * kBeat + 90'000'000 + (i % 3 - 1) * 6'000'000);
+        }
+        j.press(12 * kBeat + 300'000'000);
+        const auto r = j.result();
+        check(r.presses == 12 && std::abs(r.middle_ms - 90) < 4 && r.spread_ms <= 6 && std::abs(r.last_ms - 300) < 0.01, "the middle of the presses, a stray one left aside");
+        j.restart(), j.beat(kBeat);
+        j.press(kBeat - 30'000'000), j.press(2 * kBeat - 30'000'000);
+        check(std::abs(j.result().middle_ms + 30) < 0.01, "presses before the beat are early, not most of a beat late");
+        int most = 0, step = 0;
+        for (uint32_t i = 0; i < 4000; ++i) most = std::max(most, std::abs(int(qilin::rt::BeatTest::click(i))));
+        for (uint32_t i = 1500; i < 1700; ++i) step = std::max(step, std::abs(int(qilin::rt::BeatTest::click(i)) - int(qilin::rt::BeatTest::click(i - 1))));
+        check(most > 6000 && step < 100, "the beat's sound is heard, and ends without a step");
+    }
+    // A gap's edges (audio_gap.hpp): no step larger than the sound's own.
+    {
+        qilin::rt::host::GapTail tail;
+        int16_t out[2 * 400];
+        check(tail.fill(out, 400) == 0, "before any sound there is nothing to die away");
+        tail.queued(20'000, -20'000);
+        const unsigned first = tail.fill(out, 50), rest = tail.fill(out + 2 * first, 350);
+        int step = 20'000 - out[0];
+        for (unsigned i = 1; i < first + rest; ++i) step = std::max(step, std::abs(out[2 * i] - out[2 * i - 2]));
+        check(first == 50 && first + rest == qilin::rt::host::GapTail::kFrames && out[2 * (first + rest) - 2] == 0 && step < 400,
+              "the last sample dies away over two reads, in small steps, to silence");
+        check(tail.fill(out, 10) == 0, "silence after it");
+        tail.queued(20'000, -20'000);
+        check(tail.fill(out, 10) == 10 && out[1] < -19'000, "the next gap has its own, though its last sample is the same");
+        qilin::rt::host::Joint joint;
+        int16_t block[2 * 96];
+        std::fill_n(block, std::size(block), int16_t(10'000));
+        joint.played(block, 96);
+        joint.left_out();
+        std::fill_n(block, std::size(block), int16_t(-10'000));
+        joint.mend(block, 96);
+        step = 10'000 - block[0];
+        for (unsigned i = 1; i < 96; ++i) step = std::max(step, std::abs(block[2 * i] - block[2 * i - 2]));
+        check(step < 400 && block[2 * 95] < -9'900 && !joint.due(), "where blocks were left out the wave goes on without a step");
+        int16_t silence[2 * 200] = {};
+        const int16_t last[2] = {8'000, -8'000};
+        qilin::rt::host::die_away(last, silence, 200);
+        check(silence[0] > 7'900 && silence[2 * 127] == 0 && silence[2 * 199] == 0, "silence put in begins where the sound was");
     }
     // The game's thread held up for 12 ms of each 16.7 ms frame (the wait for the display before
     // the renderer could take the next frame, when nothing took the interrupts meanwhile): its blocks

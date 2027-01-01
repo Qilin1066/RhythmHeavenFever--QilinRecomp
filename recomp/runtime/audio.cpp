@@ -23,7 +23,7 @@
 // in each mode is exact, from AX's and NW4R's code: stereo has no main S
 // channel, so sound sent there isn't heard; Pro Logic II carries L, R, Ls and
 // Rs, with Rs in aux C's mix slots (run_frame, mix_voice). Features with no
-// source yet stop when used (biquad, interaural delay, AX's Pro Logic I mode).
+// source yet are left out, and said once (biquad, interaural delay, AX's Pro Logic I mode).
 // docs/runtime.md has the layouts. Runtime code: no std::format.
 #include <algorithm>
 #include <cmath>
@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <utility>
 
 #include "bot.hpp"
 #include "dpl2.hpp"
@@ -246,6 +247,12 @@ uint32_t dsp_cached(uint32_t addr) { return (addr & 0x1FFFFFFFu) | 0x80000000u; 
     throw Stop{Stop::Unsupported, 0, where};
 }
 
+// Something the DSP would do that has no source here: left out, and said once each. It ended the game in the
+// middle of a song, for an effect on one voice.
+void left_out(bool& said, const char* what, uint32_t where) {
+    if (!std::exchange(said, true)) std::fprintf(stderr, "qilin_run: DSP: %s (at %08X): played without it (said once)\n", what, where);
+}
+
 // The DSP's copy of a voice (AXPB, 320 bytes), as AX's __AXServiceVPB and
 // NW4R's setters lay it out.
 namespace pb {
@@ -450,11 +457,12 @@ void mix_remote(uint32_t p, const int32_t (&voice)[kFrameSamples], RemoteBus& re
 // buses (and the remotes', given `remote`); then the DSP's state goes back
 // into the PB for AX to read.
 void mix_voice(uint32_t p, Bus* buses, Mode mode, RemoteBus* remote = nullptr) {
-    if (peek16(p + pb::kItd) != 0) unsupported("interaural time delay", p);
-    if (peek16(p + pb::kBiquad) != 0) unsupported("the biquad filter", p);
+    static bool itd_said = false, biquad_said = false, resampler_said = false;
+    if (peek16(p + pb::kItd) != 0) left_out(itd_said, "interaural time delay", p);
+    if (peek16(p + pb::kBiquad) != 0) left_out(biquad_said, "the biquad filter", p);
     Source src(p);
     const uint16_t src_select = peek16(p + pb::kSrcSelect);
-    if (src_select > pb::kSrcNone) unsupported("a resampler type", p);
+    if (src_select > pb::kSrcNone) left_out(resampler_said, "a resampler type not known", p);  // (cubic, as type 0)
     const uint32_t ratio = half_pair(p + pb::kRatio);
     // (64 bits: a ratio near 2^32 wrapped the 32-bit sum, and the position went backwards.)
     uint64_t frac = peek16(p + pb::kFrac);
@@ -598,7 +606,14 @@ void run_frame(uint32_t mail) {
         // AX's surround mode (Pro Logic I: S matrixed into L and R) has no
         // source for its encoding, and this game never asks for it (it maps
         // the console's surround setting to Pro Logic II).
-        case 2: unsupported("AX's surround (Pro Logic I) mode", list);
+        // Without it: L and R as in stereo, S not heard.
+        case 2: {
+            static bool said = false;
+            left_out(said, "AX's surround (Pro Logic I) encoding", list);
+            mode = Mode::stereo, mode_set = true;
+            a += 4;
+            break;
+        }
         case 4: first_pb = list_addr(a, list, pb::kSize), a += 4; break;
         case 5: case 6: case 7: {
             const unsigned bus = cmd - 4u;

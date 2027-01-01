@@ -6,6 +6,7 @@
 // display's refresh (the game's clock locked to it, or let go), the game's blocks coming late and
 // in bursts, and the device's clock off the computer's. Runtime code: no std::format.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 #include "audio_queue_recovery.hpp"
@@ -60,19 +61,29 @@ public:
         if (++frames_ < 16) return a;  // the ratio every 48 ms
         frames_ = 0;
         // Proportional: 10 ms too deep plays 1/3% faster at a 30 ms target, which takes it back in
-        // about 3 s. The clocks' own difference (a few in ten thousand) leaves a steady error of
-        // about a millisecond. The game's own speed is the base: its sound comes that much faster
+        // about 3 s. The game's own speed is the base: its sound comes that much faster
         // or slower than the host's clock, by the display lock and its steering.
         const double error = (depth_ - target) / target;
+        // And the device's own clock, learnt from what the error leaves: a few in ten thousand on most,
+        // a few in a thousand on some (a Bluetooth headset, a USB dock, a laptop's sound on its charger).
+        // By the error alone such a device held the queue a third short, or long, for good: at a short
+        // latency it ran dry again and again. Learnt slowly (about six of the queue's own time
+        // constants), and not while the whole correction is at its limit.
+        const double by_error = error * 0.01, whole = by_error + device_;
+        if (std::abs(whole) < kMost) device_ = std::clamp(device_ + error * kLearn * kQueueBytesPerMs / target, -kMostDevice, kMostDevice);
         a.set_ratio = true;
-        a.ratio = speed * (1.0 + std::clamp(error * 0.01, -0.005, 0.005));
+        a.ratio = speed * (1.0 + std::clamp(by_error + device_, -kMost, kMost));
         return a;
     }
 
     bool primed() const { return primed_; }
     double depth() const { return depth_; }
+    double device_clock() const { return device_; }  // how much faster than the host's it plays, as learnt (0.001: 0.1%)
 
 private:
+    static constexpr double kMost = 0.005, kMostDevice = 0.004;
+    static constexpr double kLearn = 48.0 * 0.01 * 0.01 / 5.0;  // each 48 ms, over the target in ms: near critical damping
+    double device_ = 0;
     bool primed_ = false;    // the device is playing (the queue reached the target once)
     bool draining_ = false;  // went past the cap: frames dropped until the queue is back at the target
     double depth_ = 0;       // the queue's depth, smoothed (bytes)
