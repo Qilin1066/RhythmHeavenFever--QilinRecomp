@@ -3,9 +3,13 @@
 // threads and memory asked for again (short_memory.hpp), where the window goes and devices of one
 // name (window_place.hpp), Linux's list of controllers (linux_pads.hpp) and a folder's address
 // (folder_url.hpp).
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -15,15 +19,20 @@
 #include "folder_url.hpp"
 #include "gpu_rules.hpp"
 #include "host_gap.hpp"
+#include "host_says.hpp"
 #include "linux_pads.hpp"
+#include "menu_chord.hpp"
 #include "pause_rest.hpp"
+#include "remote_speaker.hpp"
 #include "rumble_knock.hpp"
+#include "screen_touch.hpp"
 #include "sealed_file.hpp"
 #include "seats.hpp"
 #include "short_memory.hpp"
 #include "window_place.hpp"
 
 namespace {
+constexpr int AudioCushionMost() { return qilin::rt::host::AudioCushion::kMostMs; }
 int g_failures = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
@@ -249,6 +258,135 @@ void seats() {
                   kButtonRight), "reach every button of a Wii Remote");
 }
 
+// A controller's Back (1) and Start (2): together the menu's, alone the game's.
+void chord() {
+    constexpr uint32_t kBack = 1, kStart = 2, kBoth = 3;
+    qilin::rt::MenuChord c;
+    check(c.down(kBack, kBoth, 1000) && c.held(kBack, kBoth, 1000) == 0 && c.waiting(), "a first Back waits");
+    check(c.down(kStart, kBoth, 1060) && c.held(kBoth, kBoth, 1060) == 0 && !c.waiting(), "with Start 60 ms later neither is the game's");
+    check(c.held(kStart, kBoth, 1500) == 0 && c.held(0, kBoth, 1600) == 0 && c.take_taps() == 0, "nor as they are let go one after the other");
+    c.down(kStart, kBoth, 2000);
+    check(c.held(0, kBoth, 2080) == 0 && c.take_taps() == kStart && c.take_taps() == 0, "a tap of Start alone reaches the game, once");
+    c.down(kStart, kBoth, 3000);
+    check(c.held(kStart, kBoth, 3000 + c.kWaitMs) == kStart && c.take_taps() == kStart, "Start held is held after the wait");
+    check(c.held(kBoth, kBoth, 4000) == kStart && c.take_taps() == 0, "a Back long after it is hidden, the Start stays");
+    c.clear();
+    check(!c.down(kStart, kBack, 5000) && c.held(kStart, kBack, 5000) == kStart, "a Start the game judges by its moment doesn't wait");
+    c.clear();
+    check(c.held(kBack, kBoth, 6000) == 0 && c.down(kBack, kBoth, 6001) && c.held(0, kBoth, 6050) == 0 && c.take_taps() == kBack, "seen held before its event, it is one tap");
+}
+
+void says() {
+    using namespace qilin::rt;
+    host::BatteryLow<4> battery;
+    check(battery.look(1, true, 30).empty() && battery.look(1, true, 10).find("Wii Remote 2") == 0 && battery.look(1, true, 8).empty() && battery.look(0, true, 5).size(),
+          "a battery that runs low is said once, for each Wii Remote");
+    check(battery.look(1, true, 15).empty() && battery.look(1, true, 9).empty() && battery.look(1, true, 60).empty() && !battery.look(1, true, 9).empty(), "and again once charged");
+    check(battery.look(2, true, -1).empty() && battery.look(2, false, 5).empty(), "nothing of one on its cable, or of none");
+
+    host::SoundPlace place;
+    check(place.look("", true, true, 0).empty() && place.look("Headset", true, true, 10).empty(), "on the device chosen nothing is said");
+    check(place.look("Headset", true, false, 20).find("\"Headset\" isn't connected") != std::string::npos && place.look("Headset", true, false, 30).empty(), "away from it, once");
+    check(place.look("Headset", true, true, 40).find("again") != std::string::npos && place.look("Headset", true, true, 50).empty(), "and back on it");
+    check(place.look("", false, false, 1000).empty() && place.look("", true, true, 2000).empty(), "a device that changes hands says nothing");
+    check(place.look("", false, false, 10000).empty() && !place.look("", false, false, 15000).empty() && place.look("", false, false, 16000).empty() &&
+              place.look("", true, true, 17000) == "The sound is back.", "no sound for five seconds is said, and its return");
+
+    host::BreakingOff gaps;
+    bool early = false;
+    for (uint64_t k = 0; k < 30; ++k) early |= gaps.look(k, 20, k * 1000);
+    check(!early && !gaps.look(30, AudioCushionMost(), 30000) && !gaps.look(39, AudioCushionMost(), 50000) && gaps.look(40, AudioCushionMost(), 51000) && !gaps.look(90, AudioCushionMost(), 52000),
+          "a sound that keeps breaking off is said once, only when holding more ahead didn't help");
+
+    host::SlowPicture slow;
+    int said = 0;
+    for (int k = 0; k < 7; ++k) said += slow.second(40, 60, 24, 4);
+    check(said == 0 && slow.second(40, 60, 24, 4), "a graphics card behind for eight seconds is said");
+    for (int k = 0; k < 30; ++k) said += slow.second(40, 60, 24, 4);
+    check(said == 0, "once");
+    for (int k = 0; k < 30; ++k) said += slow.second(40, 60, 24, 3);
+    check(said == 1, "and again at a lower resolution that is too much still");
+    host::SlowPicture other;
+    said = 0;
+    for (int k = 0; k < 30; ++k) said += other.second(60, 60, 16, 4) + other.second(40, 60, 5, 4);
+    host::SlowPicture least;
+    for (int k = 0; k < 30; ++k) said += least.second(40, 60, 24, 1);
+    check(said == 0, "not when the game keeps up, the processor is behind, or no resolution is lower");
+
+    using Verdict = host::SoundVerdict;
+    Verdict v;
+    host::SoundWatch::Seen good{1000, 0, 12, 11}, late{1000, 6, 90, 11}, stuck{1000, 6, 12, 60};
+    v.add(good, 1, 55, 10), v.add(late, 2, 55, 10);
+    check(v.from(1) == Verdict::From::nothing && v.from(2) == Verdict::From::game && v.text(0).empty(), "what made the gaps, by the power source");
+    check(v.text(1).find("on the battery") != std::string::npos && v.text(1).find("none was made here") != std::string::npos && v.text(2).find("on the charger") != std::string::npos &&
+              v.text(2).find("the game or the processor was late") != std::string::npos, "and the log says it in words");
+    Verdict device;
+    device.add(stuck, 2, 55, 10);
+    check(device.from(2) == Verdict::From::device, "a device that reads late is told apart");
+    device.add(late, 2, 55, 10);
+    check(device.from(2) == Verdict::From::both, "and no cause is named where there are two");
+}
+
+// The remote's speaker, at the end of a sound and its start: no step as large as the sound.
+void speaker_ends() {
+    using namespace qilin::rt::speaker;
+    Speaker s;
+    s.power(true, {Format::pcm8, 2000});  // 6 kHz
+    std::vector<uint8_t> loud(400, 80);   // (a level held: 20480)
+    s.feed(loud.data(), uint32_t(loud.size()));
+    std::vector<int32_t> out(9600, 0);
+    for (size_t at = 0; at < out.size(); at += 96) s.mix(out.data() + at, 96, 48000, 1.0f);
+    int32_t step = 0, top = 0;
+    int32_t before = 0;
+    for (const int32_t v : out) step = std::max(step, std::abs(v - before)), top = std::max(top, v), before = v;
+    check(top == 20480 && out.back() == 0, "the remote's speaker plays a sound to its end");
+    check(step <= top / 4, "which begins and ends without a crack");
+}
+
+void touch_screen() {
+    using namespace qilin::rt;
+    ScreenTouch t;
+    t.place(0, 0, 1280, 800, 1.0f);
+    const auto buttons = t.buttons();
+    bool inside = true, apart = true;
+    for (const auto& a : buttons) {
+        inside &= a.x - a.r >= 0 && a.y - a.r >= 0 && a.x + a.r <= 1280 && a.y + a.r <= 800;
+        for (const auto& b : buttons) apart &= &a == &b || std::hypot(a.x - b.x, a.y - b.y) >= a.r + b.r;
+    }
+    check(inside && apart, "the buttons on a touch screen are on it, and none on another");
+    for (const auto& [w, h, dp] : {std::array<float, 3>{1024, 768, 1}, std::array<float, 3>{2560, 1600, 2}, std::array<float, 3>{844, 390, 1}, std::array<float, 3>{640, 480, 1}}) {
+        t.place(0, 0, w, h, dp);
+        for (const auto& a : buttons) {
+            inside &= a.x - a.r >= 0 && a.y - a.r >= 0 && a.x + a.r <= w && a.y + a.r <= h;
+            for (const auto& b : buttons) apart &= &a == &b || std::hypot(a.x - b.x, a.y - b.y) >= a.r + b.r;
+        }
+    }
+    check(inside && apart, "at other sizes too");
+    t.place(0, 0, 1280, 800, 1.0f);
+    const auto find = [&](uint16_t code) { return *std::find_if(buttons.begin(), buttons.end(), [&](const auto& b) { return b.code == code && b.kind == ScreenTouch::Kind::button; }); };
+    const auto a = find(kButtonA), b = find(kButtonB);
+    check(t.down(1, a.x, a.y).taps == kButtonA && t.down(2, b.x, b.y).taps == kButtonB && t.held() == (kButtonA | kButtonB), "A and B together, by two thumbs");
+    t.move(1, a.x - 300, a.y - 300);
+    check(t.held() == (kButtonA | kButtonB), "a thumb that rolls off keeps its button");
+    t.up(1);
+    check(t.held() == kButtonB, "until it is lifted");
+    t.up(2);
+    check(t.down(3, a.x + a.r + 6, a.y).taps == kButtonA, "a thumb just beside a button counts for it");
+    t.up(3);
+    const auto cross = *std::find_if(buttons.begin(), buttons.end(), [](const auto& each) { return each.kind == ScreenTouch::Kind::cross; });
+    check(t.down(4, cross.x - 50, cross.y).taps == kButtonLeft && t.move(4, cross.x, cross.y - 50) == kButtonUp && t.held() == kButtonUp, "a thumb on the cross turns with its way");
+    t.move(4, cross.x + 30, cross.y - 32);
+    unsigned presses = 0;
+    for (int k = 0; k < 10; ++k) presses += t.move(4, cross.x + (k % 2 ? 31.0f : 33.0f), cross.y - 32) != 0;
+    check(presses == 0 && t.held() == kButtonUp, "and doesn't tremble between two");
+    t.up(4);
+    const auto free = t.down(5, 640, 400);
+    check(free.picture && !free.taps && t.on_picture() && !t.held(), "a tap beside them all is the picture's");
+    t.up(5);
+    const auto menu = *std::find_if(buttons.begin(), buttons.end(), [](const auto& each) { return each.kind == ScreenTouch::Kind::menu; });
+    check(t.down(6, menu.x, menu.y).menu && !t.held(), "and one opens the menu");
+}
+
 }  // namespace
 
 int main() {
@@ -261,6 +399,10 @@ int main() {
     screen_rests();
     rumble_knocks();
     seats();
+    chord();
+    says();
+    speaker_ends();
+    touch_screen();
     std::puts(g_failures ? "FAILED" : "all passed");
     return g_failures ? 1 : 0;
 }

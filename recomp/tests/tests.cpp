@@ -3398,7 +3398,7 @@ void test_settings() {
     w.sensor_bar_above = true, w.dpd_sensitivity = 5;
     w.lock_to_display = false, w.match_refresh = false, w.audio_latency_ms = 85, w.exclusive_audio = true, w.variable_refresh = true;
     w.audio_volume = 35, w.sound_defaults = 1;
-    w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = true;
+    w.look = rt::Look::crt, w.scanlines = 75, w.mask = 10, w.performance_overlay = w.overlay_rate_only = true, w.overlay_corner = 2, w.touch_controls = !w.touch_controls;
     w.texture_packs = false, w.dump_textures = true;
     w.smaa = true, w.fsr = true, w.sharpness = 35, w.mute_unfocused = true, w.sound_device = "Speakers #2 (USB)", w.rumble_strength = 40, w.menu_scale = 150, w.menu_language = 3;
     w.window_width = 1281, w.window_height = 721, w.window_x = -1500, w.window_y = 40, w.window_maximized = true;
@@ -3436,6 +3436,7 @@ void test_settings() {
     CHECK(!s.lock_to_display && !s.match_refresh && s.audio_latency_ms == 85 && s.exclusive_audio && s.variable_refresh);
     CHECK(s.audio_volume == 35 && rt::Settings{}.audio_volume == 100);
     CHECK(s.look == rt::Look::crt && s.scanlines == 75 && s.mask == 10 && s.performance_overlay);
+    CHECK(s.overlay_rate_only && s.overlay_corner == 2 && s.touch_controls != rt::Settings{}.touch_controls);
     CHECK(!s.texture_packs && s.dump_textures && rt::Settings{}.texture_packs && !rt::Settings{}.dump_textures);
     CHECK(s.trigger_point == 20 && s.raw_sound && s.count_down == 3);
     CHECK(s.smaa && s.fsr && s.sharpness == 35 && s.mute_unfocused && s.sound_device == "Speakers #2 (USB)" && s.rumble_strength == 40);

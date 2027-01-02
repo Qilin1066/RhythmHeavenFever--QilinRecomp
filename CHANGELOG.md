@@ -34,6 +34,16 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Phones: "Tap anywhere" (start screen) makes the whole screen play: B on the left half, A on the right. Off until you choose it.
 - Displays of 540 Hz and more keep the game's frames even, as those up to 500 Hz do.
 - The display's line in the menu is in your language.
+- "Restore and quit" (Game page, Previous saves) works. The button did nothing.
+- A controller's Back and Start together open the menu without pressing + or - in the game.
+- The save can go to another computer: "Copy the save out" puts it in a folder you choose, and "Bring a save in" takes one from there at the next start. The one you had is kept (Game page).
+- A `mods` folder in the game's data folder: files of your own in it play in place of the disc's, which stays as it is.
+- Texture packs can have DDS pictures beside PNG, and the Display page says how many pictures it found and how many the game has drawn.
+- A touch screen can play without a controller: the Wii Remote's buttons on the picture (Controls page; on an iPad they are there from the start).
+- "Which one is it?" (Controls page) rumbles one controller, to tell two of a kind apart.
+- The frame times (F3) can show the frame rate alone, in any corner, and they and the settings menu can have a key or button of their own.
+- The game says when the sound device you chose isn't there and another plays, when there is none, when the sound is off as the game starts, when it keeps breaking off, and when the graphics card is what slows the game down, with the setting that helps.
+- The log and "Copy details" say for the battery and the charger apart whether crackling was made in the game, by the sound's driver or after both (#13).
 
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are. Later updates compile again only what has changed.
 - Windows: saves in a data folder with a very long name work. Every save but the first was refused there.

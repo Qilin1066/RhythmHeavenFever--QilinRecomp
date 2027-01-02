@@ -44,7 +44,7 @@ The same runtime with `QILIN_IOS` defined (CMake: `-DCMAKE_SYSTEM_NAME=iOS`, `-D
 The game is played with A and B (and the d-pad in its menus). On the iPad:
 
 - **A controller plays it**: MFi, Xbox and PlayStation pads through Apple's GameController framework, with the desktops' bindings and the menu's Controls page (SDL's HIDAPI is off there, so the app asks for no Bluetooth permission). A hardware keyboard works too, with the desktops' keys.
-- **Touch is not a way to play.** A touch is SDL's mouse: it works the settings menu like a click, and in the game a tap presses A (bound by default on iPadOS only; the Controls page shows it as "Tap" and takes it off). There is no B, no d-pad and nothing drawn on the screen, so the game can't be played, or even its menus crossed, without a controller or keyboard. Back and Start together (or F1 or Esc on a keyboard) open the settings; touch alone can't. On-screen buttons would be new work, and for this game they would need their own latency measured.
+- **Touch.** While no controller is connected the Wii Remote's buttons are drawn over the picture (`recomp/runtime/screen_touch.hpp`; `touch_controls`, on by default on iPadOS, a tick on the Controls page elsewhere), with one for the settings menu. A finger goes the way a key does: its press is kept for the remote's next report. A tap beside the buttons is SDL's mouse, which presses A on iPadOS unless the Controls page says otherwise. Android has the app's own overlay instead (`TouchLayout.java`). How late a tablet's touches come hasn't been measured.
 
 ### Sound latency: stated plainly
 

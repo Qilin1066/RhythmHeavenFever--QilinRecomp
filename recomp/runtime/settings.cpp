@@ -72,9 +72,9 @@ std::filesystem::path user_data_base() {
 // ---- controls ----
 namespace {
 
-constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right", "mute", "louder", "quieter", "screenshot"};
+constexpr const char* kControlNames[kControlCount] = {"a", "b", "one", "two", "plus", "minus", "home", "up", "down", "left", "right", "mute", "louder", "quieter", "screenshot", "menu", "frame_times"};
 constexpr const char* kControlLabels[kControlCount] = {"A", "B (the trigger)", "1", "2", "+", "-", "Home",
-                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Sound off and on", "Louder", "Quieter", "Screenshot"};
+                                                       "D-pad up", "D-pad down", "D-pad left", "D-pad right", "Sound off and on", "Louder", "Quieter", "Screenshot", "The settings menu", "Frame times"};
 struct PadName {
     const char* name;   // in the file
     const char* label;  // in the menu
@@ -112,7 +112,7 @@ const char* control_label(Control c) { return kControlLabels[c]; }
 uint16_t control_button(Control c) {
     static constexpr uint16_t kButtons[kControlCount] = {kButtonA,    kButtonB,     kButton1,  kButton2,
                                                          kButtonPlus, kButtonMinus, kButtonHome, kButtonUp,
-                                                         kButtonDown, kButtonLeft,  kButtonRight, 0, 0, 0, 0};
+                                                         kButtonDown, kButtonLeft,  kButtonRight};  // (the rest: 0)
     return kButtons[c];
 }
 
@@ -383,6 +383,9 @@ std::string settings_text(const Settings& s) {
     line("colour_aid_strength = " + std::to_string(s.colour_aid_strength));
     line("# The frame rate, its 1% and 0.1% lows and the frame times in a corner (F3 switches it).");
     line(std::string("performance_overlay = ") + b(s.performance_overlay));
+    line("# Only the frame rate of them, and the corner: top_left, top_right, bottom_left or bottom_right.");
+    line(std::string("overlay_rate_only = ") + b(s.overlay_rate_only));
+    line(std::string("overlay_corner = ") + kOverlayCorners[std::min<size_t>(s.overlay_corner, std::size(kOverlayCorners) - 1)]);
     line("# The size of the settings menu and the frame times, percent of the usual (75-200).");
     line("menu_scale = " + std::to_string(s.menu_scale));
     line("# The menu's own language: system, english, german, french, spanish or italian.");
@@ -474,6 +477,8 @@ std::string settings_text(const Settings& s) {
     line("keyboard_remote = " + std::to_string(s.keyboard_remote));
     line("# The number pad plays the other Wii Remote (1 or 2): two players on one keyboard.");
     line(std::string("second_keyboard = ") + b(s.second_keyboard));
+    line("# The Wii Remote's buttons on a touch screen, while no controller is connected (the Android app has its own).");
+    line(std::string("touch_controls = ") + b(s.touch_controls));
     line("# What presses each of the Wii Remote's buttons, held upright: any of the inputs listed.");
     line("# pad:<button> (Up Down Left Right A B X Y Start Back Guide LB RB LT RT L3 R3, by an Xbox pad's");
     line("# names; A B X Y are the buttons so labelled on a Nintendo pad, a PlayStation pad's by position,");
@@ -482,7 +487,8 @@ std::string settings_text(const Settings& s) {
     line("# mouse:4 and mouse:5 are its others).");
     line("# Escape, F1, F3, F9 and F11 are kept for the program (F12 is a screenshot unless it's bound here).");
     line("# The settings menu sets these by pressing them.");
-    line("# mute is no button of the remote's: it turns the sound off and on; louder and quieter change the volume, screenshot takes one (nothing presses them at first).");
+    line("# mute is no button of the remote's: it turns the sound off and on; louder and quieter change the volume, screenshot takes one,");
+    line("# menu opens the settings menu and frame_times shows or hides them (nothing presses these at first).");
     for (unsigned c = 0; c < kControlCount; ++c) {
         std::string list;
         for (size_t i = 0; i < s.controls[c].size(); ++i) list += (i ? ", " : "") + binding_text(s.controls[c][i]);
@@ -693,6 +699,12 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             s.colour_aid = ColourAid(aid);
         } else if (section == "display" && key == "performance_overlay") {
             boolean(s.performance_overlay);
+        } else if (section == "display" && key == "overlay_rate_only") {
+            boolean(s.overlay_rate_only);
+        } else if (section == "display" && key == "overlay_corner") {
+            const auto at = std::find(std::begin(kOverlayCorners), std::end(kOverlayCorners), word);
+            if (at == std::end(kOverlayCorners)) return bad("overlay_corner is top_left, top_right, bottom_left or bottom_right");
+            s.overlay_corner = unsigned(at - std::begin(kOverlayCorners));
         } else if (section == "display" && key == "menu_scale") {
             number(s.menu_scale, Settings::kMenuScaleLeast, Settings::kMenuScaleMost);
         } else if (section == "display" && key == "menu_language") {
@@ -741,6 +753,8 @@ bool parse_lines(std::istream& in, Settings& s, std::string& error, unsigned& li
             boolean(s.phone_rumble);
         } else if (section == "controls" && key == "keyboard_remote") {
             number(s.keyboard_remote, 1, 2);
+        } else if (section == "controls" && key == "touch_controls") {
+            boolean(s.touch_controls);
         } else if (section == "controls" && key == "second_keyboard") {
             boolean(s.second_keyboard);
         } else if (section == "controls" && control_of(key) < kControlCount) {

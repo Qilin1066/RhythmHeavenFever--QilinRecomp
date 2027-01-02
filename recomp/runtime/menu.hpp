@@ -50,7 +50,7 @@ struct OverlayTarget;
 }
 
 namespace qilin::rt {
-
+class ScreenTouch;
 // The settings' display (SDL_DisplayID), or the main one if it isn't connected.
 uint32_t chosen_display();
 
@@ -104,6 +104,7 @@ private:
     qilin::MenuPreviewInput preview_input_;
     bool start_drawing(const gx::OverlayTarget& target);
     void close();
+    bool counts_down();
     void closed();  // the game goes on
     void draw_menu();
     void controls_page();
@@ -117,6 +118,8 @@ private:
     void build_count();
     void build_hint();
     void build_frame_times();
+    void build_touch(const ScreenTouch& touch);
+    void save_carrying();
     bool capture_ready();
     void bind(int control, unsigned kind, uint32_t pad, const std::string& key);
     void save();
@@ -161,6 +164,7 @@ private:
     size_t restore_choice_ = 0;  // the backup "Restore and quit" asks about
     int page_ = 0;               // the settings page shown (0 Controls, 1 Display, 2 Sound, 3 Game)
     std::string restore_note_;
+    std::string carry_note_;  // said under "Copy the save out" and "Bring a save in"
     // F9: the frames still wanted, those taken (PNG), and where the capture
     // went (shown in the hint's place for a while).
     unsigned frames_wanted_ = 0;

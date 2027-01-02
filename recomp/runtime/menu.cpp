@@ -37,6 +37,7 @@
 #include "pause.hpp"
 #include "report.hpp"
 #include "save_history.hpp"
+#include "screen_touch.hpp"
 #include "settings.hpp"
 #include "threads.hpp"
 
@@ -554,14 +555,16 @@ void Menu::close() {
     }
     if (open_) ImGui::SetWindowFocus(nullptr);
     beat_.stop();  // (before the game goes on: from here the sound is its thread's again)
+    if (!counts_down()) closed();
+}
+
+bool Menu::counts_down() {
     // In the middle of a song the music came back with the press that closed the menu, and the next beats were lost.
     // The menu stays open for the count, without its window: what is pressed meanwhile isn't the game's.
-    if (open_ && settings().count_down) {
-        going_on_at_ = SDL_GetTicks() + 1000 * uint64_t(settings().count_down);
-        peek_ = timing_ = testing_ = pads_tested_ = end_test_ = false;
-        return;
-    }
-    closed();
+    if (!open_ || !settings().count_down) return false;
+    going_on_at_ = SDL_GetTicks() + 1000 * uint64_t(settings().count_down);
+    peek_ = timing_ = testing_ = pads_tested_ = end_test_ = false;
+    return true;
 }
 
 void Menu::closed() {
@@ -626,7 +629,7 @@ bool Menu::in_use() const {
 
 void Menu::tick() {
     if (!ok_) return;
-    gx::time_gpu(settings().performance_overlay);
+    gx::time_gpu(true);  // (two time stamps a frame: for the frame times, and to see when the card can't keep up)
     idle_cursor_.update(window_);
     // SDL's ImGui backend shows the cursor again at every NewFrame: not while it is hidden for resting.
     if (idle_cursor_.hidden()) ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
@@ -715,8 +718,9 @@ void Menu::tick() {
     }
     if (hint_ && SDL_GetTicks() >= hint_until_) hint_ = false;
     const bool banner = banner_.any(SDL_GetTicks());
+    const ScreenTouch* const touch = host::screen_touch();
     std::lock_guard l(g_draw_lock);
-    if (!hint_ && !banner && !settings().performance_overlay) {
+    if (!hint_ && !banner && !touch && !settings().performance_overlay) {
         g_has_draw = false;
         return;
     }
@@ -728,6 +732,7 @@ void Menu::tick() {
         ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
     ImGui::NewFrame();
     keep_to_safe_area(window_);
+    if (touch) build_touch(*touch);
     if (hint_ || banner) build_hint();
     if (settings().performance_overlay) build_frame_times();
     ImGui::Render();
@@ -949,16 +954,50 @@ void Menu::build_hint() {
     ImGui::End();
 }
 
-// F3: how evenly frames reach the screen, top left. The lows are the frame
+// The Wii Remote's buttons on a touch screen (screen_touch.hpp), under everything else here.
+void Menu::build_touch(const ScreenTouch& touch) {
+    ImDrawList* const draw = ::ImGui::GetBackgroundDrawList();
+    const auto white = [](int alpha) { return IM_COL32(255, 255, 255, alpha); };
+    for (const ScreenTouch::Button& b : touch.buttons()) {
+        const bool held = touch.pressed(b);
+        const ImVec2 middle(b.x, b.y);
+        draw->AddCircleFilled(middle, b.r, IM_COL32(20, 20, 24, held ? 170 : 90), 48);
+        draw->AddCircle(middle, b.r, white(held ? 230 : 130), 48, std::max(1.5f, b.r * 0.04f));
+        if (b.kind == ScreenTouch::Kind::cross) {
+            const uint16_t way = touch.cross();
+            const struct { uint16_t code; float x, y; } kWays[] = {{kButtonUp, 0, -1}, {kButtonDown, 0, 1}, {kButtonLeft, -1, 0}, {kButtonRight, 1, 0}};
+            for (const auto& w : kWays) {
+                const ImVec2 tip(b.x + w.x * b.r * 0.82f, b.y + w.y * b.r * 0.82f), foot(b.x + w.x * b.r * 0.48f, b.y + w.y * b.r * 0.48f);
+                const float side = b.r * 0.2f;
+                draw->AddTriangleFilled(tip, ImVec2(foot.x - w.y * side, foot.y + w.x * side), ImVec2(foot.x + w.y * side, foot.y - w.x * side), white((way & w.code) ? 240 : 140));
+            }
+            continue;
+        }
+        const std::string word = qilin::text::say(b.label);
+        float size = b.r * 0.9f;
+        if (const float wide = ::ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, word.c_str()).x; wide > 1.6f * b.r) size *= 1.6f * b.r / wide;
+        const ImVec2 box = ::ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, word.c_str());
+        draw->AddText(::ImGui::GetFont(), size, ImVec2(b.x - box.x / 2, b.y - box.y / 2), white(held ? 255 : 190), word.c_str());
+    }
+}
+
+// F3: how evenly frames reach the screen, in the corner chosen. The lows are the frame
 // rates of the slowest 1% and 0.1% of frames over the last 20 s.
 void Menu::build_frame_times() {
     const gx::FrameTimeSummary s = gx::frame_time_summary();
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 8.0f, vp->WorkPos.y + 8.0f), ImGuiCond_Always);
+    const bool right = (settings().overlay_corner & 1) != 0, foot = (settings().overlay_corner & 2) != 0;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + (right ? vp->WorkSize.x - 8.0f : 8.0f), vp->WorkPos.y + (foot ? vp->WorkSize.y - 8.0f : 8.0f)),
+                            ImGuiCond_Always, ImVec2(right ? 1.0f : 0.0f, foot ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(0.55f);
     ImGui::Begin("##frame times", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
+    if (settings().overlay_rate_only) {
+        ::ImGui::Text("%.0f fps", s.fps);
+        ImGui::End();
+        return;
+    }
     if (s.frames == 0) {
         ImGui::TextUnformatted("frame times: waiting for frames");
     } else {
@@ -1151,6 +1190,11 @@ void Menu::controls_page() {
             ImGui::BulletText("%s: Wii Remote %d", name ? name : "A controller", channel + 1);
         else
             ImGui::BulletText("%s: no Wii Remote yet (its first button press takes a free one)", name ? name : "A controller");
+        // (Two of one model read the same in this list.)
+        ImGui::SameLine();
+        ImGui::PushID(int(ids[i]));
+        if (ImGui::SmallButton("Which one is it?")) host::rumble_one(ids[i]);
+        ImGui::PopID();
     }
     if (std::exchange(end_test_, false)) ImGui::SetNextItemOpen(false);
     if (n > 0 && ImGui::TreeNode("Test the controllers")) {
@@ -1197,6 +1241,14 @@ void Menu::controls_page() {
         ImGui::EndDisabled();
     }
 
+#if !defined(QILIN_ANDROID)
+    int touch_screens = 0;
+    SDL_free(SDL_GetTouchDevices(&touch_screens));
+    if (touch_screens > 0 || s.touch_controls) {
+        ImGui::Checkbox("The Wii Remote's buttons on the touch screen", &s.touch_controls);
+        ImGui::TextDisabled("(while no controller is connected; a tap beside them is the mouse's click)");
+    }
+#endif
 #if defined(QILIN_ANDROID)
     ImGui::Checkbox("The phone itself rumbles while no controller plays", &s.phone_rumble);
 #endif
@@ -1416,6 +1468,13 @@ void Menu::display_page() {
 #else
     ImGui::Checkbox("Frame times (F3)", &s.performance_overlay);
 #endif
+    if (s.performance_overlay) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Only the frame rate", &s.overlay_rate_only);
+        static constexpr const char* kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+        int corner = int(std::min<unsigned>(s.overlay_corner, 3));
+        if (ImGui::Combo("Their corner", &corner, kCorners, 4)) s.overlay_corner = unsigned(corner);
+    }
     // (Steps, not a slider: it would grow and slip away under the pointer that drags it.)
     static constexpr uint32_t kSizes[] = {75, 100, 125, 150, 175, 200};
     static_assert(kSizes[0] == Settings::kMenuScaleLeast && kSizes[std::size(kSizes) - 1] == Settings::kMenuScaleMost);
@@ -1518,6 +1577,12 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::Checkbox("Save the textures drawn", &s.dump_textures);
     ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <hash>_<format>_<width>x<height>.png)");
+    if (s.texture_packs) {
+        if (const auto [found, drawn] = gx::texture_pack_count(); found)
+            ImGui::TextDisabled("Pictures found there (PNG or DDS): %u, drawn so far: %u", unsigned(found), unsigned(drawn));
+        else
+            ImGui::TextDisabled("No pictures found there (PNG or DDS).");
+    }
     ImGui::Checkbox("Copy filter (the console's deflicker)", &s.copy_filter);
     ImGui::TextDisabled("The game's own filter on the picture shown, as on the console; off: a little sharper. Effect copies keep theirs.");
     ImGui::EndDisabled();
@@ -1669,6 +1734,49 @@ void Menu::sound_page() {
     ImGui::TextDisabled("(the sound device stays as it is)");
 }
 
+#if !defined(QILIN_MENU_HANDHELD)
+namespace {
+// The folder chosen in the system's own dialog, which answers from a thread of its own.
+struct ChosenFolder {
+    std::mutex lock;
+    int what = 0;  // 1: to copy the save into, 2: to bring one from; 0: none
+    std::filesystem::path folder;
+} g_chosen_folder;
+template <int What>
+void SDLCALL folder_chosen(void*, const char* const* folders, int) {
+    if (!folders || !folders[0]) return;  // (the player thought better of it)
+    std::lock_guard l(g_chosen_folder.lock);
+    g_chosen_folder.what = What, g_chosen_folder.folder = qilin::native_path(folders[0]);
+}
+}  // namespace
+
+// The save to another computer and from one, without knowing where the game keeps it.
+void Menu::save_carrying() {
+    ImGui::TextWrapped("Another computer's save: copy this one out to a folder (a USB stick, a cloud folder), and bring it in there.");
+    if (ImGui::Button("Copy the save out...")) SDL_ShowOpenFolderDialog(folder_chosen<1>, nullptr, window_, nullptr, false);
+    ImGui::SameLine();
+    if (ImGui::Button("Bring a save in...")) SDL_ShowOpenFolderDialog(folder_chosen<2>, nullptr, window_, nullptr, false);
+    int what = 0;
+    std::filesystem::path folder;
+    {
+        std::lock_guard l(g_chosen_folder.lock);
+        what = std::exchange(g_chosen_folder.what, 0), folder = std::move(g_chosen_folder.folder);
+    }
+    std::string error;
+    if (what == 1) {
+        std::filesystem::path made;
+        carry_note_ = copy_save_out(save_home(), folder, made, error) ? "The save is in " + qilin::utf8_path(made) : "The save couldn't be copied: " + error;
+    } else if (what == 2) {
+        carry_note_ = request_save_import(nand_root(), save_home(), folder, error) ? std::string() : "The save couldn't be brought in: " + error;
+    }
+    if (save_import_pending(nand_root())) {
+        ImGui::TextWrapped("The save brought in is played from the game's next start. The one it has now is kept, as a previous copy.");
+        if (ImGui::Button("Leave it out after all")) cancel_save_import(nand_root());
+    }
+    if (!carry_note_.empty()) ImGui::TextWrapped("%s", carry_note_.c_str());
+}
+#endif
+
 void Menu::game_page() {
     Settings& s = settings();
     ImGui::SeparatorText("The Wii's own settings (read the next time the game starts)");
@@ -1740,6 +1848,7 @@ void Menu::game_page() {
             history_loaded_ = true;
         }
         if (save_history_.empty()) ImGui::TextDisabled("No previous saves yet.");
+        bool ask = false;
         for (size_t i = 0; i < save_history_.size(); ++i) {
             ImGui::PushID(int(i));
             ImGui::TextWrapped("%s", save_history_[i].label.c_str());
@@ -1747,10 +1856,12 @@ void Menu::game_page() {
             // Asked first, as Quit is: it ends the game, and the save it has now stops being the one played.
             if (ImGui::Button("Restore and quit")) {
                 restore_choice_ = i;
-                ImGui::OpenPopup("Restore this save?");
+                ask = true;
             }
             ImGui::PopID();
         }
+        // (Not in the list: under a save's number the question had another name than below, and never came. The button did nothing.)
+        if (ask) ImGui::OpenPopup("Restore this save?");
         if (begin_question("Restore this save?")) {
             const bool listed = restore_choice_ < save_history_.size();
             ImGui::TextUnformatted("The game closes, and starts next time with this copy of the save:");
@@ -1785,6 +1896,9 @@ void Menu::game_page() {
             restore_pending_ = false;
     }
     if (!restore_note_.empty()) ImGui::TextWrapped("%s", restore_note_.c_str());
+#if !defined(QILIN_MENU_HANDHELD)  // (there the system's own files app reaches the data folder, or the start screen does it)
+    if (!nand_root().empty()) save_carrying();
+#endif
 
     ImGui::SeparatorText("If the game is stuck");
     // The game is parked while the menu is open: every guest thread is still,

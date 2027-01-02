@@ -11,6 +11,10 @@
 #include <utility>
 #include <vector>
 
+namespace qilin::rt {
+class ScreenTouch;
+}
+
 namespace qilin::rt::host {
 
 inline constexpr unsigned kRemoteChannels = 4;
@@ -92,6 +96,10 @@ void controls_changed();
 void choose_controllers_again();
 // The controllers' motors for a moment at the strength set (the menu's "Try the rumble"; the main thread).
 void try_rumble();
+// One controller's motor for a moment (an SDL_JoystickID; the menu's "Which one is it?"; the main thread).
+void rumble_one(uint32_t id);
+// The buttons on the screen where they are now, for the menu to draw (null: none are shown; the main thread).
+const ScreenTouch* screen_touch();
 // The menu's frame-time readout: the live sound lag (ms queued) and the
 // display's refresh (Hz, 0 if unknown).
 double audio_queued_ms();

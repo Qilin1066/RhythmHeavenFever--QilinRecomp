@@ -35,7 +35,8 @@ enum class Look : uint8_t { plain, crt };
 // them; each is pressed by any of its bindings.
 enum Control : unsigned {
     kCtlA, kCtlB, kCtlOne, kCtlTwo, kCtlPlus, kCtlMinus, kCtlHome, kCtlUp, kCtlDown, kCtlLeft, kCtlRight,
-    kCtlMute, kCtlLouder, kCtlQuieter, kCtlScreenshot,  // no buttons of the remote's: the sound off and on, the volume up and down, a screenshot
+    // No buttons of the remote's: the sound off and on, the volume up and down, a screenshot, the settings menu, the frame times.
+    kCtlMute, kCtlLouder, kCtlQuieter, kCtlScreenshot, kCtlMenu, kCtlFrameTimes,
     kControlCount
 };
 const char* control_name(Control c);   // as the file names it: "a"
@@ -114,6 +115,9 @@ Controls default_controls();
 // [display] menu_language's names (menu_text.hpp's languages).
 inline constexpr const char* kMenuLanguages[] = {"english", "german", "french", "spanish", "italian"};
 
+// [display] overlay_corner's names.
+inline constexpr const char* kOverlayCorners[] = {"top_left", "top_right", "bottom_left", "bottom_right"};
+
 struct Settings {
     // [display]
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -133,6 +137,8 @@ struct Settings {
     ColourAid colour_aid = ColourAid::none;  // for eyes that see some colours alike
     uint32_t colour_aid_strength = 100;      // 0-100
     bool performance_overlay = false; // frame rate, lows and frame times in a corner (F3 switches it)
+    bool overlay_rate_only = false;   // of them, only the frame rate
+    unsigned overlay_corner = 0;      // 0 top left, 1 top right, 2 bottom left, 3 bottom right (kOverlayCorners)
     uint32_t menu_scale = 100;        // this menu's and the frame times' size, percent of the usual (kMenuScaleLeast-kMenuScaleMost)
     static constexpr uint32_t kMenuScaleLeast = 75, kMenuScaleMost = 200;
     unsigned menu_language = 0;       // the settings menu's own words: 0 the system's language, else 1 + its place in kMenuLanguages
@@ -187,6 +193,11 @@ struct Settings {
     // (Dual Play with one controller: the controllers then take Wii Remote 1, 3 and 4).
     uint32_t keyboard_remote = 1;
     bool second_keyboard = false;  // the number pad plays the other of Wii Remotes 1 and 2 (seats.hpp)
+#if defined(QILIN_IOS)
+    bool touch_controls = true;    // the Wii Remote's buttons on the screen while no controller is connected (screen_touch.hpp)
+#else
+    bool touch_controls = false;
+#endif
     Controls controls = default_controls();  // each control's inputs
     // [console]: what the game reads as the Wii's own settings
     // SC's codes: 1 English, 2 German, 3 French, 4 Spanish, 5 Italian, 6 Dutch: a PAL Wii's choices (the

@@ -7,11 +7,14 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <functional>
 
 #include <imgui_internal.h>
 
 #include "../runtime/native.hpp"
+#include "../runtime/screen_touch.hpp"
 
 namespace qilin::rt {
 
@@ -96,7 +99,8 @@ struct MenuLayoutTest {
             };
         };
         const auto asked = [&](const char* what) {
-            if (::ImGui::GetCurrentContext()->OpenPopupStack.Size != 1) std::printf("FAIL the question didn't open: %s\n", what), ++failures;
+            const auto& open = ::ImGui::GetCurrentContext()->OpenPopupStack;  // (without a window: asked for, and never drawn)
+            if (open.Size != 1 || !open[0].Window) std::printf("FAIL the question didn't open: %s\n", what), ++failures;
             ::ImGui::ClosePopupToLevel(0, false);
         };
         page("the hint", {}, true);
@@ -112,8 +116,24 @@ struct MenuLayoutTest {
         page("Display, the colours", press_on(1, "Colours"));
         s.look = Look::crt, s.fsr = true, s.internal_scale = 3, s.performance_overlay = true;
         page("Display, a television", {});
-        page("Game", tab(2));
-        page("Game, previous saves", press_on(2, "Previous saves"));
+        page("Sound", tab(2));
+        page("Sound, test your timing", press_on(2, "Test your timing"));
+        page("Game", tab(3));
+        page("Game, previous saves", press_on(3, "Previous saves"));
+#if !defined(QILIN_IOS)
+        page("Game, start again", press_on(3, "Start the game again"));
+        asked("start the game again");
+#endif
+        // The first save's "Restore and quit": in the tree, under the save's number.
+        page("Game, restore a save", [] {
+            auto& bars = ::ImGui::GetCurrentContext()->TabBars;
+            const int first = 0;
+            for (int b = 0; b < bars.GetMapSize(); ++b)
+                if (auto* bar = bars.TryGetMapData(b); bar && bar->Tabs.Size > 3)
+                    ::ImGui::ActivateItemByID(ImHashStr(widgets::named("Restore and quit").c_str(), 0,
+                                                        ImHashData(&first, sizeof first, ImHashStr(widgets::named("Previous saves").c_str(), 0, bar->Tabs[3].ID))));
+        });
+        asked("restore a save");
         page("Quit?", press("Quit the game"));
         asked("quit");
         ::ImGui::DestroyContext();
@@ -206,11 +226,184 @@ struct MenuLayoutTest {
         }
         ++drawn;
     }
+
+    // Questions answered, one control put right, B out of the menu, the count down and a controller that comes back.
+    void answers() {
+        Settings& s = settings();
+        s = Settings{};
+        s.menu_language = 1;
+        Menu menu(nullptr);
+        text::choose_language(1);
+        IMGUI_CHECKVERSION();
+        ::ImGui::CreateContext();
+        ImGuiIO& io = ::ImGui::GetIO();
+        io.IniFilename = nullptr, io.LogFilename = nullptr;
+        io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+        io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_HasGamepad;
+        io.DisplaySize = ImVec2(1280, 800);
+        menu.dpi_ = 1.0f;
+        scale_style(1.0f);
+        menu.open_ = menu.history_loaded_ = true;
+        const auto check = [&](bool ok, const char* what) {
+            std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+            if (!ok) ++failures;
+        };
+        const auto frames = [&](int count, bool counting = false) {
+            for (; count; --count) {
+                io.DeltaTime = 1.0f / 60;
+                ::ImGui::NewFrame();
+                if (counting) menu.build_count();
+                else menu.draw_menu();
+                ::ImGui::Render();
+                if (auto* textures = ::ImGui::GetDrawData()->Textures)
+                    for (ImTextureData* t : *textures)
+                        if (t->Status != ImTextureStatus_OK) t->SetTexID(ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+            }
+        };
+        const auto tab_bar = []() -> ImGuiTabBar* {
+            auto& bars = ::ImGui::GetCurrentContext()->TabBars;
+            for (int b = 0; b < bars.GetMapSize(); ++b)
+                if (auto* bar = bars.TryGetMapData(b)) return bar;
+            return nullptr;
+        };
+        const auto show = [&](int index) { frames(2), ::ImGui::TabBarQueueFocus(tab_bar(), &tab_bar()->Tabs[index]), frames(4); };
+        const auto press = [&](ImGuiID id) { ::ImGui::ActivateItemByID(id), frames(4); };
+        const auto answer = [&](const char* label) {
+            if (const auto& open = ::ImGui::GetCurrentContext()->OpenPopupStack; open.Size == 1 && open[0].Window) press(::ImGui::GetCurrentContext()->OpenPopupStack[0].Window->GetID(widgets::named(label).c_str()));
+        };
+        const auto named = [](const char* label, ImGuiID in) { return ImHashStr(widgets::named(label).c_str(), 0, in); };
+        frames(4);
+#if !defined(QILIN_IOS)
+        show(3);
+        press(named("Start the game again", tab_bar()->Tabs[3].ID));
+        answer("Keep playing");
+        check(!menu.quit_ && !menu.again_, "\"Start the game again\" and \"Keep playing\" goes on");
+        press(named("Start the game again", tab_bar()->Tabs[3].ID));
+        answer("Start again");
+        check(menu.quit_ && menu.again_, "\"Start the game again\" ends the game and starts it");
+        menu.quit_ = menu.again_ = false;
+        // A previous copy of a save, put back by its button.
+        {
+            namespace fs = std::filesystem;
+            const fs::path save = save_home() / "Riq.dat";
+            fs::create_directories(save.parent_path());
+            std::string error;
+            std::ofstream(save, std::ios::binary) << "before";
+            const bool kept = keep_before_change(nand_root(), save, error);
+            std::ofstream(save, std::ios::binary) << "after";
+            menu.save_history_ = save_backups(nand_root());
+            check(kept && !menu.save_history_.empty(), "a previous copy is listed");
+            const int first = 0;
+            const ImGuiID tree = named("Previous saves", tab_bar()->Tabs[3].ID);
+            press(tree);
+            press(named("Restore and quit", ImHashData(&first, sizeof first, tree)));
+            answer("Restore and start again");
+            check(menu.quit_ && menu.again_ && save_restore_pending(nand_root().parent_path()), "a save is restored, and the game starts again, in one step");
+            menu.quit_ = menu.again_ = false;
+            const bool applied = apply_save_restore(nand_root(), error);
+            std::ifstream in(save, std::ios::binary);
+            check(applied && std::string(std::istreambuf_iterator<char>(in), {}) == "before", "and the next start has it");
+        }
+#endif
+        // One control back to its default, its input taken from the control it was moved to.
+        show(0);
+        const Controls usual = default_controls();
+        s.controls[kCtlB] = usual[kCtlA], s.controls[kCtlA] = {};
+        s.controls[kCtlHome] = {{Binding::kKey, 0, "F7"}};
+        frames(4);
+        {
+            bool found = false;
+            auto& tables = ::ImGui::GetCurrentContext()->Tables;
+            const int control = kCtlA;
+            for (int t = 0; t < tables.GetMapSize() && !found; ++t)
+                if (const ImGuiTable* table = tables.TryGetMapData(t)) {
+                    press(named("Default", ImHashData(&control, sizeof control, table->ID)));
+                    found = s.controls[kCtlA] == usual[kCtlA];
+                }
+            check(found && s.controls[kCtlB].empty() && s.controls[kCtlHome].size() == 1 && s.controls[kCtlHome][0].key == "F7",
+                  "one control goes back to its default, and the others set by hand stay");
+        }
+        // B on a page closes the menu; in a list or a question it closes that alone.
+        const auto tap = [&](ImGuiKey key) { io.AddKeyEvent(key, true), frames(2), io.AddKeyEvent(key, false), frames(2); };
+        frames(4), menu.close_asked_ = false;
+        press(::ImGui::FindWindowByName("Settings")->GetID(widgets::named("Quit the game").c_str()));
+        const bool was_asked = ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 1;
+        tap(ImGuiKey_GamepadFaceRight);
+        check(was_asked && !menu.close_asked_ && ::ImGui::GetCurrentContext()->OpenPopupStack.Size == 0, "B on a question closes the question");
+        tap(ImGuiKey_GamepadFaceRight);
+        check(menu.close_asked_, "B on a page closes the menu");
+        menu.close_asked_ = false;
+        // The count down.
+        s.count_down = 3;
+        check(menu.counts_down() && menu.open_ && menu.going_on_at_ > SDL_GetTicks() + 2000 && menu.going_on_at_ <= SDL_GetTicks() + 3000, "the menu closed counts three seconds down");
+        frames(3, true);
+        const ImGuiWindow* const count = ::ImGui::FindWindowByName("##count");
+        check(count && count->Active && count->ContentSize.y > 30, "with its number over the picture");
+        menu.toggle();
+        check(menu.open_ && menu.going_on_at_ == 0, "and the menu's key goes back to it");
+        s.count_down = 0;
+        check(!menu.counts_down() && menu.going_on_at_ == 0, "without it the game goes on at once");
+        menu.open_ = false;
+        // Opened for a controller that went.
+        menu.opening_ = true, menu.controller_lost(), menu.controller_back();
+        check(!menu.is_active(), "the game goes on as the lost controller comes back");
+        menu.ok_ = menu.opening_ = true, menu.controller_lost();
+        SDL_Event key{};
+        key.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        menu.for_controller_ = true;
+        (void)menu.handle(key);
+        menu.controller_back();
+        check(menu.is_active(), "but not under a menu in use");
+        menu.opening_ = false, menu.ok_ = false;
+        // The frame times' corner.
+        s.performance_overlay = s.overlay_rate_only = true;
+        ImVec2 small;
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            s.overlay_corner = corner;
+            for (int k = 0; k < 4; ++k) io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), menu.build_frame_times(), ::ImGui::Render();
+            for (const ImGuiWindow* w : ::ImGui::GetCurrentContext()->Windows)
+                if (w->Active && !w->Hidden && !(w->Flags & ImGuiWindowFlags_ChildWindow) && w->Size.x < 400 && w->Size.y < 200 && std::string_view(w->Name) != "Debug##Default") {
+                    small = w->Size;
+                    const bool right = w->Pos.x > 640, foot = w->Pos.y > 400;
+                    check(right == ((corner & 1) != 0) && foot == ((corner & 2) != 0), "the frame rate in the corner chosen");
+                }
+        }
+        check(small.x > 0 && small.x < 200 && small.y < 60, "and it alone, small");
+        // The touch screen's buttons: drawn on the screen, each with something in its circle, the held one brighter.
+        {
+            ScreenTouch touch;
+            touch.place(0, 0, 1280, 800, 1.0f);
+            const auto draw = [&] {
+                io.DeltaTime = 1.0f / 60, ::ImGui::NewFrame(), menu.build_touch(touch), ::ImGui::Render();
+                std::pair<int, bool> out{0, true};
+                const ImDrawList& list = *::ImGui::GetBackgroundDrawList();
+                for (const ImDrawVert& v : list.VtxBuffer) out.second &= v.pos.x >= 0 && v.pos.y >= 0 && v.pos.x <= 1280 && v.pos.y <= 800;
+                out.first = list.VtxBuffer.Size;
+                return out;
+            };
+            const auto light = [&] {
+                unsigned most = 0;
+                const auto b = touch.buttons()[0];
+                for (const ImDrawVert& v : ::ImGui::GetBackgroundDrawList()->VtxBuffer)
+                    if (std::hypot(v.pos.x - b.x, v.pos.y - b.y) <= b.r + 4 && (v.col & 0xFFFFFF) == 0xFFFFFF) most = std::max(most, unsigned(v.col >> 24));
+                return most;
+            };
+            draw();
+            const auto rest = draw();
+            const unsigned before = light();
+            check(rest.first > 9 * 48 && rest.second, "the touch screen's buttons are drawn on the screen");
+            touch.down(1, touch.buttons()[0].x, touch.buttons()[0].y);
+            draw();
+            check(light() > before, "and a held one shows");
+        }
+        ++drawn;
+    }
 };
 
 }  // namespace qilin::rt
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // (what it had found is there, should it end early)
     // (No player's folder is read or written: the settings and saves of this test have their own.)
     const std::filesystem::path folder = std::filesystem::temp_directory_path() / "qilin_menu_layout_test";
     const std::string named = folder.string(), saves = (folder / "nand").string();
@@ -232,6 +425,7 @@ int main() {
     for (const Screen& screen : kScreens)
         for (unsigned language = 1; language <= qilin::text::kLanguages.size(); ++language) test.run(screen, language);
     test.first_press();
+    test.answers();
     std::printf("%s: %d pages drawn\n", test.failures ? "FAILED" : "ok", test.drawn);
     return test.failures ? 1 : 0;
 }
