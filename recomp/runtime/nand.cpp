@@ -984,6 +984,9 @@ QILIN_NATIVE_OPTIONAL(NANDPrivateGetTypeAsync) { async_form<plan_get_type>(c, 5)
 }  // namespace
 
 const std::filesystem::path& nand_root() { return nand.root; }
+std::filesystem::path save_home() {
+    return nand.root.empty() || nand.save_title.empty() ? std::filesystem::path{} : nand.root / std::filesystem::path(nand.save_title.substr(1)).make_preferred() / "data";
+}
 
 bool finish_nand_commits(unsigned timeout_ms) { return commits().wait(std::chrono::milliseconds(timeout_ms)); }
 bool settle_nand_commits(unsigned timeout_ms) { return commits().settle(std::chrono::milliseconds(timeout_ms)); }

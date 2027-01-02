@@ -44,6 +44,18 @@ NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t 
 
 }
 
+namespace {
+// A DDS picture of 4x4 DXT1 pixels in one colour (565), its header as the tools write it.
+std::vector<uint8_t> small_dds(uint32_t width, uint32_t height, uint16_t colour) {
+    std::vector<uint8_t> b(128 + 8, 0);
+    const auto put = [&](size_t at, uint32_t v) { for (unsigned k = 0; k < 4; ++k) b[at + k] = uint8_t(v >> (8 * k)); };
+    put(0, 0x20534444), put(4, 124), put(8, 0x1007), put(12, height), put(16, width), put(20, 8);
+    put(76, 32), put(80, 4), put(84, 0x31545844), put(108, 0x1000);
+    b[128] = uint8_t(colour), b[129] = uint8_t(colour >> 8);
+    return b;
+}
+}  // namespace
+
 std::string queue_test_name(unsigned i) {
     char name[64]; std::snprintf(name,sizeof name,"%016llx_I4_1x1.png", static_cast<unsigned long long>(i)); return name;
 }
@@ -136,6 +148,31 @@ int main(int argc, char** argv) {
     if (!flat || flat->levels != 1 || flat->pixels.size() != 5) {
         ++failures;
         std::fprintf(stderr, "non-mipmapped texture acquired extra levels\n");
+    }
+    // DDS pictures, in any case of their name, and how many of the folder's pictures there are and were drawn.
+    {
+        const fs::path load = root / "dds";
+        fs::create_directories(load);
+        const auto write = [&](const char* name, const std::vector<uint8_t>& bytes) {
+            std::ofstream(load / name, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        };
+        write("000000000000000a_I4_4x4.DDS", small_dds(4, 4, 0xF800));
+        write("000000000000000b_I4_4x4.dds", small_dds(16384, 4, 0xF800));
+        write("readme.dds", small_dds(4, 4, 0xF800));
+        packs.configure(load, {});
+        (void)packs.update();
+        packs.wait_idle();
+        (void)packs.update();
+        const std::string name = "000000000000000a_I4_4x4.png", large = "000000000000000b_I4_4x4.png";
+        if (packs.found() != 2 || packs.in_use() != 0) ++failures, std::fprintf(stderr, "a folder of two pictures counts %zu, %zu in use\n", packs.found(), packs.in_use());
+        (void)packs.replacement(name, false), (void)packs.replacement(large, false);
+        packs.wait_idle();
+        (void)packs.update();
+        const auto* red = packs.replacement(name, false);
+        if (!red || red->width != 4 || red->height != 4 || red->pixels.size() != 16 || red->pixels[0] != 0xff0000ff || red->pixels[15] != 0xff0000ff)
+            ++failures, std::fprintf(stderr, "a DDS picture isn't drawn\n");
+        if (packs.replacement(large, false)) ++failures, std::fprintf(stderr, "a DDS picture past 8192 pixels is taken\n");
+        if (packs.in_use() != 1) ++failures, std::fprintf(stderr, "one picture drawn counts %zu\n", packs.in_use());
     }
     return failures ? 1 : 0;
 }

@@ -6,6 +6,7 @@
 // recovery). Wii Sports/Play's and Punch-Out!!'s. `nand` is the flash's
 // folder throughout. Runtime code: no std::format.
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -44,5 +45,19 @@ bool save_restore_pending(const std::filesystem::path& folder);
 bool cancel_save_restore(const std::filesystem::path& nand, std::string& error);
 // The last failed restore's reason (apply_save_restore), for the settings menu; empty if none.
 const std::string& last_restore_failure();
+
+// ---- The save carried to and from another computer ----
+// The game's save file, which its data folder (`home`: nand.hpp's save_home) and a Wii's have by this name, and its size.
+inline constexpr const char* kSaveFile = "Riq.dat";
+inline constexpr std::uintmax_t kSaveBytes = 2592;
+// The save and its banner copied into a new folder of their own in `to`, named for the day. `made`: that folder.
+bool copy_save_out(const std::filesystem::path& home, const std::filesystem::path& to, std::filesystem::path& made, std::string& error);
+// The save in `from`, or in a folder in it (one copied out, or a Wii's own title folder), taken for the next start: the
+// game has the one it plays in its memory, and would write over it. apply_save_import puts it in place before the game
+// opens a file, the save it replaces kept first. False, with the reason, if there isn't one there, or more than one.
+bool request_save_import(const std::filesystem::path& nand, const std::filesystem::path& home, const std::filesystem::path& from, std::string& error);
+bool save_import_pending(const std::filesystem::path& nand);
+void cancel_save_import(const std::filesystem::path& nand);
+bool apply_save_import(const std::filesystem::path& nand, const std::filesystem::path& home, std::string& error);
 
 }  // namespace qilin::rt

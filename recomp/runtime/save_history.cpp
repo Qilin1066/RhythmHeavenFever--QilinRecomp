@@ -856,4 +856,107 @@ bool apply_save_restore(const fs::path& nand, std::string& error) {
 }
 
 const std::string& last_restore_failure() { return g_restore_failure; }
+namespace {
+constexpr const char* kBannerFile = "banner.bin";
+fs::path import_folder(const fs::path& nand) { return nand.parent_path() / "save-import"; }
+bool is_save(const fs::path& file) {
+    std::error_code ec;
+    return fs::is_regular_file(file, ec) && fs::file_size(file, ec) == kSaveBytes && !ec;
+}
+// Every save in `from`: in it, in its data folder, or deeper (a whole flash's folders).
+std::vector<fs::path> saves_in(const fs::path& from) {
+    for (const fs::path& at : {from / kSaveFile, from / "data" / kSaveFile})
+        if (is_save(at)) return {at};
+    std::vector<fs::path> out;
+    std::error_code ec;
+    size_t looked = 0;
+    for (fs::recursive_directory_iterator it(from, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end && ++looked < 50'000; it.increment(ec)) {
+        if (it.depth() >= 7) it.disable_recursion_pending();
+        if (it->path().filename() == fs::path(kSaveFile) && is_save(it->path())) out.push_back(it->path());
+    }
+    return out;
+}
+}  // namespace
+
+bool copy_save_out(const fs::path& home, const fs::path& to, fs::path& made, std::string& error) {
+    if (home.empty() || !is_save(home / kSaveFile)) return fail(error, "there is no save yet");
+    std::error_code ec;
+    if (!fs::is_directory(to, ec)) return fail(error, "that folder isn't there", ec);
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#if defined(_WIN32)
+    const bool known = localtime_s(&local, &now) == 0;
+#else
+    const bool known = localtime_r(&now, &local) != nullptr;
+#endif
+    char day[32] = "";
+    if (known) std::strftime(day, sizeof day, " %Y-%m-%d", &local);
+    made.clear();
+    for (unsigned n = 1; n <= 999 && made.empty(); ++n) {
+        const fs::path folder = to / (std::string("Beat the Beat save") + day + (n > 1 ? " (" + std::to_string(n) + ")" : std::string()));
+        if (fs::create_directory(folder, ec)) made = folder;
+        else if (ec) return fail(error, "no folder can be made there", ec);
+    }
+    if (made.empty()) return fail(error, "no folder can be made there");
+    bool ok = copy_flushed(home / kSaveFile, made / kSaveFile, error);
+    if (ok && fs::is_regular_file(home / kBannerFile, ec)) ok = copy_flushed(home / kBannerFile, made / kBannerFile, error);
+    if (!ok) fs::remove_all(made, ec), made.clear();  // (its own new folder)
+    return ok;
+}
+
+bool request_save_import(const fs::path& nand, const fs::path& home, const fs::path& from, std::string& error) {
+    if (nand.empty() || home.empty()) return fail(error, "there is no folder for the saves");
+    const std::vector<fs::path> found = saves_in(from);
+    if (found.empty()) return fail(error, std::string("no save of this game is in that folder (a file ") + kSaveFile + ")");
+    if (found.size() > 1) return fail(error, "more than one save is in that folder: choose the folder of the one to take");
+    std::error_code ec;
+    const fs::path banner = found[0].parent_path() / kBannerFile;
+    const bool has_banner = fs::is_regular_file(banner, ec) && fs::file_size(banner, ec) > 0 && !ec;
+    // (A save without its banner isn't whole to a Wii, nor to the game, which would begin a new one over it.)
+    if (!has_banner && !fs::is_regular_file(home / kBannerFile, ec))
+        return fail(error, "the save there has no banner.bin beside it, and this game has none yet: play until the game has saved once, then bring the save in");
+    const fs::path into = import_folder(nand);
+    fs::remove_all(into, ec);  // (one asked for before)
+    fs::create_directories(into, ec);
+    if (ec) return fail(error, "the save can't be kept for the next start", ec);
+    // (The save last: with it there, the rest is.)
+    if ((has_banner && !copy_flushed(banner, into / kBannerFile, error)) || !copy_flushed(found[0], into / kSaveFile, error)) {
+        std::error_code ignored;
+        fs::remove_all(into, ignored);
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+bool save_import_pending(const fs::path& nand) { return !nand.empty() && is_save(import_folder(nand) / kSaveFile); }
+void cancel_save_import(const fs::path& nand) {
+    std::error_code ec;
+    if (!nand.empty()) fs::remove_all(import_folder(nand), ec);
+}
+
+bool apply_save_import(const fs::path& nand, const fs::path& home, std::string& error) {
+    if (!save_import_pending(nand) || home.empty()) {
+        cancel_save_import(nand);  // (one cut short as it was asked for)
+        return true;
+    }
+    const fs::path from = import_folder(nand);
+    std::error_code ec;
+    fs::create_directories(home, ec);
+    if (fs::exists(home / kSaveFile, ec) && !keep_before_change(nand, home / kSaveFile, error)) return false;
+    // Each written beside its place and moved there whole, the banner first.
+    for (const char* name : {kBannerFile, kSaveFile}) {
+        if (!fs::is_regular_file(from / name, ec)) continue;
+        if (name == kBannerFile && fs::exists(home / name, ec)) continue;
+        const fs::path stage = reserve_stage(home, "import", error);
+        if (stage.empty()) return false;
+        const SaveStage staged{stage};
+        if (!copy_flushed(from / name, stage / "save", error)) return false;
+        rename_file(stage / "save", home / name, ec);
+        if (ec) return fail(error, "the save can't be put in place", ec);
+    }
+    cancel_save_import(nand);
+    error.clear();
+    return true;
+}
 }  // namespace qilin::rt

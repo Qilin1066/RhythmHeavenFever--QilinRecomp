@@ -341,6 +341,37 @@ int main() {
         check(stopped, "AI: a DMA of another length than AX's frame stops");
     }
 
+    // Effects with no source here are left out, and the voice plays on as it is without them (each ended the game).
+    {
+        for (uint32_t i = 0; i < 200; ++i) poke16(kData + 2 * i, uint16_t(int(i) * 50 - 3000));
+        const auto played = [&](uint32_t field, uint16_t value, bool surround, bool& stopped) {
+            make_pb(kPb, pb::kPcm16, phys(kData) / 2, phys(kData) / 2 + 199);
+            if (field) poke16(kPb + field, value);
+            const uint32_t list = list_stereo(kList, kPb);
+            if (surround) {  // (the command and its one address, before the stereo set-up's list)
+                uint32_t a = kList;
+                const auto w = [&](uint16_t v) { poke16(a, v), a += 2; };
+                const auto addr = [&](uint32_t v) { w(uint16_t(phys(v) >> 16)), w(uint16_t(phys(v))); };
+                w(2), addr(0x80340000u), w(4), addr(kPb), w(11), w(0x8000), addr(0x80350000u), addr(kOut), w(14);
+            }
+            for (uint32_t i = 0; i < 4 * kFrameSamples; i += 2) poke16(kOut + i, 0);
+            stopped = stops(list);
+            std::vector<int16_t> out;
+            for (uint32_t i = 0; i < kFrameSamples; ++i) out.push_back(out_l(i)), out.push_back(out_r(i));
+            return out;
+        };
+        bool stopped = false, sounds = false;
+        const std::vector<int16_t> plain = played(0, 0, false, stopped);
+        for (const int16_t s : plain) sounds |= s != 0;
+        check(!stopped && sounds, "a plain voice sounds");
+        const struct { uint32_t field; uint16_t value; bool surround; const char* what; } kEffects[] = {
+            {pb::kItd, 1, false, "a voice with one ear's delay plays without it"}, {pb::kBiquad, 2, false, "a voice with the biquad filter plays without it"},
+            {0, 0, true, "AX's surround mode plays as stereo"}};
+        for (const auto& e : kEffects) check(played(e.field, e.value, e.surround, stopped) == plain && !stopped, e.what);
+        (void)played(pb::kSrcSelect, 7, false, stopped);
+        check(!stopped, "an unknown resampler doesn't end the game");
+    }
+
     // AIGetDMABytesLeft: the buffer's 32-byte blocks still to play, full at a frame's interrupt
     // (the DMA starts the buffer again there) and counting down through the frame.
     {

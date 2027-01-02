@@ -65,6 +65,7 @@ struct Entry {
     std::string path;  // under files/, with '/'
     uint32_t disc_offset = 0, size = 0;  // files
     uint32_t parent = 0, next = 0;       // directories: parent, one past the last child
+    std::filesystem::path instead{};     // files: the player's own, read in its place (use_mods)
 };
 
 struct Disc {
@@ -218,6 +219,8 @@ std::filesystem::path host_file(const std::filesystem::path& assets, const std::
     return assets / std::filesystem::path(path).make_preferred();
 }
 
+std::filesystem::path host_file(const Entry& e) { return e.instead.empty() ? host_file(disc.assets, e.path) : e.instead; }
+
 void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {
     auto it = disc.by_offset.upper_bound(static_cast<uint32_t>(at >> 2));
     if (it != disc.by_offset.begin()) --it;
@@ -226,7 +229,7 @@ void plan_following(Plan& p, uint64_t at, uint32_t into, uint32_t count) {
         const uint64_t start = uint64_t{f.disc_offset} << 2;
         const uint64_t lo = std::max(at, start), hi = std::min(at + count, start + f.size);
         if (lo >= hi) continue;
-        p.following.push_back(Piece{host_file(disc.assets, f.path), lo - start, into + static_cast<uint32_t>(lo - at),
+        p.following.push_back(Piece{host_file(f), lo - start, into + static_cast<uint32_t>(lo - at),
                                     static_cast<uint32_t>(hi - lo)});
     }
 }
@@ -273,7 +276,7 @@ bool plan_read(uint32_t fi, uint32_t start, uint32_t addr, uint32_t length, uint
     }
     if (offset < e.size) {
         plan.has_main = true;
-        plan.main = Piece{host_file(disc.assets, e.path), offset, 0, std::min(length, e.size - offset)};
+        plan.main = Piece{host_file(e), offset, 0, std::min(length, e.size - offset)};
     }
     return true;
 }
@@ -1212,6 +1215,46 @@ bool open_disc(const std::filesystem::path& root) {
     disc = std::move(pending);
     g_fatal = false;  // a disc newly in the drive
     return true;
+}
+
+size_t use_mods(const std::filesystem::path& folder) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!disc.open || !fs::is_directory(folder, ec)) return 0;
+    std::map<std::string, uint32_t> by_path;  // in lower case
+    const auto lowered = [](std::string s) {
+        for (char& ch : s) ch = lower(ch);
+        return s;
+    };
+    for (uint32_t i = 0; i < disc.entries.size(); ++i)
+        if (const Entry& e = disc.entries[i]; !e.dir && e.size) by_path.emplace(lowered(qilin::fst_host_path(e.path)), i);
+    std::vector<std::pair<std::string, fs::path>> files;
+    for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry;
+        if (it->is_regular_file(entry)) files.emplace_back(lowered(qilin::utf8_path(it->path().lexically_relative(folder))), it->path());
+        if (files.size() > 100'000) break;  // (a whole drive put there by mistake)
+    }
+    std::sort(files.begin(), files.end());
+    size_t used = 0, unknown = 0;
+    for (auto& [name, path] : files) {
+        std::replace(name.begin(), name.end(), '\\', '/');
+        auto at = by_path.find(name);
+        if (const size_t slash = name.find('/'); at == by_path.end() && slash != std::string::npos) at = by_path.find(name.substr(slash + 1));
+        std::error_code entry;
+        const auto size = fs::file_size(path, entry);
+        if (at == by_path.end() || entry || !size || size > UINT32_MAX - 64) {
+            if (++unknown <= 5) std::fprintf(stderr, "qilin_run: mods: %s isn't a file of this disc: not used\n", qilin::utf8_path(path).c_str());
+            continue;
+        }
+        Entry& e = disc.entries[at->second];
+        used += e.instead.empty();
+        // (Its own length: the game asks for it as it opens the file, and reads as much.)
+        e.instead = path, e.size = static_cast<uint32_t>(size);
+        std::fprintf(stderr, "qilin_run: mods: %s from %s\n", e.path.c_str(), qilin::utf8_path(path).c_str());
+    }
+    if (ec) std::fprintf(stderr, "qilin_run: mods: %s can't be read whole: %s\n", qilin::utf8_path(folder).c_str(), ec.message().c_str());
+    std::fprintf(stderr, "qilin_run: mods: %zu of the disc's files are the player's own%s\n", used, unknown ? " (the folder has others, which aren't used)" : "");
+    return used;
 }
 
 uint32_t disc_fst_size() { return disc.open ? disc.fst_size : 0; }

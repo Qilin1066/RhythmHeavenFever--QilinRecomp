@@ -94,6 +94,12 @@ int main() {
     gx::snapshot_tlut(same, tmem3);
     check(same.hash != first_hash, "the same entries in another format give another key");
 
+    gx::Tlut named = as_loaded, unnamed = as_loaded;
+    named.format = 2, unnamed.format = 3;
+    check(decoded(gx::kTexC8, kC8, 32, 32, &unnamed) == decoded(gx::kTexC8, kC8, 32, 32, &named) &&
+              decoded(gx::kTexC8, kC8, 32, 32, &unnamed, true) == decoded(gx::kTexC8, kC8, 32, 32, &named, true),
+          "a palette of the register's fourth, nameless format draws as the third");
+
     // A table outside MEM1 and MEM2 copies nothing (the renderer stops on it as before).
     gx::Tlut outside;
     outside.loaded = true, outside.data = 0x817FFFF0u, outside.format = 1, outside.entries = 256;

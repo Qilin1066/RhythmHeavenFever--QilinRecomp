@@ -124,6 +124,28 @@ int main() {
     fs::rename(root / "files-gone", root / "files", rename_error);
     check(!rename_error && qilin::rt::open_disc(root), "the disc opens again with its files folder back");
 
+    // The player's own files in the disc's place: by their path, or below a folder of the mod's; others aren't used.
+    {
+        const auto saved = qilin::rt::disc;
+        const fs::path mods = root / "mods";
+        check(qilin::rt::use_mods(mods) == 0, "without a mods folder the disc's files play");
+        fs::create_directories(mods / "z pack"), fs::create_directories(mods / "b pack" / "deeper");
+        { std::ofstream(mods / "A.DAT", std::ios::binary) << "my own file"; }
+        { std::ofstream(mods / "b.dat", std::ios::binary); }  // (empty)
+        { std::ofstream(mods / "b pack" / "deeper" / "b.dat", std::ios::binary) << "too deep"; }
+        { std::ofstream(mods / "read me.txt", std::ios::binary) << "words"; }
+        check(qilin::rt::use_mods(mods) == 1, "one of the disc's files is replaced, in any case of its name");
+        const auto& e = qilin::rt::disc.entries[1];
+        check(e.size == 11 && e.instead == mods / "A.DAT" && qilin::rt::disc.entries[2].instead.empty(), "with its own length, and the others stay");
+        qilin::rt::Plan plan;
+        const bool planned = qilin::rt::plan_read(0, 0x40 >> 2, 0x80001000u, 32, 0, plan);
+        check(planned && plan.has_main && plan.main.host == mods / "A.DAT" && plan.main.count == 11 && plan.size == 11, "what the game reads there is the player's file");
+        { std::ofstream(mods / "z pack" / "a.dat", std::ios::binary) << "the pack's"; }
+        qilin::rt::disc = saved;
+        check(qilin::rt::use_mods(mods) == 1 && qilin::rt::disc.entries[1].size == 10, "of two the later in name order plays");
+        qilin::rt::disc = saved;
+        fs::remove_all(mods);
+    }
     // A disc very deep in folders, as the launcher names one on Windows (\\?\C:\...): a file in a
     // folder of the disc is found, one whose name isn't ASCII too.
     {

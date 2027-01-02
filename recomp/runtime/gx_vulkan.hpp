@@ -159,6 +159,8 @@ bool fsr_available();
 // The texture packs' load folder read again (any thread; the game's next
 // frame takes it up): a pack changed while the game runs.
 void reload_texture_packs();
+// The pictures found there, and how many of them the game has drawn so far (any thread).
+std::pair<size_t, size_t> texture_pack_count();
 
 // A fragment shader's SPIR-V (`words`) with the depth test, and its write, before the shader runs
 // (the EarlyFragmentTests execution mode, put after the module's first OpExecutionMode): GX with

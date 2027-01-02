@@ -13,7 +13,7 @@
 //
 // With dumping on, each texture decoded is saved once a run (its first level,
 // RGBA8) to the dump folder under that name (a file already there is kept);
-// PNG files so named in the load folder, or in folders in it, are drawn in
+// PNG or DDS files so named in the load folder, or in folders in it, are drawn in
 // their textures' place, at any size (mipmapped where the original is).
 // Files are read, decoded and given
 // their levels, and dumps written, on a thread of their own: a frame never
@@ -22,6 +22,7 @@
 // log and the game's own texture drawn: a pack's mistake never stops the game.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -51,7 +52,7 @@ std::string dolphin_pack_name(uint32_t format, uint32_t width, uint32_t height, 
 // for an indexed texture under any TLUT); empty for a format without a TLUT.
 std::string dolphin_pack_name_any_palette(uint32_t format, uint32_t width, uint32_t height, bool mipmapped, const uint8_t* data,
                                           size_t base_bytes);
-// A native or supported Dolphin PNG name (the wildcard palette too), in any case, normalized into `canonical`.
+// A native or supported Dolphin PNG or DDS name (the wildcard palette too), in any case, normalized into `canonical` (.png).
 bool parse_pack_name(std::string_view file_name, std::string& canonical);
 // GX's name for a texture format (I4 ... CMPR); "F<n>" for one that isn't.
 std::string texture_format_name(uint32_t format);
@@ -74,6 +75,8 @@ bool save_png(const std::filesystem::path& file, uint32_t width, uint32_t height
 enum class NewPng { written, kept, failed };
 NewPng save_new_png(const std::filesystem::path& file, uint32_t width, uint32_t height, const uint32_t* rgba, std::string& error);
 bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error);
+// The same of a DDS picture (DXT1, DXT3, DXT5, BC7 or 32-bit pixels: qilin/host/dds_read.hpp), its largest level.
+bool load_dds(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error);
 
 class TexturePacks {
 public:
@@ -107,6 +110,9 @@ public:
     bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
     void dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
     uint32_t replaced() const { return replaced_; }
+    // Any thread: how many pictures the load folder in use has, and how many of them have been drawn.
+    size_t found() const { return found_.load(std::memory_order_relaxed); }
+    size_t in_use() const { return in_use_.load(std::memory_order_relaxed); }
     // Until the worker has nothing left to do (tests).
     void wait_idle();
 
@@ -131,6 +137,7 @@ private:
     std::unordered_set<std::string> requested_, dumped_;
     uint64_t generation_ = 0;
     uint32_t replaced_ = 0;
+    std::atomic<size_t> found_{0}, in_use_{0};
     bool has_dolphin_names_ = false;
     // The worker: jobs in, replacements out.
     struct Job {

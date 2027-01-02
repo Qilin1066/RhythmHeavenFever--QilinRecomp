@@ -435,6 +435,42 @@ int main() {
         check(qilin::rt::cancel_save_restore(flash, error) && !qilin::rt::save_restore_pending(home) && !fs::exists(stage),
               "cancelling it removes its stage, the flash's folder not named nand");
     }
+    // The save carried to another computer and back.
+    {
+        using namespace qilin::rt;
+        const fs::path base = folder / "carry", flash = base / "nand", home = flash / "title/00010000/534f4d50/data", stick = base / "stick", made_up = base / "other";
+        fs::create_directories(stick), fs::create_directories(made_up);
+        const auto put = [&](const fs::path& file, char fill, size_t size) { fs::create_directories(file.parent_path()); std::ofstream(file, std::ios::binary) << std::string(size, fill); };
+        fs::path made;
+        check(!copy_save_out(home, stick, made, error) && !error.empty(), "no save, nothing copied out");
+        put(home / kSaveFile, 'a', kSaveBytes), put(home / "banner.bin", 'b', 100);
+        check(copy_save_out(home, stick, made, error) && read(made / kSaveFile) == std::string(kSaveBytes, 'a') && read(made / "banner.bin") == std::string(100, 'b'),
+              "the save is copied out with its banner");
+        const fs::path first = made;
+        check(copy_save_out(home, stick, made, error) && made != first && fs::exists(first / kSaveFile), "a second copy goes beside the first");
+        check(!request_save_import(flash, home, made_up, error) && !save_import_pending(flash), "a folder without a save brings none in");
+        put(made_up / kSaveFile, 'x', 100);
+        check(!request_save_import(flash, home, made_up, error), "nor one of another length");
+        check(!request_save_import(flash, home, stick, error), "nor of two saves either");
+        put(home / kSaveFile, 'n', kSaveBytes);
+        check(request_save_import(flash, home, first, error) && save_import_pending(flash) && read(home / kSaveFile)[0] == 'n', "one brought in waits for the next start");
+        cancel_save_import(flash);
+        check(!save_import_pending(flash) && apply_save_import(flash, home, error) && read(home / kSaveFile)[0] == 'n', "left out after all, nothing changes");
+        const size_t kept = save_backups(flash).size();
+        check(request_save_import(flash, home, first, error) && apply_save_import(flash, home, error) && read(home / kSaveFile) == std::string(kSaveBytes, 'a') && !save_import_pending(flash),
+              "then the save is in place");
+        check(save_backups(flash).size() == kept + 1 && read(save_backups(flash)[0].file).find('n') != std::string::npos, "and the one before it is kept");
+        // A flash where the game has saved nothing yet: with its banner, or not at all (the game takes a save without one for none, and writes a new one over it).
+        const fs::path fresh = base / "fresh/nand", fresh_home = fresh / "title/00010000/534f4d50/data";
+        fs::create_directories(fresh);
+        check(request_save_import(fresh, fresh_home, stick / first.filename(), error) && apply_save_import(fresh, fresh_home, error) && read(fresh_home / "banner.bin").size() == 100 &&
+                  read(fresh_home / kSaveFile).size() == kSaveBytes, "a first save comes in with its banner");
+        fs::remove_all(fresh_home), fs::remove(first / "banner.bin");
+        check(!request_save_import(fresh, fresh_home, first, error) && !fs::exists(fresh_home / kSaveFile), "a save without a banner isn't taken where there is none");
+        size_t left = 0;
+        for (const auto& e : fs::directory_iterator(home)) left += e.path().filename().string().starts_with(".");
+        check(left == 0, "nothing is left behind beside the save");
+    }
     fs::remove_all(folder);
     return failures ? 1 : 0;
 }

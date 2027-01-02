@@ -5725,6 +5725,7 @@ std::string graphics_memory_note() {
 }
 
 void reload_texture_packs() { packs().reload(); }
+std::pair<size_t, size_t> texture_pack_count() { return {packs().found(), packs().in_use()}; }
 
 const std::vector<std::string>& gpu_names() { return g.gpu_names; }
 std::string gpu_in_use() { return g.gpu_label; }

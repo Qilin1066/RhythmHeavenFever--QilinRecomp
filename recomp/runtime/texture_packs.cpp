@@ -11,9 +11,11 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <system_error>
 
 #include "path.hpp"
+#include "qilin/host/dds_read.hpp"
 
 namespace qilin::rt::gx {
 
@@ -23,6 +25,11 @@ namespace {
 
 constexpr const char* kFormatNames[16] = {"I4", "I8", "IA4", "IA8", "RGB565", "RGB5A3", "RGBA8", nullptr,
                                           "C4", "C8", "C14X2", nullptr, nullptr, nullptr, "CMPR", nullptr};
+bool is_dds(const std::filesystem::path& file) {
+    std::string end = qilin::utf8_path(file.extension());
+    for (char& c : end) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return end == ".dds";
+}
 constexpr bool has_tlut(uint32_t format) { return format >= 8 && format <= 10; }
 
 std::string name_of(uint64_t texture, uint32_t format, uint32_t width, uint32_t height, uint64_t tlut) {
@@ -187,7 +194,7 @@ std::string dolphin_pack_name_any_palette(uint32_t format, uint32_t width, uint3
 bool parse_pack_name(std::string_view file_name, std::string& canonical) {
     std::string s(file_name);
     for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-    if (!s.ends_with(".png")) return false;
+    if (!s.ends_with(".png") && !s.ends_with(".dds")) return false;
     s.resize(s.size() - 4);
     std::vector<std::string_view> parts;
     for (size_t at = 0;;) {
@@ -243,6 +250,20 @@ bool parse_pack_name(std::string_view file_name, std::string& canonical) {
     if (!hex(parts[0], texture) || (parts.size() == 4 && !hex(parts[3], palette))) return false;
     canonical = name_of(texture, format, w, h, palette);
     return true;
+}
+
+bool load_dds(const std::filesystem::path& file, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba, std::string& error) {
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(file, ec);
+    if (ec) return error = "it can't be opened: " + ec.message(), false;
+    if (size > (uint64_t{1} << 30)) return error = "it is larger than 1 GB", false;
+    std::ifstream in(file, std::ios::binary);
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    if (!in || !in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) return error = "it can't be read", false;
+    // (A side as long as a PNG's may be, looked at before its pixels are made: load_png.)
+    const auto side = [&](size_t at) { return uint32_t{bytes[at]} | uint32_t{bytes[at + 1]} << 8 | uint32_t{bytes[at + 2]} << 16 | uint32_t{bytes[at + 3]} << 24; };
+    if (bytes.size() >= 20 && (side(12) > 8192 || side(16) > 8192)) return error = "a too large picture (at most 8192 pixels a side)", false;
+    return qilin::host::dds_pixels(bytes, width, height, rgba, error);
 }
 
 bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
@@ -355,8 +376,10 @@ bool TexturePacks::update() {
             ready_.clear(), requested_.clear();
             // A reload of the same folder keeps the index in use until the new one is read (its
             // replacements go on being found meanwhile); another folder's is dropped at once.
+            in_use_.store(0, std::memory_order_relaxed);
             if (!same_load || load_.empty()) {
                 index_.clear();
+                found_.store(0, std::memory_order_relaxed);
                 has_dolphin_names_ = false;
             }
             return true;
@@ -377,6 +400,7 @@ bool TexturePacks::update() {
         if (fresh->dump_failed && !dump_.empty()) dump_.clear(), changed = true;  // (said by the worker)
         if (fresh->names != index_ || fresh->dolphin != has_dolphin_names_) {
             index_ = std::move(fresh->names);
+            found_.store(index_.size(), std::memory_order_relaxed);
             has_dolphin_names_ = fresh->dolphin;
             changed = true;
         }
@@ -393,6 +417,7 @@ bool TexturePacks::update() {
     }
     for (size_t i = 0; i < done.size(); ++i)
         if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
+    in_use_.store(ready_.size(), std::memory_order_relaxed);
     return false;
 }
 
@@ -510,7 +535,7 @@ void TexturePacks::run() {
         auto image = std::make_unique<PackImage>();
         bool loaded = false;
         try {  // (out of memory here ended the program with no word, and left wait_idle waiting)
-            loaded = load_png(job.file, image->width, image->height, image->pixels, error);
+            loaded = (is_dds(job.file) ? load_dds : load_png)(job.file, image->width, image->height, image->pixels, error);
             if (loaded) {
                 image->levels = job.mipmapped ? std::bit_width(std::max(image->width, image->height)) : 1u;
                 if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;

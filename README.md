@@ -41,7 +41,7 @@ Only these releases work: another region or revision is refused at once, with wh
 - **Higher resolution:** the game drawn at 1× to 8× the Wii's 640×528, or chosen from the screen's height (3× on a 1440-line screen).
 - **Sharper textures:** anisotropic filtering up to 16×.
 - **Anti-aliasing and upscaling:** SMAA, and AMD FSR 1 upscaling with adjustable sharpening where the picture is shown larger than it's drawn.
-- **Texture packs:** replacement textures as PNG files at any size, with a dump of the game's own to start from.
+- **Texture packs:** replacement textures as PNG or DDS files at any size, with a dump of the game's own to start from.
 - **Picture size and look:** whole multiples for the sharpest picture, fit or fill, and an optional CRT look with raster lines and phosphor stripes.
 
 **Timing**
@@ -173,6 +173,8 @@ The data folder is `qilin/beatthebeat` in the per-user application data (`%LOCAL
 
 The five latest previous copies of each save, and one a day for the week before them, are kept in `save-backups/` in the data folder, taken before the game writes or deletes it. To go back to one, open the settings menu (F1), Game, Save recovery, and choose **Restore and quit**: the copy is put back the next time the game starts, and the save it replaces is kept first. If the game (or the computer) stopped in the moment between the game deleting its old save and moving the new one into place, the new one is kept in `nand/tmp-left/` in the data folder and the log names it: copy it into `nand/title/00010000/534f4d50/data/` while the game is closed to have it back.
 
+To take the save to another computer, choose **Copy the save out** on the same page, and **Bring a save in** there: it takes the folder that was copied out, or a Wii's own title folder with `Riq.dat` in it, and plays it from the next start.
+
 | `[display]` | |
 |---|---|
 | `fullscreen` | `true` / `false` |
@@ -195,6 +197,10 @@ The five latest previous copies of each save, and one a day for the week before 
 | `count_down` | 0 to 5: the seconds counted before the game goes on as the settings menu closes (0 as it comes: at once) |
 
 `[audio]` holds `volume` (0 to 100), `muted`, `mono_output`, `balance` (-100 to 100), `night_mode`, `latency_ms` (55 ms on Windows by default, 10 ms elsewhere), `exclusive` (off by default, only available for the Windows default device), `raw` (Windows: past the sound driver's own effects), `mute_unfocused` and `device` (a playback device by name; empty for the system's default). `[controls]` holds `rumble`, `rumble_strength` (0 to 100), `phone_rumble` (Android: the phone's own motor), `trigger_point` (10 to 90: how far a trigger is pulled before it counts, in percent), `keyboard_remote` (1 or 2: the Wii Remote the keyboard and mouse play), `second_keyboard` (`true`: the number pad plays the other of Wii Remotes 1 and 2), `pause_on_disconnect` (`true`: the settings menu opens when a controller that plays is disconnected) and each button's inputs. `[console]` holds the Wii's own settings: `language`, `sixty_hz`, `widescreen`, `progressive`, `sound_mode`, `sensor_bar_above`, `dpd_sensitivity`.
+
+### Replacing the disc's files
+
+A file in the `mods` folder of the game's data folder plays in place of the disc's file with the same path (`mods/<the path in the disc's files folder>`, or the same in a folder of the mod's own: `mods/<mod>/<path>`). Of two for one file, the later in name order plays. The disc's own files aren't changed, and the log names each file used.
 
 ### Installing texture packs
 

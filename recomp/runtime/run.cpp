@@ -335,6 +335,13 @@ int main(int argc, char** argv) {
     // in the menu, and the game plays the save it has.
     if (std::string error; !rt::nand_root().empty() && !rt::apply_save_restore(rt::nand_root(), error))
         std::fprintf(stderr, "qilin_run: save recovery: %s\n", error.c_str());
+    // A save brought in from another computer (the menu's "Bring a save in"), before the game opens a file.
+    if (!rt::nand_root().empty() && rt::save_import_pending(rt::nand_root())) {
+        std::string error;
+        const bool done = rt::apply_save_import(rt::nand_root(), rt::save_home(), error);
+        std::fprintf(stderr, "qilin_run: the save brought in %s%s\n", done ? "is in place, the one before it kept" : "couldn't be put in place, tried again at the next start: ", error.c_str());
+    }
+    if (const std::filesystem::path data = rt::game_data_dir(); folder && !data.empty()) (void)rt::use_mods(data / "mods");
     rt::fine_timers();
     rt::run_above_background();
     rt::start_sampling();

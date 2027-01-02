@@ -15,9 +15,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "coherence.hpp"
@@ -263,6 +265,40 @@ void depth() {
     quad(s, 100, 100, 300, 200, 0.6f, {255, 0, 0});
     p = finish();
     check(is(p.at(150, 150), 0, 255, 0) && is(p.at(250, 150), 255, 0, 0), "an EFB that isn't cleared keeps its colour and depth");
+}
+
+// Values GX has no name for: each ended the game. The draw goes on, and so does everything after it.
+void odd_values() {
+    std::vector<std::pair<std::string, std::function<void(gx::State&)>>> odd = {
+        {"a blend mode", [](gx::State& s) { s.blend_type = 5; }},
+        {"a TEV colour op", [](gx::State& s) { s.tev[0].color_op = 5; }},
+        {"a TEV alpha op", [](gx::State& s) { s.tev[0].alpha_op = 5; }},
+        {"a konst colour", [](gx::State& s) { s.tev[0].kcolor_sel = 9; }},
+        {"a konst alpha", [](gx::State& s) { s.tev[0].kalpha_sel = 9; }},
+        {"a TEV output", [](gx::State& s) { s.tev[0].color_out = 4; }},
+        {"a Z texture op", [](gx::State& s) { s.ztex_op = 3; }},
+        {"an indirect stage", [](gx::State& s) { s.tev[0].ind_stage = 9; }},
+        {"a viewport of negative width", [](gx::State& s) { s.viewport[2] = -640; }},
+        {"a texture coordinate's source", [](gx::State& s) { s.num_texgens = 1, s.texgen[0].src = 30; }},
+        {"a texture coordinate's kind", [](gx::State& s) { s.num_texgens = 1, s.texgen[0].type = 15; }},
+        {"a texture matrix", [](gx::State& s) { s.num_texgens = 1, s.texgen[0].mtx = 63; }},
+    };
+    float x = 0;
+    for (const auto& [name, set] : odd) {
+        gx::State s = plain();
+        set(s);
+        quad(s, x, 0, x + 40, 100, 0, {0, 255, 0});
+        x += 50;
+    }
+    quad(plain(), 0, 200, 640, 300, 0, {200, 100, 50});
+    const Shown p = finish();
+    check(is(p.at(20, 250), 200, 100, 50) && is(p.at(600, 250), 200, 100, 50), "draws with values GX has no name for don't end the game, nor spoil the next one");
+    x = 0;
+    for (const auto& each : odd) {
+        const bool drawn = each.first != "a viewport of negative width";
+        check(is(p.at(int(x) + 20, 50), 0, drawn ? 255 : 0, 0), each.first + " GX has no name for: " + rgb(p.at(int(x) + 20, 50)));
+        x += 50;
+    }
 }
 
 void blending() {
@@ -1197,7 +1233,7 @@ int run(SDL_Window* window, bool idle_copy_only) {
         when = ", " + std::to_string(gx::internal_scale()) + "x";
         const Shown p = finish();
         check(p.scale != scale || p.p.width == 640 * scale, "the picture's width: " + std::to_string(p.p.width));
-        primitives(), placing(), depth(), blending(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), copied_late(), given_back(), displays(), clears(), passes(), many();
+        primitives(), placing(), depth(), blending(), odd_values(), logic_ops(), missing_state(), tev(), textures(), copies(), texture_made_anew(), copied_parts(), copied_oddly(), copied_late(), given_back(), displays(), clears(), passes(), many();
         if (scale == 2) own_colours();
         // (The device after the first loss is taken as one without logic ops, the one after the second as it is.)
         set_env("QILIN_TEST_NO_LOGIC_OPS", scale == 1 ? "1" : "0");
