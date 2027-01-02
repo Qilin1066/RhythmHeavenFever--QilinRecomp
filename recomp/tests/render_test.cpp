@@ -1215,12 +1215,31 @@ void idle_copy() {
     check(is(result.at(201, 101), 0, 0, 200), "idle EFB copy gives way when the texture bytes change");
 }
 
-int run(SDL_Window* window, bool idle_copy_only) {
+// The window's surface lost before a graphics card is chosen (the screen changes its mode as the game starts): another is
+// made, a card is found and draws. No card could show the lost one, which ended the start.
+int first_surfaces(SDL_Window* window) {
+    if (!gx::card_there()) {
+        std::printf("no Vulkan 1.3 device: skipped\n");
+        return 77;
+    }
+    set_env("QILIN_TEST_LOSE_FIRST_SURFACES", "3");
+    const bool started = gx::init_vulkan(window);
+    check(started, "the first three surfaces are lost: the game starts on the fourth" + (started ? std::string() : " (" + gx::init_problem() + ")"));
+    if (started) {
+        quad(plain(), 100, 100, 150, 150, 0, {0, 200, 0});
+        check(is(finish().at(120, 120), 0, 200, 0), "and draws");
+    }
+    std::printf("%s\n", failures ? "FAILED" : "all passed");
+    return failures ? 1 : 0;
+}
+
+int run(SDL_Window* window, std::string_view only) {
+    if (only == "--first-surfaces") return first_surfaces(window);
     if (!gx::init_vulkan(window)) {
         std::printf("no Vulkan 1.3 device: skipped (%s)\n", gx::init_problem().c_str());
         return 77;
     }
-    if (idle_copy_only) {
+    if (only == "--idle-copy") {
         idle_copy();
         return failures ? 1 : 0;
     }
@@ -1258,7 +1277,7 @@ int main(int argc, char** argv) {
         std::printf("no window for Vulkan: skipped (%s)\n", SDL_GetError());
     } else {
         try {
-            code = run(window, argc == 2 && std::string_view(argv[1]) == "--idle-copy");
+            code = run(window, argc == 2 ? std::string_view(argv[1]) : std::string_view());
         } catch (const rt::Stop& s) {
             std::printf("FAIL stopped: kind %u, value %08X\n", unsigned(s.kind), unsigned(s.value));
             code = 1;

@@ -5064,6 +5064,42 @@ struct Candidate {
 };
 bool use_device(const Candidate& c);
 
+uint64_t g_lose_surfaces = 0;  // tests (QILIN_TEST_LOSE_FIRST_SURFACES): this many more of the window's surfaces are lost as they are made
+// Whether a card's queue family shows the window.
+VkResult surface_shows(VkPhysicalDevice gpu, uint32_t family, VkBool32& shows) {
+    shows = VK_FALSE;
+    return g_lose_surfaces ? VK_ERROR_SURFACE_LOST_KHR : vkGetPhysicalDeviceSurfaceSupportKHR(gpu, family, g.surface, &shows);
+}
+#if !defined(QILIN_IOS)
+// The window's surface; with `wait` another while it is lost already, for ten seconds at most: the screen can change its
+// mode as the game starts, and then no card can show the window, which ended the start. (As kept_surface in
+// AV-Flipper QilinRecomp's host/src/vulkan.cpp.)
+bool make_surface(SDL_Window* window, bool wait) {
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(g.instance, &n, nullptr);
+    std::vector<VkPhysicalDevice> cards(n);
+    vkEnumeratePhysicalDevices(g.instance, &n, cards.data());
+    cards.resize(n);
+    const uint64_t until = steady_ms() + 10'000;
+    for (bool told = false;;) {
+        if (!SDL_Vulkan_CreateSurface(window, g.instance, nullptr, &g.surface)) {
+            g.surface = VK_NULL_HANDLE;
+            std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
+            return false;
+        }
+        const bool lost = std::any_of(cards.begin(), cards.end(), [](VkPhysicalDevice card) {
+            VkBool32 shows;
+            return surface_shows(card, 0, shows) == VK_ERROR_SURFACE_LOST_KHR;
+        });
+        if (!lost || !wait || steady_ms() > until) return true;
+        if (!std::exchange(told, true)) std::fprintf(stderr, "qilin_run: Vulkan: the window's surface was lost before a graphics card was chosen: made again\n");
+        vkDestroySurfaceKHR(g.instance, std::exchange(g.surface, VK_NULL_HANDLE), nullptr);
+        if (g_lose_surfaces) --g_lose_surfaces;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+#endif
+
 // Why a card below Vulkan 1.3 can't be used: its version, and which of what the renderer takes
 // from 1.3 the driver doesn't offer as an extension either.
 std::string older_than_1_3(VkPhysicalDevice gpu, uint32_t version) {
@@ -5122,8 +5158,8 @@ bool create_device() {
         vkGetPhysicalDeviceQueueFamilyProperties(gpu, &qn, qs.data());
         bool can = false;
         for (uint32_t q = 0; q < qn && !can; ++q) {
-            VkBool32 present = VK_FALSE;
-            if (vkGetPhysicalDeviceSurfaceSupportKHR(gpu, q, g.surface, &present) != VK_SUCCESS) present = VK_FALSE;
+            VkBool32 present;
+            if (surface_shows(gpu, q, present) != VK_SUCCESS) present = VK_FALSE;
             if (!(qs[q].queueFlags & VK_QUEUE_GRAPHICS_BIT) || !present) continue;
             can = true;
             std::fprintf(stderr, "qilin_run: Vulkan: %s (Vulkan %u.%u.%u, driver %s)\n", label.c_str(), VK_API_VERSION_MAJOR(p.apiVersion),
@@ -5859,8 +5895,9 @@ static void let_go_of_instance(VkInstance instance) {
     if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
 }
 
-// Everything that draws, on the window: the instance, the device, what is made on it, the swapchain.
-static bool start_on_card(SDL_Window* window) {
+// Everything that draws, on the window: the instance, the device, what is made on it, the swapchain. Not `first`, after a
+// lost device: tried again once a second by who asks (host.cpp), so a lost surface isn't waited for.
+static bool start_on_card(SDL_Window* window, [[maybe_unused]] bool first) {
     g.window = window;
     g.scale = resolve_scale(settings().internal_scale);
     g.instance = make_instance();
@@ -5885,10 +5922,7 @@ static bool start_on_card(SDL_Window* window) {
     }
 #else
     g.surface_lost.clear();  // (Android has said the first one too)
-    if (!SDL_Vulkan_CreateSurface(window, g.instance, nullptr, &g.surface)) {
-        std::fprintf(stderr, "qilin_run: Vulkan: no surface for the window: %s\n", SDL_GetError());
-        return false;
-    }
+    if (!make_surface(window, first)) return false;
 #endif
     // A start-up failing past create_resources' start of the precompiling thread waits for it to
     // stop first (Precompiling): the caller returns from main.
@@ -5908,7 +5942,9 @@ static bool start_on_card(SDL_Window* window) {
 bool init_vulkan(SDL_Window* window) {
     leave_out_as_asked();
     driver_ahead::wait();
-    if (!start_on_card(window)) return false;
+    // QILIN_TEST_LOSE_FIRST_SURFACES=n (tests): the first n surfaces of the window are lost.
+    g_lose_surfaces = env_count("QILIN_TEST_LOSE_FIRST_SURFACES", 0);
+    if (!start_on_card(window, true)) return false;
 #if defined(QILIN_IOS) || defined(QILIN_ANDROID)
     start_guest_thread(render_loop);  // not the system's 512 KB (Android's 1 MB): the CRT pass's shaders are compiled here
 #else
@@ -6065,7 +6101,7 @@ bool start_again() {
     g_lost = false;  // (from here on a loss is a new one)
     bool started = false;
     try {
-        started = start_on_card(g.window);
+        started = start_on_card(g.window, false);
         if (started) bring_back_copies();
     } catch (const Stop&) {  // (lost again already)
         started = false;
